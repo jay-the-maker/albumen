@@ -450,7 +450,7 @@ fn grid_more_is_built_before_add_tiles_looks_it_up() {
     };
     let made = at("b.id='grid-more'");
     let appended = at("$('grid').append(b);");
-    let first_lookup = at("addTiles(");
+    let first_lookup = at("addTiles(gridLimit);");
     assert!(made < appended, "the button is made before it is appended");
     assert!(
         appended < first_lookup,
