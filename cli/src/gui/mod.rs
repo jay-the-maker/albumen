@@ -712,8 +712,10 @@ fn serve(listener: TcpListener, config: Config, port: u16) {
     impl Drop for StopWatch {
         fn drop(&mut self) {
             found_watch::stop();
+            *PREREAD.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
+    found_watch::set_on_notice(on_notice);
     let _stop = StopWatch;
     for stream in listener.incoming().flatten() {
         let server = Arc::clone(&server);
@@ -1527,12 +1529,183 @@ fn trusted_at(st: &Option<(SystemTime, u64)>, checked_at: SystemTime) -> bool {
 /// Stamp, then read, one tombstone (stamped BEFORE the read, so a rewrite
 /// during it differs next time). Logs an unreadable one.
 fn read_tomb(lib: &Path, rel: &str, checked_at: SystemTime) -> TombState {
-    RECHECK_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let t = read_tomb_quiet(lib, rel, checked_at);
+    let t = match preread_take(lib, rel, checked_at) {
+        Some(t) => t,
+        None => {
+            RECHECK_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            read_tomb_quiet(lib, rel, checked_at)
+        }
+    };
     if let Err(e) = &t.verdict {
         eprintln!("albumen gui: hide: {}", e.replace('\n', ": "));
     }
     t
+}
+
+/// PL post-sync ruling (1): verdicts pre-read by the notice thread for
+/// the tombstones the OS named, by library and rel. Kept only when the
+/// stamp was taken before the read, held across it, and was past its
+/// same-tick window when the read began (as a trusted request read).
+struct PreRead {
+    stamp: Option<(SystemTime, u64)>,
+    verdict: Result<bool, String>,
+}
+type PreReads = (
+    PathBuf,
+    std::collections::HashMap<String, PreRead>,
+    std::collections::BTreeSet<String>,
+);
+static PREREAD: Mutex<Option<PreReads>> = Mutex::new(None);
+static PREREAD_STORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREREAD_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREREAD_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREREAD_MISMATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREREAD_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Names waiting for their stamp's window at most (no walk: OS-named).
+const PREREAD_PENDING_MAX: usize = 100_000;
+/// Reads per call, so the thread answers a stop (and, on Windows, a read
+/// to arm) between batches.
+const PREREAD_BATCH: usize = 256;
+
+/// `ALBUMEN_TEST_MUTATE=gui-trust-preread` (test-hooks/debug only): a
+/// request uses a pre-read verdict whose stamp does not match its own.
+fn trust_preread_mutant() -> bool {
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    {
+        std::env::var("ALBUMEN_TEST_MUTATE").is_ok_and(|v| v == "gui-trust-preread")
+    }
+    #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+    {
+        false
+    }
+}
+
+/// The notice thread's hook: queue the named tombstones, pre-read those
+/// whose stamp is past its window. Returns when to be called again (only
+/// while names wait).
+fn on_notice(lib: &Path, names: Vec<String>) -> Option<std::time::Duration> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut g = PREREAD.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_none_or(|(l, ..)| l != lib) {
+        *g = Some((lib.to_path_buf(), Default::default(), Default::default()));
+    }
+    let (_, done, pending) = g.as_mut()?;
+    let paused = cfg!(any(debug_assertions, feature = "test-hooks"))
+        && lib.join(".albumen-test-notice-pause").exists();
+    for n in names {
+        if !n.ends_with(albumen_ingest::hides::TOMBSTONE_SUFFIX) {
+            continue;
+        }
+        if paused || pending.len() >= PREREAD_PENDING_MAX {
+            PREREAD_SKIPPED.fetch_add(1, Relaxed);
+            continue;
+        }
+        done.remove(&n);
+        pending.insert(n);
+    }
+    if paused {
+        pending.clear();
+        return None;
+    }
+    // Read without the lock (a request's take must not wait on it).
+    let rels: Vec<String> = pending.iter().take(PREREAD_BATCH).cloned().collect();
+    let more = pending.len() > rels.len();
+    drop(g);
+    let mut wait: Option<std::time::Duration> = None;
+    let mut got = Vec::new();
+    let mut gone = Vec::new();
+    for rel in rels {
+        let path = lib.join(&rel);
+        let checked_at = SystemTime::now();
+        let stamp = mtime(&path);
+        let Some((since, _)) = stamp else {
+            gone.push(rel);
+            continue;
+        };
+        if !trusted_at(&stamp, checked_at) {
+            // Still in its same-tick window: again once it may be past.
+            let left = recent()
+                .saturating_sub(checked_at.duration_since(since).unwrap_or_default())
+                .max(std::time::Duration::from_millis(10));
+            wait = Some(wait.map_or(left, |w| w.min(left)));
+            continue;
+        }
+        PREREAD_READS.fetch_add(1, Relaxed);
+        let verdict = albumen_ingest::hides::read_receiver_tombstone(&path)
+            .map_err(|err| format!("{rel}: {err}; hiding it"));
+        // Kept only if the stamp held across the read.
+        got.push((
+            rel,
+            (mtime(&path) == stamp).then_some(PreRead { stamp, verdict }),
+        ));
+    }
+    let mut g = PREREAD.lock().unwrap_or_else(|e| e.into_inner());
+    let (l, done, pending) = g.as_mut()?;
+    if l != lib {
+        return None;
+    }
+    for rel in gone {
+        pending.remove(&rel);
+    }
+    for (rel, e) in got {
+        // A rewrite after the read moves the stamp: the request's own
+        // live stamp then differs and it reads (fail closed).
+        pending.remove(&rel);
+        if let Some(e) = e {
+            PREREAD_STORED.fetch_add(1, Relaxed);
+            done.insert(rel, e);
+        }
+    }
+    if more {
+        return Some(std::time::Duration::ZERO);
+    }
+    wait
+}
+
+/// A request's read of `rel`: the pre-read verdict, only if the request's
+/// own live stamp equals the pre-read's exactly (and is trusted now); else
+/// None and the caller reads (fail closed).
+fn preread_take(lib: &Path, rel: &str, checked_at: SystemTime) -> Option<TombState> {
+    use std::sync::atomic::Ordering::Relaxed;
+    // A test-injected read error is a real read's (the pre-read never saw it).
+    if tomb_error_hook(rel).is_some() {
+        return None;
+    }
+    let e = {
+        let mut g = PREREAD.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_mut() {
+            Some((l, done, _)) if l == lib => done.remove(rel)?,
+            _ => return None,
+        }
+    };
+    let live = mtime(&lib.join(rel));
+    if trust_preread_mutant()
+        || (live.is_some() && live == e.stamp && trusted_at(&live, checked_at))
+    {
+        PREREAD_HITS.fetch_add(1, Relaxed);
+        return Some(TombState {
+            trusted: trusted_at(&live, checked_at),
+            stamp: live,
+            verdict: e.verdict,
+            seen: std::time::Instant::now(),
+        });
+    }
+    PREREAD_MISMATCH.fetch_add(1, Relaxed);
+    None
+}
+
+fn preread_json() -> serde_json::Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    let g = PREREAD.lock().unwrap_or_else(|e| e.into_inner());
+    serde_json::json!({
+        "stored": PREREAD_STORED.load(Relaxed),
+        "reads": PREREAD_READS.load(Relaxed),
+        "hits": PREREAD_HITS.load(Relaxed),
+        "mismatch": PREREAD_MISMATCH.load(Relaxed),
+        "skipped": PREREAD_SKIPPED.load(Relaxed),
+        "held": g.as_ref().map_or(0, |(_, d, _)| d.len()),
+        "pending": g.as_ref().map_or(0, |(_, _, p)| p.len()),
+    })
 }
 
 /// [`read_tomb`] without the log line (the `/api/found` poll).
@@ -5084,6 +5257,7 @@ fn found_json(server: &Server) -> serde_json::Value {
         .into();
     out["hide_found_note"] = found_note_t::json();
     out["hide_found_notify"] = found_watch::json();
+    out["hide_preread"] = preread_json();
     out["hide_dirst"] = dirst_t::json();
     out["hide_stat_byname"] = byname::json();
     out["hide_req_retake_stale"] = REQ_RETAKE_STALE

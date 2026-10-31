@@ -81,6 +81,11 @@ pub fn json() -> serde_json::Value {
         "stops": STOPS.load(Relaxed),
         "blinded": BLINDED.load(Relaxed),
         "io_error_last_code": IO_LAST_CODE.load(Relaxed),
+        "notice_wakes": NOTICE_WAKES.load(Relaxed),
+        "notice_paths": NOTICE_PATHS.load(Relaxed),
+        "notice_starts": NOTICE_STARTS.load(Relaxed),
+        "notice_stops": NOTICE_STOPS.load(Relaxed),
+        "notice_lost": NOTICE_LOST.load(Relaxed),
     })
 }
 
@@ -145,7 +150,35 @@ struct State {
     lib: std::path::PathBuf,
     w: Option<imp::Watcher>,
     sinks: [Sink; 2],
+    /// The notice thread's watch (PL post-sync ruling (1)); dropped (and
+    /// the thread's wait for this library ended) with the state.
+    n: Option<imp::Notice>,
 }
+
+/// PL post-sync ruling (1): the one event-driven watcher thread. The OS
+/// names the paths that changed; each name is handed to the hook (set by
+/// the GUI), which pre-reads changed tombstones for the next request. The
+/// thread sleeps in the kernel (Linux: poll on the inotify fd and a stop
+/// pipe; Windows: the found-watch-arm thread, alertable) and wakes only
+/// for a notice, for stop, or while the hook still has work it asked to be
+/// called back for. It never walks: a lost notice (overflow) is dropped.
+/// The hook returns when to be called again (None: only on a notice).
+pub type OnNotice = fn(&Path, Vec<String>) -> Option<std::time::Duration>;
+static ON_NOTICE: std::sync::OnceLock<OnNotice> = std::sync::OnceLock::new();
+pub fn set_on_notice(f: OnNotice) {
+    let _ = ON_NOTICE.set(f);
+}
+#[allow(dead_code)] // used by the targets with a notice thread
+fn notice(lib: &Path, names: Vec<String>) -> Option<std::time::Duration> {
+    ON_NOTICE.get().and_then(|f| f(lib, names))
+}
+/// Wakes of the notice thread (notice, callback or stop), paths named,
+/// notice watches started / stopped, notices lost (dropped, never walked).
+pub static NOTICE_WAKES: AtomicU64 = AtomicU64::new(0);
+pub static NOTICE_PATHS: AtomicU64 = AtomicU64::new(0);
+pub static NOTICE_STARTS: AtomicU64 = AtomicU64::new(0);
+pub static NOTICE_STOPS: AtomicU64 = AtomicU64::new(0);
+pub static NOTICE_LOST: AtomicU64 = AtomicU64::new(0);
 
 static W: Mutex<Option<State>> = Mutex::new(None);
 
@@ -229,7 +262,15 @@ fn take_inner(lib: &Path, dirs: &HashSet<&str>, who: usize) -> Option<HashSet<St
             lib: lib.to_path_buf(),
             w: imp::Watcher::new(lib),
             sinks: Default::default(),
+            n: if ON_NOTICE.get().is_some() {
+                imp::Notice::new(lib)
+            } else {
+                None
+            },
         };
+        if st.n.is_some() {
+            NOTICE_STARTS.fetch_add(1, Relaxed);
+        }
         for k in &mut st.sinks {
             k.full = true;
         }
@@ -240,6 +281,9 @@ fn take_inner(lib: &Path, dirs: &HashSet<&str>, who: usize) -> Option<HashSet<St
         *g = Some(st);
     }
     let st = g.as_mut()?;
+    if let Some(n) = st.n.as_mut() {
+        n.ensure(lib, dirs);
+    }
     let Some(w) = st.w.as_mut() else {
         UNAVAILABLE.fetch_add(1, Relaxed);
         return None;
@@ -289,6 +333,7 @@ fn take_inner(lib: &Path, dirs: &HashSet<&str>, who: usize) -> Option<HashSet<St
 
 #[cfg(target_os = "linux")]
 mod imp {
+    pub use super::imp_notice::Notice;
     use std::collections::{HashMap, HashSet};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
@@ -437,27 +482,212 @@ mod imp {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod imp_notice {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Arc, Mutex};
+
+    /// What the notice thread is told: a whole file written, renamed in,
+    /// or its metadata changed.
+    const MASK: u32 = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_ATTRIB;
+
+    pub struct Notice {
+        fd: i32,
+        stop_w: i32,
+        wds: Arc<Mutex<HashMap<i32, String>>>,
+        dirs: HashSet<String>,
+        t: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Notice {
+        pub fn new(lib: &Path) -> Option<Self> {
+            // SAFETY: plain syscalls.
+            let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return None;
+            }
+            let mut p = [0i32; 2];
+            // SAFETY: a two-int array for pipe2.
+            if unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                // SAFETY: our descriptor.
+                unsafe { libc::close(fd) };
+                return None;
+            }
+            let wds: Arc<Mutex<HashMap<i32, String>>> = Default::default();
+            let (lib, wds2, stop_r) = (lib.to_path_buf(), Arc::clone(&wds), p[0]);
+            let t = std::thread::Builder::new()
+                .name("found-notice".into())
+                .spawn(move || run(fd, stop_r, &lib, &wds2))
+                .ok();
+            if t.is_none() {
+                // SAFETY: our descriptors.
+                unsafe {
+                    libc::close(fd);
+                    libc::close(p[0]);
+                    libc::close(p[1]);
+                }
+                return None;
+            }
+            Some(Notice {
+                fd,
+                stop_w: p[1],
+                wds,
+                dirs: HashSet::new(),
+                t,
+            })
+        }
+
+        /// The folders the request follows (never a walk: the caller's).
+        pub fn ensure(&mut self, lib: &Path, dirs: &HashSet<&str>) {
+            for d in dirs {
+                if self.dirs.contains(*d) {
+                    continue;
+                }
+                self.dirs.insert(d.to_string());
+                let p = if d.is_empty() {
+                    lib.to_path_buf()
+                } else {
+                    lib.join(d)
+                };
+                let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                // SAFETY: our descriptor and a NUL-terminated path.
+                let wd = unsafe { libc::inotify_add_watch(self.fd, c.as_ptr(), MASK) };
+                if wd >= 0 {
+                    self.wds
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(wd, d.to_string());
+                }
+            }
+        }
+    }
+
+    impl Drop for Notice {
+        fn drop(&mut self) {
+            // SAFETY: our pipe; one byte wakes the thread, which exits.
+            unsafe { libc::write(self.stop_w, [1u8].as_ptr().cast(), 1) };
+            if let Some(t) = self.t.take() {
+                let _ = t.join();
+            }
+            // SAFETY: our descriptors, the thread is gone.
+            unsafe {
+                libc::close(self.fd);
+                libc::close(self.stop_w);
+            }
+            super::NOTICE_STOPS.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn run(fd: i32, stop_r: i32, lib: &Path, wds: &Mutex<HashMap<i32, String>>) {
+        let mut buf = vec![0u8; 64 * 1024];
+        // When the hook asked to be called again (None: only on a notice).
+        let mut again: Option<std::time::Instant> = None;
+        loop {
+            let mut fds = [
+                libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: stop_r,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // Idle: no timeout at all (the thread costs nothing until the
+            // kernel wakes it).
+            let timeout = again.map_or(-1, |t| {
+                t.saturating_duration_since(std::time::Instant::now())
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32
+            });
+            // SAFETY: two pollfds of our own.
+            let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            super::NOTICE_WAKES.fetch_add(1, Relaxed);
+            if fds[1].revents != 0 {
+                break;
+            }
+            let mut names = Vec::new();
+            if fds[0].revents & libc::POLLIN != 0 {
+                // SAFETY: reading into our own buffer (readable: no block).
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    let n = n as usize;
+                    let head = std::mem::size_of::<libc::inotify_event>();
+                    let mut off = 0;
+                    let wds = wds.lock().unwrap_or_else(|e| e.into_inner());
+                    while off + head <= n {
+                        // SAFETY: the kernel wrote a whole event at `off`.
+                        let ev: libc::inotify_event =
+                            unsafe { std::ptr::read_unaligned(buf[off..].as_ptr().cast()) };
+                        let len = ev.len as usize;
+                        let name = &buf[off + head..(off + head + len).min(n)];
+                        let name = name.split(|&b| b == 0).next().unwrap_or(&[]);
+                        off += head + len;
+                        if ev.mask & libc::IN_Q_OVERFLOW != 0 {
+                            // Never a walk: the request checks live anyway.
+                            super::NOTICE_LOST.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                        let (Some(d), false) = (wds.get(&ev.wd), name.is_empty()) else {
+                            continue;
+                        };
+                        let name = String::from_utf8_lossy(name);
+                        names.push(if d.is_empty() {
+                            name.into_owned()
+                        } else {
+                            format!("{d}/{name}")
+                        });
+                    }
+                }
+            }
+            let due = again.is_some_and(|t| std::time::Instant::now() >= t);
+            if names.is_empty() && !due {
+                continue;
+            }
+            super::NOTICE_PATHS.fetch_add(names.len() as u64, Relaxed);
+            again = super::notice(lib, names).map(|d| std::time::Instant::now() + d);
+        }
+        // SAFETY: our read end.
+        unsafe { libc::close(stop_r) };
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
     use std::path::Path;
+    use std::sync::atomic::Ordering::Relaxed;
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_IO_INCOMPLETE, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        ReadDirectoryChangesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-        FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
-        FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-        FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        ReadDirectoryChangesW, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+        FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME,
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY,
+        FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
     };
+    use windows_sys::Win32::System::Threading::{QueueUserAPC, SleepEx, INFINITE};
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
     const BUF_WORDS: usize = 16 * 1024; // 64 KiB, DWORD aligned
 
-    /// One read to start: (handle, buffer, OVERLAPPED) as addresses, and
-    /// where to send whether it started.
-    type Job = (usize, usize, usize, std::sync::mpsc::SyncSender<bool>);
+    /// Work for the found-watch-arm thread, run there as an APC.
+    type Apc = Box<dyn FnOnce() + Send>;
 
     /// Windows cancels a thread's pending I/O when that thread exits. The
     /// GUI answers each connection on its own short-lived thread, so a read
@@ -465,29 +695,237 @@ mod imp {
     /// next drain saw ERROR_OPERATION_ABORTED, a reported loss and a full
     /// stamp on most polls (CI 1471012: io_error 16-18 per silent-miss test,
     /// 687 at 10k). Every read is started on this one thread instead, which
-    /// lives as long as the process.
-    fn armer() -> Option<&'static std::sync::Mutex<std::sync::mpsc::Sender<Job>>> {
-        static A: std::sync::OnceLock<Option<std::sync::Mutex<std::sync::mpsc::Sender<Job>>>> =
-            std::sync::OnceLock::new();
-        A.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Job>();
-            std::thread::Builder::new()
+    /// lives as long as the process. PL post-sync ruling (1): it is also
+    /// the notice thread. It sleeps alertable with no timeout (no idle
+    /// work); work arrives as APCs (a read to start, the notice watch's
+    /// completions, its stop) and, only while the notice hook asked to be
+    /// called again, the sleep has that timeout.
+    fn armer() -> Option<usize> {
+        static A: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        *A.get_or_init(|| {
+            let t = std::thread::Builder::new()
                 .name("found-watch-arm".into())
-                .spawn(move || {
-                    for (h, buf, ov, done) in rx {
-                        // SAFETY: the caller holds the watcher (handle, boxed
-                        // buffer and OVERLAPPED) until `done` answers, and
-                        // they outlive the read (Drop cancels and waits).
-                        let ok = unsafe {
-                            start_read(h as HANDLE, buf as *mut u32, ov as *mut OVERLAPPED)
-                        };
-                        let _ = done.send(ok);
+                .spawn(|| loop {
+                    let again = AGAIN.with(|a| a.get());
+                    let ms = again.map_or(INFINITE, |t| {
+                        t.saturating_duration_since(std::time::Instant::now())
+                            .as_millis()
+                            .min(u32::MAX as u128 - 1) as u32
+                    });
+                    // SAFETY: plain call; APCs run inside it.
+                    let r = unsafe { SleepEx(ms, 1) };
+                    if r == 0 {
+                        // The timeout the hook asked for (not an APC).
+                        super::NOTICE_WAKES.fetch_add(1, Relaxed);
+                        tick(Vec::new());
                     }
                 })
-                .ok()
-                .map(|_| std::sync::Mutex::new(tx))
+                .ok()?;
+            use std::os::windows::io::AsRawHandle;
+            let h = t.as_raw_handle() as usize;
+            // The thread lives as long as the process; keep its handle.
+            std::mem::forget(t);
+            Some(h)
         })
-        .as_ref()
+    }
+
+    std::thread_local! {
+        /// On the arm thread: when the notice hook asked to be called again.
+        static AGAIN: std::cell::Cell<Option<std::time::Instant>> =
+            const { std::cell::Cell::new(None) };
+        /// On the arm thread: the library the live notice watch is for.
+        static NOTICE_LIB: std::cell::RefCell<Option<std::path::PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// On the arm thread: hand names to the hook, keep when to call again.
+    fn tick(names: Vec<String>) {
+        let Some(lib) = NOTICE_LIB.with(|l| l.borrow().clone()) else {
+            AGAIN.with(|a| a.set(None));
+            return;
+        };
+        super::NOTICE_PATHS.fetch_add(names.len() as u64, Relaxed);
+        let next = super::notice(&lib, names).map(|d| std::time::Instant::now() + d);
+        AGAIN.with(|a| a.set(next));
+    }
+
+    unsafe extern "system" fn apc_run(p: usize) {
+        // SAFETY: `p` is the Box queued by `on_armer`, run once.
+        let f = unsafe { Box::from_raw(p as *mut Apc) };
+        f();
+    }
+
+    /// Runs `f` on the arm thread (false: it could not be queued).
+    fn on_armer(f: Apc) -> bool {
+        let Some(h) = armer() else {
+            return false;
+        };
+        let p = Box::into_raw(Box::new(f)) as usize;
+        // SAFETY: the arm thread's handle (it never exits); `p` is freed by
+        // apc_run, or here if it was not queued.
+        if unsafe { QueueUserAPC(Some(apc_run), h as HANDLE, p) } == 0 {
+            // SAFETY: not queued: still ours.
+            drop(unsafe { Box::from_raw(p as *mut Apc) });
+            return false;
+        }
+        true
+    }
+
+    /// The notice watch: a second subtree read on the library root, with a
+    /// completion routine, so it completes as an APC on the arm thread.
+    /// Only the arm thread touches it after it is made.
+    #[repr(C)]
+    struct NoticeIo {
+        ov: OVERLAPPED,
+        h: HANDLE,
+        buf: [u32; BUF_WORDS],
+        dead: bool,
+        stopping: bool,
+    }
+
+    pub struct Notice {
+        io: usize,
+    }
+
+    impl Notice {
+        pub fn new(lib: &Path) -> Option<Self> {
+            use std::os::windows::fs::OpenOptionsExt;
+            use std::os::windows::io::IntoRawHandle;
+            let f = std::fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED)
+                .open(lib)
+                .ok()?;
+            let h = f.into_raw_handle() as HANDLE;
+            let io = Box::into_raw(Box::new(NoticeIo {
+                // SAFETY: OVERLAPPED is plain data; zeroed is its idle state.
+                ov: unsafe { std::mem::zeroed() },
+                h,
+                buf: [0u32; BUF_WORDS],
+                dead: false,
+                stopping: false,
+            })) as usize;
+            let lib = lib.to_path_buf();
+            let ok = on_armer(Box::new(move || {
+                NOTICE_LIB.with(|l| *l.borrow_mut() = Some(lib));
+                // SAFETY: the box is only touched on this thread from now.
+                unsafe { arm_notice(io as *mut NoticeIo) };
+            }));
+            if !ok {
+                // SAFETY: never queued: still ours.
+                unsafe {
+                    CloseHandle(h);
+                    drop(Box::from_raw(io as *mut NoticeIo));
+                }
+                return None;
+            }
+            Some(Notice { io })
+        }
+
+        /// The subtree watch covers every folder from the start.
+        pub fn ensure(&mut self, _lib: &Path, _dirs: &HashSet<&str>) {}
+    }
+
+    impl Drop for Notice {
+        fn drop(&mut self) {
+            let io = self.io;
+            // On the arm thread, after the APC that armed it: a pending read
+            // is cancelled and its completion frees the box; a dead one is
+            // freed here.
+            on_armer(Box::new(move || {
+                NOTICE_LIB.with(|l| *l.borrow_mut() = None);
+                AGAIN.with(|a| a.set(None));
+                let p = io as *mut NoticeIo;
+                // SAFETY: only this thread touches the box; it is live until
+                // freed below or by notice_done.
+                unsafe {
+                    if (*p).dead {
+                        drop(Box::from_raw(p));
+                    } else {
+                        (*p).stopping = true;
+                        CancelIoEx((*p).h, &(*p).ov);
+                    }
+                }
+            }));
+            super::NOTICE_STOPS.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// SAFETY: on the arm thread, `p` a live NoticeIo with no read pending.
+    unsafe fn arm_notice(p: *mut NoticeIo) {
+        // SAFETY: as the function's contract.
+        unsafe {
+            let ok = ReadDirectoryChangesW(
+                (*p).h,
+                (*p).buf.as_mut_ptr().cast(),
+                (BUF_WORDS * 4) as u32,
+                1,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_ATTRIBUTES
+                    | FILE_NOTIFY_CHANGE_SIZE
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_CREATION,
+                std::ptr::null_mut(),
+                &mut (*p).ov,
+                Some(notice_done),
+            ) != 0;
+            if !ok {
+                // No completion will come: closed now, freed by the stop.
+                CloseHandle((*p).h);
+                (*p).dead = true;
+            }
+        }
+    }
+
+    unsafe extern "system" fn notice_done(err: u32, n: u32, ov: *mut OVERLAPPED) {
+        super::NOTICE_WAKES.fetch_add(1, Relaxed);
+        let p = ov as *mut NoticeIo; // `ov` is NoticeIo's first field
+                                     // SAFETY: the read that completed was this box's; on the arm thread.
+        unsafe {
+            if (*p).stopping || err != 0 {
+                CloseHandle((*p).h);
+                if (*p).stopping {
+                    drop(Box::from_raw(p));
+                } else {
+                    (*p).dead = true;
+                }
+                return;
+            }
+            let mut names = Vec::new();
+            if n == 0 {
+                // Overflow: never a walk (the request checks live anyway).
+                super::NOTICE_LOST.fetch_add(1, Relaxed);
+            } else {
+                parse(bytemuck_bytes(&(*p).buf, n as usize), &mut names);
+            }
+            arm_notice(p);
+            if !names.is_empty() {
+                tick(names);
+            }
+        }
+    }
+
+    fn parse(bytes: &[u8], out: &mut Vec<String>) {
+        const HEAD: usize = std::mem::offset_of!(FILE_NOTIFY_INFORMATION, FileName);
+        let mut off = 0usize;
+        while off + HEAD <= bytes.len() {
+            // SAFETY: the system wrote a record at this DWORD-aligned offset.
+            let fni = unsafe { &*(bytes.as_ptr().add(off) as *const FILE_NOTIFY_INFORMATION) };
+            let len = fni.FileNameLength as usize / 2;
+            if off + HEAD + len * 2 > bytes.len() {
+                break;
+            }
+            // SAFETY: FileName holds `len` UTF-16 units inside the buffer.
+            let name = unsafe { std::slice::from_raw_parts(fni.FileName.as_ptr(), len) };
+            if fni.Action != FILE_ACTION_REMOVED && fni.Action != FILE_ACTION_RENAMED_OLD_NAME {
+                out.push(String::from_utf16_lossy(name).replace('\\', "/"));
+            }
+            if fni.NextEntryOffset == 0 {
+                break;
+            }
+            off += fni.NextEntryOffset as usize;
+        }
     }
 
     /// SAFETY: `h` an open directory handle (overlapped), `buf` BUF_WORDS
@@ -575,15 +1013,16 @@ mod imp {
                 // SAFETY: our handle; the buffer and OVERLAPPED are boxed
                 // (fixed address) and outlive the read (Drop waits for it).
                 unsafe { start_read(self.h, self.buf.as_mut_ptr(), &mut *self.ov) }
-            } else if let Some(a) = armer() {
-                let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                let sent = a
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .send((h, buf, ov, tx));
-                sent.is_ok() && rx.recv().unwrap_or(false)
             } else {
-                false
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                // SAFETY (in the APC): we hold the watcher (handle, boxed
+                // buffer and OVERLAPPED) until `rx` answers, and they
+                // outlive the read (Drop cancels and waits).
+                on_armer(Box::new(move || {
+                    let ok =
+                        unsafe { start_read(h as HANDLE, buf as *mut u32, ov as *mut OVERLAPPED) };
+                    let _ = tx.send(ok);
+                })) && rx.recv().unwrap_or(false)
             };
             self.armed = ok;
             self.armed
@@ -680,6 +1119,13 @@ mod imp {
 mod imp {
     use std::collections::HashSet;
     use std::path::Path;
+    pub struct Notice;
+    impl Notice {
+        pub fn new(_: &Path) -> Option<Self> {
+            None
+        }
+        pub fn ensure(&mut self, _: &Path, _: &HashSet<&str>) {}
+    }
     pub struct Watcher;
     impl Watcher {
         pub fn count(&self) -> u64 {

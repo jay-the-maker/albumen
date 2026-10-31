@@ -2051,6 +2051,67 @@ fn a_show_tombstone_rewritten_to_hidden_held_open_hides_on_the_next_request() {
     assert!(listed(&addr).iter().any(|p| p == "IMG_0001.JPG"));
     byname_covered(&addr, "A8_OPEN");
 }
+/// PL post-sync ruling (1): the notice thread pre-reads a tombstone the OS
+/// named; a request uses that verdict only if its own live stamp matches.
+/// Pre-read a show, pause the thread, rewrite to hidden: the next request
+/// must re-read (mismatch) and hide. ALBUMEN_TEST_MUTATE=gui-trust-preread
+/// (stamp not compared) serves the stale show and must fail.
+#[test]
+fn a_preread_verdict_with_a_moved_stamp_is_reread() {
+    let library = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for name in ["IMG_0001.JPG", "IMG_0002.JPG"] {
+        fs::write(
+            library.path().join(name),
+            format!("synthetic-m7-pre-{name}"),
+        )
+        .unwrap();
+    }
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    set_mtime(library.path(), old);
+    let (_gui, addr) = start(library.path(), work.path(), index.path(), home.path());
+    ready_found(&addr);
+    // Requests make the watcher follow the root.
+    for _ in 0..2 {
+        assert!(listed(&addr).iter().any(|p| p == "IMG_0002.JPG"));
+    }
+    let tomb = library.path().join("IMG_0002.JPG.albumen-tombstone");
+    fs::write(&tomb, br#"{"hidden":false,"reason":"hide"}"#).unwrap();
+    let t0 = std::time::Instant::now();
+    loop {
+        let f = found_page(&addr);
+        if f["hide_preread"]["held"].as_u64().unwrap_or(0) >= 1 {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "the notice thread never pre-read the tombstone: {} {}",
+            f["hide_preread"],
+            f["hide_found_notify"]
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    fs::write(library.path().join(".albumen-test-notice-pause"), b"").unwrap();
+    // A different stamp (size and time) on the rewrite.
+    std::thread::sleep(Duration::from_millis(30));
+    fs::write(&tomb, br#"{"hidden":true,"reason":"hide","n":1}"#).unwrap();
+    let next = listed(&addr);
+    let f = found_page(&addr);
+    println!("M7 PREREAD {}", f["hide_preread"]);
+    assert!(
+        !next.iter().any(|p| p == "IMG_0002.JPG"),
+        "a pre-read show was used after its tombstone was rewritten to hidden"
+    );
+    assert!(
+        f["hide_preread"]["mismatch"].as_u64().unwrap_or(0) >= 1,
+        "the request never compared the pre-read stamp: {}",
+        f["hide_preread"]
+    );
+    assert!(next.iter().any(|p| p == "IMG_0001.JPG"));
+}
+
 /// XO 11:02Z (B option 1): on Windows with GetFileInformationByName the
 /// stamps above were taken by name (used > 0), so this A8 test covers that
 /// path; elsewhere (or on an older Windows) it prints available=false and
@@ -2382,18 +2443,36 @@ fn m7_recheck_and_img_diagnostics() {
         // XO 14:22Z (d): watcher idle cost. No thread: over 2 s with no
         // request it runs nothing (takes unchanged); per poll it costs the
         // drain (take_us / takes).
+        // PL post-sync (1): idle starts once the notice thread's queued
+        // pre-reads (from the writes above) are done: none pending and no
+        // wake over 300 ms (at most 5 s; the settle time is printed).
+        let settle = Instant::now();
+        loop {
+            let a = found_page(&addr);
+            std::thread::sleep(Duration::from_millis(300));
+            let b = found_page(&addr);
+            if b["hide_preread"]["pending"] == 0
+                && a["hide_found_notify"]["notice_wakes"] == b["hide_found_notify"]["notice_wakes"]
+                || settle.elapsed() > Duration::from_secs(5)
+            {
+                break;
+            }
+        }
+        println!("M7 WATCH_IDLE_SETTLE ms={}", settle.elapsed().as_millis());
         let w0 = found_page(&addr)["hide_found_notify"].clone();
         std::thread::sleep(Duration::from_secs(2));
         let w1 = found_page(&addr)["hide_found_notify"].clone();
         let g = |w: &serde_json::Value, k: &str| w[k].as_u64().unwrap_or(0);
         println!(
             "M7 WATCH_IDLE files={files} tombstones={written} idle_ms=2000 takes_idle={} \
-             take_us_per_poll={:.1} watches={} stops={}",
+             take_us_per_poll={:.1} watches={} stops={} notice_wakes_idle={} preread_pending={}",
             // w1's own page poll is one take.
             g(&w1, "takes").saturating_sub(g(&w0, "takes") + 1),
             g(&w1, "take_us") as f64 / g(&w1, "takes").max(1) as f64,
             g(&w1, "watches"),
-            g(&w1, "stops")
+            g(&w1, "stops"),
+            g(&w1, "notice_wakes").saturating_sub(g(&w0, "notice_wakes")),
+            found_page(&addr)["hide_preread"]["pending"]
         );
         // XO 14:00Z: show whether the request prestamp reused cached stamps.
         println!(
