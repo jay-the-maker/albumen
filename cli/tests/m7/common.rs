@@ -1017,8 +1017,9 @@ fn no_flicker(variant: &str) {
     );
     // 1073 root cause: every request time in order (k=0 first).
     println!(
-        "M7 NO_FLICKER_TIMES variant={variant} prestamp_req_stale={} ms=[{}]",
+        "M7 NO_FLICKER_TIMES variant={variant} prestamp_req_stale={} prestamp_req_redone={} ms=[{}]",
         found_page(&addr)["hide_prestamp_req_stale"],
+        found_page(&addr)["hide_prestamp_req_redone"],
         times.iter().map(|t| format!("{t:.1}")).collect::<Vec<_>>().join(",")
     );
     // 1073 fix: an unchanged view's full answer is sent from its cached

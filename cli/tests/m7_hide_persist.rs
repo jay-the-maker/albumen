@@ -1534,7 +1534,9 @@ fn a_generation_change_during_the_unlocked_blink_wait_fails_closed() {
         if now.contains(&"a/IMG_0004.JPG".to_string())
             && found_page(&addr)["hide_pending_dirs"] == 0
         {
-            assert_eq!(now.len(), 4, "{now:?}");
+            // Windows 8fed753 failed here (a/2 missing, 3 of 4) with no
+            // state printed: the found page goes with the view.
+            assert_eq!(now.len(), 4, "{now:?} {}", found_page(&addr));
             break;
         }
         assert!(

@@ -2647,6 +2647,25 @@ fn hidden_for(
     {
         PRESTAMP.with(|p| *p.borrow_mut() = None);
         PRESTAMP_REQ_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Windows 8fed753 m7_no_flicker_changetime: the first request of
+        // every re-walk dropped its stamps (taken for the old generation)
+        // and stamped and read every tombstone under the lock (req hold
+        // 22 ms, 300 io). Its own stamps are taken once more, off the
+        // lock, for the generation just built, and used only if it is
+        // still the generation under the lock again (else inline, as
+        // before: fail closed).
+        if own_pre {
+            drop(hold);
+            drop(fresh);
+            let again = prestamp_snapshot(lib);
+            fresh = FRESH.lock().unwrap();
+            hold = lock_hold::Hold::start();
+            f = fresh.as_mut().unwrap();
+            if let Some(p) = again.filter(|p| p.generation == f.generation) {
+                PRESTAMP.with(|c| *c.borrow_mut() = Some(p));
+                PRESTAMP_REQ_REDONE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
     let v = Arc::clone(&f.base);
     // With pre-taken stamps, "same tick" is judged as of when they were
@@ -3868,6 +3887,9 @@ struct PreScan {
 /// Request passes whose pre-taken stamps were for another generation and
 /// were dropped (stamped inline under the lock instead).
 static PRESTAMP_REQ_STALE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Of those, passes whose stamps were taken again off the lock for the
+/// new generation and used (`hide_prestamp_req_redone`).
+static PRESTAMP_REQ_REDONE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Moved folders whose keep_shown used the pre-taken listing (`hide_prekeep`).
 static PREKEEP_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Moved folders whose pre-taken listing did not match under the lock and
@@ -5463,6 +5485,9 @@ fn found_json(server: &Server) -> serde_json::Value {
         .load(std::sync::atomic::Ordering::Relaxed)
         .into();
     out["hide_prestamp_req_stale"] = PRESTAMP_REQ_STALE
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .into();
+    out["hide_prestamp_req_redone"] = PRESTAMP_REQ_REDONE
         .load(std::sync::atomic::Ordering::Relaxed)
         .into();
     out["hide_prekeep_used"] = PREKEEP_USED
