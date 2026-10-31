@@ -47,7 +47,8 @@ max_kb=${ALBUMEN_M6_MAX_RSS_KB:-339968}
 timelog=$(mktemp)
 # Independent freeze ticker (XO 22:06Z): every 0.2 s log wall time and
 # monotonic-ish time (/proc/uptime). A gap over 1 s, or wall and uptime
-# drifting apart by over 1 s, makes the run INVALID (exit 75): rerun it,
+# drifting apart by over 1 s, makes the run INVALID (exit 75; X2 uses the
+# strict slow-read/ticker-gap rule below instead): rerun it,
 # it is neither a pass nor a product FAIL.
 ticks=$(mktemp)
 ( while :; do echo "$(date +%s.%N) $(cut -d' ' -f1 /proc/uptime)"; sleep 0.2; done ) > "$ticks" &
@@ -62,10 +63,28 @@ echo "M6 $tag FREEZE_TICKER max_gap_ms=$gap wall_vs_uptime_skew_ms=$skew"
 # A freeze voids timing only: if the test failed and did not get past its
 # correctness asserts (no "M6 <tag> CORRECTNESS_OK"), that is a real FAIL.
 froze=0
-if grep -q "M6 $tag INVALID" "$log" || awk -v g="$gap" -v s="$skew" 'BEGIN{exit !(g>1000 || s>1000)}'; then
+if [ "$tag" = X2 ]; then
+  # X2 strict rule (XO FRAGO 00:08Z): INVALID only when a slow read (a
+  # "M6 X2 SLOW_READ" line, read > 100 ms) overlaps a ticker gap of 300 ms or
+  # more. No other freeze, skew or runqueue rule applies to X2.
+  overlaps=$({ grep -o 'utc_epoch_ms=[0-9]* read_ms=[0-9.]*' "$log" || true; } | sed 's/[a-z_]*=//g' |
+    awk -v ticks="$ticks" '
+      BEGIN { n = 0; while ((getline l < ticks) > 0) { split(l, f, " "); w = f[1] * 1000;
+              if (n > 0 && w - p >= 300) { gs[++g] = p; ge[g] = w } p = w; n++ } }
+      { s = $1; e = $1 + $2; for (i = 1; i <= g; i++) if (s < ge[i] && e > gs[i]) {
+          printf "slow_read_start=%d read_ms=%s gap_ms=%.1f; ", s, $2, ge[i] - gs[i]; c++; break } }
+      END { if (!c) printf "none" }')
+  echo "M6 X2 STRICT_INVALID_RULE ticker_gap_ge_300ms_overlapping_slow_reads: $overlaps"
+  [ "$overlaps" = none ] || froze=1
+  # Only the read-bar assert may fail under an INVALID; anything else is FAIL.
+  if [ "$froze" -eq 1 ] && [ "$rc" -ne 0 ] && ! grep -q "read bars missed" "$log"; then
+    echo "::error::$name FAIL: a correctness or RSS assert failed (exit $rc); INVALID covers only the read bars"
+    exit "$rc"
+  fi
+elif grep -q "M6 $tag INVALID" "$log" || awk -v g="$gap" -v s="$skew" 'BEGIN{exit !(g>1000 || s>1000)}'; then
   froze=1
 fi
-if [ "$froze" -eq 1 ] && [ "$rc" -ne 0 ] && ! grep -q "M6 $tag CORRECTNESS_OK" "$log"; then
+if [ "$froze" -eq 1 ] && [ "$rc" -ne 0 ] && [ "$tag" != X2 ] && ! grep -q "M6 $tag CORRECTNESS_OK" "$log"; then
   echo "::error::$name FAIL during a freeze: a correctness or RSS assert failed before INVALID could apply (exit $rc)"
   exit "$rc"
 fi
