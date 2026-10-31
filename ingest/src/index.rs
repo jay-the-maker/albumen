@@ -690,8 +690,34 @@ pub fn check_saved_file(file: &Path) -> Result<u64, String> {
 }
 
 fn check_one(file: &Path) -> Result<u64, String> {
-    let bytes = std::fs::read(file).map_err(|err| err.to_string())?;
-    let text = std::str::from_utf8(&bytes).map_err(|err| err.to_string())?;
+    // A reader polls this; a 380k-file index is ~6.5 MB. Reading into a
+    // per-thread buffer that keeps its capacity avoids mapping, faulting in
+    // and unmapping a fresh multi-MB allocation on every check, which the
+    // writer threads of the same process contend with.
+    thread_local! {
+        static BUF: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    BUF.with(|buf| {
+        let mut bytes = buf.borrow_mut();
+        bytes.clear();
+        std::io::Read::read_to_end(
+            &mut std::fs::File::open(file).map_err(|err| err.to_string())?,
+            &mut bytes,
+        )
+        .map_err(|err| err.to_string())?;
+        let result = check_bytes(&bytes);
+        if bytes.capacity() > CHECK_BUF_KEEP {
+            *bytes = Vec::new();
+        }
+        result
+    })
+}
+
+/// Largest read buffer [`check_one`] keeps between checks.
+const CHECK_BUF_KEEP: usize = 64 << 20;
+
+fn check_bytes(bytes: &[u8]) -> Result<u64, String> {
+    let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
     let mut lines = text.split('\n');
     let _format = lines.next();
     let root = lines
