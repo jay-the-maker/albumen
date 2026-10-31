@@ -108,12 +108,12 @@ jobs:
         run: |
           set -o pipefail
           # The scale and RECHECK_DIAG tests fail in CI without their env var,
-          # so they are filtered out here and run in their own steps: 45 + 2 + 5 (XO 04:41Z, FRAGO 06:29Z, 10:42Z race, 11:05Z cap + same-generation, 12:47Z prekeep gap + unlocked-wait race; the A9 (c) test and the 4 PL 14:36Z silent-miss tests and the post-sync (1) pre-read test count in the 46) = 53 here, plus 6 timing tests (4 no-flicker + 1 untrusted-reread + 1 rewritten-show) in the m7_timing binary run with --test-threads=1 = 58 (r14 option b; the coarse-ctime test is Unix-only).
+          # so they are filtered out here and run in their own steps: 47 + 2 + 5 (XO 04:41Z, FRAGO 06:29Z, 10:42Z race, 11:05Z cap + same-generation, 12:47Z prekeep gap + unlocked-wait race; the A9 (c) test and the 4 PL 14:36Z silent-miss tests and the post-sync (1) pre-read test and the change (1) off-lock stale test count in the 47) = 54 here, plus 6 timing tests (4 no-flicker + 1 untrusted-reread + 1 rewritten-show) in the m7_timing binary run with --test-threads=1 = 60 (r14 option b; the coarse-ctime test is Unix-only).
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist -- \
             --skip hidden_photos_stay_hidden_at_scale --skip m7_recheck_and_img_diagnostics \
             --skip m7_synced_in --skip m7_unhide_while_pending --skip m7_pending_limit --skip m7_exhausted 2>&1 | tee m7.log
-          grep -Eq '^test result: ok\. 45 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out' m7.log \
-            || { echo "::error::m7_hide_persist did not run exactly 46 tests green (7 filtered out)"; exit 1; }
+          grep -Eq '^test result: ok\. 47 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out' m7.log \
+            || { echo "::error::m7_hide_persist did not run exactly 47 tests green (7 filtered out)"; exit 1; }
 
       - name: M7 silent-miss tests and the trust-the-cache mutant (PL 14:36Z (3); merge-blocking)
         # Watcher blinded (events discarded, no drop hook, no loss): a new
@@ -126,7 +126,7 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             m7_silent_miss -- --nocapture --test-threads=1 2>&1 | tee m7-silent.log
-          grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out' m7-silent.log \
+          grep -Eq '^test result: ok\. 4 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out' m7-silent.log \
             || { echo "::error::the silent-miss tests did not run exactly 4 green"; exit 1; }
           n=$(grep -Ec '^M7 SILENT_MISS case=[a-z_]+ ms=[0-9.]+ h_shown=0 ' m7-silent.log || true)
           [ "$n" -eq 4 ] || { echo "::error::expected 4 M7 SILENT_MISS lines with h_shown=0, got $n"; exit 1; }
@@ -135,7 +135,7 @@ jobs:
             m7_silent_miss -- --nocapture --test-threads=1 > m7-silent-mutant.log 2>&1; then
             echo "::error::mutant gui-trust-cache survived"; exit 1
           fi
-          grep -Eq '^test result: FAILED\. 0 passed; 4 failed; 0 ignored; 0 measured; 49 filtered out' m7-silent-mutant.log \
+          grep -Eq '^test result: FAILED\. 0 passed; 4 failed; 0 ignored; 0 measured; 50 filtered out' m7-silent-mutant.log \
             || { echo "::error::mutant gui-trust-cache did not fail exactly the 4 silent-miss tests"; exit 1; }
           for t in $(grep -oE '^test m7_silent_miss[a-z0-9_]* \.\.\. FAILED' m7-silent-mutant.log | cut -d' ' -f2); do
             echo "M7 MUTATION gui-trust-cache test=$t outcome=FAILED_AS_REQUIRED"
@@ -231,17 +231,45 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             a_preread_verdict_with_a_moved_stamp_is_reread -- --exact --nocapture 2>&1 | tee m7-preread.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out' m7-preread.log \
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out' m7-preread.log \
             || { echo "::error::the pre-read test did not run exactly 1 test green"; exit 1; }
           if ALBUMEN_TEST_MUTATE=gui-trust-preread cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             a_preread_verdict_with_a_moved_stamp_is_reread -- --exact --nocapture > m7-preread-mutant.log 2>&1; then
             echo "::error::mutant gui-trust-preread survived"; exit 1
           fi
-          grep -Eq '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; 52 filtered out' m7-preread-mutant.log \
+          grep -Eq '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out' m7-preread-mutant.log \
             || { echo "::error::mutant gui-trust-preread did not fail exactly the pre-read test"; tail -50 m7-preread-mutant.log; exit 1; }
           grep -E 'a pre-read show was used after its tombstone was rewritten to hidden' m7-preread-mutant.log \
             || { echo "::error::mutant gui-trust-preread failed, but not on the stale verdict"; tail -50 m7-preread-mutant.log; exit 1; }
           echo "M7 MUTATION gui-trust-preread test=a_preread_verdict_with_a_moved_stamp_is_reread outcome=FAILED_AS_REQUIRED"
+
+      - name: M7 off-lock stale-read mutant (change (1); merge-blocking)
+        # Change (1) (XO 09:21): tombstones are stat'ed and read outside the
+        # hide lock; under it a read is used only if the state still has the
+        # stamp it was picked against (else read again: fail closed). A
+        # request held with a stale off-lock read while another pass applies
+        # the newer verdict must not apply it. The lock-hold io counts
+        # (req/apply_io_held_*: tombstone touches by the lock holder while
+        # it holds FRESH) are printed on the M7 OFFLOCK line.
+        # ALBUMEN_TEST_MUTATE=gui-apply-stale-offlock (no compare) must fail
+        # exactly this test.
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
+            a_stale_offlock_read_is_not_applied_over_a_newer_verdict -- --exact --nocapture 2>&1 | tee m7-offlock.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out' m7-offlock.log \
+            || { echo "::error::the off-lock stale test did not run exactly 1 test green"; exit 1; }
+          grep -E '^M7 OFFLOCK ' m7-offlock.log || { echo "::error::no M7 OFFLOCK line"; exit 1; }
+          if ALBUMEN_TEST_MUTATE=gui-apply-stale-offlock cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
+            a_stale_offlock_read_is_not_applied_over_a_newer_verdict -- --exact --nocapture > m7-offlock-mutant.log 2>&1; then
+            echo "::error::mutant gui-apply-stale-offlock survived"; exit 1
+          fi
+          grep -Eq '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; 53 filtered out' m7-offlock-mutant.log \
+            || { echo "::error::mutant gui-apply-stale-offlock did not fail exactly the off-lock test"; tail -50 m7-offlock-mutant.log; exit 1; }
+          grep -E 'a stale off-lock read was applied over a newer verdict' m7-offlock-mutant.log \
+            || { echo "::error::mutant gui-apply-stale-offlock failed, but not on the stale read"; tail -50 m7-offlock-mutant.log; exit 1; }
+          echo "M7 MUTATION gui-apply-stale-offlock test=a_stale_offlock_read_is_not_applied_over_a_newer_verdict outcome=FAILED_AS_REQUIRED"
 
       - name: M7 body-cache mutant (5ee2cec 1073 fix; merge-blocking)
         # The full /api/library answer of an unchanged view is sent from its
@@ -300,7 +328,7 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             -- m7_synced_in m7_unhide_while_pending m7_pending_limit m7_exhausted --nocapture --test-threads=1 2>&1 | tee m7-r2.log
-          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out' m7-r2.log \
+          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out' m7-r2.log \
             || { echo "::error::the XO 04:41Z tests did not run exactly 5 green with 0 ignored"; exit 1; }
           for l in SYNCED_IN UNHIDE_WHILE_PENDING PENDING_LIMIT EXHAUSTED; do
             grep -E "^(test m7_[a-z_]* \.\.\. )?M7 $l " m7-r2.log || { echo "::error::no M7 $l line"; exit 1; }
@@ -319,7 +347,7 @@ jobs:
           ALBUMEN_M7_RECHECK_FILES=$FILES ALBUMEN_M7_RECHECK_TOMBSTONES=0,1000,10000 \
             cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             m7_recheck_and_img_diagnostics -- --exact --nocapture 2>&1 | tee m7-recheck.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out' m7-recheck.log \
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out' m7-recheck.log \
             || { echo "::error::m7_recheck_and_img_diagnostics did not run exactly 1 test green"; exit 1; }
           n=$(grep -Ec '^M7 RECHECK_DIAG files=' m7-recheck.log || true)
           [ "$n" -ge 3 ] || { echo "::error::expected >= 3 M7 RECHECK_DIAG lines (one per tombstone level), got $n"; exit 1; }
@@ -347,7 +375,7 @@ jobs:
           ALBUMEN_M7_RECHECK_FILES=50000 ALBUMEN_M7_RECHECK_TOMBSTONES=0,1000,10000 \
             cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             m7_recheck_and_img_diagnostics -- --exact --nocapture 2>&1 | tee m7-found-50k.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 52 filtered out' m7-found-50k.log \
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 53 filtered out' m7-found-50k.log \
             || { echo "::error::m7_recheck_and_img_diagnostics at 50k did not run exactly 1 test green"; exit 1; }
           grep -E '^M7 POLL' m7-found-50k.log
           # Product Lead 0905Z (4): sync2s_max is held to the existing re-check
@@ -485,12 +513,12 @@ jobs:
         run: |
           set -o pipefail
           # The scale and RECHECK_DIAG tests fail in CI without their env var,
-          # so they are filtered out here and run in their own steps: 43 + 2 + 5 (XO 04:41Z, FRAGO 06:29Z, 10:42Z race, 11:05Z cap + same-generation, 12:47Z prekeep gap + unlocked-wait race; the A9 (c) test and the 3 PL 14:36Z silent-miss tests (the coarse-stamp one is Unix-only) and the post-sync (1) pre-read test count in the 44) = 51 here, plus 6 timing tests (4 no-flicker + 1 untrusted-reread + 1 rewritten-show) in the m7_timing binary run with --test-threads=1 = 57 (r14 option b).
+          # so they are filtered out here and run in their own steps: 45 + 2 + 5 (XO 04:41Z, FRAGO 06:29Z, 10:42Z race, 11:05Z cap + same-generation, 12:47Z prekeep gap + unlocked-wait race; the A9 (c) test and the 3 PL 14:36Z silent-miss tests (the coarse-stamp one is Unix-only) and the post-sync (1) pre-read test and the change (1) off-lock stale test count in the 45) = 52 here, plus 6 timing tests (4 no-flicker + 1 untrusted-reread + 1 rewritten-show) in the m7_timing binary run with --test-threads=1 = 58 (r14 option b).
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist -- \
             --skip hidden_photos_stay_hidden_at_scale --skip m7_recheck_and_img_diagnostics \
             --skip m7_synced_in --skip m7_unhide_while_pending --skip m7_pending_limit --skip m7_exhausted 2>&1 | tee m7.log
-          grep -Eq '^test result: ok\. 43 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out' m7.log \
-            || { echo "::error::m7_hide_persist did not run exactly 44 tests green (7 filtered out) on Windows"; exit 1; }
+          grep -Eq '^test result: ok\. 45 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out' m7.log \
+            || { echo "::error::m7_hide_persist did not run exactly 45 tests green (7 filtered out) on Windows"; exit 1; }
 
       - name: M7 silent-miss tests and the trust-the-cache mutant (PL 14:36Z (3); merge-blocking)
         # Watcher blinded (events discarded, no drop hook, no loss): a new
@@ -503,7 +531,7 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             m7_silent_miss -- --nocapture --test-threads=1 2>&1 | tee m7-silent.log
-          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; 48 filtered out' m7-silent.log \
+          grep -Eq '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; 49 filtered out' m7-silent.log \
             || { echo "::error::the silent-miss tests did not run exactly 3 green on Windows"; exit 1; }
           n=$(grep -Ec '^M7 SILENT_MISS case=[a-z_]+ ms=[0-9.]+ h_shown=0 ' m7-silent.log || true)
           [ "$n" -eq 3 ] || { echo "::error::expected 3 M7 SILENT_MISS lines with h_shown=0, got $n"; exit 1; }
@@ -512,7 +540,7 @@ jobs:
             m7_silent_miss -- --nocapture --test-threads=1 > m7-silent-mutant.log 2>&1; then
             echo "::error::mutant gui-trust-cache survived on Windows"; exit 1
           fi
-          grep -Eq '^test result: FAILED\. 0 passed; 3 failed; 0 ignored; 0 measured; 48 filtered out' m7-silent-mutant.log \
+          grep -Eq '^test result: FAILED\. 0 passed; 3 failed; 0 ignored; 0 measured; 49 filtered out' m7-silent-mutant.log \
             || { echo "::error::mutant gui-trust-cache did not fail exactly the 3 silent-miss tests on Windows"; exit 1; }
           for t in $(grep -oE '^test m7_silent_miss[a-z0-9_]* \.\.\. FAILED' m7-silent-mutant.log | cut -d' ' -f2); do
             echo "M7 MUTATION gui-trust-cache test=$t outcome=FAILED_AS_REQUIRED"
@@ -530,7 +558,7 @@ jobs:
             m7_silent_miss -- --nocapture --test-threads=1 > m7-arm-mutant.log 2>&1; then
             echo "::error::mutant gui-arm-on-caller survived on Windows"; exit 1
           fi
-          grep -Eq '^test result: FAILED\. 0 passed; 3 failed; 0 ignored; 0 measured; 48 filtered out' m7-arm-mutant.log \
+          grep -Eq '^test result: FAILED\. 0 passed; 3 failed; 0 ignored; 0 measured; 49 filtered out' m7-arm-mutant.log \
             || { echo "::error::mutant gui-arm-on-caller did not fail exactly the 3 silent-miss tests on Windows"; tail -50 m7-arm-mutant.log; exit 1; }
           n=$(grep -Ec 'a loss was reported: .*"io_error":[1-9]' m7-arm-mutant.log || true)
           [ "$n" -eq 3 ] || { echo "::error::expected 3 io_error loss failures under gui-arm-on-caller, got $n"; exit 1; }
@@ -657,17 +685,45 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             a_preread_verdict_with_a_moved_stamp_is_reread -- --exact --nocapture 2>&1 | tee m7-preread.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out' m7-preread.log \
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out' m7-preread.log \
             || { echo "::error::the pre-read test did not run exactly 1 test green"; exit 1; }
           if ALBUMEN_TEST_MUTATE=gui-trust-preread cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             a_preread_verdict_with_a_moved_stamp_is_reread -- --exact --nocapture > m7-preread-mutant.log 2>&1; then
             echo "::error::mutant gui-trust-preread survived"; exit 1
           fi
-          grep -Eq '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; 50 filtered out' m7-preread-mutant.log \
+          grep -Eq '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; 51 filtered out' m7-preread-mutant.log \
             || { echo "::error::mutant gui-trust-preread did not fail exactly the pre-read test"; tail -50 m7-preread-mutant.log; exit 1; }
           grep -E 'a pre-read show was used after its tombstone was rewritten to hidden' m7-preread-mutant.log \
             || { echo "::error::mutant gui-trust-preread failed, but not on the stale verdict"; tail -50 m7-preread-mutant.log; exit 1; }
           echo "M7 MUTATION gui-trust-preread test=a_preread_verdict_with_a_moved_stamp_is_reread outcome=FAILED_AS_REQUIRED"
+
+      - name: M7 off-lock stale-read mutant (Windows) (change (1); merge-blocking)
+        # Change (1) (XO 09:21): tombstones are stat'ed and read outside the
+        # hide lock; under it a read is used only if the state still has the
+        # stamp it was picked against (else read again: fail closed). A
+        # request held with a stale off-lock read while another pass applies
+        # the newer verdict must not apply it. The lock-hold io counts
+        # (req/apply_io_held_*: tombstone touches by the lock holder while
+        # it holds FRESH) are printed on the M7 OFFLOCK line.
+        # ALBUMEN_TEST_MUTATE=gui-apply-stale-offlock (no compare) must fail
+        # exactly this test.
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
+            a_stale_offlock_read_is_not_applied_over_a_newer_verdict -- --exact --nocapture 2>&1 | tee m7-offlock.log
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out' m7-offlock.log \
+            || { echo "::error::the off-lock stale test did not run exactly 1 test green"; exit 1; }
+          grep -E '^M7 OFFLOCK ' m7-offlock.log || { echo "::error::no M7 OFFLOCK line"; exit 1; }
+          if ALBUMEN_TEST_MUTATE=gui-apply-stale-offlock cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
+            a_stale_offlock_read_is_not_applied_over_a_newer_verdict -- --exact --nocapture > m7-offlock-mutant.log 2>&1; then
+            echo "::error::mutant gui-apply-stale-offlock survived"; exit 1
+          fi
+          grep -Eq '^test result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; 51 filtered out' m7-offlock-mutant.log \
+            || { echo "::error::mutant gui-apply-stale-offlock did not fail exactly the off-lock test"; tail -50 m7-offlock-mutant.log; exit 1; }
+          grep -E 'a stale off-lock read was applied over a newer verdict' m7-offlock-mutant.log \
+            || { echo "::error::mutant gui-apply-stale-offlock failed, but not on the stale read"; tail -50 m7-offlock-mutant.log; exit 1; }
+          echo "M7 MUTATION gui-apply-stale-offlock test=a_stale_offlock_read_is_not_applied_over_a_newer_verdict outcome=FAILED_AS_REQUIRED"
 
       - name: M7 body-cache mutant (Windows) (5ee2cec 1073 fix; merge-blocking)
         # The full /api/library answer of an unchanged view is sent from its
@@ -700,7 +756,7 @@ jobs:
           set -o pipefail
           cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             -- m7_synced_in m7_unhide_while_pending m7_pending_limit m7_exhausted --nocapture --test-threads=1 2>&1 | tee m7-r2.log
-          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out' m7-r2.log \
+          grep -Eq '^test result: ok\. 5 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out' m7-r2.log \
             || { echo "::error::the XO 04:41Z tests did not run exactly 5 green with 0 ignored"; exit 1; }
           for l in SYNCED_IN UNHIDE_WHILE_PENDING PENDING_LIMIT EXHAUSTED; do
             grep -E "^(test m7_[a-z_]* \.\.\. )?M7 $l " m7-r2.log || { echo "::error::no M7 $l line"; exit 1; }
@@ -785,7 +841,7 @@ jobs:
           ALBUMEN_M7_RECHECK_FILES=50000 ALBUMEN_M7_RECHECK_TOMBSTONES=0,1000,10000 \
             cargo test --release --locked -p albumen --features test-hooks --test m7_hide_persist \
             m7_recheck_and_img_diagnostics -- --exact --nocapture 2>&1 | tee m7-recheck.log
-          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 50 filtered out' m7-recheck.log \
+          grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; 51 filtered out' m7-recheck.log \
             || { echo "::error::m7_recheck_and_img_diagnostics did not run exactly 1 test green"; exit 1; }
           n=$(grep -Ec '^M7 RECHECK_DIAG files=' m7-recheck.log || true)
           [ "$n" -ge 3 ] || { echo "::error::expected >= 3 M7 RECHECK_DIAG lines (one per tombstone level), got $n"; exit 1; }

@@ -1971,6 +1971,7 @@ static DIR_LISTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static TOMB_IO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn tomb_io() {
     TOMB_IO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    lock_hold::io_here();
 }
 
 /// Who holds the hide-state lock (`FRESH`) and for how long: max and
@@ -1983,6 +1984,19 @@ mod lock_hold {
     pub const APPLY: u8 = 2;
     thread_local! {
         static ROLE: std::cell::Cell<u8> = const { std::cell::Cell::new(REQ) };
+        /// Tombstone touches by THIS thread while it holds FRESH (None:
+        /// not holding). The process-wide `io_at_max` also counts other
+        /// threads' off-lock reads; this is the I/O done under the lock.
+        static HELD_IO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+    static HELD_MAX: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static HELD_TOTAL: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    pub fn io_here() {
+        HELD_IO.with(|h| {
+            if let Some(n) = h.get() {
+                h.set(Some(n + 1));
+            }
+        });
     }
     static MAX_US: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
     static COUNT: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -1994,6 +2008,7 @@ mod lock_hold {
     pub struct Hold(std::time::Instant, u8, u64);
     impl Hold {
         pub fn start() -> Hold {
+            HELD_IO.set(Some(0));
             Hold(
                 std::time::Instant::now(),
                 ROLE.get(),
@@ -2009,16 +2024,24 @@ mod lock_hold {
                 IO_AT_MAX[r].store(super::TOMB_IO.load(Relaxed) - self.2, Relaxed);
             }
             COUNT[r].fetch_add(1, Relaxed);
+            let held = HELD_IO.take().unwrap_or(0);
+            HELD_MAX[r].fetch_max(held, Relaxed);
+            HELD_TOTAL[r].fetch_add(held, Relaxed);
         }
     }
     pub fn json() -> serde_json::Value {
         let ms = |r: usize| MAX_US[r].load(Relaxed) as f64 / 1000.0;
         let n = |r: usize| COUNT[r].load(Relaxed);
         let io = |r: usize| IO_AT_MAX[r].load(Relaxed);
+        let hm = |r: usize| HELD_MAX[r].load(Relaxed);
+        let ht = |r: usize| HELD_TOTAL[r].load(Relaxed);
         serde_json::json!({
             "walk_max_ms": ms(1), "walk_n": n(1), "walk_io_at_max": io(1),
             "apply_max_ms": ms(2), "apply_n": n(2), "apply_io_at_max": io(2),
             "req_max_ms": ms(0), "req_n": n(0), "req_io_at_max": io(0),
+            "req_io_held_max": hm(0), "req_io_held_total": ht(0),
+            "apply_io_held_max": hm(2), "apply_io_held_total": ht(2),
+            "walk_io_held_max": hm(1), "walk_io_held_total": ht(1),
         })
     }
 }
@@ -2655,7 +2678,7 @@ fn hidden_for(
                         continue;
                     }
                     HID_AGE_REREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let new = read_tomb(lib, rel, checked_at);
+                    let new = read_tomb_at(lib, rel, checked_at, &t.stamp);
                     changed |= new.verdict != t.verdict;
                     *t = new;
                     continue;
@@ -2667,7 +2690,7 @@ fn hidden_for(
                     }
                     continue;
                 }
-                let new = read_tomb(lib, rel, checked_at);
+                let new = read_tomb_at(lib, rel, checked_at, &t.stamp);
                 changed |= new.verdict != t.verdict;
                 *t = new;
             }
@@ -3817,6 +3840,13 @@ struct Prestamp {
     /// XO 11:51Z (2): pending folders whose stamp or carried shows moved,
     /// listed outside FRESH for keep_shown (keyed by folder).
     scans: Arc<std::collections::HashMap<String, PreScan>>,
+    /// Tombstones read outside FRESH (stat and read off the lock), keyed
+    /// by rel: the state's stamp when they were picked, and the read.
+    /// Used under the lock only if the state still has that stamp (so no
+    /// newer pass's verdict is replaced by an older read) and the read's
+    /// own stamp is this pass's stamp; anything else is read again
+    /// (fail closed). `read_tomb_at`.
+    reads: std::collections::HashMap<String, (Stamp, TombState)>,
 }
 
 /// One pending folder's tombstones, listed outside FRESH: valid under the
@@ -4118,10 +4148,14 @@ fn prestamp_snapshot(lib: &Path) -> Option<Prestamp> {
         Option<(SystemTime, u64)>,
         Arc<Vec<(String, (SystemTime, u64))>>,
     );
-    let (generation, rels, pend, cand, n_dirs) = {
+    let (generation, rels, pend, cand, n_dirs, cur) = {
         let fresh = FRESH.lock().unwrap();
         let f = fresh.as_ref()?;
         let mut rels: Vec<String> = f.dirs.clone();
+        // Tombstones the pass may read in an unchanged folder: (rel, the
+        // state's stamp, trusted, confirmed hidden). Read off the lock
+        // below when their stamp moved or is not trusted.
+        let mut cur: Vec<(String, Stamp, bool, bool)> = Vec::new();
         let mut pend: Vec<Pend> = Vec::new();
         // XO 12:30Z (1): folders not pending that may go pending in this
         // request (stamp moved or untrusted): listed outside FRESH too, so
@@ -4142,6 +4176,22 @@ fn prestamp_snapshot(lib: &Path) -> Option<Prestamp> {
                     .filter(|(_, t)| t.verdict != Ok(true) && t.trusted && t.stamp.is_some())
                     .map(|(r, _)| r.clone()),
             );
+            for (r, t) in &ds.tombs {
+                if t.verdict != Ok(true) {
+                    cur.push((r.clone(), t.stamp, t.trusted && t.stamp.is_some(), false));
+                } else if !trust_cache_mutant()
+                    && t.stamp.is_some()
+                    && t.seen.elapsed() >= HID_REVERIFY
+                {
+                    cur.push((r.clone(), t.stamp, true, true));
+                }
+            }
+            rels.extend(
+                ds.tombs
+                    .iter()
+                    .filter(|(_, t)| t.verdict != Ok(true) && !(t.trusted && t.stamp.is_some()))
+                    .map(|(r, _)| r.clone()),
+            );
             // PL 14:36Z (1): confirmed-hidden tombstones due a re-verify
             // are stat'ed here too, off the lock, in parallel.
             if !trust_cache_mutant() {
@@ -4157,7 +4207,7 @@ fn prestamp_snapshot(lib: &Path) -> Option<Prestamp> {
                 );
             }
         }
-        (f.generation, rels, pend, cand, f.dirs.len())
+        (f.generation, rels, pend, cand, f.dirs.len(), cur)
     };
     #[cfg(any(debug_assertions, feature = "test-hooks"))]
     if let Some(ms) = std::env::var_os("ALBUMEN_TEST_PRESTAMP_DELAY_MS") {
@@ -4166,6 +4216,41 @@ fn prestamp_snapshot(lib: &Path) -> Option<Prestamp> {
     }
     let taken_at = SystemTime::now();
     let stamps = prestamp_stamps(lib, rels, n_dirs, taken_at);
+    // Change (1) (XO 09:21): the reads too, off the lock. The same test
+    // the unchanged-folder pass applies under the lock picks them; each
+    // read keeps only if its own stamp (taken before the read) is the
+    // stamp just taken, so the verdict belongs to that stamp.
+    let want: Vec<(String, Stamp)> = cur
+        .into_iter()
+        .filter(|(rel, was, trusted, hid)| {
+            let st = stamps.get(rel).copied().flatten();
+            if *hid {
+                !(st.is_some() && st == *was && trusted_at(&st, taken_at))
+            } else {
+                !(*trusted && st.is_some() && st == *was)
+            }
+        })
+        .map(|(rel, was, _, _)| (rel, was))
+        .collect();
+    // Request-path reads (`hide_recheck_reads`), wherever they run.
+    RECHECK_READS.fetch_add(want.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    let got = par_map(
+        &want,
+        |(rel, _)| Some(read_tomb_quiet(lib, rel, taken_at)),
+        |_| None,
+    );
+    let mut reads = std::collections::HashMap::new();
+    for ((rel, was), t) in want.into_iter().zip(got) {
+        let Some(t) = t else { continue };
+        let st = stamps.get(&rel).copied().flatten();
+        if t.stamp.is_some() && t.stamp == st {
+            reads.insert(rel, (was, t));
+        } else {
+            OFFLOCK_MOVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    OFFLOCK_READS.fetch_add(reads.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    offlock_test_hold(lib, !reads.is_empty());
     // The same "moved" test hidden_for applies under the lock, on these
     // stamps; each moved folder is listed here (fail closed: a listing
     // error withholds the folder, a mismatch under the lock lists inline).
@@ -4244,7 +4329,91 @@ fn prestamp_snapshot(lib: &Path) -> Option<Prestamp> {
         taken_at,
         stamps,
         scans: Arc::new(scans),
+        reads,
     })
+}
+
+/// Tombstones read outside FRESH and kept (`hide_offlock.reads`).
+static OFFLOCK_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Off-lock reads whose stamp moved between the pass's stat and the read
+/// (dropped; read again under the lock).
+static OFFLOCK_MOVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Off-lock reads used under the lock (state stamp unchanged).
+static OFFLOCK_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Off-lock reads refused under the lock because the state's stamp moved
+/// since they were picked (a newer pass applied): read again (fail closed).
+static OFFLOCK_REDO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Requests held by the test hold file (`hide_offlock.held`).
+static OFFLOCK_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn offlock_json() -> serde_json::Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    serde_json::json!({
+        "reads": OFFLOCK_READS.load(Relaxed),
+        "moved": OFFLOCK_MOVED.load(Relaxed),
+        "used": OFFLOCK_USED.load(Relaxed),
+        "redo": OFFLOCK_REDO.load(Relaxed),
+        "held": OFFLOCK_HELD.load(Relaxed),
+    })
+}
+
+/// Test hook: the first request whose off-lock reads are non-empty while
+/// `.albumen-test-offlock-hold` exists in the library waits (FRESH not
+/// held) until the test removes it (at most 20 s), so the test can make
+/// another pass apply a newer verdict meanwhile.
+#[allow(unused_variables)]
+fn offlock_test_hold(lib: &Path, any: bool) {
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    {
+        static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !any || APPLY_ONLY.get() || ONCE.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let f = lib.join(".albumen-test-offlock-hold");
+        if !f.exists() || ONCE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        OFFLOCK_HELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t0 = std::time::Instant::now();
+        while f.exists() && t0.elapsed() < std::time::Duration::from_secs(20) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+/// Mutant `gui-apply-stale-offlock`: an off-lock read is used without the
+/// state-stamp compare (CI requires the off-lock stale test to fail).
+fn stale_offlock_mutant() -> bool {
+    #[cfg(any(debug_assertions, feature = "test-hooks"))]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var("ALBUMEN_TEST_MUTATE").is_ok_and(|v| v == "gui-apply-stale-offlock")
+        })
+    }
+    #[cfg(not(any(debug_assertions, feature = "test-hooks")))]
+    {
+        false
+    }
+}
+
+/// `read_tomb` for a tombstone whose state stamp is `cur`: this pass's
+/// off-lock read when the state still has the stamp it was picked
+/// against (and the read is for this pass's stamp), else a read now.
+fn read_tomb_at(lib: &Path, rel: &str, checked_at: SystemTime, cur: &Stamp) -> TombState {
+    let pre = PRESTAMP.with(|p| p.borrow_mut().as_mut().and_then(|p| p.reads.remove(rel)));
+    if let Some((was, t)) = pre {
+        let ok = was == *cur && t.stamp.is_some() && t.stamp == stamp_rel(lib, rel, false);
+        if ok || stale_offlock_mutant() {
+            OFFLOCK_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Err(e) = &t.verdict {
+                eprintln!("albumen gui: hide: {}", e.replace('\n', ": "));
+            }
+            return t;
+        }
+        OFFLOCK_REDO.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    read_tomb(lib, rel, checked_at)
 }
 
 /// A pending folder's tombstones for keep_shown, listed outside FRESH: the
@@ -5249,6 +5418,7 @@ fn found_json(server: &Server) -> serde_json::Value {
         "hide_inline": inline_t::json(),
         "lib_req_last": LIB_REQ_LAST.lock().unwrap().clone(),
     });
+    out["hide_offlock"] = offlock_json();
     out["lib_req_skipped"] = LIB_REQ_SKIPPED
         .load(std::sync::atomic::Ordering::Relaxed)
         .into();

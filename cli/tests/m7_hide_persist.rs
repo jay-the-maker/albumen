@@ -2112,6 +2112,92 @@ fn a_preread_verdict_with_a_moved_stamp_is_reread() {
     assert!(next.iter().any(|p| p == "IMG_0001.JPG"));
 }
 
+/// Change (1) (XO 09:21): tombstones are stat'ed and read outside the
+/// hide lock; under it a read is used only if the state still has the
+/// stamp it was picked against. A request holds a stale off-lock read
+/// (hidden) while another pass applies the newer verdict (shown); the held
+/// request must read again and show it (no blink from an old read). ALBUMEN_TEST_MUTATE=gui-apply-stale-
+/// offlock (no compare) must fail exactly this test.
+#[test]
+fn a_stale_offlock_read_is_not_applied_over_a_newer_verdict() {
+    let library = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let dir = library.path().join("a");
+    fs::create_dir(&dir).unwrap();
+    for name in ["IMG_0001.JPG", "IMG_0002.JPG"] {
+        fs::write(dir.join(name), format!("synthetic-m7-offlock-{name}")).unwrap();
+    }
+    // Same size in all three writes: an in-place rewrite moves neither the
+    // folder's stamp nor its listing (the unchanged-folder path).
+    let hidden = br#"{"hidden":true ,"reason":"hide"}"#;
+    let shown = br#"{"hidden":false,"reason":"hide"}"#;
+    assert_eq!(hidden.len(), shown.len());
+    let tomb = dir.join("IMG_0002.JPG.albumen-tombstone");
+    fs::write(&tomb, shown).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    set_mtime(&dir, old);
+    set_mtime(library.path(), old);
+    let (_gui, addr) = start(library.path(), work.path(), index.path(), home.path());
+    ready_found(&addr);
+    std::thread::sleep(Duration::from_millis(2100));
+    let has = |l: &[String], p: &str| l.iter().any(|x| x == p);
+    for _ in 0..2 {
+        let l = listed(&addr);
+        assert!(has(&l, "a/IMG_0002.JPG"), "shown photo missing: {l:?}");
+        assert!(has(&l, "a/IMG_0001.JPG"), "{l:?}");
+    }
+    // The notice thread's pre-reads stay out of it.
+    fs::write(library.path().join(".albumen-test-notice-pause"), b"").unwrap();
+    fs::write(library.path().join(".albumen-test-offlock-hold"), b"").unwrap();
+    // Hide in place: request A reads the hide off the lock and is held.
+    fs::write(&tomb, hidden).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let a_addr = addr.clone();
+    let a = std::thread::spawn(move || listed(&a_addr));
+    let t0 = std::time::Instant::now();
+    while found_page(&addr)["hide_offlock"]["held"]
+        .as_u64()
+        .unwrap_or(0)
+        < 1
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "no request was held with an off-lock read: {}",
+            found_page(&addr)["hide_offlock"]
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Unhide again in place while A holds its hide; B applies the show.
+    fs::write(&tomb, shown).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    let b = listed(&addr);
+    assert!(
+        has(&b, "a/IMG_0002.JPG"),
+        "the re-shown photo was missing on the next request: {b:?}"
+    );
+    fs::remove_file(library.path().join(".albumen-test-offlock-hold")).unwrap();
+    let a = a.join().unwrap();
+    let f = found_page(&addr);
+    println!(
+        "M7 OFFLOCK {} hide_lock_hold={}",
+        f["hide_offlock"], f["hide_lock_hold"]
+    );
+    assert!(
+        has(&a, "a/IMG_0002.JPG"),
+        "a stale off-lock read was applied over a newer verdict: {a:?}"
+    );
+    assert!(
+        f["hide_offlock"]["redo"].as_u64().unwrap_or(0) >= 1,
+        "the held request never compared its off-lock read: {}",
+        f["hide_offlock"]
+    );
+    assert!(has(&a, "a/IMG_0001.JPG"), "{a:?}");
+    let after = listed(&addr);
+    assert!(has(&after, "a/IMG_0002.JPG"), "{after:?}");
+}
+
 /// XO 11:02Z (B option 1): on Windows with GetFileInformationByName the
 /// stamps above were taken by name (used > 0), so this A8 test covers that
 /// path; elsewhere (or on an older Windows) it prints available=false and
