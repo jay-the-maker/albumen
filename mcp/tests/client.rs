@@ -415,16 +415,20 @@ fn enabled_export_to_s3_verifies_and_leaves_the_library() {
     );
     handshake(&mut client);
     let names = tool_names(&client.request(2, "tools/list", json!({})));
-    assert_eq!(
-        names,
-        vec![
-            "browse".to_string(),
-            "export".to_string(),
-            "ledger".to_string(),
-            "search".to_string(),
-            "thumbnail".to_string()
-        ]
+    // --enable-export adds the export tools to the read set. It does not
+    // replace that set, and it does not turn on upload.
+    assert!(names.iter().any(|name| name == "browse"), "{names:?}");
+    assert!(names.iter().any(|name| name == "ledger"), "{names:?}");
+    assert!(names.iter().any(|name| name == "search"), "{names:?}");
+    assert!(names.iter().any(|name| name == "thumbnail"), "{names:?}");
+    assert!(names.iter().any(|name| name == "export"), "{names:?}");
+    assert!(names.iter().any(|name| name == "export_pdf"), "{names:?}");
+    assert!(
+        names.iter().any(|name| name == "export_selection"),
+        "{names:?}"
     );
+    assert!(!names.iter().any(|name| name == "upload"), "{names:?}");
+    assert_no_removed_tool(&names);
     let (is_error, body) = tool_body(&client.request(
         3,
         "tools/call",

@@ -2,7 +2,7 @@
 
 Two library apps share one grid. The Mac app reads a folder you choose. The iPhone app reads the photos on that iPhone, or a folder you choose. Both open files for reading. Albumen's own files, including preview cache and the remembered folder, stay in its data folder:
 
-- Mac data folder, shared with `albumen-mcp`: `~/Library/Application Support/albumen`
+- Mac data folder, shared with `albumen-mcp`: `ALBUMEN_HOME` when it is set, otherwise `~/Library/Application Support/albumen`
 - Mac preview cache: `~/Library/Application Support/albumen/browser`
 - iPhone: the app's Application Support directory
 

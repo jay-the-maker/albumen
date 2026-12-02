@@ -2,8 +2,9 @@
 
 import Foundation
 
-/// Albumen's own files. On a Mac this is Application Support. On iPhone it
-/// is the app's sandbox. It is never a folder of photos.
+/// Albumen's own files. `ALBUMEN_HOME` wins when it is set. Otherwise on a
+/// Mac this is Application Support, and on iPhone it is the app's sandbox.
+/// It is never a folder of photos.
 enum AlbumenDataFolder {
     enum Failure: LocalizedError {
         case unavailable
@@ -25,9 +26,14 @@ enum AlbumenDataFolder {
         }
     }
 
-    /// `~/Library/Application Support/albumen` on a Mac. `albumen-mcp` uses this
-    /// same folder as `ALBUMEN_HOME`.
+    /// `ALBUMEN_HOME` when that variable is set and not empty. Otherwise
+    /// `~/Library/Application Support/albumen` on a Mac, or the app sandbox
+    /// on iPhone. The bundled `albumen-mcp` is given this same folder.
     static func root() throws -> URL {
+        if let override = explicitHome(ProcessInfo.processInfo.environment) {
+            try FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
+            return override
+        }
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -37,6 +43,19 @@ enum AlbumenDataFolder {
         let dir = base.appendingPathComponent("albumen", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
+    }
+
+    /// The data folder an explicit `ALBUMEN_HOME` names, or `fallback` when
+    /// the variable is missing or blank. This does not create a directory.
+    static func resolvedRoot(environment: [String: String], fallback: URL) -> URL {
+        explicitHome(environment) ?? fallback
+    }
+
+    private static func explicitHome(_ environment: [String: String]) -> URL? {
+        guard let raw = environment["ALBUMEN_HOME"] else { return nil }
+        let home = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !home.isEmpty else { return nil }
+        return URL(fileURLWithPath: home, isDirectory: true)
     }
 
     static func browserRoot() throws -> URL {

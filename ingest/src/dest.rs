@@ -144,6 +144,13 @@ pub fn remove_file(path: &Path) -> Result<(), IngestError> {
     fs::remove_file(&opened).map_err(|err| IngestError::io(path, err))
 }
 
+/// Remove an empty directory this process created. A directory that still
+/// has entries is left in place and the error is returned.
+pub fn remove_dir(path: &Path) -> Result<(), IngestError> {
+    let opened = opened(path);
+    fs::remove_dir(&opened).map_err(|err| IngestError::io(path, err))
+}
+
 pub fn remove_file_best_effort(path: &Path) {
     let _ = fs::remove_file(opened(path));
 }

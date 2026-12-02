@@ -4,6 +4,14 @@
 //!
 //! The checkpoint and the saved library path live in the data folder.
 //! The library itself is only read.
+//!
+//! A checkpointed directory whose mtime still matches is reused from that
+//! record. One metadata call reads the directory mtime. That is the check
+//! that the directory changed. The directory is not listed again, and its
+//! files are not stat'ed. The walk descends through the recorded subdirs.
+//! A different mtime means the directory changed, so it is listed again.
+//! New directories are appended as they finish, before cached files are
+//! streamed again.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -58,6 +66,8 @@ pub struct ScanSummary {
     pub photos: Vec<ScanPhoto>,
     pub seen: u64,
     pub finished: bool,
+    /// Directories actually listed. A reused checkpoint record is not one.
+    pub read_dirs: u64,
 }
 
 pub fn remember_library(library: &Path) -> Result<(), String> {
@@ -138,12 +148,21 @@ fn scan_inner(
         stop: false,
         watch_parent,
         parent_left: false,
+        resumed: 0,
+        logged_resume: false,
+        deferred: Vec::new(),
+        read_dirs: 0,
         started,
         last_note: Instant::now(),
         noted: false,
     };
     diag::begin(library, "scan");
     ctx.walk(library, "")?;
+    ctx.note_resumed();
+    if ctx.parent_left {
+        return Ok(Outcome::ParentLeft);
+    }
+    ctx.replay_cached();
     if ctx.parent_left {
         return Ok(Outcome::ParentLeft);
     }
@@ -165,6 +184,7 @@ fn scan_inner(
         seen: ctx.seen,
         photos: ctx.photos,
         finished,
+        read_dirs: ctx.read_dirs,
     }))
 }
 
@@ -182,6 +202,10 @@ struct Ctx {
     stop: bool,
     watch_parent: bool,
     parent_left: bool,
+    resumed: u64,
+    logged_resume: bool,
+    deferred: Vec<String>,
+    read_dirs: u64,
     started: Instant,
     last_note: Instant,
     noted: bool,
@@ -204,7 +228,11 @@ impl Ctx {
                 return Ok(());
             }
         }
+        // Write the resume line before listing a changed directory. A long
+        // listing must not hold the line until the walk returns.
+        self.note_resumed();
         self.listed_dirs.push(relative.to_string());
+        self.read_dirs += 1;
         let mut names = Vec::new();
         for entry in fs::read_dir(path).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
@@ -288,15 +316,40 @@ impl Ctx {
         }
     }
 
-    fn emit_cached(&mut self, relative: &str, note: &DirNote) {
-        for file in &note.files {
+    fn note_resumed(&mut self) {
+        if self.logged_resume || self.resumed == 0 {
+            return;
+        }
+        self.logged_resume = true;
+        diag::log(
+            &self.library,
+            "info",
+            "scan",
+            &format!("resumed {} finished directories", self.resumed),
+        );
+    }
+
+    /// Remember a matching directory. Its files are streamed after the walk,
+    /// so a new directory is appended before that replay.
+    fn emit_cached(&mut self, relative: &str, _note: &DirNote) {
+        self.resumed += 1;
+        self.deferred.push(relative.to_string());
+    }
+
+    fn replay_cached(&mut self) {
+        let deferred = std::mem::take(&mut self.deferred);
+        for relative in deferred {
             if self.parent_stopped() {
                 return;
             }
-            self.keep(photo_from(relative, file));
-            self.seen += 1;
+            let Some(note) = self.dirs.get(&relative).cloned() else {
+                continue;
+            };
+            for file in &note.files {
+                self.keep(photo_from(&relative, file));
+                self.seen += 1;
+            }
         }
-        self.note_progress(relative);
     }
 
     fn note_progress(&mut self, dir: &str) {

@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use albumen_ingest::dest;
@@ -18,6 +19,36 @@ const DEFAULT_CAP: u64 = 256 * 1024;
 
 pub fn begin(process_library: &Path, job: &str) {
     let _ = write_status(process_library, job, "running", 0, 0, 0.0);
+}
+
+/// Record the first browse page in this process.
+///
+/// Later pages do not touch the data folder. A status rewrite and an
+/// activity line on every page made warm browse miss the directory-walk
+/// budget. The first page still leaves the job and one activity line.
+pub fn page(process_library: &Path, files: u64, elapsed_secs: f64) {
+    static RECORDED: AtomicBool = AtomicBool::new(false);
+    if RECORDED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let rate = if elapsed_secs > 0.0 {
+        files as f64 / elapsed_secs
+    } else {
+        0.0
+    };
+    let _ = write_status_fast(process_library, "browse", "finished", files, files, rate);
+    let _ = append_fast(
+        process_library,
+        &json!({
+            "at": utc_now(),
+            "level": "info",
+            "job": "browse",
+            "message": "finished",
+            "files_scanned": files,
+            "files_read": files,
+            "files_per_second": rate,
+        }),
+    );
 }
 
 pub fn progress(process_library: &Path, job: &str, scanned: u64, read: u64, rate: f64) {
@@ -107,6 +138,46 @@ fn append(process_library: &Path, line: &Value) -> Result<(), String> {
     rotate(&path)?;
     let text = serde_json::to_string(line).map_err(|err| err.to_string())?;
     dest::append_line(&path, &text).map_err(|err| err.to_string())
+}
+
+fn write_status_fast(
+    process_library: &Path,
+    job: &str,
+    state: &str,
+    scanned: u64,
+    read: u64,
+    rate: f64,
+) -> Result<(), String> {
+    let path = diag_dir(process_library)?.join("status.json");
+    let value = json!({
+        "at": utc_now(),
+        "job": job,
+        "state": state,
+        "files_scanned": scanned,
+        "files_read": read,
+        "files_per_second": (rate * 10.0).round() / 10.0,
+    });
+    let mut bytes = serde_json::to_vec(&value).map_err(|err| err.to_string())?;
+    bytes.push(b'\n');
+    let partial = path.with_extension(format!("json.partial-{}", std::process::id()));
+    {
+        let mut file = dest::create_file(&partial).map_err(|err| err.to_string())?;
+        std::io::Write::write_all(&mut file, &bytes).map_err(|err| err.to_string())?;
+    }
+    dest::rename(&partial, &path).map_err(|err| err.to_string())
+}
+
+fn append_fast(process_library: &Path, line: &Value) -> Result<(), String> {
+    let dir = diag_dir(process_library)?;
+    let path = dir.join("activity.jsonl");
+    rotate(&path)?;
+    let text = serde_json::to_string(line).map_err(|err| err.to_string())?;
+    let mut bytes = text.into_bytes();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    let mut file = dest::open_append(&path).map_err(|err| err.to_string())?;
+    std::io::Write::write_all(&mut file, &bytes).map_err(|err| err.to_string())
 }
 
 fn rotate(path: &Path) -> Result<(), String> {
