@@ -38,6 +38,13 @@ fn the_people_page_lists_candidates_and_writes_nothing() {
     write_square(&library.join("b-red.jpg"), [255, 0, 0], 10);
     write_square(&library.join("c-blue.jpg"), [0, 0, 255], 8);
     write_square(&library.join("d-red.jpg"), [255, 0, 0], 12);
+    for name in ["a-red.jpg", "b-red.jpg", "d-red.jpg"] {
+        fs::write(
+            library.join(format!("{name}.json")),
+            r#"{"photoTakenTime":{"timestamp":"946684800"}}"#,
+        )
+        .unwrap();
+    }
     let writing = Library::new(library.clone(), false, false, true, None).unwrap();
     writing.call("faces_run", &json!({})).unwrap();
     let sheet = writing.call("contact_sheet", &json!({})).unwrap();
@@ -66,6 +73,12 @@ fn the_people_page_lists_candidates_and_writes_nothing() {
         )
         .unwrap();
     writing.call("faces_calibrate", &json!({})).unwrap();
+    writing
+        .call(
+            "person_set_birthdate",
+            &json!({"name": "table-one", "birthdate": "1990-01-01", "confirm": true}),
+        )
+        .unwrap();
     std::env::remove_var("ALBUMEN_HOME");
     let before = fs::read(home.join("faces/index.json")).unwrap();
 
@@ -74,6 +87,8 @@ fn the_people_page_lists_candidates_and_writes_nothing() {
     assert!(page.contains("does not write a name"), "{page}");
     assert!(page.contains("table-one"), "{page}");
     assert!(page.contains("ready"), "{page}");
+    assert!(page.contains("age 10"), "{page}");
+    assert!(page.contains("age blank"), "{page}");
     let host = open.url.trim_start_matches("http://").trim_end_matches('/');
     let (headers, token_page) = exchange(&open.url, "GET", "/?view=people", "", "");
     let cookie = headers
@@ -103,6 +118,7 @@ fn the_people_page_lists_candidates_and_writes_nothing() {
     assert!(refused.contains("not window shortcuts"), "{refused}");
     assert_eq!(fs::read(home.join("faces/index.json")).unwrap(), before);
     shoot(&open.url, "/?view=people", "faces-people.png");
+    shoot(&open.url, "/?view=people", "faces-age.png");
 }
 
 fn write_square(path: &Path, color: [u8; 3], span: u32) {

@@ -706,6 +706,18 @@ fn display_exif(civil: &str, offset: Option<&str>) -> String {
     }
 }
 
+/// The resolved capture instant, or nothing when it is missing or in conflict.
+///
+/// File mtime is not read.
+pub(crate) fn capture_resolved(path: &Path) -> Option<String> {
+    let (exif, offset) = exif_from_file(path);
+    let sidecar = sidecar_beside(path);
+    resolve_capture(exif.as_deref(), offset.as_deref(), sidecar.as_deref())
+        .get("resolved")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
 /// Calendar day of the resolved capture time, `YYYY-MM-DD`.
 ///
 /// A conflict or a missing capture time returns nothing. File mtime is not read.

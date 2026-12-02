@@ -126,6 +126,82 @@ pub fn propagate(process_library: &Path, arguments: &Value) -> Result<Value, Str
     }))
 }
 
+pub fn set_birthdate(
+    process_library: &Path,
+    arguments: &Value,
+    apply: bool,
+) -> Result<Value, String> {
+    object_fields(arguments, &["name", "birthdate", "confirm"])?;
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "name must be a non-empty string".to_string())?;
+    let birthdate = arguments
+        .get("birthdate")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "birthdate must be YYYY-MM-DD".to_string())?;
+    if parse_ymd(birthdate).is_none() {
+        return Err("birthdate must be YYYY-MM-DD".to_string());
+    }
+    let confirmed = arguments.get("confirm").and_then(Value::as_bool) == Some(true);
+    if !confirmed || !apply {
+        return Ok(json!({
+            "dry_run": true,
+            "confirm": confirmed,
+            "name": name,
+            "birthdate": birthdate,
+        }));
+    }
+    let mut doc = load_people(process_library)?;
+    let birthdates = doc
+        .as_object_mut()
+        .ok_or_else(|| "people record is not an object".to_string())?;
+    let slot = birthdates.entry("birthdates").or_insert_with(|| json!({}));
+    let map = slot
+        .as_object_mut()
+        .ok_or_else(|| "birthdates is not an object".to_string())?;
+    map.insert(name.to_string(), json!(birthdate));
+    faces::write_json(&people_file(process_library)?, &doc)?;
+    Ok(json!({
+        "applied": true,
+        "name": name,
+        "birthdate": birthdate,
+    }))
+}
+
+pub fn age(process_library: &Path, arguments: &Value) -> Result<Value, String> {
+    object_fields(arguments, &["name", "sha256"])?;
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "name must be a non-empty string".to_string())?;
+    let sha = arguments
+        .get("sha256")
+        .and_then(Value::as_str)
+        .filter(|sha| !sha.is_empty())
+        .ok_or_else(|| "sha256 must be a string".to_string())?;
+    let path = path_for_sha(process_library, sha)?;
+    let captured = crate::import::capture_resolved(&path);
+    let birthdate = load_people(process_library)?
+        .get("birthdates")
+        .and_then(|map| map.get(name))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let age_years = match (captured.as_deref(), birthdate.as_deref()) {
+        (Some(captured), Some(birthdate)) => age_years(birthdate, captured),
+        _ => None,
+    };
+    Ok(json!({
+        "name": name,
+        "sha256": sha,
+        "captured": captured,
+        "birthdate": birthdate,
+        "age_years": age_years,
+    }))
+}
+
 pub fn confirm(
     process_library: &Path,
     arguments: &Value,
@@ -373,6 +449,99 @@ fn cosine(left: &[f64], right: &[f64]) -> f64 {
     } else {
         dot / (left_n * right_n)
     }
+}
+
+fn load_people(process_library: &Path) -> Result<Value, String> {
+    let file = people_file(process_library)?;
+    if !file.is_file() {
+        return Ok(json!({"birthdates": {}}));
+    }
+    let text = std::fs::read_to_string(file).map_err(|err| err.to_string())?;
+    serde_json::from_str(&text).map_err(|err| err.to_string())
+}
+
+fn people_file(process_library: &Path) -> Result<std::path::PathBuf, String> {
+    Ok(crate::import::data_folder(process_library)?.join("people.json"))
+}
+
+fn path_for_sha(process_library: &Path, sha: &str) -> Result<std::path::PathBuf, String> {
+    let index = faces::load(process_library)?;
+    if let Some(faces) = index.get("faces").and_then(Value::as_array) {
+        for face in faces {
+            if face["sha256"].as_str() != Some(sha) {
+                continue;
+            }
+            let Some(relative) = face["path"].as_str() else {
+                continue;
+            };
+            let path = process_library.join(relative);
+            if albumen_ingest::sha256_hex(&path).ok().as_deref() == Some(sha) {
+                return Ok(path);
+            }
+        }
+    }
+    let mut found = None;
+    walk_sha(process_library, sha, &mut found)?;
+    found.ok_or_else(|| format!("no library file has sha256 {sha}"))
+}
+
+fn walk_sha(dir: &Path, sha: &str, found: &mut Option<std::path::PathBuf>) -> Result<(), String> {
+    if found.is_some() {
+        return Ok(());
+    }
+    let entries = std::fs::read_dir(dir).map_err(|err| err.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_sha(&path, sha, found)?;
+            continue;
+        }
+        if albumen_ingest::sha256_hex(&path).ok().as_deref() == Some(sha) {
+            *found = Some(path);
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn age_years(birthdate: &str, captured: &str) -> Option<i64> {
+    let (birth_year, birth_month, birth_day) = parse_ymd(birthdate)?;
+    let (year, month, day) = parse_ymd(captured.get(..10).unwrap_or(""))?;
+    let mut years = year - birth_year;
+    if (month, day) < (birth_month, birth_day) {
+        years -= 1;
+    }
+    Some(years)
+}
+
+fn parse_ymd(text: &str) -> Option<(i64, u32, u32)> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = text.get(..4)?.parse().ok()?;
+    let month: u32 = text.get(5..7)?.parse().ok()?;
+    let day: u32 = text.get(8..10)?.parse().ok()?;
+    let max = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap(year) => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+fn leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
 fn object_fields(arguments: &Value, allowed: &[&str]) -> Result<(), String> {

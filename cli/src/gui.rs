@@ -1275,6 +1275,27 @@ fn people_page(library: &Library) -> String {
         }
         for name in names {
             body.push_str(&format!("<h2>{}</h2>", html_escape(&name)));
+            if let Some(sha) = sheet
+                .get("faces")
+                .and_then(Value::as_array)
+                .and_then(|faces| {
+                    faces.iter().find(|face| {
+                        face["state"].as_str() == Some("confirmed")
+                            && face["label"].as_str() == Some(name.as_str())
+                    })
+                })
+                .and_then(|face| face["sha256"].as_str())
+            {
+                let age = library
+                    .call("person_age", &json!({"name": name, "sha256": sha}))
+                    .unwrap_or_else(|err| json!({"error": err}));
+                let years = if age["age_years"].is_number() {
+                    age["age_years"].to_string()
+                } else {
+                    "blank".to_string()
+                };
+                body.push_str(&format!("<p>age {years}</p>"));
+            }
             let listed = library
                 .call("person_propagate", &json!({"name": name}))
                 .unwrap_or_else(|err| json!({"error": err}));

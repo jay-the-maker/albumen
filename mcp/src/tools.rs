@@ -192,6 +192,8 @@ impl Library {
             faces_calibrate_def(),
             person_propagate_def(),
             person_confirm_def(),
+            person_set_birthdate_def(),
+            person_age_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -233,6 +235,8 @@ impl Library {
             "faces_calibrate" => self.faces_calibrate(arguments),
             "person_propagate" => self.person_propagate(arguments),
             "person_confirm" => self.person_confirm(arguments),
+            "person_set_birthdate" => self.person_set_birthdate(arguments),
+            "person_age" => self.person_age(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -613,6 +617,14 @@ impl Library {
 
     fn person_confirm(&self, arguments: &Value) -> Result<Value, String> {
         crate::people::confirm(&self.root, arguments, self.apply, "process")
+    }
+
+    fn person_set_birthdate(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::set_birthdate(&self.root, arguments, self.apply)
+    }
+
+    fn person_age(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::age(&self.root, arguments)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1339,6 +1351,38 @@ fn person_propagate_def() -> Value {
                 "name": {"type": "string"},
                 "cluster": {"type": "string"}
             },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn person_set_birthdate_def() -> Value {
+    json!({
+        "name": "person_set_birthdate",
+        "description": "Store a birthdate in the data folder. confirm must be true. Age later uses capture.resolved only, never file mtime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "birthdate": {"type": "string"},
+                "confirm": {"type": "boolean"}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn person_age_def() -> Value {
+    json!({
+        "name": "person_age",
+        "description": "Age in whole years from the stored birthdate to capture.resolved for this SHA-256. age_years is null when the birthdate or the resolved capture time is missing. File mtime is not read.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "sha256": {"type": "string"}
+            },
+            "required": ["name", "sha256"],
             "additionalProperties": false
         }
     })
