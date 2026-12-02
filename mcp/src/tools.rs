@@ -131,6 +131,8 @@ impl Library {
             apply_check_def(),
             paths_def(),
             paths_set_def(),
+            import_def(),
+            provenance_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -150,6 +152,8 @@ impl Library {
             "apply_check" => self.apply_check(arguments),
             "paths" => self.paths(arguments),
             "paths_set" => self.paths_set(arguments),
+            "import" => self.import(arguments),
+            "provenance" => self.provenance(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -399,6 +403,43 @@ impl Library {
         let data_dir = optional_string(arguments, "data_dir")?;
         let staging = optional_string(arguments, "staging")?;
         crate::paths::set(&self.root, library, data_dir, staging, self.apply)
+    }
+
+    fn import(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if !["from", "kind", "contributor", "album", "to"].contains(&key.as_str()) {
+                return Err(format!("unknown import field {key}"));
+            }
+        }
+        let from = PathBuf::from(required_string(arguments, "from")?);
+        let kind = required_string(arguments, "kind")?;
+        let contributor = required_string(arguments, "contributor")?;
+        let album = optional_string(arguments, "album")?;
+        let to = optional_string(arguments, "to")?.map(PathBuf::from);
+        crate::import::import(
+            &self.root,
+            &from,
+            kind,
+            contributor,
+            album,
+            to.as_deref(),
+            self.apply,
+        )
+    }
+
+    fn provenance(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if !["sha256", "path", "cursor", "limit"].contains(&key.as_str()) {
+                return Err(format!("unknown provenance field {key}"));
+            }
+        }
+        let sha256 = optional_string(arguments, "sha256")?;
+        let path = optional_string(arguments, "path")?;
+        let cursor = optional_string(arguments, "cursor")?;
+        let limit = optional_limit(arguments)?.unwrap_or(100) as usize;
+        crate::import::provenance(&self.root, sha256, path, cursor, limit)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -811,6 +852,42 @@ fn paths_set_def() -> Value {
                 "library": {"type": "string", "description": "Existing directory of photos. Read-only."},
                 "data_dir": {"type": "string", "description": "Albumen's own files. Must resolve outside every source."},
                 "staging": {"type": "string", "description": "Import copies land here. Must resolve outside every source."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn import_def() -> Value {
+    json!({
+        "name": "import",
+        "description": "Copy a read-only source into staging through copy_verify. kind is folder, synced-folder, account-export, or shared-zip. Records source, album, contributor, original path, and imported_at for each SHA-256. A hash already stored is one item and another provenance row. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. The source is not modified.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "kind": {"type": "string", "enum": ["folder", "synced-folder", "account-export", "shared-zip"]},
+                "contributor": {"type": "string"},
+                "album": {"type": "string"},
+                "to": {"type": "string", "description": "Staging directory. Defaults to the saved staging path."}
+            },
+            "required": ["from", "kind", "contributor"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn provenance_def() -> Value {
+    json!({
+        "name": "provenance",
+        "description": "Read provenance rows for one SHA-256 or path. One page. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sha256": {"type": "string"},
+                "path": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
             },
             "additionalProperties": false
         }

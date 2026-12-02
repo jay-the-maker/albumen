@@ -95,6 +95,12 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
             let page = paths_page(library, path);
             return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
         }
+        if query_value(path, "view").as_deref() == Some("import")
+            || query_value(path, "view").as_deref() == Some("provenance")
+        {
+            let page = import_page(library, path);
+            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -173,7 +179,12 @@ fn paths_page(library: &Library, path: &str) -> String {
             Err(err) => json!({"error": err}),
         }
     };
+    let current = match library.call("paths", &json!({})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
     let error = result.get("error").and_then(Value::as_str);
+    let shown = if error.is_some() { &current } else { &result };
     let state = if error.is_some() {
         "Refused"
     } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
@@ -220,12 +231,12 @@ h2 {{ font-size: 16px; margin: 0 0 8px; }}
         error_block = error
             .map(|text| format!("<p class=\"error\" id=\"error\">{}</p>", html_escape(text)))
             .unwrap_or_default(),
-        library_path = html_escape(&role_path(&result, "library")),
-        library_from = html_escape(&role_from(&result, "library")),
-        data_path = html_escape(&role_path(&result, "data_dir")),
-        data_from = html_escape(&role_from(&result, "data_dir")),
-        staging_path = html_escape(&role_path(&result, "staging")),
-        staging_from = html_escape(&role_from(&result, "staging")),
+        library_path = html_escape(&role_path(shown, "library")),
+        library_from = html_escape(&role_from(shown, "library")),
+        data_path = html_escape(&role_path(shown, "data_dir")),
+        data_from = html_escape(&role_from(shown, "data_dir")),
+        staging_path = html_escape(&role_path(shown, "staging")),
+        staging_from = html_escape(&role_from(shown, "staging")),
     )
 }
 
@@ -237,12 +248,110 @@ fn role_path(value: &Value, key: &str) -> String {
 }
 
 fn role_from(value: &Value, key: &str) -> String {
-    value
+    let from = value
         .get(key)
         .and_then(|role| role.get("from"))
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+        .unwrap_or("");
+    let path = role_path(value, key);
+    match from {
+        "ALBUMEN_HOME" | "platform" => format!("default: {path}"),
+        "saved" => "saved".to_string(),
+        "process" => "opened with this process".to_string(),
+        "unset" => "unset".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn import_page(library: &Library, path: &str) -> String {
+    let view = query_value(path, "view").unwrap_or_else(|| "import".to_string());
+    let result = if view == "provenance" {
+        let mut args = json!({});
+        if let Some(value) = query_value(path, "sha256") {
+            args["sha256"] = json!(value);
+        }
+        if let Some(value) = query_value(path, "path") {
+            args["path"] = json!(value);
+        }
+        match library.call("provenance", &args) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        }
+    } else if query_value(path, "from").is_some() {
+        let mut args = json!({});
+        for key in ["from", "kind", "contributor", "album", "to"] {
+            if let Some(value) = query_value(path, key) {
+                args[key] = json!(value);
+            }
+        }
+        match library.call("import", &args) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        }
+    } else {
+        json!({"detail": "Choose a source. Albumen only reads it."})
+    };
+    let error = result.get("error").and_then(Value::as_str);
+    let state = if error.is_some() {
+        "Refused"
+    } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        "Plan"
+    } else if result.get("applied").and_then(Value::as_bool) == Some(true) {
+        "Imported"
+    } else if view == "provenance" {
+        "Provenance"
+    } else {
+        "Import"
+    };
+    let summary = if let Some(rows) = result.get("rows").and_then(Value::as_array) {
+        format!("{} provenance rows", rows.len())
+    } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        format!(
+            "Plan: {} to copy, {} already stored",
+            result["would_copy"].as_u64().unwrap_or(0),
+            result["verified_skip"].as_u64().unwrap_or(0)
+        )
+    } else if result.get("applied").and_then(Value::as_bool) == Some(true) {
+        format!(
+            "Copied {}, verified skip {}",
+            result["copied"].as_u64().unwrap_or(0),
+            result["verified_skip"].as_u64().unwrap_or(0)
+        )
+    } else {
+        result
+            .get("detail")
+            .and_then(Value::as_str)
+            .unwrap_or("Import")
+            .to_string()
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen import</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+main {{ max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }}
+h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
+p.lead {{ color: #aeb4be; }}
+pre {{ white-space: pre-wrap; word-break: break-all; background: #1c1f26; border: 1px solid #2c313a; border-radius: 10px; padding: 16px; }}
+.error {{ color: #f0c4c0; }}
+</style></head><body>
+<main>
+<h1>Albumen</h1>
+<p class="lead">Sources are only read. Copies are checked with SHA-256.</p>
+<p class="state" id="state">{state}</p>
+<p id="summary">{summary}</p>
+{error_block}
+<pre id="raw">{raw}</pre>
+<p id="source-note">The source folder is unchanged.</p>
+</main></body></html>"#,
+        state = state,
+        summary = html_escape(&summary),
+        error_block = error
+            .map(|text| format!("<p class=\"error\" id=\"error\">{}</p>", html_escape(text)))
+            .unwrap_or_default(),
+        raw = html_escape(&result.to_string()),
+    )
 }
 
 fn check(library: &Library, action: &str, confirm: bool) -> Value {

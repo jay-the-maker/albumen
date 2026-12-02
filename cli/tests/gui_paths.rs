@@ -37,7 +37,10 @@ fn the_page_calls_paths_and_shows_a_refusal() {
 
     let plain = start(&library, &home, false);
     let defaults = get(&plain.url, "/?view=paths");
-    assert!(defaults.contains("ALBUMEN_HOME"), "{defaults}");
+    assert!(
+        defaults.contains(&format!("default: {}", home.display())),
+        "{defaults}"
+    );
     assert!(defaults.contains(&home.display().to_string()), "{defaults}");
     assert!(defaults.contains("Unset"), "{defaults}");
     assert!(defaults.contains(">Paths</p>"), "{defaults}");
@@ -75,6 +78,14 @@ fn the_page_calls_paths_and_shows_a_refusal() {
     );
     assert!(refused.contains(">Refused</p>"), "{refused}");
     assert!(refused.contains("inside source"), "{refused}");
+    assert!(
+        refused.contains(&format!("default: {}", home.display())),
+        "{refused}"
+    );
+    assert!(
+        refused.contains(&library.canonicalize().unwrap().display().to_string()),
+        "{refused}"
+    );
     assert!(refused.contains("The photo folder is unchanged."));
 
     let posted = post(
