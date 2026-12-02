@@ -89,9 +89,10 @@ fn serve(listener: TcpListener, server: GuiServer) {
 }
 
 fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
-    let mut buf = vec![0u8; 16 * 1024];
-    let n = stream.read(&mut buf)?;
-    buf.truncate(n);
+    // One read can return before the request line's Host header, or before
+    // the body, has arrived. Decide local-only and the window checks from
+    // the finished request.
+    let buf = read_request(stream)?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.lines();
     let Some(request) = lines.next() else {
@@ -1917,6 +1918,67 @@ fn local_host(host: Option<&str>) -> bool {
     };
     let host = host.split(':').next().unwrap_or(host);
     host == "127.0.0.1" || host == "localhost"
+}
+
+const MAX_REQUEST: usize = 64 * 1024;
+
+fn read_request(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        if request_complete(&buf) {
+            if let Some(end) = header_end(&buf) {
+                if let Some(total) = end.checked_add(content_length(&buf[..end])) {
+                    if buf.len() > total {
+                        buf.truncate(total);
+                    }
+                }
+            }
+            break;
+        }
+        if buf.len() >= MAX_REQUEST {
+            break;
+        }
+        let room = (MAX_REQUEST - buf.len()).min(chunk.len());
+        let n = stream.read(&mut chunk[..room])?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+fn header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| index + 4)
+}
+
+fn content_length(headers: &[u8]) -> usize {
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let Ok(parsed) = value.trim().parse::<u64>() else {
+                return 0;
+            };
+            return usize::try_from(parsed).unwrap_or(usize::MAX);
+        }
+    }
+    0
+}
+
+fn request_complete(buf: &[u8]) -> bool {
+    let Some(end) = header_end(buf) else {
+        return false;
+    };
+    let Some(total) = end.checked_add(content_length(&buf[..end])) else {
+        return true;
+    };
+    buf.len() >= total
 }
 
 fn body_after_headers(buf: &[u8]) -> &[u8] {
