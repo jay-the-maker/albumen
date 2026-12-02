@@ -129,6 +129,8 @@ impl Library {
             ledger_def(),
             thumbnail_def(),
             apply_check_def(),
+            paths_def(),
+            paths_set_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -146,6 +148,8 @@ impl Library {
         }
         match name {
             "apply_check" => self.apply_check(arguments),
+            "paths" => self.paths(arguments),
+            "paths_set" => self.paths_set(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -374,6 +378,27 @@ impl Library {
             "library_changed": false,
             "detail": detail,
         }))
+    }
+
+    fn paths(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        if !map.is_empty() {
+            return Err("paths takes no arguments".to_string());
+        }
+        crate::paths::read(&self.root)
+    }
+
+    fn paths_set(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "library" && key != "data_dir" && key != "staging" {
+                return Err(format!("unknown paths_set field {key}"));
+            }
+        }
+        let library = optional_string(arguments, "library")?;
+        let data_dir = optional_string(arguments, "data_dir")?;
+        let staging = optional_string(arguments, "staging")?;
+        crate::paths::set(&self.root, library, data_dir, staging, self.apply)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -759,6 +784,34 @@ fn apply_check_def() -> Value {
                 "confirm": {"type": "boolean", "description": "True only after a person agrees. Required for confirm_name."}
             },
             "required": ["action"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn paths_def() -> Value {
+    json!({
+        "name": "paths",
+        "description": "Resolve the library root, data folder, and import staging directory. A saved path wins. Otherwise the library is the one this process opened, the data folder is ALBUMEN_HOME or the platform data directory, and staging is unset. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }
+    })
+}
+
+fn paths_set_def() -> Value {
+    json!({
+        "name": "paths_set",
+        "description": "Remember the library root, data folder, or import staging directory. A data folder or staging directory inside a source is refused, including a relative path or a symlink that resolves there. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "library": {"type": "string", "description": "Existing directory of photos. Read-only."},
+                "data_dir": {"type": "string", "description": "Albumen's own files. Must resolve outside every source."},
+                "staging": {"type": "string", "description": "Import copies land here. Must resolve outside every source."}
+            },
             "additionalProperties": false
         }
     })

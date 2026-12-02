@@ -91,6 +91,10 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
         );
     }
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
+        if query_value(path, "view").as_deref() == Some("paths") {
+            let page = paths_page(library, path);
+            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -117,7 +121,128 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
         let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
         return write_response(stream, 200, "application/json", &bytes);
     }
+    if method == "POST" && (path == "/api/paths" || path == "/api/paths-set") {
+        if headers.get("x-albumen").map(String::as_str) != Some("1") {
+            return write_response(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"missing x-albumen"}"#,
+            );
+        }
+        let body = body_after_headers(&buf);
+        let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+        let tool = if path == "/api/paths" {
+            "paths"
+        } else {
+            "paths_set"
+        };
+        let result = match library.call(tool, &value) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        };
+        let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
+        return write_response(stream, 200, "application/json", &bytes);
+    }
     write_response(stream, 404, "text/plain", b"not found")
+}
+
+fn paths_page(library: &Library, path: &str) -> String {
+    let library_arg = query_value(path, "library");
+    let data_dir = query_value(path, "data_dir");
+    let staging = query_value(path, "staging");
+    let setting = library_arg.is_some() || data_dir.is_some() || staging.is_some();
+    let result = if setting {
+        let mut args = json!({});
+        if let Some(value) = &library_arg {
+            args["library"] = json!(value);
+        }
+        if let Some(value) = &data_dir {
+            args["data_dir"] = json!(value);
+        }
+        if let Some(value) = &staging {
+            args["staging"] = json!(value);
+        }
+        match library.call("paths_set", &args) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        }
+    } else {
+        match library.call("paths", &json!({})) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        }
+    };
+    let error = result.get("error").and_then(Value::as_str);
+    let state = if error.is_some() {
+        "Refused"
+    } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        "Plan"
+    } else if setting {
+        "Saved"
+    } else {
+        "Paths"
+    };
+    let lead = if error.is_some() {
+        "That folder resolves inside a source. Albumen did not use it."
+    } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        "This is a plan. Pass --apply or --execute to remember it."
+    } else {
+        "The library, data folder, and staging directory Albumen is using."
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen paths</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+main {{ max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }}
+h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
+p.lead {{ color: #aeb4be; margin: 0 0 24px; }}
+article {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 10px; padding: 16px 18px; margin: 0 0 16px; }}
+h2 {{ font-size: 16px; margin: 0 0 8px; }}
+.path {{ word-break: break-all; }}
+.from {{ color: #aeb4be; }}
+.error {{ color: #f0c4c0; }}
+</style></head><body>
+<main>
+<h1>Albumen</h1>
+<p class="lead" id="lead">{lead}</p>
+<p class="state" id="state">{state}</p>
+{error_block}
+<article id="library"><h2>Library</h2><p class="path">{library_path}</p><p class="from">{library_from}</p></article>
+<article id="data"><h2>Data folder</h2><p class="path">{data_path}</p><p class="from">{data_from}</p></article>
+<article id="staging"><h2>Staging</h2><p class="path">{staging_path}</p><p class="from">{staging_from}</p></article>
+<p id="library-note">The photo folder is unchanged.</p>
+</main></body></html>"#,
+        lead = html_escape(lead),
+        state = state,
+        error_block = error
+            .map(|text| format!("<p class=\"error\" id=\"error\">{}</p>", html_escape(text)))
+            .unwrap_or_default(),
+        library_path = html_escape(&role_path(&result, "library")),
+        library_from = html_escape(&role_from(&result, "library")),
+        data_path = html_escape(&role_path(&result, "data_dir")),
+        data_from = html_escape(&role_from(&result, "data_dir")),
+        staging_path = html_escape(&role_path(&result, "staging")),
+        staging_from = html_escape(&role_from(&result, "staging")),
+    )
+}
+
+fn role_path(value: &Value, key: &str) -> String {
+    match value.get(key).and_then(|role| role.get("path")) {
+        Some(Value::String(path)) => path.clone(),
+        _ => "Unset".to_string(),
+    }
+}
+
+fn role_from(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(|role| role.get("from"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn check(library: &Library, action: &str, confirm: bool) -> Value {
@@ -199,6 +324,40 @@ fn html_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn query_value(path: &str, key: &str) -> Option<String> {
+    let query = path.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if name == key {
+            return Some(percent_decode(value));
+        }
+    }
+    None
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        if bytes[index] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[index]);
+        }
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn query_flag(path: &str, key: &str) -> bool {
