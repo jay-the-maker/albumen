@@ -18,7 +18,25 @@ clap = { version = "4", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
 sha2 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "api-31", "tls-rustls"] }
+ndarray = { version = "0.17", optional = true }
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "event"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "event", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+
+[features]
+default = []
+onnx = ["dep:ort", "dep:ndarray", "dep:ureq"]
 
 [dev-dependencies]
 base64 = "0.22"

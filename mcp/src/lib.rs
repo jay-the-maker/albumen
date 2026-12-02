@@ -7,10 +7,25 @@
 //! when the process was started with `--apply` or `--execute`. There is no
 //! delete tool.
 
+mod albums;
+mod dedup;
+mod diag;
+mod events;
+pub mod faces;
+pub mod gate;
+mod import;
 pub mod io;
+pub mod library_scan;
 pub mod metadata;
 pub mod mount;
+mod notes;
 pub mod page;
+mod paths;
+mod people;
+mod places;
+mod scan_lock;
+pub mod selection;
+mod smart;
 pub mod thumbnail;
 pub mod tools;
 

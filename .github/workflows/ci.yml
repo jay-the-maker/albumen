@@ -34,7 +34,7 @@ jobs:
       matrix:
         # ubuntu-latest moves to Ubuntu 26.04 starting 2026-10-19.
         # 24.04 is the pinned image. 26.04 stays in the matrix only while
-        # that leg is green. macos-14 is the arm64 leg. windows-2025 is the
+        # that leg is green. macos-15 is the arm64 leg. windows-2025 is the
         # pinned Windows image. windows-latest stays beside it. Each runs the
         # same suite, including MinIO and rclone round-trips, from pinned
         # binaries.
@@ -45,8 +45,8 @@ jobs:
           - os: ubuntu-26.04
             label: ubuntu-26.04
             timeout: 45
-          - os: macos-14
-            label: macos-14 (arm64)
+          - os: macos-15
+            label: macos-15 (arm64)
             timeout: 60
           - os: windows-2025
             label: windows-2025
@@ -208,7 +208,7 @@ jobs:
 
   ios:
     name: ios camera-roll skeleton
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -218,7 +218,7 @@ jobs:
 
   ios-xcode:
     name: ios background upload
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
@@ -228,7 +228,7 @@ jobs:
 
   ios-simulator:
     name: ios simulator backup
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
@@ -324,8 +324,8 @@ jobs:
             label: ubuntu-24.04
           - os: ubuntu-26.04
             label: ubuntu-26.04
-          - os: macos-14
-            label: macos-14
+          - os: macos-15
+            label: macos-15
           - os: windows-2025
             label: windows-2025
     defaults:
@@ -649,8 +649,8 @@ jobs:
         include:
           - os: ubuntu-24.04
             label: ubuntu-24.04
-          - os: macos-14
-            label: macos-14
+          - os: macos-15
+            label: macos-15
           - os: windows-2025
             label: windows-2025
     defaults:
@@ -701,8 +701,8 @@ jobs:
             label: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: albumen-linux-x86_64
-          - os: macos-14
-            label: macos-14
+          - os: macos-15
+            label: macos-15
             target: aarch64-apple-darwin
             artifact: albumen-macos-arm64
           - os: windows-2025
@@ -767,8 +767,8 @@ jobs:
           - os: ubuntu-24.04
             label: ubuntu-24.04
             artifact: albumen-linux-x86_64
-          - os: macos-14
-            label: macos-14
+          - os: macos-15
+            label: macos-15
             artifact: albumen-macos-arm64
           - os: windows-2025
             label: windows-2025

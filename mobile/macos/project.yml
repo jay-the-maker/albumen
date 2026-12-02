@@ -1,0 +1,78 @@
+name: Albumen
+options:
+  minimumXcodeGenVersion: 2.38.0
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+  groupSortPosition: top
+settings:
+  SWIFT_VERSION: "5.0"
+  MARKETING_VERSION: "0.1.0"
+  CURRENT_PROJECT_VERSION: "1"
+  SWIFT_EMIT_LOC_STRINGS: NO
+targets:
+  AlbumenMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: Shared
+        excludes:
+          - PrivacyInfo.xcprivacy
+      - path: Mac
+        excludes:
+          - Info.plist
+      - path: Shared/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: photos.albumen.browse.mac
+        PRODUCT_NAME: AlbumenMac
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Mac/Info.plist
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: YES
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: NO
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+  AlbumenIOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Shared
+        excludes:
+          - PrivacyInfo.xcprivacy
+      - path: iOS
+        excludes:
+          - Info.plist
+      - path: Shared/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: photos.albumen.browse.ios
+        PRODUCT_NAME: AlbumenIOS
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: iOS/Info.plist
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+    scheme:
+      gatherCoverageData: false
+schemes:
+  AlbumenMac:
+    build:
+      targets:
+        AlbumenMac: all
+    run:
+      config: Debug
+  AlbumenIOS:
+    build:
+      targets:
+        AlbumenIOS: all
+    run:
+      config: Debug

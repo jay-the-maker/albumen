@@ -1,0 +1,415 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		B20000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
+		B20000000000000000000002 /* LibraryPhoto.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000002 /* LibraryPhoto.swift */; };
+		B20000000000000000000003 /* DataFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000003 /* DataFolder.swift */; };
+		B20000000000000000000004 /* FolderLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* FolderLibrary.swift */; };
+		B20000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
+		B20000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
+		B20000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
+		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
+		B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
+		B30000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
+		B30000000000000000000002 /* LibraryPhoto.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000002 /* LibraryPhoto.swift */; };
+		B30000000000000000000003 /* DataFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000003 /* DataFolder.swift */; };
+		B30000000000000000000004 /* FolderLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* FolderLibrary.swift */; };
+		B30000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
+		B30000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
+		B30000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
+		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
+		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A10000000000000000000004 /* AlbumenMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AlbumenMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000000000000000000005 /* AlbumenIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = AlbumenIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F10000000000000000000001 /* CaptureDate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureDate.swift; sourceTree = "<group>"; };
+		F10000000000000000000002 /* LibraryPhoto.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryPhoto.swift; sourceTree = "<group>"; };
+		F10000000000000000000003 /* DataFolder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataFolder.swift; sourceTree = "<group>"; };
+		F10000000000000000000004 /* FolderLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderLibrary.swift; sourceTree = "<group>"; };
+		F10000000000000000000005 /* ThumbnailStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailStore.swift; sourceTree = "<group>"; };
+		F10000000000000000000006 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
+		F10000000000000000000007 /* LibraryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryViews.swift; sourceTree = "<group>"; };
+		F10000000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
+		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F1000000000000000000000B /* AlbumenIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenIOSApp.swift; sourceTree = "<group>"; };
+		F1000000000000000000000C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A10000000000000000000013 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000014 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A10000000000000000000021 = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000022 /* Shared */,
+				A10000000000000000000023 /* Mac */,
+				A10000000000000000000024 /* iOS */,
+				A10000000000000000000025 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000000000000000000022 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000001 /* CaptureDate.swift */,
+				F10000000000000000000002 /* LibraryPhoto.swift */,
+				F10000000000000000000003 /* DataFolder.swift */,
+				F10000000000000000000004 /* FolderLibrary.swift */,
+				F10000000000000000000005 /* ThumbnailStore.swift */,
+				F10000000000000000000006 /* LibraryModel.swift */,
+				F10000000000000000000007 /* LibraryViews.swift */,
+				F10000000000000000000008 /* PrivacyInfo.xcprivacy */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000023 /* Mac */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000009 /* AlbumenMacApp.swift */,
+				F1000000000000000000000A /* Info.plist */,
+			);
+			path = Mac;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000024 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				F1000000000000000000000B /* AlbumenIOSApp.swift */,
+				F1000000000000000000000C /* Info.plist */,
+			);
+			path = iOS;
+			sourceTree = "<group>";
+		};
+		A10000000000000000000025 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A10000000000000000000004 /* AlbumenMac.app */,
+				A10000000000000000000005 /* AlbumenIOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A10000000000000000000002 /* AlbumenMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000032 /* Build configuration list for PBXNativeTarget "AlbumenMac" */;
+			buildPhases = (
+				A10000000000000000000011 /* Sources */,
+				A10000000000000000000013 /* Frameworks */,
+				A10000000000000000000015 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AlbumenMac;
+			productName = AlbumenMac;
+			productReference = A10000000000000000000004 /* AlbumenMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A10000000000000000000003 /* AlbumenIOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A10000000000000000000033 /* Build configuration list for PBXNativeTarget "AlbumenIOS" */;
+			buildPhases = (
+				A10000000000000000000012 /* Sources */,
+				A10000000000000000000014 /* Frameworks */,
+				A10000000000000000000016 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AlbumenIOS;
+			productName = AlbumenIOS;
+			productReference = A10000000000000000000005 /* AlbumenIOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A10000000000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					A10000000000000000000002 = {
+						CreatedOnToolsVersion = 16.0;
+					};
+					A10000000000000000000003 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = A10000000000000000000031 /* Build configuration list for PBXProject "Albumen" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = A10000000000000000000021;
+			productRefGroup = A10000000000000000000025 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A10000000000000000000002 /* AlbumenMac */,
+				A10000000000000000000003 /* AlbumenIOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A10000000000000000000015 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000016 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A10000000000000000000011 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B20000000000000000000001 /* CaptureDate.swift in Sources */,
+				B20000000000000000000002 /* LibraryPhoto.swift in Sources */,
+				B20000000000000000000003 /* DataFolder.swift in Sources */,
+				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
+				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
+				B20000000000000000000006 /* LibraryModel.swift in Sources */,
+				B20000000000000000000007 /* LibraryViews.swift in Sources */,
+				B20000000000000000000008 /* AlbumenMacApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000000000000000000012 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				B30000000000000000000001 /* CaptureDate.swift in Sources */,
+				B30000000000000000000002 /* LibraryPhoto.swift in Sources */,
+				B30000000000000000000003 /* DataFolder.swift in Sources */,
+				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
+				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,
+				B30000000000000000000006 /* LibraryModel.swift in Sources */,
+				B30000000000000000000007 /* LibraryViews.swift in Sources */,
+				B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A10000000000000000000041 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_NS_ASSERTIONS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A10000000000000000000042 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A10000000000000000000043 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGNING_REQUIRED = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Mac/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.mac;
+				PRODUCT_NAME = AlbumenMac;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+			};
+			name = Debug;
+		};
+		A10000000000000000000044 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGNING_REQUIRED = NO;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = NO;
+				ENABLE_HARDENED_RUNTIME = NO;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Mac/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.mac;
+				PRODUCT_NAME = AlbumenMac;
+				SDKROOT = macosx;
+				SUPPORTED_PLATFORMS = macosx;
+			};
+			name = Release;
+		};
+		A10000000000000000000045 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = iOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.ios;
+				PRODUCT_NAME = AlbumenIOS;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		A10000000000000000000046 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_PREVIEWS = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = iOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.ios;
+				PRODUCT_NAME = AlbumenIOS;
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;
+				SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD = NO;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A10000000000000000000031 /* Build configuration list for PBXProject "Albumen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000041 /* Debug */,
+				A10000000000000000000042 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000032 /* Build configuration list for PBXNativeTarget "AlbumenMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000043 /* Debug */,
+				A10000000000000000000044 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A10000000000000000000033 /* Build configuration list for PBXNativeTarget "AlbumenIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A10000000000000000000045 /* Debug */,
+				A10000000000000000000046 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = A10000000000000000000001 /* Project object */;
+}

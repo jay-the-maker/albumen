@@ -1852,6 +1852,7 @@ mod tests {
         assert!(calibrated_cpu_seconds_per_gb(1.0, 0.0).is_infinite());
         assert!(calibrated_cpu_seconds_per_gb(1.0, f64::NAN).is_infinite());
         assert!(calibration_is_gated("macos-14"));
+        assert!(calibration_is_gated("macos-15"));
         assert!(!calibration_is_gated("ubuntu-24.04"));
         assert!(!calibration_is_gated("windows-2025"));
         assert_eq!(MACOS_CPU_SECONDS_PER_GB_GATE, 3.5);
@@ -1888,7 +1889,9 @@ mod tests {
         assert!(median_is_gated("windows-2025"));
         assert!(median_is_gated("ubuntu-26.04"));
         assert!(!median_is_gated("macos-14"));
+        assert!(!median_is_gated("macos-15"));
         assert_eq!(cpu_gate_for("macos-14"), 3.5);
+        assert_eq!(cpu_gate_for("macos-15"), 3.5);
         assert_eq!(cpu_gate_for("windows-2025"), 3.0);
         assert_eq!(cpu_gate_for("ubuntu-24.04"), 3.0);
         assert_eq!(cpu_gate_for("ubuntu-26.04"), 3.0);

@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// Albumen's own files. On a Mac this is Application Support. On iPhone it
+/// is the app's sandbox. It is never a folder of photos.
+enum AlbumenDataFolder {
+    enum Failure: LocalizedError {
+        case unavailable
+        case unreadable
+        case insideLibrary
+        case save(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable:
+                return "Albumen could not open its data folder."
+            case .unreadable:
+                return "Albumen could not read that folder."
+            case let .save(reason):
+                return "Albumen could not save the library folder. \(reason)"
+            case .insideLibrary:
+                return "That folder contains Albumen's data folder. Choose the folder that holds the photos."
+            }
+        }
+    }
+
+    /// `~/Library/Application Support/albumen` on a Mac. `albumen-mcp` uses this
+    /// same folder as `ALBUMEN_HOME`.
+    static func root() throws -> URL {
+        let base = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = base.appendingPathComponent("albumen", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func browserRoot() throws -> URL {
+        let dir = try root().appendingPathComponent("browser", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func thumbs() throws -> URL {
+        let dir = try browserRoot().appendingPathComponent("thumbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// True when `data` is `library` or a directory inside it.
+    static func isInside(library: URL, data: URL) -> Bool {
+        let lib = library.resolvingSymlinksInPath().standardizedFileURL.path
+        let dat = data.resolvingSymlinksInPath().standardizedFileURL.path
+        if lib == dat { return true }
+        let prefix = lib.hasSuffix("/") ? lib : lib + "/"
+        return dat.hasPrefix(prefix)
+    }
+
+    static func refuseInsideLibrary(_ library: URL) throws {
+        let data = try browserRoot()
+        if isInside(library: library, data: data) {
+            throw Failure.insideLibrary
+        }
+    }
+}
+
+/// Remembers the folder the person chose. The record lives in the data folder.
+enum LibraryBookmark {
+    static func save(_ url: URL) throws {
+        if url.path.isEmpty {
+            throw AlbumenDataFolder.Failure.unreadable
+        }
+        #if os(macOS)
+        let root = try AlbumenDataFolder.root()
+        let text = url.path + "\n"
+        do {
+            try text.write(
+                to: root.appendingPathComponent("library-path.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+        } catch {
+            throw AlbumenDataFolder.Failure.save(error.localizedDescription)
+        }
+        #else
+        let root = try AlbumenDataFolder.browserRoot()
+        let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
+        #endif
+    }
+
+    /// The saved folder, or nil when there is none. On iPhone this starts
+    /// security-scoped access and the caller keeps the URL for the session.
+    static func restore() -> URL? {
+        #if os(macOS)
+        let root = (try? AlbumenDataFolder.root()) ?? (try? AlbumenDataFolder.browserRoot())
+        guard let root else { return nil }
+        let preferred = root.appendingPathComponent("library-path.txt")
+        let legacy = (try? AlbumenDataFolder.browserRoot())?.appendingPathComponent("library-path.txt")
+        let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let path = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+        #else
+        guard let root = try? AlbumenDataFolder.browserRoot() else { return nil }
+        let file = root.appendingPathComponent("library.bookmark")
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ) else { return nil }
+        _ = url.startAccessingSecurityScopedResource()
+        return url
+        #endif
+    }
+}
+
+#if os(macOS)
+enum ActivityLog {
+    static func append(level: String, message: String) {
+        guard let data = try? AlbumenDataFolder.root() else { return }
+        let dir = data.appendingPathComponent("diagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("activity.jsonl")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let size = attrs[.size] as? UInt64,
+           size > 256 * 1024 {
+            let backup = dir.appendingPathComponent("activity.jsonl.1")
+            if FileManager.default.fileExists(atPath: backup.path) {
+                _ = try? FileManager.default.replaceItemAt(backup, withItemAt: file)
+            } else {
+                try? FileManager.default.moveItem(at: file, to: backup)
+            }
+        }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "{\"at\":\"\(stamp)\",\"level\":\"\(level)\",\"job\":\"mcp\",\"message\":\"\(message)\"}\n"
+        guard let bytes = line.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: file.path),
+           let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            handle.seekToEndOfFile()
+            try? handle.write(contentsOf: bytes)
+            return
+        }
+        try? bytes.write(to: file)
+    }
+}
+#endif

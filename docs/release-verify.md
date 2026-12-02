@@ -8,7 +8,7 @@
 | `albumen-linux-aarch64.tar.gz` | `ubuntu-24.04-arm` | `aarch64-unknown-linux-gnu` |
 | `albumen-windows-x86_64.tar.gz` | `windows-latest` | `x86_64-pc-windows-msvc` |
 | `albumen-windows-aarch64.tar.gz` | `windows-11-arm` | `aarch64-pc-windows-msvc` |
-| `albumen-macos-arm64.tar.gz` | `macos-14` | `aarch64-apple-darwin` |
+| `albumen-macos-arm64.tar.gz` | `macos-15` | `aarch64-apple-darwin` |
 | `albumen-macos-x86_64.tar.gz` | `macos-15-intel` | `x86_64-apple-darwin` |
 
 Linux archives are gnu. Windows archives are MSVC, and the Windows binaries inside the archive are `albumen.exe`, `albumen-mcp.exe`, and `albumen-receive.exe`. macOS publishes both architectures. The macOS arm64 archive name is unchanged.

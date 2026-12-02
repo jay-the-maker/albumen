@@ -1,0 +1,527 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A read-only library walk that can stop and continue.
+//!
+//! The checkpoint and the saved library path live in the data folder.
+//! The library itself is only read.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use albumen_ingest::dest;
+use serde_json::{json, Value};
+
+use crate::diag;
+use crate::import::{self, capture_day};
+use crate::scan_lock;
+
+pub use crate::scan_lock::{LockError, ScanLock};
+
+/// Printed when a second scanner finds the data-folder lock already held.
+pub const BUSY_LOG: &str = "albumen-mcp: another scan is already walking this library";
+/// Printed when stdin closes, which is how a scan notices its parent left.
+pub const STDIN_CLOSED: &str = "albumen-mcp: stdin closed";
+
+const EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanPhoto {
+    pub relative: String,
+    pub name: String,
+    pub mtime: i64,
+    pub day: String,
+}
+
+#[derive(Clone, Debug)]
+struct FileNote {
+    name: String,
+    mtime: i64,
+    day: String,
+}
+
+#[derive(Clone, Debug)]
+struct DirNote {
+    mtime: i64,
+    files: Vec<FileNote>,
+    subdirs: Vec<String>,
+}
+
+pub struct ScanSummary {
+    pub listed_dirs: Vec<String>,
+    pub opened_files: Vec<String>,
+    pub completed_dirs: Vec<String>,
+    pub photos: Vec<ScanPhoto>,
+    pub seen: u64,
+    pub finished: bool,
+}
+
+pub fn remember_library(library: &Path) -> Result<(), String> {
+    if library.as_os_str().is_empty() {
+        return Err("library path is empty".to_string());
+    }
+    let data = import::data_folder(library)?;
+    let text = format!("{}\n", library.display());
+    write_text(&data.join("library-path.txt"), &text)
+}
+
+pub fn watch_parent_process() {
+    scan_lock::watch_parent_process();
+}
+
+pub fn remembered_library(library: &Path) -> Result<Option<String>, String> {
+    let file = import::data_folder(library)?.join("library-path.txt");
+    if !file.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&file).map_err(|err| err.to_string())?;
+    let path = text.trim();
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(path.to_string()))
+    }
+}
+
+/// Walk `library`. `stop_after` commits that many directories, then returns
+/// so a later call can continue from the checkpoint.
+pub fn scan(library: &Path, stop_after: Option<usize>) -> Result<ScanSummary, String> {
+    match scan_inner(library, stop_after, false, false)? {
+        Outcome::Summary(summary) => Ok(summary),
+        Outcome::Busy => Err("another scan is already walking this library".to_string()),
+        Outcome::ParentLeft => Err("stdin closed".to_string()),
+    }
+}
+
+enum Outcome {
+    Summary(ScanSummary),
+    Busy,
+    ParentLeft,
+}
+
+fn scan_inner(
+    library: &Path,
+    stop_after: Option<usize>,
+    echo: bool,
+    watch_parent: bool,
+) -> Result<Outcome, String> {
+    if watch_parent && scan_lock::parent_left() {
+        return Ok(Outcome::ParentLeft);
+    }
+    let data = import::data_folder(library)?;
+    let _held = match ScanLock::try_acquire(&data) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => return Ok(Outcome::Busy),
+        Err(LockError::Io(err)) => return Err(err),
+    };
+    if watch_parent {
+        remember_library(library)?;
+    }
+    let checkpoint = data.join("scan/dirs.jsonl");
+    let dirs = load_checkpoint(&checkpoint)?;
+    let started = Instant::now();
+    let mut ctx = Ctx {
+        library: library.to_path_buf(),
+        checkpoint,
+        echo,
+        dirs,
+        listed_dirs: Vec::new(),
+        opened_files: Vec::new(),
+        completed_dirs: Vec::new(),
+        photos: Vec::new(),
+        seen: 0,
+        stop_after,
+        stop: false,
+        watch_parent,
+        parent_left: false,
+        started,
+        last_note: Instant::now(),
+        noted: false,
+    };
+    diag::begin(library, "scan");
+    ctx.walk(library, "")?;
+    if ctx.parent_left {
+        return Ok(Outcome::ParentLeft);
+    }
+    let finished = !ctx.stop;
+    if finished {
+        ctx.compact()?;
+    }
+    diag::finish(
+        library,
+        "scan",
+        ctx.seen,
+        ctx.opened_files.len() as u64,
+        started.elapsed().as_secs_f64(),
+    );
+    Ok(Outcome::Summary(ScanSummary {
+        listed_dirs: ctx.listed_dirs,
+        opened_files: ctx.opened_files,
+        completed_dirs: ctx.completed_dirs,
+        seen: ctx.seen,
+        photos: ctx.photos,
+        finished,
+    }))
+}
+
+struct Ctx {
+    library: PathBuf,
+    checkpoint: PathBuf,
+    echo: bool,
+    dirs: BTreeMap<String, DirNote>,
+    listed_dirs: Vec<String>,
+    opened_files: Vec<String>,
+    completed_dirs: Vec<String>,
+    photos: Vec<ScanPhoto>,
+    seen: u64,
+    stop_after: Option<usize>,
+    stop: bool,
+    watch_parent: bool,
+    parent_left: bool,
+    started: Instant,
+    last_note: Instant,
+    noted: bool,
+}
+
+impl Ctx {
+    fn walk(&mut self, path: &Path, relative: &str) -> Result<(), String> {
+        if self.stop || self.parent_stopped() {
+            return Ok(());
+        }
+        let current = mtime_of(path)?;
+        if let Some(prev) = self.dirs.get(relative).cloned() {
+            if prev.mtime == current {
+                self.emit_cached(relative, &prev);
+                for name in prev.subdirs {
+                    let child = path.join(&name);
+                    let child_rel = join_rel(relative, &name);
+                    self.walk(&child, &child_rel)?;
+                }
+                return Ok(());
+            }
+        }
+        self.listed_dirs.push(relative.to_string());
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path).map_err(|err| err.to_string())? {
+            let entry = entry.map_err(|err| err.to_string())?;
+            names.push(entry.file_name());
+        }
+        names.sort();
+        let mut files = Vec::new();
+        let mut subdirs = Vec::new();
+        for name in names {
+            if self.stop || self.parent_stopped() {
+                return Ok(());
+            }
+            let text = name.to_string_lossy();
+            if text.starts_with('.') {
+                continue;
+            }
+            let child = path.join(&name);
+            let meta = match fs::symlink_metadata(&child) {
+                Ok(meta) => meta,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if is_package(&text) {
+                    continue;
+                }
+                let child_rel = join_rel(relative, &text);
+                subdirs.push(text.to_string());
+                self.walk(&child, &child_rel)?;
+                if self.stop {
+                    return Ok(());
+                }
+                continue;
+            }
+            if !meta.is_file() || !is_image(&text) {
+                continue;
+            }
+            let child_rel = join_rel(relative, &text);
+            self.opened_files.push(child_rel.clone());
+            let day = capture_day(&child).unwrap_or_default();
+            let note = FileNote {
+                name: text.to_string(),
+                mtime: mtime_secs(&meta),
+                day,
+            };
+            let photo = photo_from(relative, &note);
+            self.keep(photo);
+            files.push(note);
+            self.seen += 1;
+            self.note_progress(&child_rel);
+        }
+        if self.stop {
+            return Ok(());
+        }
+        let note = DirNote {
+            mtime: current,
+            files,
+            subdirs,
+        };
+        self.append_dir(relative, &note)?;
+        self.dirs.insert(relative.to_string(), note);
+        self.completed_dirs.push(relative.to_string());
+        if self.stop_after == Some(self.completed_dirs.len()) {
+            self.stop = true;
+        }
+        Ok(())
+    }
+
+    fn parent_stopped(&mut self) -> bool {
+        if !self.watch_parent || self.parent_left {
+            return false;
+        }
+        if scan_lock::parent_left() {
+            self.stop = true;
+            self.parent_left = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn emit_cached(&mut self, relative: &str, note: &DirNote) {
+        for file in &note.files {
+            if self.parent_stopped() {
+                return;
+            }
+            self.keep(photo_from(relative, file));
+            self.seen += 1;
+        }
+        self.note_progress(relative);
+    }
+
+    fn note_progress(&mut self, dir: &str) {
+        if self.noted && self.last_note.elapsed().as_secs_f64() < 1.0 {
+            return;
+        }
+        self.noted = true;
+        self.last_note = Instant::now();
+        let rate = rate_of(self.seen, self.started.elapsed().as_secs_f64());
+        diag::progress(
+            &self.library,
+            "scan",
+            self.seen,
+            self.opened_files.len() as u64,
+            rate,
+        );
+        diag::log(
+            &self.library,
+            "info",
+            "scan",
+            &format!("{dir} {seen} files", seen = self.seen),
+        );
+        if self.echo {
+            emit_line(&json!({
+                "event": "progress",
+                "dir": dir,
+                "seen": self.seen,
+                "per_second": rate,
+            }));
+        }
+    }
+
+    fn keep(&mut self, photo: ScanPhoto) {
+        if self.echo {
+            emit_line(&json!({
+                "event": "photo",
+                "path": photo.relative,
+                "name": photo.name,
+                "day": photo.day,
+                "mtime": photo.mtime,
+            }));
+        } else {
+            self.photos.push(photo);
+        }
+    }
+
+    fn append_dir(&self, relative: &str, note: &DirNote) -> Result<(), String> {
+        if let Some(parent) = self.checkpoint.parent() {
+            dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let line =
+            serde_json::to_string(&dir_json(relative, note)).map_err(|err| err.to_string())?;
+        dest::append_line(&self.checkpoint, &line).map_err(|err| err.to_string())
+    }
+
+    fn compact(&self) -> Result<(), String> {
+        if let Some(parent) = self.checkpoint.parent() {
+            dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        let mut lines = String::new();
+        for (relative, note) in &self.dirs {
+            lines.push_str(
+                &serde_json::to_string(&dir_json(relative, note)).map_err(|err| err.to_string())?,
+            );
+            lines.push('\n');
+        }
+        write_text(&self.checkpoint, &lines)
+    }
+}
+
+fn photo_from(relative: &str, file: &FileNote) -> ScanPhoto {
+    let path = join_rel(relative, &file.name);
+    ScanPhoto {
+        relative: path,
+        name: file.name.clone(),
+        mtime: file.mtime,
+        day: file.day.clone(),
+    }
+}
+
+fn dir_json(relative: &str, note: &DirNote) -> Value {
+    json!({
+        "dir": relative,
+        "mtime": note.mtime,
+        "subdirs": note.subdirs,
+        "files": note.files.iter().map(|file| json!({
+            "name": file.name,
+            "mtime": file.mtime,
+            "day": file.day,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn load_checkpoint(path: &Path) -> Result<BTreeMap<String, DirNote>, String> {
+    let mut dirs = BTreeMap::new();
+    if !path.is_file() {
+        return Ok(dirs);
+    }
+    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
+        let Some(dir) = value["dir"].as_str() else {
+            continue;
+        };
+        dirs.insert(dir.to_string(), note_from(&value));
+    }
+    Ok(dirs)
+}
+
+fn note_from(value: &Value) -> DirNote {
+    let files = value["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            Some(FileNote {
+                name: file["name"].as_str()?.to_string(),
+                mtime: file["mtime"].as_i64().unwrap_or(0),
+                day: file["day"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect();
+    let subdirs = value["subdirs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_string))
+        .collect();
+    DirNote {
+        mtime: value["mtime"].as_i64().unwrap_or(0),
+        files,
+        subdirs,
+    }
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn is_image(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("");
+    EXTENSIONS
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(ext))
+}
+
+fn is_package(name: &str) -> bool {
+    let ext = name.rsplit('.').next().unwrap_or("");
+    matches!(ext, "photoslibrary" | "app" | "bundle" | "framework")
+}
+
+fn mtime_of(path: &Path) -> Result<i64, String> {
+    let meta = fs::metadata(path).map_err(|err| err.to_string())?;
+    Ok(mtime_secs(&meta))
+}
+
+fn mtime_secs(meta: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime()
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs() as i64)
+            .unwrap_or(0)
+    }
+}
+
+fn rate_of(seen: u64, elapsed: f64) -> f64 {
+    if elapsed <= 0.0 {
+        0.0
+    } else {
+        (seen as f64 / elapsed * 10.0).round() / 10.0
+    }
+}
+
+fn emit_line(value: &Value) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{value}");
+    let _ = out.flush();
+}
+
+fn write_text(path: &Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let partial = path.with_extension(format!("partial-{}", std::process::id()));
+    {
+        let mut file = dest::create_file(&partial).map_err(|err| err.to_string())?;
+        file.write_all(text.as_bytes())
+            .map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+    }
+    dest::rename(&partial, path).map_err(|err| err.to_string())?;
+    if let Some(parent) = path.parent() {
+        let _ = dest::sync_dir(parent);
+    }
+    Ok(())
+}
+
+pub fn stream_stdout(library: &Path) -> Result<(), String> {
+    scan_lock::watch_parent_process();
+    match scan_inner(library, None, true, true)? {
+        Outcome::Busy => {
+            eprintln!("{BUSY_LOG}");
+            Ok(())
+        }
+        Outcome::ParentLeft => {
+            eprintln!("{STDIN_CLOSED}");
+            Ok(())
+        }
+        Outcome::Summary(summary) => {
+            emit_line(&json!({"event": "done", "count": summary.seen}));
+            Ok(())
+        }
+    }
+}

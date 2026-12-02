@@ -39,7 +39,7 @@ jobs:
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
             artifact: albumen-windows-aarch64
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
             artifact: albumen-macos-arm64
           - runner: macos-15-intel

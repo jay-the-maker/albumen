@@ -122,10 +122,84 @@ impl Library {
         Ok(slot.as_ref().expect("index set above"))
     }
 
+    /// The library directory this process opened.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// A ratings-window click. The person pressed the key, so this `note_set` applies.
+    pub fn note_set_from_window(&self, arguments: &Value) -> Result<Value, String> {
+        if let Some(reason) = crate::gate::refused("note_set") {
+            return Err(reason.to_string());
+        }
+        crate::notes::set(&self.root, arguments, true, "window")
+    }
+
+    /// An events-window drag or split. The person is at the window, so this applies.
+    pub fn event_from_window(&self, arguments: &Value) -> Result<Value, String> {
+        let Some(tool) = arguments.get("tool").and_then(Value::as_str) else {
+            return Err("the window needs a tool".to_string());
+        };
+        let mut args = arguments.clone();
+        if let Some(map) = args.as_object_mut() {
+            map.remove("tool");
+        }
+        match tool {
+            "event_order" => crate::events::order(&self.root, &args, true, "window"),
+            "event_merge" => crate::events::merge(&self.root, &args, true, "window"),
+            "event_split" => crate::events::split(&self.root, &args, true, "window"),
+            "album_import" => crate::albums::import(&self.root, &args, true, "window"),
+            "album_add" => crate::albums::add(&self.root, &args, true, "window"),
+            "smart_album_put" => crate::smart::put(&self.root, &args, true, "window"),
+            "faces_run" => crate::faces::run(&self.root, &args, true, "window"),
+            _ => Err("that write is not available from the window".to_string()),
+        }
+    }
+
+    /// An album click in the sidebar. The person is at the window, so this applies.
+    pub fn album_from_window(&self, arguments: &Value) -> Result<Value, String> {
+        self.event_from_window(arguments)
+    }
+
     pub fn tool_defs(&self) -> Vec<Value> {
-        let mut tools = vec![search_def(), browse_def(), ledger_def(), thumbnail_def()];
+        let mut tools = vec![
+            search_def(),
+            browse_def(),
+            ledger_def(),
+            thumbnail_def(),
+            apply_check_def(),
+            paths_def(),
+            paths_set_def(),
+            import_def(),
+            provenance_def(),
+            duplicates_def(),
+            dedup_refresh_def(),
+            note_get_def(),
+            note_set_def(),
+            events_def(),
+            event_order_def(),
+            event_merge_def(),
+            event_split_def(),
+            albums_def(),
+            album_import_def(),
+            album_add_def(),
+            smart_album_put_def(),
+            smart_album_query_def(),
+            places_def(),
+            diagnostics_def(),
+            faces_status_def(),
+            faces_run_def(),
+            contact_sheet_def(),
+            faces_calibrate_def(),
+            person_propagate_def(),
+            person_confirm_def(),
+            person_set_birthdate_def(),
+            person_age_def(),
+        ];
         if self.enable_export {
             tools.push(export_def());
+            tools.push(export_selection_def());
+            tools.push(export_pdf_def());
         }
         if self.enable_upload {
             tools.push(upload_def());
@@ -135,7 +209,40 @@ impl Library {
     }
 
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+        if let Some(reason) = crate::gate::refused(name) {
+            return Err(reason.to_string());
+        }
         match name {
+            "apply_check" => self.apply_check(arguments),
+            "paths" => self.paths(arguments),
+            "paths_set" => self.paths_set(arguments),
+            "import" => self.import(arguments),
+            "provenance" => self.provenance(arguments),
+            "duplicates" => self.duplicates(arguments),
+            "dedup_refresh" => self.dedup_refresh(arguments),
+            "note_get" => self.note_get(arguments),
+            "note_set" => self.note_set(arguments),
+            "events" => self.events(arguments),
+            "event_order" => self.event_order(arguments),
+            "event_merge" => self.event_merge(arguments),
+            "event_split" => self.event_split(arguments),
+            "albums" => self.albums(arguments),
+            "album_import" => self.album_import(arguments),
+            "album_add" => self.album_add(arguments),
+            "smart_album_put" => self.smart_album_put(arguments),
+            "smart_album_query" => self.smart_album_query(arguments),
+            "places" => self.places(arguments),
+            "diagnostics" => self.diagnostics(arguments),
+            "faces_status" => self.faces_status(arguments),
+            "faces_run" => self.faces_run(arguments),
+            "contact_sheet" => self.contact_sheet(arguments),
+            "faces_calibrate" => self.faces_calibrate(arguments),
+            "person_propagate" => self.person_propagate(arguments),
+            "person_confirm" => self.person_confirm(arguments),
+            "person_set_birthdate" => self.person_set_birthdate(arguments),
+            "person_age" => self.person_age(arguments),
+            "export_selection" => self.export_selection(arguments),
+            "export_pdf" => self.export_pdf(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -166,12 +273,6 @@ impl Library {
                     );
                 }
                 self.upload(arguments)
-            }
-            "delete" | "remove" | "unlink" | "move" | "move_verified" => {
-                Err("albumen has no delete tool".to_string())
-            }
-            "quarantine" | "copy_verify_quarantine" => {
-                Err("copy_verify_quarantine is not a default path".to_string())
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -257,7 +358,20 @@ impl Library {
         Ok(page_value(&page))
     }
 
+    fn diagnostics(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "redact" {
+                return Err(format!("unknown diagnostics field {key}"));
+            }
+        }
+        let redact = arguments.get("redact").and_then(Value::as_bool) == Some(true);
+        crate::diag::report(&self.root, redact)
+    }
+
     fn browse(&self, arguments: &Value) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        crate::diag::begin(&self.root, "browse");
         let prefix = optional_string(arguments, "prefix")?
             .unwrap_or_default()
             .trim_end_matches('/')
@@ -293,9 +407,45 @@ impl Library {
         })
         .map_err(show)?;
         if let Some(err) = failed {
+            crate::diag::log(&self.root, "error", "browse", &err);
             return Err(err);
         }
+        let files = page.hits.len() as u64;
+        crate::diag::finish(
+            &self.root,
+            "browse",
+            files,
+            files,
+            started.elapsed().as_secs_f64(),
+        );
         Ok(page_value(&page))
+    }
+
+    fn export_selection(&self, arguments: &Value) -> Result<Value, String> {
+        self.prepare_export(arguments)?;
+        crate::selection::selection(&self.root, arguments, self.apply)
+    }
+
+    fn export_pdf(&self, arguments: &Value) -> Result<Value, String> {
+        self.prepare_export(arguments)?;
+        crate::selection::pdf(&self.root, arguments, self.apply)
+    }
+
+    fn prepare_export(&self, arguments: &Value) -> Result<(), String> {
+        if !self.enable_export {
+            return Err("export is disabled; start albumen-mcp with --enable-export".to_string());
+        }
+        let to = required_string(arguments, "to")?;
+        let source = SourceRoot::open(&self.root).map_err(show)?;
+        source.refuse_destination(Path::new(to)).map_err(show)?;
+        self.require_on_destination(Path::new(to))?;
+        albumen_ingest::family::refuse_shared_write_root(Path::new(to)).map_err(show)?;
+        if let Some(manifest) = optional_string(arguments, "manifest")? {
+            let manifest = PathBuf::from(manifest);
+            source.refuse_destination(&manifest).map_err(show)?;
+            self.require_on_destination(&manifest)?;
+        }
+        Ok(())
     }
 
     fn export(&self, arguments: &Value) -> Result<Value, String> {
@@ -337,6 +487,205 @@ impl Library {
             "manifest": manifest.display().to_string(),
             "destination": to,
         }))
+    }
+
+    fn apply_check(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "action" && key != "confirm" {
+                return Err(format!("unknown apply_check field {key}"));
+            }
+        }
+        let action = required_string(arguments, "action")?;
+        let needs_person = match action {
+            "note" => false,
+            "confirm_name" => true,
+            other => return Err(format!("action must be note or confirm_name, got {other}")),
+        };
+        let confirm = crate::gate::confirmed(arguments)?;
+        let decision = crate::gate::decide(self.apply, needs_person, confirm);
+        let detail = if decision.needs_confirm {
+            "A name stays a plan until you pass confirm true."
+        } else if decision.dry_run {
+            "This stays a plan until albumen-mcp is started with --apply or --execute."
+        } else {
+            "The gate is open. This check writes nothing in the library."
+        };
+        Ok(json!({
+            "tool": "apply_check",
+            "action": action,
+            "dry_run": decision.dry_run,
+            "needs_confirm": decision.needs_confirm,
+            "applied": decision.applied,
+            "library_changed": false,
+            "detail": detail,
+        }))
+    }
+
+    fn paths(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        if !map.is_empty() {
+            return Err("paths takes no arguments".to_string());
+        }
+        crate::paths::read(&self.root)
+    }
+
+    fn paths_set(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "library" && key != "data_dir" && key != "staging" {
+                return Err(format!("unknown paths_set field {key}"));
+            }
+        }
+        let library = optional_string(arguments, "library")?;
+        let data_dir = optional_string(arguments, "data_dir")?;
+        let staging = optional_string(arguments, "staging")?;
+        crate::paths::set(&self.root, library, data_dir, staging, self.apply)
+    }
+
+    fn import(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if !["from", "kind", "contributor", "album", "to"].contains(&key.as_str()) {
+                return Err(format!("unknown import field {key}"));
+            }
+        }
+        let from = PathBuf::from(required_string(arguments, "from")?);
+        let kind = required_string(arguments, "kind")?;
+        let contributor = required_string(arguments, "contributor")?;
+        let album = optional_string(arguments, "album")?;
+        let to = optional_string(arguments, "to")?.map(PathBuf::from);
+        match crate::import::import(
+            &self.root,
+            &from,
+            kind,
+            contributor,
+            album,
+            to.as_deref(),
+            self.apply,
+        ) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                crate::diag::log(&self.root, "error", "import", &err);
+                Err(err)
+            }
+        }
+    }
+
+    fn provenance(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if !["sha256", "path", "cursor", "limit"].contains(&key.as_str()) {
+                return Err(format!("unknown provenance field {key}"));
+            }
+        }
+        let sha256 = optional_string(arguments, "sha256")?;
+        let path = optional_string(arguments, "path")?;
+        let cursor = optional_string(arguments, "cursor")?;
+        let limit = optional_limit(arguments)?.unwrap_or(100) as usize;
+        crate::import::provenance(&self.root, sha256, path, cursor, limit)
+    }
+
+    fn duplicates(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "cursor" && key != "limit" {
+                return Err(format!("unknown duplicates field {key}"));
+            }
+        }
+        let cursor = optional_string(arguments, "cursor")?;
+        let limit = optional_limit(arguments)?.unwrap_or(100) as usize;
+        crate::dedup::duplicates(&self.root, cursor, limit)
+    }
+
+    fn dedup_refresh(&self, arguments: &Value) -> Result<Value, String> {
+        if arguments.as_object().is_some_and(|map| !map.is_empty()) {
+            return Err("dedup_refresh takes no arguments".to_string());
+        }
+        crate::dedup::refresh(&self.root, self.apply)
+    }
+
+    fn note_get(&self, arguments: &Value) -> Result<Value, String> {
+        crate::notes::get(&self.root, arguments)
+    }
+
+    fn note_set(&self, arguments: &Value) -> Result<Value, String> {
+        crate::notes::set(&self.root, arguments, self.apply, "process")
+    }
+
+    fn events(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::list(&self.root, arguments)
+    }
+
+    fn event_order(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::order(&self.root, arguments, self.apply, "process")
+    }
+
+    fn event_merge(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::merge(&self.root, arguments, self.apply, "process")
+    }
+
+    fn event_split(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::split(&self.root, arguments, self.apply, "process")
+    }
+
+    fn albums(&self, arguments: &Value) -> Result<Value, String> {
+        crate::albums::list(&self.root, arguments)
+    }
+
+    fn album_import(&self, arguments: &Value) -> Result<Value, String> {
+        crate::albums::import(&self.root, arguments, self.apply, "process")
+    }
+
+    fn album_add(&self, arguments: &Value) -> Result<Value, String> {
+        crate::albums::add(&self.root, arguments, self.apply, "process")
+    }
+
+    fn smart_album_put(&self, arguments: &Value) -> Result<Value, String> {
+        crate::smart::put(&self.root, arguments, self.apply, "process")
+    }
+
+    fn smart_album_query(&self, arguments: &Value) -> Result<Value, String> {
+        crate::smart::query(&self.root, arguments)
+    }
+
+    fn places(&self, arguments: &Value) -> Result<Value, String> {
+        crate::places::list(&self.root, arguments)
+    }
+
+    fn faces_status(&self, arguments: &Value) -> Result<Value, String> {
+        if arguments.as_object().is_some_and(|map| !map.is_empty()) {
+            return Err("faces_status takes no arguments".to_string());
+        }
+        crate::faces::status(&self.root)
+    }
+
+    fn faces_run(&self, arguments: &Value) -> Result<Value, String> {
+        crate::faces::run(&self.root, arguments, self.apply, "process")
+    }
+
+    fn contact_sheet(&self, arguments: &Value) -> Result<Value, String> {
+        crate::faces::contact_sheet(&self.root, arguments)
+    }
+
+    fn faces_calibrate(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::calibrate(&self.root, arguments, self.apply)
+    }
+
+    fn person_propagate(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::propagate(&self.root, arguments)
+    }
+
+    fn person_confirm(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::confirm(&self.root, arguments, self.apply, "process")
+    }
+
+    fn person_set_birthdate(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::set_birthdate(&self.root, arguments, self.apply)
+    }
+
+    fn person_age(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::age(&self.root, arguments)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -711,6 +1060,442 @@ fn required_f64(map: &serde_json::Map<String, Value>, key: &str) -> Result<f64, 
     }
 }
 
+fn apply_check_def() -> Value {
+    json!({
+        "name": "apply_check",
+        "description": "Show whether a write would stay a plan. action note needs --apply or --execute. action confirm_name also needs confirm true on this call. One decision, not a page. List tools use limit and cursor. This check writes nothing in the library.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["note", "confirm_name"]},
+                "confirm": {"type": "boolean", "description": "True only after a person agrees. Required for confirm_name."}
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn paths_def() -> Value {
+    json!({
+        "name": "paths",
+        "description": "Resolve the library root, data folder, and import staging directory. A saved path wins. Otherwise the library is the one this process opened, the data folder is ALBUMEN_HOME or the platform data directory, and staging is unset. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }
+    })
+}
+
+fn paths_set_def() -> Value {
+    json!({
+        "name": "paths_set",
+        "description": "Remember the library root, data folder, or import staging directory. A data folder or staging directory inside a source is refused, including a relative path or a symlink that resolves there. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "library": {"type": "string", "description": "Existing directory of photos. Read-only."},
+                "data_dir": {"type": "string", "description": "Albumen's own files. Must resolve outside every source."},
+                "staging": {"type": "string", "description": "Import copies land here. Must resolve outside every source."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn import_def() -> Value {
+    json!({
+        "name": "import",
+        "description": "Copy a read-only source into staging through copy_verify. kind is folder, synced-folder, account-export, or shared-zip. Records source, album, contributor, original path, imported_at, and last_seen for each SHA-256. Importing the same sha256, kind, album, contributor, and original path again updates last_seen and does not add a row. A different kind, album, contributor, or original path adds a row. Capture time is EXIF DateTimeOriginal with its offset, else the sidecar photoTakenTime, and never file mtime. When those two differ by more than 120 seconds the row keeps both and leaves the resolved time empty for review. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. The source is not modified.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "kind": {"type": "string", "enum": ["folder", "synced-folder", "account-export", "shared-zip"]},
+                "contributor": {"type": "string"},
+                "album": {"type": "string"},
+                "to": {"type": "string", "description": "Staging directory. Defaults to the saved staging path."}
+            },
+            "required": ["from", "kind", "contributor"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn provenance_def() -> Value {
+    json!({
+        "name": "provenance",
+        "description": "Read provenance rows for one SHA-256 or path. Each row has the source, album, contributor, original path, imported_at, last_seen, and the capture decision. One page. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sha256": {"type": "string"},
+                "path": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn duplicates_def() -> Value {
+    json!({
+        "name": "duplicates",
+        "description": "Read duplicate groups. A group is one SHA-256 with more than one stored path or more than one provenance source. Uses the data-folder index when dedup_refresh has written it, and otherwise groups the provenance log without writing. One page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn dedup_refresh_def() -> Value {
+    json!({
+        "name": "dedup_refresh",
+        "description": "Group stored items by SHA-256 and record that index in the data folder. Sources and stored originals stay in place. Nothing is unlinked. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }
+    })
+}
+
+fn note_get_def() -> Value {
+    json!({
+        "name": "note_get",
+        "description": "Read the rating, flag, and favorite for one SHA-256. Pass sha256 or path. A path is hashed and not written. The same hash shares one note, so a rating set on one copy is the rating of every copy. An imported favorite in a sibling .albumen.json is returned as imported and is not copied into the note. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sha256": {"type": "string"},
+                "path": {"type": "string", "description": "A file to hash. Read only."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn note_set_def() -> Value {
+    json!({
+        "name": "note_set",
+        "description": "Store a rating from 0 to 5, a flag of none, pick, or reject, or a favorite, keyed by SHA-256 in the data folder. Pass sha256 or path. Omitted fields stay as they are. Null clears rating or favorite. Nothing is written into the photo or a sidecar. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. A click or a key in the ratings window is the person, and that call applies.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sha256": {"type": "string"},
+                "path": {"type": "string"},
+                "rating": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
+                "flag": {"type": "string", "enum": ["none", "pick", "reject"]},
+                "favorite": {"type": ["boolean", "null"]}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn events_def() -> Value {
+    json!({
+        "name": "events",
+        "description": "Read events. Until someone reorders, merges, or splits, an event is one capture day. Photos with no resolved capture time are Undated. File mtime is not a day. One page. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn event_order_def() -> Value {
+    json!({
+        "name": "event_order",
+        "description": "Store the display order of events in the data folder. ids is each current event id once. Source files stay where they are. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["ids"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn event_merge_def() -> Value {
+    json!({
+        "name": "event_merge",
+        "description": "Merge events into one named event in the data folder. The earlier groups stay as parts, so a later split on that boundary restores them. Source files stay where they are. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"}
+            },
+            "required": ["ids", "name"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn event_split_def() -> Value {
+    json!({
+        "name": "event_split",
+        "description": "Move sha256s out of an event into a new named event. The hashes must be a real subset, so at least one photo stays. A split on a merged boundary restores that earlier group. Source files stay where they are. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "sha256s": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"}
+            },
+            "required": ["id", "sha256s", "name"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn albums_def() -> Value {
+    json!({
+        "name": "albums",
+        "description": "Read albums. Each album has a name, an origin of imported or user, member hashes, and any gaps. A gap is a source file that did not match a provenance row, or a library asset whose file is missing. One page. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn album_import_def() -> Value {
+    json!({
+        "name": "album_import",
+        "description": "Read albums from an account-export tree or a Photos library package and record them in the data folder. A Photos database is copied out of the package, checked by SHA-256, and only that copy is opened. The package is not opened as a database. Membership is SHA-256 through provenance. A missing original is a gap. User albums stay. An unrecognized Photos schema fails instead of guessing. Returns a plan and writes the album rows only when albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "kind": {"type": "string", "enum": ["account-export", "photos-library"]},
+                "to": {"type": "string", "description": "Directory for the database copy. Outside the package."}
+            },
+            "required": ["from"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn album_add_def() -> Value {
+    json!({
+        "name": "album_add",
+        "description": "Add a user album, or add hashes to the user album of this name. The album lives in the data folder. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "sha256s": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["name", "sha256s"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn smart_album_put_def() -> Value {
+    json!({
+        "name": "smart_album_put",
+        "description": "Save a smart album rule in the data folder. rules is JSON: {op: and|or, rules: [...]} or one comparison {field, cmp, value}. Fields are rating, flag, favorite, captured, album, event, kind, contributor, capture_conflict, album_gap, and needs_review. Comparisons are eq, gte, lte, and between for captured. The name Needs review is reserved. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "rules": {"type": "object"}
+            },
+            "required": ["name", "rules"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn smart_album_query_def() -> Value {
+    json!({
+        "name": "smart_album_query",
+        "description": "Evaluate a saved smart album or an inline rules object. With neither id nor rules, returns the catalog, including the built-in Needs review album. Matches are one page of paths and hashes. Needs review includes capture-time conflicts and album gaps. Writes nothing. Rules are not executed as code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "rules": {"type": "object"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn diagnostics_def() -> Value {
+    json!({
+        "name": "diagnostics",
+        "description": "Read local activity: the current job, files read per second, preview cache size, data-folder disk use, and recent log lines. Writes nothing. Nothing is sent off this computer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "redact": {"type": "boolean", "description": "Replace library and data-folder paths with <library> and <data>."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn places_def() -> Value {
+    json!({
+        "name": "places",
+        "description": "Read pictures that have a location. EXIF GPS is used first, then a sidecar latitude and longitude. (0, 0) is not a location. Pictures without a location are counted in without_gps and are not in the page. Optional gps is an inclusive south, north, west, east box. One page. This tool does not open a network connection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0},
+                "gps": {
+                    "type": "object",
+                    "properties": {
+                        "south": {"type": "number"},
+                        "north": {"type": "number"},
+                        "west": {"type": "number"},
+                        "east": {"type": "number"}
+                    },
+                    "required": ["south", "north", "west", "east"],
+                    "additionalProperties": false
+                }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn faces_status_def() -> Value {
+    json!({
+        "name": "faces_status",
+        "description": "Read face and cluster counts in the data folder, the model id, and whether a propagation cutoff is stored. Writes nothing. The default backend is synthetic and does not download YuNet or SFace.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    })
+}
+
+fn faces_run_def() -> Value {
+    json!({
+        "name": "faces_run",
+        "description": "Detect faces and write crops and embeddings in the data folder, keyed by SHA-256 and model id. backend synthetic is the default and does not use the network. backend onnx downloads the pinned YuNet and SFace files only when consent is true, checks the pinned SHA-256, and refuses a mismatch. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "backend": {"type": "string", "enum": ["synthetic", "onnx"]},
+                "consent": {"type": "boolean", "description": "True only after the person agrees to download YuNet and SFace."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn faces_calibrate_def() -> Value {
+    json!({
+        "name": "faces_calibrate",
+        "description": "Hold out confirmed labels and write the lowest cosine cutoff that reaches at least 99 percent precision for this library and this model version. There is no default cutoff.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    })
+}
+
+fn person_propagate_def() -> Value {
+    json!({
+        "name": "person_propagate",
+        "description": "Rank unlabeled faces at or above this library's cutoff for one confirmed name or cluster. Writes nothing. Candidates within 0.05 of the cutoff are uncertain. Refuses when this model version has no cutoff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "cluster": {"type": "string"}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn person_set_birthdate_def() -> Value {
+    json!({
+        "name": "person_set_birthdate",
+        "description": "Store a birthdate in the data folder. confirm must be true. Age later uses capture.resolved only, never file mtime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "birthdate": {"type": "string"},
+                "confirm": {"type": "boolean"}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn person_age_def() -> Value {
+    json!({
+        "name": "person_age",
+        "description": "Age in whole years from the stored birthdate to capture.resolved for this SHA-256. age_years is null when the birthdate or the resolved capture time is missing. File mtime is not read.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "sha256": {"type": "string"}
+            },
+            "required": ["name", "sha256"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn person_confirm_def() -> Value {
+    json!({
+        "name": "person_confirm",
+        "description": "Write a confirmed name onto faces in the data folder. confirm must be true. The name is not written into the photo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cluster": {"type": "string"},
+                "face_ids": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"},
+                "confirm": {"type": "boolean"}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn contact_sheet_def() -> Value {
+    json!({
+        "name": "contact_sheet",
+        "description": "Read one page of faces for a cluster, or every cluster when cluster is omitted. Each face has its crop path in the data folder, its label, and its state. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cluster": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
 fn search_def() -> Value {
     json!({
         "name": "search",
@@ -784,6 +1569,41 @@ fn browse_def() -> Value {
                 "limit": {"type": "integer", "minimum": 0, "description": "Page size. Soft default is 200, or ALBUMEN_BROWSE_PAGE. There is no maximum."},
                 "cursor": {"type": "string", "description": "Return files strictly after this relative path."}
             },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn export_selection_def() -> Value {
+    json!({
+        "name": "export_selection",
+        "description": "Copy the originals and sidecars for one confirmed person or one capture year through copy_verify. A person filter uses confirmed names only. Writes a manifest of those originals. Returns a plan unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "person": {"type": "string"},
+                "year": {"type": "string"},
+                "manifest": {"type": "string"}
+            },
+            "required": ["to"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn export_pdf_def() -> Value {
+    json!({
+        "name": "export_pdf",
+        "description": "Write a PDF derivative of captions for one confirmed person or one capture year. Each page uses a confirmed name and age when capture.resolved and a birthdate exist. Files with no confirmed name, and names with no birthdate, are listed. Returns a plan unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "person": {"type": "string"},
+                "year": {"type": "string"}
+            },
+            "required": ["to"],
             "additionalProperties": false
         }
     })
