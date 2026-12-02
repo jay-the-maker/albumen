@@ -2,6 +2,10 @@
 
 **Date:** 2026-12-02. **Status:** plan only. This revises [2026-11-29-gui-round-2.md](2026-11-29-gui-round-2.md). It adds no feature code.
 
+## RELEASE BLOCKER
+
+Any release or distributed build must pin ONNX Runtime before it ships. Vendor the CPU build and record its SHA-256, or set `ORT_LIB_LOCATION` to a local copy that was checked on that machine. A release build does not fetch the runtime from `cdn.pyke.io`. A development build may keep the `ort` `download-binaries` feature.
+
 Albumen is agent-first, and the same library serves a person at the window and an agent on `albumen-mcp`. A round-2 feature is done when both can drive it. The window is a view of the notes the tools read and write. The tools are the acceptance test.
 
 Today `albumen-mcp` has `search`, `browse`, `thumbnail`, and `ledger` (read), and `export` and `upload` (copy through `copy_verify`). Export and upload return a plan and write nothing unless the process was started with `--apply` or `--execute`. Names `delete`, `remove`, `unlink`, `move`, and `quarantine` stay refused. New tools fit that set. Pages stay one page, with `cursor`, and the soft defaults in [docs/scale.md](../scale.md).

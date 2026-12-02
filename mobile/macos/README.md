@@ -2,7 +2,8 @@
 
 Two library apps share one grid. The Mac app reads a folder you choose. The iPhone app reads the photos on that iPhone, or a folder you choose. Both open files for reading. Albumen's own files, including preview cache and the remembered folder, stay in its data folder:
 
-- Mac: `~/Library/Application Support/albumen/browser`
+- Mac data folder, shared with `albumen-mcp`: `~/Library/Application Support/albumen`
+- Mac preview cache: `~/Library/Application Support/albumen/browser`
 - iPhone: the app's Application Support directory
 
 The checked-in Xcode project is what `xcodebuild` uses. `project.yml` describes the same targets for XcodeGen. Regenerating is optional. The apps do not use iCloud, push, or an app group, so a free personal team can install the iPhone app.

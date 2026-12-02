@@ -116,6 +116,9 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
     if method == "GET" && path.starts_with("/crop?") {
         return crop(stream, library, path);
     }
+    if method == "GET" && path.starts_with("/diagnostics-report") {
+        return diagnostics_report(stream, library, path);
+    }
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
         if query_value(path, "view").as_deref() == Some("paths") {
             let page = paths_page(library, path);
@@ -165,6 +168,14 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
         }
         if query_value(path, "view").as_deref() == Some("export") {
             let page = export_page(library, path);
+            return write_html(stream, server, &page);
+        }
+        if query_value(path, "view").as_deref() == Some("agents") {
+            let page = agents_page(library);
+            return write_html(stream, server, &page);
+        }
+        if query_value(path, "view").as_deref() == Some("diagnostics") {
+            let page = diagnostics_page(library);
             return write_html(stream, server, &page);
         }
         let confirm = query_flag(path, "confirm");
@@ -1122,6 +1133,8 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
 <a class="sub" href="/?view=ratings">Photos</a>
 <a class="{people_class}" href="/?view=people">People</a>
 <a class="{export_class}" href="/?view=export">Captions</a>
+<a class="{agents_class}" href="/?view=agents">Agents</a>
+<a class="{diagnostics_class}" href="/?view=diagnostics">Diagnostics</a>
 <h2>Albums</h2>
 <a class="{albums_class}" href="/?view=albums">All albums</a>
 {links}
@@ -1144,7 +1157,116 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
         } else {
             "sub"
         },
+        agents_class = if current == "agents" {
+            "sub current"
+        } else {
+            "sub"
+        },
+        diagnostics_class = if current == "diagnostics" {
+            "sub current"
+        } else {
+            "sub"
+        },
     )
+}
+
+fn agents_page(library: &Library) -> String {
+    let paths = library
+        .call("paths", &json!({}))
+        .unwrap_or_else(|err| json!({"error": err}));
+    let library_path = paths["library"]["path"].as_str().unwrap_or("");
+    let data_path = paths["data_dir"]["path"].as_str().unwrap_or("");
+    let snippet = format!(
+        r#"{{
+  "mcpServers": {{
+    "albumen": {{
+      "command": "albumen-mcp",
+      "args": ["--library", "{library_path}"],
+      "env": {{
+        "ALBUMEN_HOME": "{data_path}"
+      }}
+    }}
+  }}
+}}"#
+    );
+    let body = format!(
+        r#"<p>An agent uses the same library and the same data folder over stdio. There is no network listener.</p>
+<p>This window does not call person_confirm, person_set_birthdate, or person_propagate.</p>
+<pre class="match">{snippet}</pre>
+<p class="meta">Add <code>--apply</code> only for a session that should write. The apply gate is unchanged.</p>"#,
+        snippet = html_escape(&snippet)
+    );
+    layout(
+        library,
+        "Albumen agents",
+        "agents",
+        &json!({}),
+        &format!("<h2>Agents</h2>{body}"),
+    )
+}
+
+fn diagnostics_page(library: &Library) -> String {
+    let report = library
+        .call("diagnostics", &json!({}))
+        .unwrap_or_else(|err| json!({"error": err}));
+    let job = report["job"].as_str().unwrap_or("idle");
+    let state = report["state"].as_str().unwrap_or("idle");
+    let scanned = report["files_scanned"].as_u64().unwrap_or(0);
+    let rate = report["files_per_second"].as_f64().unwrap_or(0.0);
+    let cache = report["preview_cache_bytes"].as_u64().unwrap_or(0);
+    let disk = report["data_folder_bytes"].as_u64().unwrap_or(0);
+    let mut recent = String::new();
+    if let Some(lines) = report.get("recent").and_then(Value::as_array) {
+        for line in lines {
+            let level = line["level"].as_str().unwrap_or("");
+            let message = line["message"].as_str().unwrap_or("");
+            let at = line["at"].as_str().unwrap_or("");
+            recent.push_str(&format!(
+                "<li>{} {} {}</li>",
+                html_escape(at),
+                html_escape(level),
+                html_escape(message)
+            ));
+        }
+    }
+    if recent.is_empty() {
+        recent = "<li>No log lines yet.</li>".to_string();
+    }
+    let body = format!(
+        r#"<p>This page is drawn on this computer. Activity stays in the data folder.</p>
+<article class="match"><p>Job: {job} ({state})</p><p>Files scanned: {scanned}</p><p>Files read per second: {rate:.1}</p><p>Preview cache: {cache} bytes</p><p>Data folder: {disk} bytes</p></article>
+<h2>Recent</h2>
+<ul class="gaps">{recent}</ul>
+<p><a href="/diagnostics-report">Save report</a> · <a href="/diagnostics-report?redact=1">Save report with paths redacted</a></p>"#
+    );
+    layout(
+        library,
+        "Albumen diagnostics",
+        "diagnostics",
+        &json!({}),
+        &format!("<h2>Diagnostics</h2>{body}"),
+    )
+}
+
+fn diagnostics_report(
+    stream: &mut TcpStream,
+    library: &Library,
+    path: &str,
+) -> std::io::Result<()> {
+    let redact = query_flag(path, "redact");
+    let report = library
+        .call("diagnostics", &json!({"redact": redact}))
+        .unwrap_or_else(|err| json!({"error": err}));
+    let mut bytes = serde_json::to_vec_pretty(&report).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Disposition: attachment; filename=\"albumen-diagnostics.json\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )?;
+    stream.write_all(&bytes)?;
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn export_page(library: &Library, path: &str) -> String {

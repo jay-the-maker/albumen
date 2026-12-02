@@ -22,14 +22,22 @@ enum AlbumenDataFolder {
         }
     }
 
-    static func browserRoot() throws -> URL {
+    /// `~/Library/Application Support/albumen` on a Mac. `albumen-mcp` uses this
+    /// same folder as `ALBUMEN_HOME`.
+    static func root() throws -> URL {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
             appropriateFor: nil,
             create: true
         )
-        let dir = base.appendingPathComponent("albumen/browser", isDirectory: true)
+        let dir = base.appendingPathComponent("albumen", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func browserRoot() throws -> URL {
+        let dir = try root().appendingPathComponent("browser", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

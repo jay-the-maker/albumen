@@ -37,6 +37,7 @@ pub fn run(
     let fetch = |url: &str| download_https(url);
     let yunet_path = ensure_model(&dir, &YUNET, consent, &fetch)?;
     let sface_path = ensure_model(&dir, &SFACE, consent, &fetch)?;
+    // Telemetry stays off. Albumen does not phone home.
     let env = ort::init()
         .with_telemetry(false)
         .build()

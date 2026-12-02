@@ -1,5 +1,9 @@
 /target
 /build/
+mobile/macos/.build/
+mobile/macos/build/
+**/DerivedData/
+*.xcuserstate
 **/*.rs.bk
 .DS_Store
 *.log

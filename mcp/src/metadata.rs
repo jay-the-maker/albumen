@@ -777,6 +777,9 @@ mod tests {
 
     #[test]
     fn fixture_files_and_sidecar_join_round_trip_without_a_catalog() {
+        if skip_without_exiftool() {
+            return;
+        }
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
         let before = list_files(&root);
         let mut cache = Cache::default();
@@ -823,6 +826,9 @@ mod tests {
 
     #[test]
     fn a_changed_file_is_read_again() {
+        if skip_without_exiftool() {
+            return;
+        }
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("note.xmp");
         std::fs::write(&path, xmp("alpha caption", "alpha-keyword", "Lens A")).unwrap();
@@ -846,6 +852,18 @@ mod tests {
         assert_eq!(second["note.xmp"].lens.as_deref(), Some("Lens B"));
         let names = list_files(root.path());
         assert_eq!(names, vec!["note.xmp".to_string()]);
+    }
+
+    fn skip_without_exiftool() -> bool {
+        let present = std::process::Command::new("exiftool")
+            .arg("-ver")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false);
+        if !present {
+            eprintln!("skipping: exiftool is not on PATH. Run scripts/install-exiftool.sh");
+        }
+        !present
     }
 
     fn list_files(root: &Path) -> Vec<String> {

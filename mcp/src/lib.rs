@@ -9,6 +9,7 @@
 
 mod albums;
 mod dedup;
+mod diag;
 mod events;
 pub mod faces;
 pub mod gate;

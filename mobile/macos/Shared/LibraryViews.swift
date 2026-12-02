@@ -27,11 +27,22 @@ enum PlatformImage {
     }
 }
 
+#if os(macOS)
+private enum MacPage {
+    case library
+    case agents
+    case diagnostics
+}
+#endif
+
 struct LibraryScreen: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     let chooseFolder: () -> Void
     var chooseLibrary: (() -> Void)?
+    #if os(macOS)
+    @State private var macPage = MacPage.library
+    #endif
 
     private var gridPhotos: [LibraryPhoto] {
         if let day = model.openDay {
@@ -118,6 +129,10 @@ struct LibraryScreen: View {
                 .padding(.top, 16)
             sectionButton("Events", system: "rectangle.stack", section: .events)
             sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
+            #if os(macOS)
+            macButton("Agents", system: "terminal", page: .agents)
+            macButton("Diagnostics", system: "waveform.path.ecg", page: .diagnostics)
+            #endif
             Spacer()
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
@@ -150,6 +165,9 @@ struct LibraryScreen: View {
         Button {
             model.section = section
             model.openDay = nil
+            #if os(macOS)
+            macPage = .library
+            #endif
         } label: {
             Label(title, systemImage: system)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -163,12 +181,47 @@ struct LibraryScreen: View {
         .padding(.horizontal, 8)
     }
 
+    #if os(macOS)
+    private func macButton(_ title: String, system: String, page: MacPage) -> some View {
+        Button {
+            macPage = page
+        } label: {
+            Label(title, systemImage: system)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(AlbumenTheme.ink)
+                .background(macPage == page ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+    #endif
+
     private var detail: some View {
+        #if os(macOS)
+        Group {
+            switch macPage {
+            case .library:
+                VStack(alignment: .leading, spacing: 0) {
+                    titleBar
+                    grid
+                }
+            case .agents:
+                AgentsPanel()
+            case .diagnostics:
+                DiagnosticsPanel()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #else
         VStack(alignment: .leading, spacing: 0) {
             titleBar
             grid
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        #endif
     }
 
     @ViewBuilder
@@ -419,3 +472,80 @@ struct PhotoViewer: View {
         full = nil
     }
 }
+
+#if os(macOS)
+struct AgentsPanel: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Agents")
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(AgentConfig.status)
+                    .foregroundStyle(AlbumenTheme.mute)
+                Text("This app does not call person_confirm, person_set_birthdate, or person_propagate.")
+                    .foregroundStyle(AlbumenTheme.mute)
+                Text(AgentConfig.snippet.isEmpty ? "Choose a folder to fill in the paths." : AgentConfig.snippet)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(AlbumenTheme.sidebar)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .padding(20)
+        }
+    }
+}
+
+struct DiagnosticsPanel: View {
+    @State private var report = "Open this page to read the local log."
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Diagnostics")
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text("Activity stays in the data folder. Nothing is sent off this Mac.")
+                    .foregroundStyle(AlbumenTheme.mute)
+                Text(report)
+                    .font(.system(.body, design: .monospaced))
+                    .textSelection(.enabled)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Save report…") { save(redact: false) }
+                    .buttonStyle(.bordered)
+                Button("Save report with paths redacted…") { save(redact: true) }
+                    .buttonStyle(.bordered)
+            }
+            .padding(20)
+        }
+        .task { report = load(redact: false) }
+    }
+
+    private func load(redact: Bool) -> String {
+        guard let data = try? AlbumenDataFolder.root() else { return "The data folder is unavailable." }
+        let status = data.appendingPathComponent("diagnostics/status.json")
+        let log = data.appendingPathComponent("diagnostics/activity.jsonl")
+        var text = (try? String(contentsOf: status, encoding: .utf8)) ?? "No job yet.\n"
+        if let lines = try? String(contentsOf: log, encoding: .utf8) {
+            text += "\n" + lines
+        }
+        if redact {
+            text = text.replacingOccurrences(of: data.path, with: "<data>")
+        }
+        return text
+    }
+
+    private func save(redact: Bool) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "albumen-diagnostics.json"
+        panel.prompt = "Save"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        try? load(redact: redact).data(using: .utf8)?.write(to: url)
+    }
+}
+#endif

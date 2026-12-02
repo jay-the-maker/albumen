@@ -100,6 +100,8 @@ pub fn import(
         .map_err(|err| err.to_string())?;
     let scratch =
         std::env::temp_dir().join(format!("albumen-import-{}-{}", std::process::id(), nanos()));
+    crate::diag::begin(process_library, "import");
+    let started = std::time::Instant::now();
     let members = match kind {
         Kind::SharedZip => zip_members(from, album, &scratch)?,
         Kind::Folder | Kind::SyncedFolder | Kind::AccountExport => walk_members(from, album)?,
@@ -161,6 +163,13 @@ pub fn import(
         sidecars = write_capture_sidecars(from, &dest, &items)?;
     }
     cleanup_scratch(&members, &scratch);
+    crate::diag::finish(
+        process_library,
+        "import",
+        members.len() as u64,
+        members.len() as u64,
+        started.elapsed().as_secs_f64(),
+    );
     let copy_count = items.iter().filter(|item| item["status"] == "copy").count() as u64;
     let skip_count = items
         .iter()

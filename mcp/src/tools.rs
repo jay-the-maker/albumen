@@ -186,6 +186,7 @@ impl Library {
             smart_album_put_def(),
             smart_album_query_def(),
             places_def(),
+            diagnostics_def(),
             faces_status_def(),
             faces_run_def(),
             contact_sheet_def(),
@@ -231,6 +232,7 @@ impl Library {
             "smart_album_put" => self.smart_album_put(arguments),
             "smart_album_query" => self.smart_album_query(arguments),
             "places" => self.places(arguments),
+            "diagnostics" => self.diagnostics(arguments),
             "faces_status" => self.faces_status(arguments),
             "faces_run" => self.faces_run(arguments),
             "contact_sheet" => self.contact_sheet(arguments),
@@ -356,7 +358,20 @@ impl Library {
         Ok(page_value(&page))
     }
 
+    fn diagnostics(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "redact" {
+                return Err(format!("unknown diagnostics field {key}"));
+            }
+        }
+        let redact = arguments.get("redact").and_then(Value::as_bool) == Some(true);
+        crate::diag::report(&self.root, redact)
+    }
+
     fn browse(&self, arguments: &Value) -> Result<Value, String> {
+        let started = std::time::Instant::now();
+        crate::diag::begin(&self.root, "browse");
         let prefix = optional_string(arguments, "prefix")?
             .unwrap_or_default()
             .trim_end_matches('/')
@@ -392,8 +407,17 @@ impl Library {
         })
         .map_err(show)?;
         if let Some(err) = failed {
+            crate::diag::log(&self.root, "error", "browse", &err);
             return Err(err);
         }
+        let files = page.hits.len() as u64;
+        crate::diag::finish(
+            &self.root,
+            "browse",
+            files,
+            files,
+            started.elapsed().as_secs_f64(),
+        );
         Ok(page_value(&page))
     }
 
@@ -531,7 +555,7 @@ impl Library {
         let contributor = required_string(arguments, "contributor")?;
         let album = optional_string(arguments, "album")?;
         let to = optional_string(arguments, "to")?.map(PathBuf::from);
-        crate::import::import(
+        match crate::import::import(
             &self.root,
             &from,
             kind,
@@ -539,7 +563,13 @@ impl Library {
             album,
             to.as_deref(),
             self.apply,
-        )
+        ) {
+            Ok(value) => Ok(value),
+            Err(err) => {
+                crate::diag::log(&self.root, "error", "import", &err);
+                Err(err)
+            }
+        }
     }
 
     fn provenance(&self, arguments: &Value) -> Result<Value, String> {
@@ -1309,6 +1339,20 @@ fn smart_album_query_def() -> Value {
                 "rules": {"type": "object"},
                 "cursor": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn diagnostics_def() -> Value {
+    json!({
+        "name": "diagnostics",
+        "description": "Read local activity: the current job, files read per second, preview cache size, data-folder disk use, and recent log lines. Writes nothing. Nothing is sent off this computer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "redact": {"type": "boolean", "description": "Replace library and data-folder paths with <library> and <data>."}
             },
             "additionalProperties": false
         }
