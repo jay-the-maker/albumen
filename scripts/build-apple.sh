@@ -36,6 +36,25 @@ echo "  derived: $DERIVED"
 echo "  prefix:  $PREFIX"
 echo "  arch:    $ARCH"
 
+if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
+  export CARGO_TARGET_DIR="$DERIVED/cargo-target"
+fi
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "cargo is not on PATH. Use the Rust toolchain installed with rustup." >&2
+  exit 1
+fi
+echo "Building albumen-mcp (default features, no onnx)…"
+echo "  cargo target: $CARGO_TARGET_DIR"
+(
+  cd "$ROOT"
+  cargo build --release --locked -p albumen-mcp
+)
+MCP_BIN="$CARGO_TARGET_DIR/release/albumen-mcp"
+if [[ ! -x "$MCP_BIN" ]]; then
+  echo "albumen-mcp was not produced at $MCP_BIN" >&2
+  exit 1
+fi
+
 echo "Building AlbumenMac…"
 xcodebuild \
   -project "$PROJECT" \
@@ -59,8 +78,30 @@ if [[ -z "$MAC_APP" ]]; then
   echo "AlbumenMac.app was not produced under $DERIVED" >&2
   exit 1
 fi
+MACOS_DIR="$MAC_APP/Contents/MacOS"
+mkdir -p "$MACOS_DIR"
+cp "$MCP_BIN" "$MACOS_DIR/albumen-mcp"
+chmod +x "$MACOS_DIR/albumen-mcp"
+codesign --force --sign - "$MACOS_DIR/albumen-mcp"
 codesign --force --sign - "$MAC_APP"
+if [[ ! -e "$MACOS_DIR/albumen-mcp" ]]; then
+  echo "Contents/MacOS/albumen-mcp is missing from $MAC_APP" >&2
+  exit 1
+fi
+if ! "$MACOS_DIR/albumen-mcp" --version >/dev/null 2>&1; then
+  echo "albumen-mcp --version did not run: $MACOS_DIR/albumen-mcp" >&2
+  exit 1
+fi
+if ! codesign --verify --strict "$MACOS_DIR/albumen-mcp"; then
+  echo "The ad-hoc signature on $MACOS_DIR/albumen-mcp did not validate." >&2
+  exit 1
+fi
+if ! codesign --verify --strict "$MAC_APP"; then
+  echo "The ad-hoc signature on $MAC_APP did not validate." >&2
+  exit 1
+fi
 echo "Mac app: $MAC_APP"
+echo "  bundled: $MACOS_DIR/albumen-mcp"
 if [[ "${ALBUMEN_NO_OPEN:-}" != "1" ]]; then
   open "$MAC_APP"
 fi

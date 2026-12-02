@@ -22,7 +22,7 @@ git switch cursor/apple-library-shell-159d
 DEVELOPMENT_TEAM=YOURTEAMID scripts/build-apple.sh
 ```
 
-The script builds `AlbumenMac.app`, ad-hoc signs it, and opens it. It then builds `AlbumenIOS.app`, installs it on the connected iPhone, and launches it. The first iPhone launch may need you to open Settings, General, VPN & Device Management, and trust the developer certificate.
+The script builds `albumen-mcp` with the default Cargo features, copies it into `AlbumenMac.app/Contents/MacOS/albumen-mcp`, ad-hoc signs the app, and opens it. The build stops if that binary is missing or `--version` does not run. It then builds `AlbumenIOS.app`, installs it on the connected iPhone, and launches it. The first iPhone launch may need you to open Settings, General, VPN & Device Management, and trust the developer certificate.
 
 To build only the Mac app, omit `DEVELOPMENT_TEAM`. To use another bundle id prefix:
 

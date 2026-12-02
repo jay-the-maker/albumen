@@ -475,24 +475,28 @@ struct PhotoViewer: View {
 
 #if os(macOS)
 struct AgentsPanel: View {
+    @ObservedObject private var config = AgentConfig.shared
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Agents")
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
-                Text(AgentConfig.status)
+                Text(config.status)
                     .foregroundStyle(AlbumenTheme.mute)
                 Text("This app does not call person_confirm, person_set_birthdate, or person_propagate.")
                     .foregroundStyle(AlbumenTheme.mute)
-                Text(AgentConfig.snippet.isEmpty ? "Choose a folder to fill in the paths." : AgentConfig.snippet)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
-                    .foregroundStyle(AlbumenTheme.ink)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(12)
-                    .background(AlbumenTheme.sidebar)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                if !config.snippet.isEmpty {
+                    Text(config.snippet)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(12)
+                        .background(AlbumenTheme.sidebar)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
             }
             .padding(20)
         }
@@ -500,6 +504,7 @@ struct AgentsPanel: View {
 }
 
 struct DiagnosticsPanel: View {
+    @ObservedObject private var config = AgentConfig.shared
     @State private var report = "Open this page to read the local log."
 
     var body: some View {
@@ -508,6 +513,8 @@ struct DiagnosticsPanel: View {
                 Text("Diagnostics")
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
+                Text(config.status)
+                    .foregroundStyle(AlbumenTheme.mute)
                 Text("Activity stays in the data folder. Nothing is sent off this Mac.")
                     .foregroundStyle(AlbumenTheme.mute)
                 Text(report)

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 #[derive(Debug, Parser)]
 #[command(
     name = "albumen-mcp",
+    version,
     about = "MCP server for an Albumen library. Read-only unless write flags are set. Writes also require --apply or --execute. No delete tool."
 )]
 struct Cli {

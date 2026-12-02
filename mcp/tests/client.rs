@@ -164,6 +164,18 @@ fn snapshot(path: &Path) -> (Vec<u8>, SystemTime) {
 }
 
 #[test]
+fn version_flag_prints_without_a_library() {
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("albumen-mcp"), "{text}");
+    assert!(text.contains("0.1.1"), "{text}");
+}
+
+#[test]
 fn read_only_server_has_no_write_or_delete_tool() {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
     let jpeg = snapshot(&fixtures.join("aae/IMG_0008.jpg"));

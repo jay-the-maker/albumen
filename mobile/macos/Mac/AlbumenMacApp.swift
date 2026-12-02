@@ -43,45 +43,60 @@ struct AlbumenMacApp: App {
 
 /// Starts the bundled `albumen-mcp` on stdio, or leaves an already-running
 /// server attached to this data folder. There is no TCP listener.
+@MainActor
 final class AgentHost {
     static let shared = AgentHost()
     private var process: Process?
     private let blocked = ["person_confirm", "person_set_birthdate", "person_propagate"]
 
     func start(library: URL?) {
-        guard let data = try? AlbumenDataFolder.root() else { return }
-        let libraryPath = library?.path ?? ""
-        if let pid = runningPid(in: data) {
-            writeConfig(data: data, library: libraryPath, command: "albumen-mcp", attached: true, pid: pid)
+        guard let data = try? AlbumenDataFolder.root() else {
+            AgentConfig.shared.fail("Albumen could not open its data folder.")
             return
         }
-        let binary = resolveBinary()
+        guard let binary = bundledBinary() else {
+            let message = "albumen-mcp is not inside this app. Rebuild with scripts/build-apple.sh."
+            AgentConfig.shared.fail(message)
+            appendActivity(data: data, level: "error", message: "bundled albumen-mcp is missing")
+            return
+        }
+        guard let library else {
+            AgentConfig.shared.status = "Choose a folder first."
+            AgentConfig.shared.snippet = ""
+            return
+        }
+        let libraryPath = library.path
+        if libraryPath.isEmpty {
+            AgentConfig.shared.status = "Choose a folder first."
+            AgentConfig.shared.snippet = ""
+            return
+        }
+        if let pid = runningPid(in: data) {
+            appendActivity(data: data, level: "info", message: "attached")
+            writeConfig(data: data, library: libraryPath, command: binary.path, attached: true, pid: pid)
+            return
+        }
         let proc = Process()
         proc.executableURL = binary
-        var args = ["--library"]
-        if !libraryPath.isEmpty {
-            args.append(libraryPath)
-        } else if let fallback = library {
-            args.append(fallback.path)
-        }
-        if args.count < 2 {
-            writeConfig(data: data, library: libraryPath, command: binary.path, attached: false, pid: nil)
-            return
-        }
-        proc.arguments = args
+        proc.arguments = ["--library", libraryPath]
         var env = ProcessInfo.processInfo.environment
         env["ALBUMEN_HOME"] = data.path
         proc.environment = env
         proc.standardInput = Pipe()
         proc.standardOutput = Pipe()
         proc.standardError = Pipe()
-        guard (try? proc.run()) != nil else {
-            writeConfig(data: data, library: libraryPath, command: binary.path, attached: false, pid: nil)
+        do {
+            try proc.run()
+        } catch {
+            let message = "albumen-mcp did not start: \(error.localizedDescription)"
+            AgentConfig.shared.fail(message)
+            appendActivity(data: data, level: "error", message: "start failed")
             return
         }
         process = proc
         let pid = proc.processIdentifier
         try? "\(pid)\n".write(to: data.appendingPathComponent("mcp.pid"), atomically: true, encoding: .utf8)
+        appendActivity(data: data, level: "info", message: "started")
         writeConfig(data: data, library: libraryPath, command: binary.path, attached: false, pid: pid)
     }
 
@@ -90,6 +105,12 @@ final class AgentHost {
         if blocked.contains(tool) {
             throw AlbumenDataFolder.Failure.unavailable
         }
+    }
+
+    private func bundledBinary() -> URL? {
+        guard let bundled = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp") else { return nil }
+        guard FileManager.default.isExecutableFile(atPath: bundled.path) else { return nil }
+        return bundled
     }
 
     private func runningPid(in data: URL) -> Int32? {
@@ -102,14 +123,7 @@ final class AgentHost {
         return pid
     }
 
-    private func resolveBinary() -> URL {
-        if let bundled = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp") {
-            return bundled
-        }
-        return URL(fileURLWithPath: "/usr/local/bin/albumen-mcp")
-    }
-
-    private func writeConfig(data: URL, library: String, command: String, attached: Bool, pid: Int32?) {
+    private func writeConfig(data: URL, library: String, command: String, attached: Bool, pid: Int32) {
         let snippet = """
         {
           "mcpServers": {
@@ -124,20 +138,54 @@ final class AgentHost {
         let record: [String: Any] = [
             "transport": "stdio",
             "attached": attached,
-            "pid": pid ?? 0,
+            "pid": pid,
             "snippet": snippet,
         ]
         if let bytes = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted]) {
             try? bytes.write(to: data.appendingPathComponent("mcp.json"))
         }
-        AgentConfig.snippet = snippet
-        AgentConfig.status = attached
+        AgentConfig.shared.snippet = snippet
+        AgentConfig.shared.status = attached
             ? "Attached to the server already running for this data folder."
             : "This app started albumen-mcp on stdio. It is not listening on a port."
     }
+
+    private func appendActivity(data: URL, level: String, message: String) {
+        let dir = data.appendingPathComponent("diagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("activity.jsonl")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let size = attrs[.size] as? UInt64,
+           size > 256 * 1024 {
+            let backup = dir.appendingPathComponent("activity.jsonl.1")
+            if FileManager.default.fileExists(atPath: backup.path) {
+                _ = try? FileManager.default.replaceItemAt(backup, withItemAt: file)
+            } else {
+                try? FileManager.default.moveItem(at: file, to: backup)
+            }
+        }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "{\"at\":\"\(stamp)\",\"level\":\"\(level)\",\"job\":\"mcp\",\"message\":\"\(message)\"}\n"
+        guard let bytes = line.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: file.path),
+           let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            handle.seekToEndOfFile()
+            try? handle.write(contentsOf: bytes)
+            return
+        }
+        try? bytes.write(to: file)
+    }
 }
 
-enum AgentConfig {
-    static var snippet = ""
-    static var status = "Albumen is preparing the local server."
+@MainActor
+final class AgentConfig: ObservableObject {
+    static let shared = AgentConfig()
+    @Published var snippet = ""
+    @Published var status = "Albumen is preparing the local server."
+
+    func fail(_ message: String) {
+        status = message
+        snippet = ""
+    }
 }

@@ -228,6 +228,10 @@ All of this uses synthetic fixtures.
 
 Contact sheets must page. Embeddings stay in the data folder so a tool response stays within the MCP message bound. A loose threshold would mark the wrong face; the mark it writes is `suggested`, and captions ignore it. A shared zip and an export can carry the same album title from two contributors; provenance keeps the contributor on each row. The shell still holds its listing in memory; the tools page, and the window should follow before a very large library.
 
+## 2027 Q1
+
+ChronoFrame (jay-the-maker/chronoframe) becomes an optional import step. It stays a standalone capture-date organizer. The dependency is one-way: Albumen calls it from an MCP tool and reads its CSV manifest as provenance. A shared test-fixture set keeps the Python and Rust capture-date readers in agreement.
+
 ## Open questions for the Software Lead
 
 1. On export, is the organization file enough, or does a confirmed name also become a sidecar beside the exported original?
