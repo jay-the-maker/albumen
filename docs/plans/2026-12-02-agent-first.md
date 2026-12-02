@@ -39,7 +39,11 @@ Face crops, embeddings, cluster ids, confirmed names, suggested names, birthdate
 
 Detection and clustering run on this computer. A crop, an embedding, and a cluster id are derived data in the data folder. No photo and no embedding is sent off the machine. CI uses a deterministic stand-in on synthetic images, so the gate does not download a model. A local detector can replace the stand-in behind the same tools.
 
-A contact sheet is one page of crops for a cluster. The person confirms a name there. That confirmation sets `confirmed` on those faces. Propagation then copies the name only to faces at or above a strict threshold. The propagated mark is `suggested`. A later confirmation is what sets `confirmed`. The threshold is a soft default the Software Lead records in [docs/scale.md](../scale.md), and each call can pass another value.
+A contact sheet is one page of crops for a cluster. The person confirms a name there. That confirmation sets `confirmed` on those faces.
+
+The propagation cutoff is a per-library setting. It has no default. Propagation refuses to run until that setting exists. Once the embedding model is chosen, calibrate it on this library: hold out a set of confirmed labels and pick the lowest cosine cutoff that reaches at least 99% precision on that set. Write the cutoff and a calibration report into the data folder. The calibration test case is the generic reunion project in this note, with contributor labels only and no real names.
+
+`person_propagate` returns a candidate list ranked by score. It does not write labels. Candidates below the cutoff are left out. Candidates within 0.05 of the cutoff are flagged `uncertain` and are reviewed one by one. Applying a candidate is `person_confirm` with `confirm: true`.
 
 A caption uses a `confirmed` name. A `suggested` name stays suggested and is left out of captions. Age is whole years from the person's stored birthdate (`YYYY-MM-DD`) to the capture date (`DateTimeOriginal`, or the sidecar capture time). A missing capture date or a missing birthdate leaves the age blank. File mtime is not an input to age.
 
@@ -49,7 +53,7 @@ A caption uses a `confirmed` name. A `suggested` name stays suggested and is lef
 | --- | --- |
 | Read | Returns a page or a plan. Writes nothing, including in the data folder. |
 | Write | Writes the data folder, or a destination the person named. Returns the plan when the process was started without `--apply` or `--execute`. |
-| Human confirmation | `confirm: true` on that call, in addition to `--apply`. An agent session that was started with `--apply` still cannot confirm a name, a birthdate, or a propagation without it. |
+| Human confirmation | `confirm: true` on that call, in addition to `--apply`. An agent session that was started with `--apply` still cannot confirm a name or store a birthdate without it. Propagation returns candidates and does not apply them. |
 | Refused names | `delete`, `remove`, `unlink`, `move`, `quarantine`, and any name that would unlink a source or a stored original. |
 
 A GUI click is the same call with `--apply` (and `confirm: true` when the person confirmed a name). The Mac and iPhone shell and `albumen gui` do not keep a second copy of the rules.
@@ -126,12 +130,13 @@ The window plots that page on a dark canvas. The tool opens no network connectio
 | `faces_run` | optional `cursor` to resume | Counts of faces and clusters written in the data folder, keyed by SHA-256 | Write | `--apply` |
 | `contact_sheet` | `cluster` or a page of clusters, optional `cursor` | Page of `{face_id, sha256, crop_path, label, state}` | Read | |
 | `person_confirm` | `cluster` or `face_ids`, `name`, `confirm` | The faces now marked `confirmed` | Write | `confirm: true` and `--apply`. `confirm` other than true returns the plan and writes nothing |
-| `person_propagate` | `name` or `cluster`, optional `threshold`, `confirm` | Faces at or above the threshold marked `suggested`, and the count below the threshold left unchanged | Write | `confirm: true` and `--apply` |
+| `person_propagate` | `name` or `cluster` | Ranked candidates at or above the library cutoff, each with `score`. A candidate within 0.05 of the cutoff has `uncertain: true`. Candidates below the cutoff are absent. No label is written. Refuses when this library has no cutoff | Read | |
+| `faces_calibrate` | none | The cutoff and a calibration report in the data folder. Hold out confirmed labels. The cutoff is the lowest cosine value with at least 99% precision on that holdout | Write | `--apply` |
 | `person_labels` | optional `name`, `state` (`confirmed` or `suggested`), `sha256`, `cursor` | Page of labels | Read | |
 | `person_set_birthdate` | `name`, `birthdate` (`YYYY-MM-DD`), `confirm` | The stored birthdate | Write | `confirm: true` and `--apply` |
 | `person_age` | `name`, `sha256` | `{captured, birthdate, age_years}` or `age_years: null` when either date is missing | Read | |
 
-`person_confirm` and `person_propagate` write the data folder only. They do not write a caption, an XMP tag, or a filename.
+`person_confirm` writes the data folder only. It does not write a caption, an XMP tag, or a filename. `person_propagate` writes nothing.
 
 ### Exports
 
@@ -149,7 +154,7 @@ The dark grid has no tool. `thumbnail` is the agent's preview, cached outside th
 
 Each unit is one tool group plus the window that calls it, on synthetic fixtures. The source fingerprint is the same before and after. The MCP client test is the gate. A screenshot covers the window.
 
-1. **Tool conventions.** Paging, `--apply`, `confirm: true`, and the refused names. A test calls a new name and a refused name.
+1. **Tool conventions.** Paging, `--apply`, `confirm: true`, and the refused names. The tool is `apply_check`. `albumen gui` calls it and shows the plan, the confirm wait, and the open gate. The check writes nothing in the library. A test calls `apply_check` and a refused name.
 2. **`paths` and `paths_set`.** Defaults resolve with no hard-coded disk. A data directory inside a source fails.
 3. **`import` and `provenance`.** One synthetic tree of each source kind. Sidecar timestamps and GPS survive. Each source's hash listing matches.
 4. **`duplicates` and `dedup_refresh`.** The same bytes in two sources are one hash, two provenance rows, two untouched sources.
@@ -159,7 +164,7 @@ Each unit is one tool group plus the window that calls it, on synthetic fixtures
 8. **Smart albums.** `smart_album_put`, `smart_album_query`.
 9. **Places.** `places`, then the plot. `fixtures/jpeg-gps` is the sample.
 10. **Faces.** `faces_status`, `faces_run`, `contact_sheet` with the deterministic stand-in.
-11. **Names.** `person_confirm`, `person_propagate`, `person_labels`. Below the threshold, labels stay empty. A suggested label does not appear in a file.
+11. **Names.** `faces_calibrate` writes the per-library cutoff and its report. `person_propagate` returns ranked candidates and writes no labels. `person_confirm` applies a name only with `confirm: true`. Uncertain candidates are confirmed one by one. A suggested or candidate name does not appear in a file.
 12. **Age.** `person_set_birthdate`, `person_age`. A file with only mtime returns `age_years: null`.
 13. **Exports.** `export_selection`, `export_pdf`, then `verify-manifest` on the originals. The PDF captions use confirmed names.
 
@@ -172,7 +177,7 @@ All of this uses synthetic fixtures.
 3. `dedup_refresh` with `--apply`, then `duplicates`.
 4. `faces_run` with `--apply`, then `contact_sheet`.
 5. `person_confirm` with `confirm: true` and `--apply` for the cluster the person named.
-6. `person_propagate` with `confirm: true`, `--apply`, and the strict threshold.
+6. `faces_calibrate` with `--apply`, then `person_propagate` for the ranked candidates. `person_confirm` with `confirm: true` and `--apply` for each candidate the person accepts. Uncertain candidates are one call each.
 7. `person_set_birthdate` with `confirm: true` and `--apply`.
 8. `person_age` for one hash, then `export_selection` and `export_pdf` for that confirmed name and for one capture year.
 
@@ -182,7 +187,6 @@ Contact sheets must page. Embeddings stay in the data folder so a tool response 
 
 ## Open questions for the Software Lead
 
-1. What numeric value is the strict propagation default?
-2. On export, is the organization file enough, or does a confirmed name also become a sidecar beside the exported original?
-3. For an account export, is every folder an album, or only folders that are not a year bucket?
-4. Does Places stay a plot with no tiles?
+1. On export, is the organization file enough, or does a confirmed name also become a sidecar beside the exported original?
+2. For an account export, is every folder an album, or only folders that are not a year bucket?
+3. Does Places stay a plot with no tiles?

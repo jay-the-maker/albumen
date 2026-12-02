@@ -25,6 +25,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
 mod family;
+mod gui;
 mod receive;
 
 #[derive(Debug, Parser)]
@@ -188,6 +189,27 @@ enum Command {
     Completions {
         /// Shell to generate the script for.
         shell: Shell,
+    },
+    /// Show the write gate. Calls `apply_check` and writes nothing in the library.
+    ///
+    /// Listens on 127.0.0.1. Without `--apply` or `--execute`, the page shows
+    /// a plan. A name also stays a plan until the page is opened with `confirm=1`.
+    Gui {
+        /// Library root. Opened for reading. This command does not change it.
+        #[arg(long)]
+        library: PathBuf,
+        /// Port. 0 picks a free port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Same flag as albumen-mcp. Without it, apply_check stays a plan.
+        #[arg(long)]
+        apply: bool,
+        /// Same as `--apply`.
+        #[arg(long)]
+        execute: bool,
+        /// Open the page in a browser.
+        #[arg(long)]
+        open: bool,
     },
 }
 
@@ -386,6 +408,13 @@ fn run() -> Result<(), IngestError> {
             clap_complete::generate(shell, &mut cmd, "albumen", &mut std::io::stdout());
             Ok(())
         }
+        Command::Gui {
+            library,
+            port,
+            apply,
+            execute,
+            open,
+        } => gui::run(library, port, apply || execute, open),
     }
 }
 

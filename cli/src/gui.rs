@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A local page that calls `apply_check`.
+//!
+//! The page listens on 127.0.0.1. It reads the library and writes nothing
+//! there. `--apply` or `--execute` is the same flag `albumen-mcp` uses.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use albumen_ingest::IngestError;
+use albumen_mcp::Library;
+use serde_json::{json, Value};
+
+pub fn run(library: PathBuf, port: u16, apply: bool, open: bool) -> Result<(), IngestError> {
+    if !library.is_dir() {
+        return Err(IngestError::Store {
+            operation: "gui",
+            filename: library.display().to_string(),
+            message: "library is not a directory".to_string(),
+        });
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| IngestError::Store {
+        operation: "gui",
+        filename: "127.0.0.1".to_string(),
+        message: err.to_string(),
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| IngestError::Store {
+            operation: "gui",
+            filename: "127.0.0.1".to_string(),
+            message: err.to_string(),
+        })?
+        .port();
+    let url = format!("http://127.0.0.1:{port}/");
+    println!("albumen gui: {url}");
+    println!("  library: {}", library.display());
+    println!("  apply: {apply}");
+    let _ = std::io::stdout().flush();
+    if open {
+        let _ = std::process::Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        })
+        .arg(&url)
+        .spawn();
+    }
+    let library =
+        Library::new(library, false, false, apply, None).map_err(|err| IngestError::Store {
+            operation: "gui",
+            filename: "library".to_string(),
+            message: err,
+        })?;
+    serve(listener, library);
+    Ok(())
+}
+
+fn serve(listener: TcpListener, library: Library) {
+    for conn in listener.incoming() {
+        let Ok(mut stream) = conn else { continue };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = handle(&mut stream, &library);
+    }
+}
+
+fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
+    let mut buf = vec![0u8; 16 * 1024];
+    let n = stream.read(&mut buf)?;
+    buf.truncate(n);
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.lines();
+    let Some(request) = lines.next() else {
+        return Ok(());
+    };
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("/");
+    let headers = header_map(&text);
+    if !local_host(headers.get("host").map(String::as_str)) {
+        return write_response(
+            stream,
+            403,
+            "application/json",
+            br#"{"error":"local only"}"#,
+        );
+    }
+    if method == "GET" && (path == "/" || path.starts_with("/?")) {
+        let confirm = query_flag(path, "confirm");
+        let note = check(library, "note", false);
+        let name = check(library, "confirm_name", confirm);
+        let page = page(&note, &name, library.apply, confirm);
+        return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+    }
+    if method == "POST" && path == "/api/apply-check" {
+        if headers.get("x-albumen").map(String::as_str) != Some("1") {
+            return write_response(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"missing x-albumen"}"#,
+            );
+        }
+        let body = body_after_headers(&buf);
+        let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+        let action = value.get("action").and_then(Value::as_str).unwrap_or("");
+        let confirm = value
+            .get("confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let result = check(library, action, confirm);
+        let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
+        return write_response(stream, 200, "application/json", &bytes);
+    }
+    write_response(stream, 404, "text/plain", b"not found")
+}
+
+fn check(library: &Library, action: &str, confirm: bool) -> Value {
+    let args = json!({"action": action, "confirm": confirm});
+    match library.call("apply_check", &args) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    }
+}
+
+fn page(note: &Value, name: &Value, apply: bool, confirm: bool) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+main {{ max-width: 720px; margin: 0 auto; padding: 32px 20px 48px; }}
+h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
+p.lead {{ color: #aeb4be; margin: 0 0 24px; }}
+article {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 10px; padding: 16px 18px; margin: 0 0 16px; }}
+h2 {{ font-size: 16px; margin: 0 0 8px; }}
+.state {{ font-weight: 600; }}
+pre {{ white-space: pre-wrap; color: #c5cad3; font: 13px/1.4 ui-monospace, monospace; }}
+</style></head><body>
+<main>
+<h1>Albumen</h1>
+<p class="lead" id="lead">{lead}</p>
+<article id="note"><h2>Save a note</h2><p class="state">{note_state}</p><p id="note-detail">{note_detail}</p></article>
+<article id="name"><h2>Confirm a name</h2><p class="state">{name_state}</p><p id="name-detail">{name_detail}</p></article>
+<p id="library">The library is unchanged.</p>
+<pre id="raw">{raw}</pre>
+</main>
+<script>
+const confirm = {confirm_js};
+async function call(action, confirm) {{
+  const r = await fetch('/api/apply-check', {{
+    method: 'POST',
+    headers: {{ 'content-type': 'application/json', 'x-albumen': '1' }},
+    body: JSON.stringify({{ action, confirm }})
+  }});
+  return r.json();
+}}
+call('note', false).then(v => {{ document.getElementById('note-detail').textContent = v.detail || v.error; }});
+call('confirm_name', confirm).then(v => {{ document.getElementById('name-detail').textContent = v.detail || v.error; document.documentElement.dataset.ready = '1'; }});
+</script>
+</body></html>"#,
+        lead = if apply {
+            "This process was started with --apply. A name still waits until you confirm it."
+        } else {
+            "This process was started without --apply. Writes stay a plan."
+        },
+        note_state = state_label(note),
+        note_detail = json_str(note, "detail"),
+        name_state = state_label(name),
+        name_detail = json_str(name, "detail"),
+        raw = html_escape(&format!("{note}\n{name}")),
+        confirm_js = if confirm { "true" } else { "false" },
+    )
+}
+
+fn state_label(value: &Value) -> &'static str {
+    if value.get("needs_confirm").and_then(Value::as_bool) == Some(true) {
+        "Waiting for you"
+    } else if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        "Plan"
+    } else if value.get("applied").and_then(Value::as_bool) == Some(true) {
+        "Gate open"
+    } else {
+        "Plan"
+    }
+}
+
+fn json_str(value: &Value, key: &str) -> String {
+    html_escape(value.get(key).and_then(Value::as_str).unwrap_or(""))
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn query_flag(path: &str, key: &str) -> bool {
+    let Some(query) = path.split_once('?').map(|(_, query)| query) else {
+        return false;
+    };
+    query
+        .split('&')
+        .any(|pair| pair == format!("{key}=1") || pair == format!("{key}=true"))
+}
+
+fn header_map(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            map.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    map
+}
+
+fn local_host(host: Option<&str>) -> bool {
+    let Some(host) = host else {
+        return false;
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    host == "127.0.0.1" || host == "localhost"
+}
+
+fn body_after_headers(buf: &[u8]) -> &[u8] {
+    let marker = b"\r\n\r\n";
+    buf.windows(4)
+        .position(|window| window == marker)
+        .map(|index| &buf[index + 4..])
+        .unwrap_or(b"")
+}
+
+fn write_response(
+    stream: &mut TcpStream,
+    status: u16,
+    kind: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        _ => "Not Found",
+    };
+    write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    let _ = stream.flush();
+    Ok(())
+}

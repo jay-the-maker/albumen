@@ -7,6 +7,7 @@
 //! when the process was started with `--apply` or `--execute`. There is no
 //! delete tool.
 
+pub mod gate;
 pub mod io;
 pub mod metadata;
 pub mod mount;

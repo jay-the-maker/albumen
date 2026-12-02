@@ -123,7 +123,13 @@ impl Library {
     }
 
     pub fn tool_defs(&self) -> Vec<Value> {
-        let mut tools = vec![search_def(), browse_def(), ledger_def(), thumbnail_def()];
+        let mut tools = vec![
+            search_def(),
+            browse_def(),
+            ledger_def(),
+            thumbnail_def(),
+            apply_check_def(),
+        ];
         if self.enable_export {
             tools.push(export_def());
         }
@@ -135,7 +141,11 @@ impl Library {
     }
 
     pub fn call(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+        if let Some(reason) = crate::gate::refused(name) {
+            return Err(reason.to_string());
+        }
         match name {
+            "apply_check" => self.apply_check(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -166,12 +176,6 @@ impl Library {
                     );
                 }
                 self.upload(arguments)
-            }
-            "delete" | "remove" | "unlink" | "move" | "move_verified" => {
-                Err("albumen has no delete tool".to_string())
-            }
-            "quarantine" | "copy_verify_quarantine" => {
-                Err("copy_verify_quarantine is not a default path".to_string())
             }
             other => Err(format!("unknown tool {other}")),
         }
@@ -336,6 +340,39 @@ impl Library {
             "files": entries.len(),
             "manifest": manifest.display().to_string(),
             "destination": to,
+        }))
+    }
+
+    fn apply_check(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "action" && key != "confirm" {
+                return Err(format!("unknown apply_check field {key}"));
+            }
+        }
+        let action = required_string(arguments, "action")?;
+        let needs_person = match action {
+            "note" => false,
+            "confirm_name" => true,
+            other => return Err(format!("action must be note or confirm_name, got {other}")),
+        };
+        let confirm = crate::gate::confirmed(arguments)?;
+        let decision = crate::gate::decide(self.apply, needs_person, confirm);
+        let detail = if decision.needs_confirm {
+            "A name stays a plan until you pass confirm true."
+        } else if decision.dry_run {
+            "This stays a plan until albumen-mcp is started with --apply or --execute."
+        } else {
+            "The gate is open. This check writes nothing in the library."
+        };
+        Ok(json!({
+            "tool": "apply_check",
+            "action": action,
+            "dry_run": decision.dry_run,
+            "needs_confirm": decision.needs_confirm,
+            "applied": decision.applied,
+            "library_changed": false,
+            "detail": detail,
         }))
     }
 
@@ -709,6 +746,22 @@ fn required_f64(map: &serde_json::Map<String, Value>, key: &str) -> Result<f64, 
         Some(_) => Err(format!("gps {key} must be a number")),
         None => Err(format!("gps is missing {key}")),
     }
+}
+
+fn apply_check_def() -> Value {
+    json!({
+        "name": "apply_check",
+        "description": "Show whether a write would stay a plan. action note needs --apply or --execute. action confirm_name also needs confirm true on this call. One decision, not a page. List tools use limit and cursor. This check writes nothing in the library.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["note", "confirm_name"]},
+                "confirm": {"type": "boolean", "description": "True only after a person agrees. Required for confirm_name."}
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }
+    })
 }
 
 fn search_def() -> Value {
