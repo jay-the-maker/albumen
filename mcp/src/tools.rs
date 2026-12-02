@@ -371,7 +371,6 @@ impl Library {
 
     fn browse(&self, arguments: &Value) -> Result<Value, String> {
         let started = std::time::Instant::now();
-        crate::diag::begin(&self.root, "browse");
         let prefix = optional_string(arguments, "prefix")?
             .unwrap_or_default()
             .trim_end_matches('/')
@@ -411,13 +410,7 @@ impl Library {
             return Err(err);
         }
         let files = page.hits.len() as u64;
-        crate::diag::finish(
-            &self.root,
-            "browse",
-            files,
-            files,
-            started.elapsed().as_secs_f64(),
-        );
+        crate::diag::page(&self.root, files, started.elapsed().as_secs_f64());
         Ok(page_value(&page))
     }
 
