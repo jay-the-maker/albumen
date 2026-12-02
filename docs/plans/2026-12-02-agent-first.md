@@ -1,0 +1,188 @@
+# Agent-first library
+
+**Date:** 2026-12-02. **Status:** plan only. This revises [2026-11-29-gui-round-2.md](2026-11-29-gui-round-2.md). It adds no feature code.
+
+Albumen is agent-first, and the same library serves a person at the window and an agent on `albumen-mcp`. A round-2 feature is done when both can drive it. The window is a view of the notes the tools read and write. The tools are the acceptance test.
+
+Today `albumen-mcp` has `search`, `browse`, `thumbnail`, and `ledger` (read), and `export` and `upload` (copy through `copy_verify`). Export and upload return a plan and write nothing unless the process was started with `--apply` or `--execute`. Names `delete`, `remove`, `unlink`, `move`, and `quarantine` stay refused. New tools fit that set. Pages stay one page, with `cursor`, and the soft defaults in [docs/scale.md](../scale.md).
+
+## A reunion project
+
+One project, four sources, no named person and no named disk:
+
+| Source kind | What arrives | How Albumen reads it |
+| --- | --- | --- |
+| `synced-folder` | A cloud-drive folder that is already a directory on disk | Read-only walk. The synced folder is the source. |
+| `account-export` | An export tree or archive plus JSON sidecars | The existing import commands, streamed read-only. JSON stays byte-for-byte. Capture time and GPS from the sidecar are kept in a new `.albumen.json` beside the copy. |
+| `shared-zip` | Albums other people shared, as plain zip files | Streamed read-only. Each member is `copy_verify`'d. The zip is left as it arrived. |
+| `folder` | A local folder | Read-only walk, then `copy_verify` into the library the person named. |
+
+Each file keeps its bytes, filename, embedded EXIF, XMP, IPTC, GPS, and sidecar timestamps. A provenance row in the data folder records the source kind, the album name the source already had, the contributor label the person typed, the original relative path, and `imported_at` as `YYYY-MM-DDTHH:MM:SSZ`. The row is keyed by SHA-256. The photo file remains the bytes. Dropping the provenance file drops the project notes and leaves every source and every stored original in place.
+
+The same SHA-256 from two sources is one item. The first stored original stays. A later identical import is a verified skip and another provenance row. A different file is stored under a free name and is not overwritten. Source trees stay complete. Deduplication is identity for albums, faces, and exports. It does not unlink a file.
+
+## Where files go
+
+Paths are configuration. A default is the platform one, or the last path the person saved. Nothing in the product names one person's drive.
+
+| Role | Sensible default | Override |
+| --- | --- | --- |
+| Library root | Unset until the person names the directory that receives copies | `--library`, or `paths_set` |
+| Data folder | `ALBUMEN_HOME`, else the platform data directory (`albumen` under XDG, Application Support, or the Windows roaming folder) | `--ledger`, `--index-dir`, `ALBUMEN_INDEX_DIR`, `paths_set` |
+| Import staging | Unset until the person names a directory outside every source. The choice is remembered in the data folder | `paths_set`, import `to` |
+
+A data folder or a staging directory that resolves inside a source is refused. There is no override. Writes to Albumen's notes use a temp file in that data folder, fsync, and rename.
+
+Face crops, embeddings, cluster ids, confirmed names, suggested names, birthdates, ratings, flags, event order, and album membership live in the data folder, keyed by SHA-256. Capture time, GPS, and captions that already live in a file or a sidecar stay there. The notes are not a second copy of those facts.
+
+## Faces, names, and age
+
+Detection and clustering run on this computer. A crop, an embedding, and a cluster id are derived data in the data folder. No photo and no embedding is sent off the machine. CI uses a deterministic stand-in on synthetic images, so the gate does not download a model. A local detector can replace the stand-in behind the same tools.
+
+A contact sheet is one page of crops for a cluster. The person confirms a name there. That confirmation sets `confirmed` on those faces. Propagation then copies the name only to faces at or above a strict threshold. The propagated mark is `suggested`. A later confirmation is what sets `confirmed`. The threshold is a soft default the Software Lead records in [docs/scale.md](../scale.md), and each call can pass another value.
+
+A caption uses a `confirmed` name. A `suggested` name stays suggested and is left out of captions. Age is whole years from the person's stored birthdate (`YYYY-MM-DD`) to the capture date (`DateTimeOriginal`, or the sidecar capture time). A missing capture date or a missing birthdate leaves the age blank. File mtime is not an input to age.
+
+## Tool rules
+
+| | |
+| --- | --- |
+| Read | Returns a page or a plan. Writes nothing, including in the data folder. |
+| Write | Writes the data folder, or a destination the person named. Returns the plan when the process was started without `--apply` or `--execute`. |
+| Human confirmation | `confirm: true` on that call, in addition to `--apply`. An agent session that was started with `--apply` still cannot confirm a name, a birthdate, or a propagation without it. |
+| Refused names | `delete`, `remove`, `unlink`, `move`, `quarantine`, and any name that would unlink a source or a stored original. |
+
+A GUI click is the same call with `--apply` (and `confirm: true` when the person confirmed a name). The Mac and iPhone shell and `albumen gui` do not keep a second copy of the rules.
+
+## Tools by feature
+
+Inputs are JSON fields. Outputs are one JSON object. `cursor` and `limit` page every list. `limit` has a soft default and no maximum.
+
+### Paths
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `paths` | none | Resolved library, data folder, staging, and which default supplied each | Read | |
+| `paths_set` | any of `library`, `data_dir`, `staging` | The resolved paths | Write | `--apply` |
+
+### Import and provenance
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `import` | `from`, `kind` (`folder`, `synced-folder`, `account-export`, `shared-zip`), `contributor`, optional `album`, optional `to` | Plan: file count, bytes, sidecar count, provenance rows that would be appended. With `--apply`: copied, verified skip, mismatch, unmatched sidecar, each with SHA-256 | Write | `--apply` |
+| `provenance` | `sha256` or `path`, optional `cursor` | Page of source kind, album, contributor, original relative path, `imported_at` | Read | |
+
+`import` opens `from` read-only. The copy lands in `to` or the configured staging directory, through `copy_verify`.
+
+### Duplicates
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `duplicates` | optional `cursor` | Page of `{sha256, paths, sources}` with more than one path or source | Read | |
+| `dedup_refresh` | none | Counts of items and duplicate groups written into the data folder | Write | `--apply` |
+
+`dedup_refresh` reads hashes already in the scan manifest and the provenance rows. It stores the group index in the data folder. Stored originals and sources stay in place.
+
+### Ratings, flags, events
+
+These are the notes from the 2026-11-29 plan.
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `note_get` | `sha256` | Rating, flag, favorite override, event id. An imported favorite from `.albumen.json` is included as `imported` | Read | |
+| `note_set` | `sha256`, optional `rating` (0–5 or null), `flag` (`none`, `pick`, `reject`), `favorite` | The stored note | Write | `--apply` |
+| `events` | optional `cursor` | Page of events: id, name, ISO day range, count, order | Read | |
+| `event_order` | `ids` in display order | The stored order | Write | `--apply` |
+| `event_merge` | `ids`, `name` | The new event id and the member hashes. Source folders stay | Write | `--apply` |
+| `event_split` | `id`, `sha256s`, `name` | The new event id. Source folders stay | Write | `--apply` |
+
+Default events remain capture days until a person or an agent reorders, merges, or splits.
+
+### Albums and smart albums
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `albums` | optional `cursor` | Page of albums: id, name, origin (`imported` or `user`), count | Read | |
+| `album_import` | `from` (an on-disk library database, or an export tree) | Plan of album names and member hashes. With `--apply`: rows in the data folder. The database stays `mode=ro&immutable=1` | Write | `--apply` |
+| `album_add` | `name`, `sha256s` | The album id | Write | `--apply` |
+| `smart_album_put` | `name`, `rules` (rating, flag, camera, ISO day range, album, has GPS, person, label state) | The smart album id | Write | `--apply` |
+| `smart_album_query` | `id` or inline `rules`, optional `cursor` | One page of paths and hashes | Read | |
+
+`album_import` rebuilds imported membership from the source. User albums stay. SwiftUI strings stay free of other product names. The sidebar title is Albums.
+
+### Places
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `places` | optional GPS box, optional `cursor` | Page of `{sha256, path, latitude, longitude, captured}` from the scan manifest and sidecars. Photos without GPS are counted and omitted from the page | Read | |
+
+The window plots that page on a dark canvas. The tool opens no network connection and fetches no tiles.
+
+### Faces and names
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `faces_status` | none | Cluster count, unlabeled count, whether a local run is stored | Read | |
+| `faces_run` | optional `cursor` to resume | Counts of faces and clusters written in the data folder, keyed by SHA-256 | Write | `--apply` |
+| `contact_sheet` | `cluster` or a page of clusters, optional `cursor` | Page of `{face_id, sha256, crop_path, label, state}` | Read | |
+| `person_confirm` | `cluster` or `face_ids`, `name`, `confirm` | The faces now marked `confirmed` | Write | `confirm: true` and `--apply`. `confirm` other than true returns the plan and writes nothing |
+| `person_propagate` | `name` or `cluster`, optional `threshold`, `confirm` | Faces at or above the threshold marked `suggested`, and the count below the threshold left unchanged | Write | `confirm: true` and `--apply` |
+| `person_labels` | optional `name`, `state` (`confirmed` or `suggested`), `sha256`, `cursor` | Page of labels | Read | |
+| `person_set_birthdate` | `name`, `birthdate` (`YYYY-MM-DD`), `confirm` | The stored birthdate | Write | `confirm: true` and `--apply` |
+| `person_age` | `name`, `sha256` | `{captured, birthdate, age_years}` or `age_years: null` when either date is missing | Read | |
+
+`person_confirm` and `person_propagate` write the data folder only. They do not write a caption, an XMP tag, or a filename.
+
+### Exports
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `export` | `to`, optional `manifest` | Existing whole-library plan or copy | Write | `--apply` |
+| `export_selection` | `to`, optional `person`, optional `year` (`YYYY`), optional `manifest` | Plan or `copy_verify` of the matching originals and sidecars. `person` selects `confirmed` labels only | Write | `--apply` |
+| `export_pdf` | `to`, optional `person`, optional `year` | A PDF derivative in `to`. Each page captions a confirmed name and, when `person_age` has a number, the age. A photo with no confirmed name is captioned with its filename and capture date. SHA-256 of the PDF is in the report | Write | `--apply` |
+
+`year` is the capture year. The PDF sits beside the copied originals and does not replace them. `verify-manifest` still covers the originals. A destination inside a source is refused.
+
+The dark grid has no tool. `thumbnail` is the agent's preview, cached outside the library, as it is today.
+
+## Sequencing
+
+Each unit is one tool group plus the window that calls it, on synthetic fixtures. The source fingerprint is the same before and after. The MCP client test is the gate. A screenshot covers the window.
+
+1. **Tool conventions.** Paging, `--apply`, `confirm: true`, and the refused names. A test calls a new name and a refused name.
+2. **`paths` and `paths_set`.** Defaults resolve with no hard-coded disk. A data directory inside a source fails.
+3. **`import` and `provenance`.** One synthetic tree of each source kind. Sidecar timestamps and GPS survive. Each source's hash listing matches.
+4. **`duplicates` and `dedup_refresh`.** The same bytes in two sources are one hash, two provenance rows, two untouched sources.
+5. **Notes.** `note_get`, `note_set`, then the ratings and flags window.
+6. **Events.** `events`, `event_order`, `event_merge`, `event_split`, then the window. Three checks, folders unchanged.
+7. **Albums.** `albums`, `album_import`, `album_add`, then the sidebar.
+8. **Smart albums.** `smart_album_put`, `smart_album_query`.
+9. **Places.** `places`, then the plot. `fixtures/jpeg-gps` is the sample.
+10. **Faces.** `faces_status`, `faces_run`, `contact_sheet` with the deterministic stand-in.
+11. **Names.** `person_confirm`, `person_propagate`, `person_labels`. Below the threshold, labels stay empty. A suggested label does not appear in a file.
+12. **Age.** `person_set_birthdate`, `person_age`. A file with only mtime returns `age_years: null`.
+13. **Exports.** `export_selection`, `export_pdf`, then `verify-manifest` on the originals. The PDF captions use confirmed names.
+
+## Reunion, as an agent would run it
+
+All of this uses synthetic fixtures.
+
+1. `paths` and, with `--apply`, `paths_set` for the library and staging directory the person named.
+2. `import` four times, once per source kind, with a contributor label. Read the plan, then run with `--apply`.
+3. `dedup_refresh` with `--apply`, then `duplicates`.
+4. `faces_run` with `--apply`, then `contact_sheet`.
+5. `person_confirm` with `confirm: true` and `--apply` for the cluster the person named.
+6. `person_propagate` with `confirm: true`, `--apply`, and the strict threshold.
+7. `person_set_birthdate` with `confirm: true` and `--apply`.
+8. `person_age` for one hash, then `export_selection` and `export_pdf` for that confirmed name and for one capture year.
+
+## Risks
+
+Contact sheets must page. Embeddings stay in the data folder so a tool response stays within the MCP message bound. A loose threshold would mark the wrong face; the mark it writes is `suggested`, and captions ignore it. A shared zip and an export can carry the same album title from two contributors; provenance keeps the contributor on each row. The shell still holds its listing in memory; the tools page, and the window should follow before a very large library.
+
+## Open questions for the Software Lead
+
+1. What numeric value is the strict propagation default?
+2. On export, is the organization file enough, or does a confirmed name also become a sidecar beside the exported original?
+3. For an account export, is every folder an album, or only folders that are not a year bucket?
+4. Does Places stay a plot with no tiles?
