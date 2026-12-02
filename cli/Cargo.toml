@@ -12,6 +12,10 @@ repository.workspace = true
 name = "albumen"
 path = "src/main.rs"
 
+[features]
+default = []
+onnx = ["albumen-mcp/onnx"]
+
 [dependencies]
 albumen-ingest = { path = "../ingest" }
 albumen-mcp = { path = "../mcp" }

@@ -3,6 +3,9 @@
 //! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
 //! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, and `albumen family`.
 //!
+//! With `--features onnx`, `albumen faces export` reads photo roots and writes
+//! unnamed face candidates outside them. Those roots stay read-only.
+//!
 //! Export is `copy_verify` across a library. It does not modify sources and
 //! it does not overwrite a destination that differs. Without `--apply` or
 //! `--execute` it prints the plan and writes nothing. Takeout and iCloud
@@ -24,6 +27,8 @@ use albumen_ingest::{
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
+#[cfg(feature = "onnx")]
+mod faces;
 mod family;
 mod gui;
 mod receive;
@@ -31,7 +36,7 @@ mod receive;
 #[derive(Debug, Parser)]
 #[command(
     name = "albumen",
-    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, and family namespaces. Export, import, and family writes require --apply or --execute. ledger and platform-dirs create nothing."
+    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, and family namespaces. Export, import, and family writes require --apply or --execute. ledger and platform-dirs create nothing. Build with --features onnx for faces export, which reads photo roots and writes unnamed face candidates outside them."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -140,6 +145,14 @@ enum Command {
         /// Same as `--apply`.
         #[arg(long)]
         execute: bool,
+    },
+    /// Unnamed face candidates from read-only photo roots.
+    ///
+    /// YuNet detects faces and SFace embeds them. Compiled with `--features onnx`.
+    #[cfg(feature = "onnx")]
+    Faces {
+        #[command(subcommand)]
+        action: faces::Command,
     },
     /// Per-member namespaces, a signed album manifest, invite, and revoke.
     Family {
@@ -344,6 +357,8 @@ fn run() -> Result<(), IngestError> {
             println!("report {}", report.display());
             Ok(())
         }
+        #[cfg(feature = "onnx")]
+        Command::Faces { action } => faces::run(action),
         Command::Family { action } => family::run(action),
         Command::Receive { action } => receive::run(action),
         Command::Ledger {

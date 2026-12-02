@@ -2,6 +2,9 @@
 # one of them under OR). The exceptions below are crates that were already in
 # the tree before this policy, each limited to the extra license it needs.
 # A new crate that needs anything else fails `cargo deny check licenses`.
+# hmac-sha256 and webpki-roots are reached through the optional `onnx` feature
+# (`cargo deny --all-features`). hmac-sha256 checks the ONNX Runtime download.
+# webpki-roots is the CA set ureq uses for the pinned model download.
 
 [graph]
 all-features = false
@@ -14,6 +17,7 @@ exceptions = [
     { crate = "aws-lc-sys", allow = ["BSD-3-Clause", "ISC", "MIT-0"] },
     { crate = "curve25519-dalek", allow = ["BSD-3-Clause"] },
     { crate = "ed25519-dalek", allow = ["BSD-3-Clause"] },
+    { crate = "hmac-sha256", allow = ["ISC"] },
     { crate = "icu_collections", allow = ["Unicode-3.0"] },
     { crate = "icu_locale_core", allow = ["Unicode-3.0"] },
     { crate = "icu_normalizer", allow = ["Unicode-3.0"] },
@@ -30,6 +34,7 @@ exceptions = [
     { crate = "tinystr", allow = ["Unicode-3.0"] },
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
     { crate = "untrusted", allow = ["ISC"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     { crate = "writeable", allow = ["Unicode-3.0"] },
     { crate = "yoke", allow = ["Unicode-3.0"] },
     { crate = "yoke-derive", allow = ["Unicode-3.0"] },

@@ -15,7 +15,7 @@ path = "src/main.rs"
 [dependencies]
 albumen-ingest = { path = "../ingest" }
 clap = { version = "4", features = ["derive"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
 sha2 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -40,7 +40,7 @@ onnx = ["dep:ort", "dep:ndarray", "dep:ureq"]
 
 [dev-dependencies]
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 albumen-ingest = { path = "../ingest" }
 tempfile = "3"
 

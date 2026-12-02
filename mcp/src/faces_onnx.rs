@@ -220,6 +220,92 @@ fn embed(session: &mut Session, input_name: &str, aligned: &RgbImage) -> Result<
     Ok(embedding)
 }
 
+pub(super) struct SessionEncoder {
+    yunet: Session,
+    sface: Session,
+    yunet_input: String,
+    sface_input: String,
+}
+
+impl SessionEncoder {
+    /// Check each pinned SHA-256, then build the sessions.
+    ///
+    /// A mismatch returns before `commit_from_file`. Telemetry stays off.
+    pub(super) fn load(yunet_path: &Path, sface_path: &Path) -> Result<Self, String> {
+        super::export::verify_model_file(yunet_path, super::YUNET_SHA256)?;
+        super::export::verify_model_file(sface_path, super::SFACE_SHA256)?;
+        let env = ort::init()
+            .with_telemetry(false)
+            .build()
+            .map_err(|err| err.to_string())?;
+        let yunet = Session::builder(&env)
+            .and_then(|mut builder| builder.commit_from_file(yunet_path))
+            .map_err(|err| err.to_string())?;
+        let sface = Session::builder(&env)
+            .and_then(|mut builder| builder.commit_from_file(sface_path))
+            .map_err(|err| err.to_string())?;
+        let yunet_input = yunet
+            .inputs()
+            .first()
+            .map(|input| input.name().to_string())
+            .ok_or_else(|| "YuNet has no input".to_string())?;
+        let sface_input = sface
+            .inputs()
+            .first()
+            .map(|input| input.name().to_string())
+            .ok_or_else(|| "SFace has no input".to_string())?;
+        Ok(Self {
+            yunet,
+            sface,
+            yunet_input,
+            sface_input,
+        })
+    }
+}
+
+impl super::export::FaceEncoder for SessionEncoder {
+    fn encode(&mut self, image: &RgbImage) -> Result<Vec<super::export::FaceHit>, String> {
+        let detections = detect(&mut self.yunet, &self.yunet_input, image)?;
+        let mut hits = Vec::with_capacity(detections.len());
+        for detection in detections {
+            let aligned = geom::align_face(image, detection.landmarks);
+            let embedding = embed(&mut self.sface, &self.sface_input, &aligned)?;
+            hits.push(super::export::FaceHit {
+                x: detection.x,
+                y: detection.y,
+                w: detection.w,
+                h: detection.h,
+                confidence: detection.score,
+                embedding,
+            });
+        }
+        Ok(hits)
+    }
+}
+
+pub(super) fn export_roots(
+    roots: &[std::path::PathBuf],
+    out: &Path,
+    data_dir: &Path,
+    log: &mut dyn FnMut(&str),
+) -> Result<super::export::Report, String> {
+    super::export::refuse_outputs(roots, out, data_dir)?;
+    let dir = data_dir.join("faces").join("models");
+    let fetch = |url: &str| download(url);
+    let (yunet, sface) = super::export::prepare_pinned_models(&dir, true, &fetch, log)?;
+    let mut encoder = SessionEncoder::load(&yunet, &sface)?;
+    super::export::export_with(
+        &super::export::Request {
+            roots,
+            out,
+            data_dir,
+            model_id: super::SFACE.id,
+        },
+        &mut encoder,
+        log,
+    )
+}
+
 fn jpeg(image: &RgbImage) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut bytes);

@@ -18,9 +18,22 @@ use crate::import;
 #[path = "face_geom.rs"]
 mod geom;
 
+#[path = "faces_export.rs"]
+pub mod export;
+
 #[cfg(feature = "onnx")]
 #[path = "faces_onnx.rs"]
 mod onnx;
+
+#[cfg(feature = "onnx")]
+pub fn export_onnx(
+    roots: &[PathBuf],
+    out: &Path,
+    data_dir: &Path,
+    log: &mut dyn FnMut(&str),
+) -> Result<export::Report, String> {
+    onnx::export_roots(roots, out, data_dir, log)
+}
 
 pub const SYNTHETIC_MODEL: &str = "synthetic-1";
 pub const YUNET_SHA256: &str = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
@@ -239,8 +252,8 @@ pub fn ensure_model(
             return Ok(dest);
         }
         return Err(format!(
-            "model {} does not match the pinned SHA-256",
-            model.file_name
+            "model {} SHA-256 {got} does not match the pinned {}",
+            model.file_name, model.sha256
         ));
     }
     if !consent {
