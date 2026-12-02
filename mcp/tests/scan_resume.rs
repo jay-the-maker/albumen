@@ -133,9 +133,8 @@ fn a_relaunch_appends_directories_after_the_checkpoint() {
     fs::write(added.join("two.jpg"), b"y").unwrap();
     // Directory mtime is whole seconds. Move the root forward so the
     // checkpoint cannot match it in the same second as the first scan.
-    let root = fs::File::open(&library).unwrap();
-    root.set_modified(SystemTime::now() + Duration::from_secs(30))
-        .unwrap();
+    // A read-only open cannot set that time on Windows.
+    bump_dir_mtime(&library);
     let second = library_scan::scan(&library, None).unwrap();
     assert!(second.finished);
     assert!(
@@ -203,6 +202,29 @@ fn run_scan_stream(home: &std::path::Path, library: &std::path::Path) {
     let status = child.wait().unwrap();
     drop(stdin);
     assert!(status.success(), "{err}");
+}
+
+fn bump_dir_mtime(dir: &std::path::Path) {
+    let when = SystemTime::now() + Duration::from_secs(30);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let handle = fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap();
+        handle
+            .set_times(fs::FileTimes::new().set_modified(when))
+            .unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        let handle = fs::File::open(dir).unwrap();
+        handle.set_modified(when).unwrap();
+    }
 }
 
 fn activity_resumed_count(log: &str) -> u64 {
