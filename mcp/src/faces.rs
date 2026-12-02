@@ -15,6 +15,13 @@ use serde_json::{json, Value};
 
 use crate::import;
 
+#[path = "face_geom.rs"]
+mod geom;
+
+#[cfg(feature = "onnx")]
+#[path = "faces_onnx.rs"]
+mod onnx;
+
 pub const SYNTHETIC_MODEL: &str = "synthetic-1";
 pub const YUNET_SHA256: &str = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4";
 pub const SFACE_SHA256: &str = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79";
@@ -64,7 +71,7 @@ pub fn status(process_library: &Path) -> Result<Value, String> {
         "clusters": clusters.len(),
         "unlabeled": unlabeled,
         "cutoff": index.get("cutoff").cloned().unwrap_or(Value::Null),
-        "onnx_compiled": false,
+        "onnx_compiled": cfg!(feature = "onnx"),
     }))
 }
 
@@ -152,7 +159,7 @@ pub fn run(
         .unwrap_or("synthetic");
     let consent = map.get("consent").and_then(Value::as_bool).unwrap_or(false);
     if backend == "onnx" {
-        return prepare_onnx(process_library, consent);
+        return onnx_backend(process_library, consent, apply, gate);
     }
     if backend != "synthetic" {
         return Err("backend must be synthetic or onnx".to_string());
@@ -162,7 +169,7 @@ pub fn run(
     found.sort_by(|left, right| left.path.cmp(&right.path));
     let faces = cluster(found);
     if apply {
-        write_index(process_library, &faces)?;
+        write_index(process_library, &faces, SYNTHETIC_MODEL)?;
     }
     Ok(json!({
         "model_id": SYNTHETIC_MODEL,
@@ -175,10 +182,31 @@ pub fn run(
     }))
 }
 
+#[cfg(feature = "onnx")]
+fn onnx_backend(
+    process_library: &Path,
+    consent: bool,
+    apply: bool,
+    gate: &str,
+) -> Result<Value, String> {
+    onnx::run(process_library, consent, apply, gate)
+}
+
+#[cfg(not(feature = "onnx"))]
+fn onnx_backend(
+    process_library: &Path,
+    consent: bool,
+    apply: bool,
+    gate: &str,
+) -> Result<Value, String> {
+    let _ = (apply, gate);
+    prepare_onnx(process_library, consent)
+}
+
 /// Download pinned weights only when `consent` is true, then check SHA-256.
 ///
-/// This build does not run the ONNX graphs. A verified download still does
-/// not invent detections.
+/// Without the `onnx` feature this build does not run the graphs.
+#[cfg(not(feature = "onnx"))]
 pub fn prepare_onnx(process_library: &Path, consent: bool) -> Result<Value, String> {
     let dir = faces_dir(process_library)?.join("models");
     if !consent {
@@ -241,8 +269,15 @@ pub fn ensure_model(
 }
 
 fn download_https(url: &str) -> Result<Vec<u8>, String> {
-    let _ = url;
-    Err("this build does not download models unless a test supplies the bytes".to_string())
+    #[cfg(feature = "onnx")]
+    {
+        onnx::download(url)
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = url;
+        Err("this build does not download models unless a test supplies the bytes".to_string())
+    }
 }
 
 struct Found {
@@ -398,7 +433,7 @@ fn cosine(left: &[f32], right: &[f32]) -> f32 {
     }
 }
 
-fn write_index(process_library: &Path, faces: &[Face]) -> Result<(), String> {
+fn write_index(process_library: &Path, faces: &[Face], model_id: &str) -> Result<(), String> {
     let dir = faces_dir(process_library)?;
     let crops = dir.join("crops");
     dest::create_dir_all(&crops).map_err(|err| err.to_string())?;
@@ -420,15 +455,31 @@ fn write_index(process_library: &Path, faces: &[Face]) -> Result<(), String> {
             "embedding": face.embedding,
             "name": name,
             "state": state,
-            "model_id": SYNTHETIC_MODEL,
+            "model_id": model_id,
         }));
     }
-    let doc = json!({
+    let same_model = previous["model_id"].as_str() == Some(model_id);
+    let mut doc = json!({
         "version": 1,
-        "model_id": SYNTHETIC_MODEL,
-        "cutoff": previous.get("cutoff").cloned().unwrap_or(Value::Null),
+        "model_id": model_id,
+        "cutoff": if same_model {
+            previous.get("cutoff").cloned().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
         "faces": rows,
     });
+    if same_model {
+        if let Some(cutoff_model) = previous.get("cutoff_model_id") {
+            doc["cutoff_model_id"] = cutoff_model.clone();
+        }
+    }
+    if model_id == SFACE.id {
+        doc["detector_id"] = json!(YUNET.id);
+        doc["detector_file"] = json!(YUNET.file_name);
+        doc["embedder_id"] = json!(SFACE.id);
+        doc["embedder_file"] = json!(SFACE.file_name);
+    }
     write_json(&dir.join("index.json"), &doc)
 }
 

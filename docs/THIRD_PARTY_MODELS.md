@@ -41,6 +41,21 @@ The hash is the SHA-256 of the file bytes at that commit (the Git LFS object), n
 
 The hash is the SHA-256 of the file bytes at that commit (the Git LFS object), not the hash of the LFS pointer.
 
+## ONNX Runtime
+
+The `onnx` feature of `albumen-mcp` links [ort](https://github.com/pykeio/ort) `2.0.0-rc.15`.
+
+| | |
+| --- | --- |
+| Crate | `ort` 2.0.0-rc.15 |
+| License | MIT OR Apache-2.0 |
+| Text source | `LICENSE-MIT` and `LICENSE-APACHE` in the ort repository |
+| License URL | https://github.com/pykeio/ort/blob/v2.0.0-rc.15/LICENSE-MIT |
+
+`ort` does not vendor the runtime. With the `onnx` feature, `ort-sys` downloads the CPU build of Microsoft ONNX Runtime 1.31.0 at compile time from `https://cdn.pyke.io/0/pyke:ort-rs/ms@1.31.0/`, checks the archive SHA-256 published in ort-sys `build/download/dist.tsv`, and statically links `libonnxruntime`. The feature set is `none` (no CUDA or other accelerator). Default builds do not enable the feature, so they do not fetch the runtime.
+
+ONNX Runtime itself is MIT licensed: https://github.com/microsoft/onnxruntime/blob/main/LICENSE
+
 ## What is not used
 
 Quantized siblings of these files are not the pinned weights. `insightface` weights are not used. Apple Vision is not a backend in this tree.
