@@ -144,12 +144,12 @@ Default events remain capture days until a person or an agent reorders, merges, 
 | Tool | Inputs | Outputs | Read or write | Confirmation |
 | --- | --- | --- | --- | --- |
 | `albums` | optional `cursor` | Page of albums: id, name, origin (`imported` or `user`), count | Read | |
-| `album_import` | `from` (an on-disk library database, or an export tree) | Plan of album names and member hashes. With `--apply`: rows in the data folder. The database stays `mode=ro&immutable=1` | Write | `--apply` |
+| `album_import` | `from` (an account-export tree, or a `.photoslibrary` package), optional `kind`, optional `to` | Plan of album names, member hashes, and gaps. With `--apply`: imported rows in the data folder. User albums stay | Write | `--apply` |
 | `album_add` | `name`, `sha256s` | The album id | Write | `--apply` |
 | `smart_album_put` | `name`, `rules` (rating, flag, camera, ISO day range, album, has GPS, person, label state) | The smart album id | Write | `--apply` |
 | `smart_album_query` | `id` or inline `rules`, optional `cursor` | One page of paths and hashes | Read | |
 
-`album_import` rebuilds imported membership from the source. User albums stay. SwiftUI strings stay free of other product names. The sidebar title is Albums.
+`album_import` rebuilds imported membership from one source. User albums stay. An account export uses album folders. A `metadata.json` title is the album name when it is present; otherwise the folder name is the name. A Photos library is a `.photoslibrary` package. Its database is never opened in place. The database files are copied into staging, or into the data folder when staging is unset, the copy is checked by SHA-256, and only the copy is opened `mode=ro&immutable=1`. The package is fingerprinted before and after. A schema other than `ZASSET` or `ZGENERICASSET`, with `ZGENERICALBUM` or `ZALBUM`, and a `Z_*ASSETS` join, fails with the tables that were found. Albums bind to SHA-256 through provenance. A file with no provenance row, or a library asset whose file is not in the package, is a gap on the album and is not dropped. The sidebar is Library (Events, Photos), Albums, then Smart Albums and Places. SwiftUI strings stay free of other product names.
 
 ### Places
 

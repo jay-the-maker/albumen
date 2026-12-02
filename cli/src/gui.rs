@@ -136,6 +136,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             let page = events_page(library);
             return write_html(stream, server, &page);
         }
+        if query_value(path, "view").as_deref() == Some("albums") {
+            let page = albums_page(library, path);
+            return write_html(stream, server, &page);
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -147,7 +151,8 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             || path == "/api/paths"
             || path == "/api/paths-set"
             || path == "/api/note"
-            || path == "/api/event")
+            || path == "/api/event"
+            || path == "/api/album")
     {
         let body = body_after_headers(&buf);
         let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
@@ -175,6 +180,11 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             }
         } else if path == "/api/note" {
             match library.note_set_from_window(&value) {
+                Ok(value) => value,
+                Err(err) => json!({"error": err}),
+            }
+        } else if path == "/api/album" {
+            match library.album_from_window(&value) {
                 Ok(value) => value,
                 Err(err) => json!({"error": err}),
             }
@@ -875,6 +885,149 @@ document.addEventListener("keydown", (event) => {
   post(body);
 });
 </script>"#;
+
+fn albums_page(library: &Library, path: &str) -> String {
+    let id = query_value(path, "id");
+    let mut args = json!({});
+    if let Some(id) = &id {
+        args["id"] = json!(id);
+    }
+    let listed = match library.call("albums", &args) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let all = match library.call("albums", &json!({})) {
+        Ok(value) => value,
+        Err(_) => json!({}),
+    };
+    let error = listed.get("error").and_then(Value::as_str).unwrap_or("");
+    let mut detail = String::new();
+    if let Some(albums) = listed.get("albums").and_then(Value::as_array) {
+        for album in albums {
+            let name = album["name"].as_str().unwrap_or("");
+            let origin = album["origin"].as_str().unwrap_or("");
+            let count = album["count"].as_u64().unwrap_or(0);
+            detail.push_str(&format!(
+                "<article class=\"album\"><h2>{}</h2><p class=\"meta\">{} · {}</p>",
+                html_escape(name),
+                html_escape(origin),
+                if count == 1 {
+                    "1 photo".to_string()
+                } else {
+                    format!("{count} photos")
+                }
+            ));
+            if let Some(gaps) = album.get("gaps").and_then(Value::as_array) {
+                if !gaps.is_empty() {
+                    detail.push_str("<ul class=\"gaps\">");
+                    for gap in gaps {
+                        let path = gap["original_path"].as_str().unwrap_or("");
+                        let reason = gap["reason"].as_str().unwrap_or("");
+                        detail.push_str(&format!(
+                            "<li>{} — {}</li>",
+                            html_escape(path),
+                            html_escape(reason)
+                        ));
+                    }
+                    detail.push_str("</ul>");
+                }
+            }
+            detail.push_str("</article>");
+        }
+    }
+    if detail.is_empty() {
+        detail = "<p class=\"empty\">No albums yet.</p>".to_string();
+    }
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error\">{}</p>", html_escape(error))
+    };
+    let current = id
+        .as_deref()
+        .map(|id| format!("album:{id}"))
+        .unwrap_or_else(|| "albums".to_string());
+    layout(
+        "Albumen albums",
+        &current,
+        &all,
+        &format!("{error_html}{detail}"),
+    )
+}
+
+fn layout(title: &str, current: &str, albums: &Value, main: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>{title}</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+.app {{ display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }}
+nav {{ background: #101218; padding: 22px 14px; border-right: 1px solid #2c313a; }}
+nav h1 {{ font-size: 18px; margin: 0 0 18px; }}
+nav h2 {{ font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: #8b919c; margin: 16px 8px 6px; }}
+nav a, nav .later {{ display: block; color: #e8eaed; text-decoration: none; padding: 6px 8px; border-radius: 8px; }}
+nav a.current {{ background: #1c1f26; }}
+nav .sub {{ padding-left: 18px; }}
+nav .later {{ color: #6d7380; }}
+main {{ padding: 28px 22px 48px; }}
+.album {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 14px 16px; margin: 0 0 12px; }}
+.album h2 {{ margin: 0 0 6px; font-size: 18px; }}
+.meta {{ color: #aeb4be; margin: 0; }}
+.gaps {{ margin: 10px 0 0; padding-left: 18px; }}
+.gaps li {{ margin: 4px 0; }}
+.error {{ color: #f0c4c0; }}
+</style></head><body>
+<div class="app">
+{nav}
+<main>
+{main}
+</main>
+</div>
+</body></html>"#,
+        title = html_escape(title),
+        nav = sidebar(current, albums),
+        main = main,
+    )
+}
+
+fn sidebar(current: &str, albums: &Value) -> String {
+    let mut links = String::new();
+    if let Some(list) = albums.get("albums").and_then(Value::as_array) {
+        for album in list {
+            let id = album["id"].as_str().unwrap_or("");
+            let name = album["name"].as_str().unwrap_or("");
+            let class = if current == format!("album:{id}") {
+                "sub current"
+            } else {
+                "sub"
+            };
+            links.push_str(&format!(
+                "<a class=\"{class}\" href=\"/?view=albums&amp;id={}\">{}</a>",
+                attr_escape(id),
+                html_escape(name)
+            ));
+        }
+    }
+    let albums_class = if current == "albums" { "current" } else { "" };
+    format!(
+        r#"<nav>
+<h1>Albumen</h1>
+<h2>Library</h2>
+<a class="sub" href="/?view=events">Events</a>
+<a class="sub" href="/?view=ratings">Photos</a>
+<h2>Albums</h2>
+<a class="{albums_class}" href="/?view=albums">All albums</a>
+{links}
+<h2>Smart Albums</h2>
+<p class="later">Later</p>
+<h2>Places</h2>
+<p class="later">Later</p>
+</nav>"#,
+        albums_class = albums_class,
+        links = links,
+    )
+}
 
 fn events_page(library: &Library) -> String {
     let listed = match library.call("events", &json!({})) {

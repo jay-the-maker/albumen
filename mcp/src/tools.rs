@@ -148,8 +148,15 @@ impl Library {
             "event_order" => crate::events::order(&self.root, &args, true, "window"),
             "event_merge" => crate::events::merge(&self.root, &args, true, "window"),
             "event_split" => crate::events::split(&self.root, &args, true, "window"),
+            "album_import" => crate::albums::import(&self.root, &args, true, "window"),
+            "album_add" => crate::albums::add(&self.root, &args, true, "window"),
             _ => Err("that write is not available from the window".to_string()),
         }
+    }
+
+    /// An album click in the sidebar. The person is at the window, so this applies.
+    pub fn album_from_window(&self, arguments: &Value) -> Result<Value, String> {
+        self.event_from_window(arguments)
     }
 
     pub fn tool_defs(&self) -> Vec<Value> {
@@ -171,6 +178,9 @@ impl Library {
             event_order_def(),
             event_merge_def(),
             event_split_def(),
+            albums_def(),
+            album_import_def(),
+            album_add_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -200,6 +210,9 @@ impl Library {
             "event_order" => self.event_order(arguments),
             "event_merge" => self.event_merge(arguments),
             "event_split" => self.event_split(arguments),
+            "albums" => self.albums(arguments),
+            "album_import" => self.album_import(arguments),
+            "album_add" => self.album_add(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -529,6 +542,18 @@ impl Library {
 
     fn event_split(&self, arguments: &Value) -> Result<Value, String> {
         crate::events::split(&self.root, arguments, self.apply, "process")
+    }
+
+    fn albums(&self, arguments: &Value) -> Result<Value, String> {
+        crate::albums::list(&self.root, arguments)
+    }
+
+    fn album_import(&self, arguments: &Value) -> Result<Value, String> {
+        crate::albums::import(&self.root, arguments, self.apply, "process")
+    }
+
+    fn album_add(&self, arguments: &Value) -> Result<Value, String> {
+        crate::albums::add(&self.root, arguments, self.apply, "process")
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1101,6 +1126,55 @@ fn event_split_def() -> Value {
                 "name": {"type": "string"}
             },
             "required": ["id", "sha256s", "name"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn albums_def() -> Value {
+    json!({
+        "name": "albums",
+        "description": "Read albums. Each album has a name, an origin of imported or user, member hashes, and any gaps. A gap is a source file that did not match a provenance row, or a library asset whose file is missing. One page. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn album_import_def() -> Value {
+    json!({
+        "name": "album_import",
+        "description": "Read albums from an account-export tree or a Photos library package and record them in the data folder. A Photos database is copied out of the package, checked by SHA-256, and only that copy is opened. The package is not opened as a database. Membership is SHA-256 through provenance. A missing original is a gap. User albums stay. An unrecognized Photos schema fails instead of guessing. Returns a plan and writes the album rows only when albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "from": {"type": "string"},
+                "kind": {"type": "string", "enum": ["account-export", "photos-library"]},
+                "to": {"type": "string", "description": "Directory for the database copy. Outside the package."}
+            },
+            "required": ["from"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn album_add_def() -> Value {
+    json!({
+        "name": "album_add",
+        "description": "Add a user album, or add hashes to the user album of this name. The album lives in the data folder. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "sha256s": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["name", "sha256s"],
             "additionalProperties": false
         }
     })
