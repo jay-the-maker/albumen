@@ -133,6 +133,8 @@ impl Library {
             paths_set_def(),
             import_def(),
             provenance_def(),
+            duplicates_def(),
+            dedup_refresh_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -154,6 +156,8 @@ impl Library {
             "paths_set" => self.paths_set(arguments),
             "import" => self.import(arguments),
             "provenance" => self.provenance(arguments),
+            "duplicates" => self.duplicates(arguments),
+            "dedup_refresh" => self.dedup_refresh(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -440,6 +444,25 @@ impl Library {
         let cursor = optional_string(arguments, "cursor")?;
         let limit = optional_limit(arguments)?.unwrap_or(100) as usize;
         crate::import::provenance(&self.root, sha256, path, cursor, limit)
+    }
+
+    fn duplicates(&self, arguments: &Value) -> Result<Value, String> {
+        let map = arguments_object(arguments)?;
+        for key in map.keys() {
+            if key != "cursor" && key != "limit" {
+                return Err(format!("unknown duplicates field {key}"));
+            }
+        }
+        let cursor = optional_string(arguments, "cursor")?;
+        let limit = optional_limit(arguments)?.unwrap_or(100) as usize;
+        crate::dedup::duplicates(&self.root, cursor, limit)
+    }
+
+    fn dedup_refresh(&self, arguments: &Value) -> Result<Value, String> {
+        if arguments.as_object().is_some_and(|map| !map.is_empty()) {
+            return Err("dedup_refresh takes no arguments".to_string());
+        }
+        crate::dedup::refresh(&self.root, self.apply)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -861,7 +884,7 @@ fn paths_set_def() -> Value {
 fn import_def() -> Value {
     json!({
         "name": "import",
-        "description": "Copy a read-only source into staging through copy_verify. kind is folder, synced-folder, account-export, or shared-zip. Records source, album, contributor, original path, and imported_at for each SHA-256. A hash already stored is one item and another provenance row. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. The source is not modified.",
+        "description": "Copy a read-only source into staging through copy_verify. kind is folder, synced-folder, account-export, or shared-zip. Records source, album, contributor, original path, imported_at, and last_seen for each SHA-256. Importing the same sha256, kind, album, contributor, and original path again updates last_seen and does not add a row. A different kind, album, contributor, or original path adds a row. Capture time is EXIF DateTimeOriginal with its offset, else the sidecar photoTakenTime, and never file mtime. When those two differ by more than 120 seconds the row keeps both and leaves the resolved time empty for review. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. The source is not modified.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -880,7 +903,7 @@ fn import_def() -> Value {
 fn provenance_def() -> Value {
     json!({
         "name": "provenance",
-        "description": "Read provenance rows for one SHA-256 or path. One page. Writes nothing.",
+        "description": "Read provenance rows for one SHA-256 or path. Each row has the source, album, contributor, original path, imported_at, last_seen, and the capture decision. One page. Writes nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -889,6 +912,33 @@ fn provenance_def() -> Value {
                 "cursor": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 0}
             },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn duplicates_def() -> Value {
+    json!({
+        "name": "duplicates",
+        "description": "Read duplicate groups. A group is one SHA-256 with more than one stored path or more than one provenance source. Uses the data-folder index when dedup_refresh has written it, and otherwise groups the provenance log without writing. One page.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn dedup_refresh_def() -> Value {
+    json!({
+        "name": "dedup_refresh",
+        "description": "Group stored items by SHA-256 and record that index in the data folder. Sources and stored originals stay in place. Nothing is unlinked. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
             "additionalProperties": false
         }
     })

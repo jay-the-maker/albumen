@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Read-only import of four source kinds, with one provenance row per copy.
+//! Read-only import of four source kinds, with provenance in the data folder.
 //!
-//! Copies go through `copy_verify`. A SHA-256 already stored is one item and
-//! another provenance row. Sources are only read.
+//! Copies go through `copy_verify`. A SHA-256 already stored is one item.
+//! The same source identity updates `last_seen` and does not add a row.
+//! A different kind, album, contributor, or original path does. Sources are
+//! only read. Capture time is EXIF `DateTimeOriginal` plus its offset, then
+//! the sidecar `photoTakenTime`, and never the file mtime.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -17,7 +20,11 @@ use zip::ZipArchive;
 
 use crate::paths;
 
-const PROVENANCE: &str = "provenance.jsonl";
+pub(crate) const PROVENANCE: &str = "provenance.jsonl";
+
+/// Two capture clocks within this many seconds are the same instant.
+/// A wider gap is recorded and left unresolved for a person to review.
+pub(crate) const CAPTURE_CONFLICT_SECS: i64 = 120;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -98,10 +105,16 @@ pub fn import(
         Kind::Folder | Kind::SyncedFolder | Kind::AccountExport => walk_members(from, album)?,
     };
     let provenance_path = data_dir.join(PROVENANCE);
-    let mut known = load_hashes(&provenance_path)?;
+    let mut rows = load_rows(&provenance_path)?;
+    let mut known = hashes_from(&rows);
     let imported_at = utc_now();
     let mut items = Vec::new();
-    let mut next_id = next_id(&provenance_path)?;
+    let mut next_id = next_row_id(&rows);
+    let content_root: &Path = if kind == Kind::SharedZip {
+        &scratch
+    } else {
+        from
+    };
     for member in &members {
         let hash = sha256_hex(&member.readable).map_err(|err| err.to_string())?;
         let (status, stored_path) = if let Some(stored) = known.get(&hash) {
@@ -114,19 +127,22 @@ pub fn import(
             known.insert(hash.clone(), placed.stored_path.clone());
             (placed.status, placed.stored_path)
         };
-        if apply && status != "copy" {
-            let row = json!({
-                "id": next_id.to_string(),
-                "sha256": hash,
-                "kind": kind.as_str(),
-                "album": member.album,
-                "contributor": contributor,
-                "original_path": member.original_path,
-                "stored_path": stored_path,
-                "imported_at": imported_at,
-            });
-            next_id += 1;
-            dest::append_line(&provenance_path, &row.to_string()).map_err(|err| err.to_string())?;
+        let capture = capture_for(content_root, &member.readable, &member.original_path);
+        if apply {
+            remember_row(
+                &mut rows,
+                &mut next_id,
+                &Seen {
+                    hash: &hash,
+                    kind,
+                    album: member.album.as_deref(),
+                    contributor,
+                    original_path: &member.original_path,
+                    stored_path: &stored_path,
+                    seen_at: &imported_at,
+                    capture: &capture,
+                },
+            );
         }
         items.push(json!({
             "sha256": hash,
@@ -134,7 +150,11 @@ pub fn import(
             "album": member.album,
             "stored_path": stored_path,
             "status": status,
+            "capture": capture,
         }));
+    }
+    if apply {
+        write_rows(&provenance_path, &rows)?;
     }
     let mut sidecars = Vec::new();
     if kind == Kind::AccountExport && apply {
@@ -241,7 +261,13 @@ fn write_capture_sidecars(
             Ok(value) => value,
             Err(_) => continue,
         };
-        let Some(sidecar) = capture_sidecar(&value, partner) else {
+        let capture = items
+            .iter()
+            .find(|other| other["original_path"].as_str() == Some(partner))
+            .and_then(|other| other.get("capture"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let Some(sidecar) = capture_sidecar(&value, partner, &capture) else {
             continue;
         };
         let dest = staging.join(&stored_partner);
@@ -284,7 +310,7 @@ fn json_partner(original: &str) -> Option<&str> {
         .filter(|partner| !partner.is_empty())
 }
 
-fn capture_sidecar(value: &Value, partner: &str) -> Option<Vec<u8>> {
+fn capture_sidecar(value: &Value, partner: &str, capture: &Value) -> Option<Vec<u8>> {
     let taken = value
         .pointer("/photoTakenTime/timestamp")
         .and_then(Value::as_str)
@@ -314,6 +340,9 @@ fn capture_sidecar(value: &Value, partner: &str) -> Option<Vec<u8>> {
         if let Some(alt) = alt {
             map.insert("altitude".to_string(), json!(alt));
         }
+    }
+    if capture.as_object().is_some() {
+        map.insert("capture".to_string(), capture.clone());
     }
     let mut bytes = serde_json::to_vec(&Value::Object(map)).ok()?;
     bytes.push(b'\n');
@@ -502,41 +531,451 @@ fn unsafe_component(part: &str) -> bool {
     part.is_empty() || part == "." || part == ".." || part.contains('\0') || part.contains('\\')
 }
 
-fn load_hashes(path: &Path) -> Result<HashMap<String, String>, String> {
-    let mut known = HashMap::new();
+pub(crate) fn data_folder(process_library: &Path) -> Result<PathBuf, String> {
+    let resolved = paths::read(process_library)?;
+    resolved["data_dir"]["path"]
+        .as_str()
+        .map(PathBuf::from)
+        .ok_or_else(|| "data folder is unset".to_string())
+}
+
+pub(crate) fn load_rows(path: &Path) -> Result<Vec<Value>, String> {
     if !path.exists() {
-        return Ok(known);
+        return Ok(Vec::new());
     }
     let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let mut rows = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
             continue;
         }
-        let value: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
-        if let (Some(hash), Some(stored)) = (
-            value.get("sha256").and_then(Value::as_str),
-            value.get("stored_path").and_then(Value::as_str),
-        ) {
-            known.insert(hash.to_string(), stored.to_string());
-        }
+        rows.push(serde_json::from_str(line).map_err(|err| err.to_string())?);
     }
-    Ok(known)
+    Ok(rows)
 }
 
-fn next_id(path: &Path) -> Result<u64, String> {
-    if !path.exists() {
-        return Ok(1);
+fn hashes_from(rows: &[Value]) -> HashMap<String, String> {
+    let mut known = HashMap::new();
+    for row in rows {
+        if let (Some(hash), Some(stored)) = (row["sha256"].as_str(), row["stored_path"].as_str()) {
+            known
+                .entry(hash.to_string())
+                .or_insert_with(|| stored.to_string());
+        }
     }
-    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
-    let mut max = 0u64;
-    for line in text.lines() {
-        if let Ok(value) = serde_json::from_str::<Value>(line) {
-            if let Some(id) = value.get("id").and_then(Value::as_str) {
-                max = max.max(id.parse().unwrap_or(0));
+    known
+}
+
+fn next_row_id(rows: &[Value]) -> u64 {
+    rows.iter()
+        .filter_map(|row| row["id"].as_str())
+        .filter_map(|id| id.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        + 1
+}
+
+fn album_text(value: Option<&Value>) -> &str {
+    value.and_then(Value::as_str).unwrap_or("")
+}
+
+struct Seen<'a> {
+    hash: &'a str,
+    kind: Kind,
+    album: Option<&'a str>,
+    contributor: &'a str,
+    original_path: &'a str,
+    stored_path: &'a str,
+    seen_at: &'a str,
+    capture: &'a Value,
+}
+
+fn remember_row(rows: &mut Vec<Value>, next_id: &mut u64, seen: &Seen<'_>) {
+    let album_key = seen.album.unwrap_or("");
+    if let Some(row) = rows.iter_mut().find(|row| {
+        row["sha256"].as_str() == Some(seen.hash)
+            && row["kind"].as_str() == Some(seen.kind.as_str())
+            && album_text(row.get("album")) == album_key
+            && row["contributor"].as_str() == Some(seen.contributor)
+            && row["original_path"].as_str() == Some(seen.original_path)
+    }) {
+        row["last_seen"] = json!(seen.seen_at);
+        row["capture"] = seen.capture.clone();
+        return;
+    }
+    rows.push(json!({
+        "id": next_id.to_string(),
+        "sha256": seen.hash,
+        "kind": seen.kind.as_str(),
+        "album": seen.album,
+        "contributor": seen.contributor,
+        "original_path": seen.original_path,
+        "stored_path": seen.stored_path,
+        "imported_at": seen.seen_at,
+        "last_seen": seen.seen_at,
+        "capture": seen.capture,
+    }));
+    *next_id += 1;
+}
+
+fn write_rows(path: &Path, rows: &[Value]) -> Result<(), String> {
+    if rows.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+    }
+    let partial = path.with_extension(format!("jsonl.partial-{}-{}", std::process::id(), nanos()));
+    {
+        let mut file = dest::create_file(&partial).map_err(|err| err.to_string())?;
+        for row in rows {
+            writeln!(file, "{row}").map_err(|err| err.to_string())?;
+        }
+        file.sync_all().map_err(|err| err.to_string())?;
+    }
+    dest::rename(&partial, path).map_err(|err| err.to_string())?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dest::sync_dir(parent).map_err(|err| err.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn capture_for(content_root: &Path, readable: &Path, original: &str) -> Value {
+    if original.ends_with(".json") {
+        return resolve_capture(None, None, None);
+    }
+    let (exif, offset) = exif_from_file(readable);
+    let sidecar = sidecar_utc(content_root, original);
+    resolve_capture(exif.as_deref(), offset.as_deref(), sidecar.as_deref())
+}
+
+fn sidecar_utc(content_root: &Path, original: &str) -> Option<String> {
+    for suffix in [".supplemental-metadata.json", ".json"] {
+        let path = content_root.join(format!("{original}{suffix}"));
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(taken) = value
+            .pointer("/photoTakenTime/timestamp")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if let Ok(secs) = taken.parse::<i64>() {
+            return Some(utc_from_secs(secs));
+        }
+    }
+    None
+}
+
+fn resolve_capture(exif: Option<&str>, exif_offset: Option<&str>, sidecar: Option<&str>) -> Value {
+    let exif_instant = exif.and_then(|text| instant_of_civil(text, exif_offset));
+    let sidecar_instant = sidecar.and_then(instant_of_utc);
+    let (from, resolved, conflict) = match (exif, sidecar, exif_instant, sidecar_instant) {
+        (Some(_), Some(_), Some(exif_at), Some(sidecar_at))
+            if (exif_at - sidecar_at).abs() > CAPTURE_CONFLICT_SECS =>
+        {
+            ("conflict", None, true)
+        }
+        (Some(exif), _, _, _) => ("exif", Some(display_exif(exif, exif_offset)), false),
+        (None, Some(sidecar), _, _) => ("sidecar", Some(sidecar.to_string()), false),
+        _ => ("none", None, false),
+    };
+    json!({
+        "exif": exif,
+        "exif_offset": exif_offset,
+        "sidecar": sidecar,
+        "resolved": resolved,
+        "from": from,
+        "conflict": conflict,
+        "threshold_seconds": CAPTURE_CONFLICT_SECS,
+    })
+}
+
+fn display_exif(civil: &str, offset: Option<&str>) -> String {
+    match offset {
+        Some(offset) => format!("{civil}{offset}"),
+        None => civil.to_string(),
+    }
+}
+
+fn exif_from_file(path: &Path) -> (Option<String>, Option<String>) {
+    let Ok(bytes) = fs::read(path) else {
+        return (None, None);
+    };
+    let Some(tiff) = jpeg_exif(&bytes) else {
+        return (None, None);
+    };
+    tiff_datetime(tiff).unwrap_or((None, None))
+}
+
+fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut index = 2;
+    while index + 4 < bytes.len() {
+        if bytes[index] != 0xFF {
+            return None;
+        }
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[index];
+        index += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if index + 2 > bytes.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
+        if len < 2 || index + len > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[index + 2..index + len];
+        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
+            return Some(&payload[6..]);
+        }
+        index += len;
+    }
+    None
+}
+
+fn tiff_datetime(tiff: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_u16(tiff, 2, little)? != 42 {
+        return None;
+    }
+    let ifd = read_u32(tiff, 4, little)? as usize;
+    let mut datetime = None;
+    let mut offset_original = None;
+    let mut offset_generic = None;
+    read_ifd(
+        tiff,
+        ifd,
+        little,
+        true,
+        &mut datetime,
+        &mut offset_original,
+        &mut offset_generic,
+    )?;
+    let offset = offset_original.or(offset_generic);
+    let datetime = datetime.and_then(|text| normalize_exif_datetime(&text));
+    Some((datetime, normalize_offset(offset.as_deref())))
+}
+
+fn read_ifd(
+    tiff: &[u8],
+    ifd: usize,
+    little: bool,
+    follow_exif: bool,
+    datetime: &mut Option<String>,
+    offset_original: &mut Option<String>,
+    offset_generic: &mut Option<String>,
+) -> Option<()> {
+    let count = read_u16(tiff, ifd, little)? as usize;
+    let mut exif_ptr = None;
+    for entry_index in 0..count {
+        let entry = ifd + 2 + entry_index * 12;
+        let tag = read_u16(tiff, entry, little)?;
+        let kind = read_u16(tiff, entry + 2, little)?;
+        let count = read_u32(tiff, entry + 4, little)? as usize;
+        let value_field = entry + 8;
+        if tag == 0x8769 && follow_exif {
+            exif_ptr = Some(read_u32(tiff, value_field, little)? as usize);
+        }
+        if kind == 2 {
+            let text = read_ascii(tiff, value_field, count, little);
+            match tag {
+                0x9003 => datetime.clone_from(&text),
+                0x9011 => offset_original.clone_from(&text),
+                0x9010 => offset_generic.clone_from(&text),
+                _ => {}
             }
         }
     }
-    Ok(max + 1)
+    if let Some(ptr) = exif_ptr {
+        read_ifd(
+            tiff,
+            ptr,
+            little,
+            false,
+            datetime,
+            offset_original,
+            offset_generic,
+        )?;
+    }
+    Some(())
+}
+
+fn read_ascii(tiff: &[u8], value_field: usize, count: usize, little: bool) -> Option<String> {
+    if count == 0 {
+        return None;
+    }
+    let bytes = if count <= 4 {
+        tiff.get(value_field..value_field + count)?
+    } else {
+        let offset = read_u32(tiff, value_field, little)? as usize;
+        tiff.get(offset..offset.checked_add(count)?)?
+    };
+    let text = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_end_matches('\0')
+        .trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn normalize_exif_datetime(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let text = &text[..19];
+    let bytes = text.as_bytes();
+    let digits =
+        |range: std::ops::Range<usize>| bytes[range].iter().all(|byte| byte.is_ascii_digit());
+    if !(digits(0..4)
+        && bytes[4] == b':'
+        && digits(5..7)
+        && bytes[7] == b':'
+        && digits(8..10)
+        && bytes[10] == b' '
+        && digits(11..13)
+        && bytes[13] == b':'
+        && digits(14..16)
+        && bytes[16] == b':'
+        && digits(17..19))
+    {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}T{}",
+        &text[0..4],
+        &text[5..7],
+        &text[8..10],
+        &text[11..19]
+    ))
+}
+
+fn normalize_offset(text: Option<&str>) -> Option<String> {
+    let text = text?.trim();
+    if text == "Z" || text == "+00:00" || text == "-00:00" {
+        return Some("Z".to_string());
+    }
+    let bytes = text.as_bytes();
+    let ok = (bytes.len() == 6 || bytes.len() == 9)
+        && (bytes[0] == b'+' || bytes[0] == b'-')
+        && bytes[1..3].iter().all(|byte| byte.is_ascii_digit())
+        && bytes[3] == b':'
+        && bytes[4..6].iter().all(|byte| byte.is_ascii_digit())
+        && (bytes.len() == 6
+            || (bytes[6] == b':' && bytes[7..9].iter().all(|byte| byte.is_ascii_digit())));
+    if ok {
+        Some(text.to_string())
+    } else {
+        None
+    }
+}
+
+fn instant_of_civil(civil: &str, offset: Option<&str>) -> Option<i64> {
+    let civil = civil.get(..19)?;
+    let utc = unix_from_civil(civil)?;
+    match offset {
+        Some(offset) => Some(utc - offset_seconds(offset)?),
+        None => Some(utc),
+    }
+}
+
+fn read_u16(bytes: &[u8], offset: usize, little: bool) -> Option<u16> {
+    let chunk = bytes.get(offset..offset + 2)?;
+    Some(if little {
+        u16::from_le_bytes([chunk[0], chunk[1]])
+    } else {
+        u16::from_be_bytes([chunk[0], chunk[1]])
+    })
+}
+
+fn read_u32(bytes: &[u8], offset: usize, little: bool) -> Option<u32> {
+    let chunk = bytes.get(offset..offset + 4)?;
+    Some(if little {
+        u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+    } else {
+        u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+    })
+}
+
+fn instant_of_utc(text: &str) -> Option<i64> {
+    let civil = text.strip_suffix('Z')?.get(..19)?;
+    unix_from_civil(civil)
+}
+
+fn offset_seconds(offset: &str) -> Option<i64> {
+    if offset == "Z" {
+        return Some(0);
+    }
+    let sign: i64 = if offset.starts_with('+') {
+        1
+    } else if offset.starts_with('-') {
+        -1
+    } else {
+        return None;
+    };
+    let hours: i64 = offset.get(1..3)?.parse().ok()?;
+    let mins: i64 = offset.get(4..6)?.parse().ok()?;
+    let secs: i64 = if offset.len() > 6 {
+        offset.get(7..9)?.parse().ok()?
+    } else {
+        0
+    };
+    Some(sign * (hours * 3600 + mins * 60 + secs))
+}
+
+fn unix_from_civil(civil: &str) -> Option<i64> {
+    let year: i32 = civil.get(0..4)?.parse().ok()?;
+    let month: u32 = civil.get(5..7)?.parse().ok()?;
+    let day: u32 = civil.get(8..10)?.parse().ok()?;
+    let hour: u32 = civil.get(11..13)?.parse().ok()?;
+    let minute: u32 = civil.get(14..16)?.parse().ok()?;
+    let second: u32 = civil.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let year64 = year as i64;
+    let y = if month <= 2 { year64 - 1 } else { year64 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u64;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    Some(days * 86_400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64)
 }
 
 fn utc_now() -> String {
@@ -578,4 +1017,97 @@ fn nanos() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_uses_exif_then_sidecar_and_flags_a_wide_gap() {
+        let exif = "2018-05-06T07:08:09";
+        let sidecar = "2020-09-13T12:26:40Z";
+        let conflict = resolve_capture(Some(exif), None, Some(sidecar));
+        assert_eq!(conflict["from"], "conflict");
+        assert_eq!(conflict["conflict"], true);
+        assert!(conflict["resolved"].is_null());
+        assert_eq!(conflict["exif"], exif);
+        assert_eq!(conflict["sidecar"], sidecar);
+        assert!(conflict.get("mtime").is_none());
+        assert_eq!(conflict["threshold_seconds"], CAPTURE_CONFLICT_SECS);
+
+        let only_exif = resolve_capture(Some(exif), Some("+02:00"), None);
+        assert_eq!(only_exif["from"], "exif");
+        assert_eq!(only_exif["conflict"], false);
+        assert_eq!(only_exif["resolved"], "2018-05-06T07:08:09+02:00");
+
+        let only_sidecar = resolve_capture(None, None, Some(sidecar));
+        assert_eq!(only_sidecar["from"], "sidecar");
+        assert_eq!(only_sidecar["resolved"], sidecar);
+
+        let close = "2018-05-06T07:10:09Z";
+        let agreed = resolve_capture(Some(exif), Some("Z"), Some(close));
+        assert_eq!(agreed["from"], "exif");
+        assert_eq!(agreed["conflict"], false);
+        assert_eq!(agreed["resolved"], "2018-05-06T07:08:09Z");
+        assert_eq!(agreed["sidecar"], close);
+
+        let apart = "2018-05-06T07:10:10Z";
+        let flagged = resolve_capture(Some(exif), Some("Z"), Some(apart));
+        assert_eq!(flagged["from"], "conflict");
+        assert!(flagged["resolved"].is_null());
+        assert_eq!(flagged["exif"], exif);
+        assert_eq!(flagged["sidecar"], apart);
+
+        let none = resolve_capture(None, None, None);
+        assert_eq!(none["from"], "none");
+        assert!(none["resolved"].is_null());
+        assert_eq!(none["conflict"], false);
+
+        assert_eq!(
+            unix_from_civil("2020-09-13T12:26:40").unwrap(),
+            1_600_000_000
+        );
+    }
+
+    #[test]
+    fn reads_datetime_original_from_a_minimal_jpeg() {
+        let exif = "2018:05:06 07:08:09";
+        let jpeg = minimal_exif_jpeg(exif);
+        let tiff = jpeg_exif(&jpeg).expect("app1");
+        let (datetime, offset) = tiff_datetime(tiff).expect("tiff");
+        assert_eq!(datetime.as_deref(), Some("2018-05-06T07:08:09"));
+        assert!(offset.is_none());
+    }
+
+    fn minimal_exif_jpeg(datetime: &str) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"II");
+        payload.extend_from_slice(&42u16.to_le_bytes());
+        payload.extend_from_slice(&8u32.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&0x8769u16.to_le_bytes());
+        payload.extend_from_slice(&4u16.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        let exif_ifd = 8u32 + 2 + 12 + 4;
+        payload.extend_from_slice(&exif_ifd.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(&1u16.to_le_bytes());
+        payload.extend_from_slice(&0x9003u16.to_le_bytes());
+        payload.extend_from_slice(&2u16.to_le_bytes());
+        payload.extend_from_slice(&20u32.to_le_bytes());
+        let value_off = exif_ifd + 2 + 12 + 4;
+        payload.extend_from_slice(&value_off.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(datetime.as_bytes());
+        payload.push(0);
+        let mut app = Vec::new();
+        app.extend_from_slice(b"Exif\0\0");
+        app.extend_from_slice(&payload);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&((app.len() + 2) as u16).to_be_bytes());
+        jpeg.extend_from_slice(&app);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
 }

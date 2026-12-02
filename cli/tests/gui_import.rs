@@ -32,13 +32,15 @@ fn the_page_imports_and_shows_provenance() {
     fs::create_dir(&home).unwrap();
     fs::create_dir_all(source.join("Album")).unwrap();
     fs::create_dir(&staging).unwrap();
-    fs::write(source.join("Album/note.txt"), b"synthetic-reunion-gui\n").unwrap();
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/jpeg-gps/IMG_0001.jpg");
+    fs::copy(&fixture, source.join("Album/photo.jpg")).unwrap();
     let library = dir.path().join("library");
     fs::create_dir(&library).unwrap();
     let before = format!(
         "{} {}",
-        mtime(&source.join("Album/note.txt")),
-        sha256_hex(&source.join("Album/note.txt")).unwrap()
+        mtime(&source.join("Album/photo.jpg")),
+        sha256_hex(&source.join("Album/photo.jpg")).unwrap()
     );
 
     let plain = start(&library, &home, false);
@@ -50,26 +52,45 @@ fn the_page_imports_and_shows_provenance() {
     let plan = get(&plain.url, &plan_path);
     assert!(plan.contains(">Plan</p>"), "{plan}");
     assert!(plan.contains("Plan: 1 to copy"), "{plan}");
-    assert!(!staging.join("Album/note.txt").exists());
+    assert!(!staging.join("Album/photo.jpg").exists());
 
     let open = start(&library, &home, true);
     let done = get(&open.url, &plan_path);
     assert!(done.contains(">Imported</p>"), "{done}");
     assert!(done.contains("Copied 1"), "{done}");
     assert_eq!(
-        fs::read(staging.join("Album/note.txt")).unwrap(),
-        b"synthetic-reunion-gui\n"
+        fs::read(staging.join("Album/photo.jpg")).unwrap(),
+        fs::read(&fixture).unwrap()
     );
-    let hash = sha256_hex(&staging.join("Album/note.txt")).unwrap();
-    let prov = get(&open.url, &format!("/?view=provenance&sha256={hash}"));
+    let hash = sha256_hex(&staging.join("Album/photo.jpg")).unwrap();
+    let prov_path = format!(
+        "/?view=provenance&sha256={hash}&to={}",
+        encode(staging.to_str().unwrap())
+    );
+    let prov = get(&open.url, &prov_path);
     assert!(prov.contains(">Provenance</p>"), "{prov}");
     assert!(prov.contains("contributor-a"), "{prov}");
+    assert!(prov.contains("folder"), "{prov}");
+    assert!(prov.contains("Album"), "{prov}");
+    assert!(prov.contains("<article class=\"row\""), "{prov}");
+    assert_eq!(prov.matches("<article class=\"row\"").count(), 1, "{prov}");
+    assert!(prov.contains("<time datetime=\""), "{prov}");
+    assert!(prov.contains("<img class=\"thumb\""), "{prov}");
+    assert!(prov.contains("<details id=\"raw\">"), "{prov}");
     assert!(prov.contains(&hash), "{prov}");
+    let preview = get_bytes(
+        &open.url,
+        &format!(
+            "/preview?stored=Album/photo.jpg&to={}",
+            encode(staging.to_str().unwrap())
+        ),
+    );
+    assert!(preview.starts_with(&[0xFF, 0xD8]), "preview is a JPEG");
     assert_eq!(
         format!(
             "{} {}",
-            mtime(&source.join("Album/note.txt")),
-            sha256_hex(&source.join("Album/note.txt")).unwrap()
+            mtime(&source.join("Album/photo.jpg")),
+            sha256_hex(&source.join("Album/photo.jpg")).unwrap()
         ),
         before
     );
@@ -81,10 +102,12 @@ fn the_page_imports_and_shows_provenance() {
     .unwrap();
     shoot(&plain.url, &plan_path, "import-plan.png");
     shoot(&open.url, &plan_path, "import-copied.png");
-    shoot(
-        &open.url,
-        &format!("/?view=provenance&sha256={hash}"),
-        "import-provenance.png",
+    shoot(&open.url, &prov_path, "import-provenance.png");
+    let again = get(&open.url, &prov_path);
+    assert_eq!(
+        again.matches("<article class=\"row\"").count(),
+        1,
+        "{again}"
     );
 }
 
@@ -152,6 +175,30 @@ fn get(base: &str, path: &str) -> String {
                 if let Ok(body) = read_body(stream) {
                     if !body.is_empty() {
                         return body;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("GET {path} failed");
+}
+
+fn get_bytes(base: &str, path: &str) -> Vec<u8> {
+    let host = base.trim_start_matches("http://").trim_end_matches('/');
+    for _ in 0..20 {
+        if let Ok(mut stream) = TcpStream::connect(host) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            if write!(
+                stream,
+                "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+            )
+            .is_ok()
+            {
+                let mut buf = Vec::new();
+                if stream.read_to_end(&mut buf).is_ok() {
+                    if let Some(index) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+                        return buf[index + 4..].to_vec();
                     }
                 }
             }

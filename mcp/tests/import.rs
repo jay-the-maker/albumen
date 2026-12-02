@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Four read-only source kinds. Every source tree's fingerprint matches
-//! before and after. A repeated hash is one stored file and two provenance rows.
+//! before and after. The same import identity updates last_seen. A different
+//! source kind or album adds a row. A wide EXIF and sidecar gap stays unresolved.
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -116,10 +117,63 @@ fn import_keeps_sources_and_records_provenance() {
         .map(|row| row["contributor"].as_str().unwrap())
         .collect();
     assert_eq!(contributors, ["contributor-a", "contributor-b"]);
-    assert!(rows["rows"][0]["imported_at"]
-        .as_str()
+    let imported_at = rows["rows"][0]["imported_at"].as_str().unwrap().to_string();
+    assert!(imported_at.ends_with('Z'), "{imported_at}");
+    assert_eq!(rows["rows"][0]["last_seen"].as_str().unwrap(), imported_at);
+
+    let again = writing
+        .call(
+            "import",
+            &json!({
+                "from": folder,
+                "kind": "folder",
+                "contributor": "contributor-a",
+                "album": "Album",
+                "to": staging,
+            }),
+        )
+        .unwrap();
+    assert_eq!(again["verified_skip"], 1);
+    assert_eq!(again["copied"], 0);
+    let rows = writing
+        .call("provenance", &json!({"sha256": hash}))
+        .unwrap();
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 2, "{rows}");
+    assert_eq!(
+        rows["rows"][0]["imported_at"].as_str().unwrap(),
+        imported_at
+    );
+    let last_seen = rows["rows"][0]["last_seen"].as_str().unwrap();
+    assert!(last_seen.ends_with('Z'), "{last_seen}");
+    assert!(
+        last_seen >= imported_at.as_str(),
+        "{last_seen} {imported_at}"
+    );
+
+    let other_album = writing
+        .call(
+            "import",
+            &json!({
+                "from": folder,
+                "kind": "folder",
+                "contributor": "contributor-a",
+                "album": "Other",
+                "to": staging,
+            }),
+        )
+        .unwrap();
+    assert_eq!(other_album["copied"], 0, "{other_album}");
+    let rows = writing
+        .call("provenance", &json!({"sha256": hash}))
+        .unwrap();
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 3, "{rows}");
+    let albums: Vec<_> = rows["rows"]
+        .as_array()
         .unwrap()
-        .ends_with('Z'));
+        .iter()
+        .map(|row| row["album"].as_str().unwrap_or(""))
+        .collect();
+    assert!(albums.contains(&"Other"), "{albums:?}");
 
     let exported = writing
         .call(
@@ -148,6 +202,26 @@ fn import_keeps_sources_and_records_provenance() {
     assert!(albumen.contains("2020-09-13T12:26:40Z"), "{albumen}");
     assert!(albumen.contains("37.5"), "{albumen}");
     assert!(!albumen.contains(exif), "{albumen}");
+    let albumen_json: serde_json::Value = serde_json::from_str(&albumen).unwrap();
+    assert_eq!(albumen_json["capture"]["from"], "conflict");
+    assert_eq!(albumen_json["capture"]["conflict"], true);
+    assert!(albumen_json["capture"]["resolved"].is_null());
+    assert_eq!(albumen_json["capture"]["exif"], "2018-05-06T07:08:09");
+    assert_eq!(albumen_json["capture"]["sidecar"], "2020-09-13T12:26:40Z");
+    assert!(albumen_json["capture"].get("mtime").is_none(), "{albumen}");
+    let photo_hash = exported["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["original_path"] == "Trip/photo.jpg")
+        .unwrap()["sha256"]
+        .as_str()
+        .unwrap();
+    let photo_rows = writing
+        .call("provenance", &json!({"sha256": photo_hash}))
+        .unwrap();
+    assert_eq!(photo_rows["rows"][0]["capture"]["from"], "conflict");
+    assert!(photo_rows["rows"][0]["capture"]["resolved"].is_null());
     let source_mtime = mtime_secs(&photo);
     let copy_mtime = mtime_secs(&staging.join("Trip/photo.jpg"));
     assert_eq!(copy_mtime, source_mtime);
@@ -181,7 +255,7 @@ fn exif_jpeg(datetime: &str) -> Vec<u8> {
     assert_eq!(datetime.len(), 19);
     let mut payload = Vec::new();
     payload.extend_from_slice(b"II");
-    payload.extend_from_slice(&2u16.to_le_bytes());
+    payload.extend_from_slice(&42u16.to_le_bytes());
     payload.extend_from_slice(&8u32.to_le_bytes());
     payload.extend_from_slice(&1u16.to_le_bytes());
     payload.extend_from_slice(&0x8769u16.to_le_bytes());

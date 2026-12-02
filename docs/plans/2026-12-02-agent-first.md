@@ -45,7 +45,7 @@ The propagation cutoff is a per-library setting. It has no default. Propagation 
 
 `person_propagate` returns a candidate list ranked by score. It does not write labels. Candidates below the cutoff are left out. Candidates within 0.05 of the cutoff are flagged `uncertain` and are reviewed one by one. Applying a candidate is `person_confirm` with `confirm: true`.
 
-A caption uses a `confirmed` name. A `suggested` name stays suggested and is left out of captions. Age is whole years from the person's stored birthdate (`YYYY-MM-DD`) to the capture date (`DateTimeOriginal`, or the sidecar capture time). A missing capture date or a missing birthdate leaves the age blank. File mtime is not an input to age.
+A caption uses a `confirmed` name. A `suggested` name stays suggested and is left out of captions. Age is whole years from the person's stored birthdate (`YYYY-MM-DD`) to `capture.resolved`. That field is the capture instant defined under Import and provenance. A missing resolved time or a missing birthdate leaves the age blank. File mtime is not an input to age.
 
 ## Tool rules
 
@@ -73,10 +73,30 @@ Inputs are JSON fields. Outputs are one JSON object. `cursor` and `limit` page e
 
 | Tool | Inputs | Outputs | Read or write | Confirmation |
 | --- | --- | --- | --- | --- |
-| `import` | `from`, `kind` (`folder`, `synced-folder`, `account-export`, `shared-zip`), `contributor`, optional `album`, optional `to` | Plan: file count, bytes, sidecar count, provenance rows that would be appended. With `--apply`: copied, verified skip, mismatch, unmatched sidecar, each with SHA-256 | Write | `--apply` |
-| `provenance` | `sha256` or `path`, optional `cursor` | Page of source kind, album, contributor, original relative path, `imported_at` | Read | |
+| `import` | `from`, `kind` (`folder`, `synced-folder`, `account-export`, `shared-zip`), `contributor`, optional `album`, optional `to` | Plan: file count, bytes, sidecar count, provenance rows that would be created or seen again. With `--apply`: copied, verified skip, mismatch, unmatched sidecar, each with SHA-256 | Write | `--apply` |
+| `provenance` | `sha256` or `path`, optional `cursor` | Page of source kind, album, contributor, original relative path, `imported_at`, `last_seen`, and `capture` | Read | |
 
 `import` opens `from` read-only. The copy lands in `to` or the configured staging directory, through `copy_verify`.
+
+A provenance row is unique on `(sha256, kind, album, contributor, original_path)`. Importing that same identity again updates `last_seen` and leaves `imported_at` as the first time. A different kind, album, contributor, or original path adds a row, including when the SHA-256 is already stored. The stored bytes stay one file.
+
+### Capture time
+
+The resolved capture instant is chosen in this order:
+
+1. EXIF `DateTimeOriginal`, combined with `OffsetTimeOriginal` when that tag is present, otherwise `OffsetTime`.
+2. The sidecar `photoTakenTime` timestamp, read as UTC.
+3. Never the file mtime.
+
+Both values are kept on the row when both exist. `capture.from` is `exif`, `sidecar`, `conflict`, or `none`.
+
+When both instants exist and they differ by 120 seconds or less, they are the same instant. `capture.from` is `exif` and `capture.resolved` is the EXIF time, because EXIF is first in the order. The sidecar time stays on the row.
+
+When both exist and they differ by more than 120 seconds, nothing is chosen. `capture.from` is `conflict`, `capture.conflict` is true, and `capture.resolved` is empty so a person can review the row. Age uses `capture.resolved` only, so a conflict leaves the age blank.
+
+An EXIF time with no offset is a civil time. It is stored without a `Z`. The comparison with a sidecar instant treats that civil time as UTC only to measure the gap, and `capture.exif_offset` is empty so the missing zone stays visible.
+
+`person_age`, when it exists, reads this same `capture.resolved`. It does not read mtime and it does not pick a side of a conflict.
 
 ### Duplicates
 

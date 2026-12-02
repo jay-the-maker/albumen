@@ -90,6 +90,9 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
             br#"{"error":"local only"}"#,
         );
     }
+    if method == "GET" && path.starts_with("/preview?") {
+        return preview(stream, library, path);
+    }
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
         if query_value(path, "view").as_deref() == Some("paths") {
             let page = paths_page(library, path);
@@ -99,6 +102,10 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
             || query_value(path, "view").as_deref() == Some("provenance")
         {
             let page = import_page(library, path);
+            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+        }
+        if query_value(path, "view").as_deref() == Some("duplicates") {
+            let page = duplicates_page(library, path);
             return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
         }
         let confirm = query_flag(path, "confirm");
@@ -324,34 +331,304 @@ fn import_page(library: &Library, path: &str) -> String {
             .unwrap_or("Import")
             .to_string()
     };
+    let staging = query_value(path, "to");
+    let rows_html = result
+        .get("rows")
+        .and_then(Value::as_array)
+        .map(|rows| provenance_rows(rows, staging.as_deref()))
+        .unwrap_or_default();
+    page_shell(&Page {
+        title: "Albumen import",
+        lead: "Sources are only read. Copies are checked with SHA-256.",
+        state,
+        summary: &summary,
+        error,
+        rows: &rows_html,
+        raw: &result,
+        note: "The source folder is unchanged.",
+    })
+}
+
+fn duplicates_page(library: &Library, path: &str) -> String {
+    let refresh = if query_flag(path, "refresh") {
+        match library.call("dedup_refresh", &json!({})) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        }
+    } else {
+        json!({})
+    };
+    let listed = match library.call("duplicates", &json!({})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let error = refresh
+        .get("error")
+        .or_else(|| listed.get("error"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let state = if error.is_some() {
+        "Refused"
+    } else if refresh.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        "Plan"
+    } else if refresh.get("applied").and_then(Value::as_bool) == Some(true) {
+        "Indexed"
+    } else {
+        "Duplicates"
+    };
+    let summary = if refresh.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        format!(
+            "Plan: {}. No file is removed.",
+            group_count(refresh["groups"].as_u64().unwrap_or(0))
+        )
+    } else if refresh.get("applied").and_then(Value::as_bool) == Some(true) {
+        format!(
+            "Recorded {}. No file is removed.",
+            group_count(refresh["groups"].as_u64().unwrap_or(0))
+        )
+    } else if let Some(groups) = listed.get("groups").and_then(Value::as_array) {
+        group_count(groups.len() as u64)
+    } else {
+        "Duplicates".to_string()
+    };
+    let staging = query_value(path, "to");
+    let rows_html = listed
+        .get("groups")
+        .and_then(Value::as_array)
+        .map(|groups| duplicate_rows(groups, staging.as_deref()))
+        .unwrap_or_default();
+    let mut raw = json!({"duplicates": listed});
+    if refresh.as_object().is_some_and(|map| !map.is_empty()) {
+        raw["dedup_refresh"] = refresh;
+    }
+    page_shell(&Page {
+        title: "Albumen duplicates",
+        lead: "Same bytes stay one item. Every copy stays where it is.",
+        state,
+        summary: &summary,
+        error: error.as_deref(),
+        rows: &rows_html,
+        raw: &raw,
+        note: "No file is removed.",
+    })
+}
+
+struct Page<'a> {
+    title: &'a str,
+    lead: &'a str,
+    state: &'a str,
+    summary: &'a str,
+    error: Option<&'a str>,
+    rows: &'a str,
+    raw: &'a Value,
+    note: &'a str,
+}
+
+fn page_shell(page: &Page<'_>) -> String {
+    let error_block = page
+        .error
+        .map(|text| format!("<p class=\"error\" id=\"error\">{}</p>", html_escape(text)))
+        .unwrap_or_default();
     format!(
         r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Albumen import</title>
+<html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <style>
 :root {{ color-scheme: dark; }}
 body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
 main {{ max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }}
 h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
-p.lead {{ color: #aeb4be; }}
+p.lead, .meta time, .meta .path {{ color: #aeb4be; }}
+.row {{ display: flex; gap: 16px; align-items: center; background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 12px; margin: 12px 0; }}
+.thumb {{ width: 72px; height: 72px; border-radius: 8px; object-fit: cover; background: #2a2e37; flex: none; display: grid; place-items: center; color: #aeb4be; font-size: 12px; letter-spacing: 0.04em; }}
+.meta p {{ margin: 0; }}
+.review {{ color: #f0d7a0; }}
+details {{ margin-top: 16px; }}
 pre {{ white-space: pre-wrap; word-break: break-all; background: #1c1f26; border: 1px solid #2c313a; border-radius: 10px; padding: 16px; }}
 .error {{ color: #f0c4c0; }}
 </style></head><body>
 <main>
 <h1>Albumen</h1>
-<p class="lead">Sources are only read. Copies are checked with SHA-256.</p>
+<p class="lead">{lead}</p>
 <p class="state" id="state">{state}</p>
 <p id="summary">{summary}</p>
 {error_block}
-<pre id="raw">{raw}</pre>
-<p id="source-note">The source folder is unchanged.</p>
+{rows}
+<details id="raw"><summary>Record</summary><pre>{raw}</pre></details>
+<p id="source-note">{note}</p>
 </main></body></html>"#,
-        state = state,
-        summary = html_escape(&summary),
-        error_block = error
-            .map(|text| format!("<p class=\"error\" id=\"error\">{}</p>", html_escape(text)))
-            .unwrap_or_default(),
-        raw = html_escape(&result.to_string()),
+        title = html_escape(page.title),
+        lead = html_escape(page.lead),
+        state = html_escape(page.state),
+        summary = html_escape(page.summary),
+        error_block = error_block,
+        rows = page.rows,
+        raw = html_escape(&page.raw.to_string()),
+        note = html_escape(page.note),
     )
+}
+
+fn group_count(count: u64) -> String {
+    if count == 1 {
+        "1 duplicate group".to_string()
+    } else {
+        format!("{count} duplicate groups")
+    }
+}
+
+fn provenance_rows(rows: &[Value], staging: Option<&str>) -> String {
+    let mut html = String::from("<div class=\"rows\">");
+    for row in rows {
+        let kind = row["kind"].as_str().unwrap_or("");
+        let album = row["album"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .unwrap_or("—");
+        let contributor = row["contributor"].as_str().unwrap_or("");
+        let imported = row["imported_at"].as_str().unwrap_or("");
+        let stored = row["stored_path"].as_str().unwrap_or("");
+        let review = if row["capture"]["conflict"].as_bool() == Some(true) {
+            "<p class=\"review\">Capture times differ and need review</p>"
+        } else {
+            ""
+        };
+        html.push_str(&format!(
+            r#"<article class="row">{thumb}<div class="meta"><p class="source">{kind}</p><p class="album">{album}</p><p class="contributor">{contributor}</p><time datetime="{imported}">{imported}</time>{review}</div></article>"#,
+            thumb = thumb_markup(stored, staging),
+            kind = html_escape(kind),
+            album = html_escape(album),
+            contributor = html_escape(contributor),
+            imported = html_escape(imported),
+            review = review,
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn duplicate_rows(groups: &[Value], staging: Option<&str>) -> String {
+    let mut html = String::from("<div class=\"rows\">");
+    for group in groups {
+        let stored = group["paths"]
+            .as_array()
+            .and_then(|paths| paths.first())
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let hash = group["sha256"].as_str().unwrap_or("");
+        let mut sources = String::new();
+        if let Some(list) = group["sources"].as_array() {
+            for source in list {
+                let kind = source["kind"].as_str().unwrap_or("");
+                let album = source["album"].as_str().unwrap_or("");
+                let contributor = source["contributor"].as_str().unwrap_or("");
+                let original = source["original_path"].as_str().unwrap_or("");
+                sources.push_str(&format!(
+                    "<p class=\"source\">{} · {} · {}</p><p class=\"path\">{}</p>",
+                    html_escape(kind),
+                    html_escape(album),
+                    html_escape(contributor),
+                    html_escape(original)
+                ));
+            }
+        }
+        html.push_str(&format!(
+            r#"<article class="row">{thumb}<div class="meta"><p class="album">{count} copies</p>{sources}<p class="path">{hash}</p></div></article>"#,
+            thumb = thumb_markup(stored, staging),
+            count = group["sources"].as_array().map(Vec::len).unwrap_or(0),
+            sources = sources,
+            hash = html_escape(hash),
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+fn thumb_markup(stored: &str, staging: Option<&str>) -> String {
+    let ext = stored.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp") {
+        let mut url = format!("/preview?stored={}", percent_encode(stored));
+        if let Some(staging) = staging {
+            if !staging.is_empty() {
+                url.push_str("&to=");
+                url.push_str(&percent_encode(staging));
+            }
+        }
+        format!(
+            "<img class=\"thumb\" alt=\"\" src=\"{}\">",
+            html_escape(&url)
+        )
+    } else {
+        let label = if ext.is_empty() {
+            "FILE".to_string()
+        } else {
+            ext.to_ascii_uppercase()
+        };
+        format!("<div class=\"thumb\">{}</div>", html_escape(&label))
+    }
+}
+
+fn preview(stream: &mut TcpStream, library: &Library, path: &str) -> std::io::Result<()> {
+    let Some(stored) = query_value(path, "stored") else {
+        return write_response(stream, 404, "text/plain", b"missing");
+    };
+    if stored.is_empty()
+        || stored
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return write_response(stream, 403, "text/plain", b"refused");
+    }
+    let root = match query_value(path, "to") {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => match library.call("paths", &json!({})) {
+            Ok(value) => match value["staging"]["path"].as_str() {
+                Some(path) => PathBuf::from(path),
+                None => return write_response(stream, 404, "text/plain", b"staging unset"),
+            },
+            Err(err) => {
+                return write_response(stream, 404, "text/plain", err.as_bytes());
+            }
+        },
+    };
+    let Ok(root) = root.canonicalize() else {
+        return write_response(stream, 404, "text/plain", b"missing");
+    };
+    let full = root.join(&stored);
+    let Ok(canon) = full.canonicalize() else {
+        return write_response(stream, 404, "text/plain", b"missing");
+    };
+    if !canon.starts_with(&root) {
+        return write_response(stream, 403, "text/plain", b"refused");
+    }
+    let kind = match canon
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        _ => return write_response(stream, 404, "text/plain", b"not a picture"),
+    };
+    match std::fs::read(&canon) {
+        Ok(bytes) => write_response(stream, 200, kind, &bytes),
+        Err(_) => write_response(stream, 404, "text/plain", b"missing"),
+    }
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn check(library: &Library, action: &str, confirm: bool) -> Value {
