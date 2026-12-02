@@ -756,6 +756,136 @@ fn sidecar_beside(path: &Path) -> Option<String> {
     None
 }
 
+/// GPS from EXIF, then from a sidecar. `(0, 0)` is not a location.
+pub(crate) fn gps_fix(path: &Path) -> Option<(f64, f64, &'static str)> {
+    if let Some(point) = exif_gps(path) {
+        if usable_point(point) {
+            return Some((point.0, point.1, "exif"));
+        }
+    }
+    sidecar_gps(path)
+        .filter(|point| usable_point(*point))
+        .map(|point| (point.0, point.1, "sidecar"))
+}
+
+fn usable_point((latitude, longitude): (f64, f64)) -> bool {
+    latitude.is_finite()
+        && longitude.is_finite()
+        && (-90.0..=90.0).contains(&latitude)
+        && (-180.0..=180.0).contains(&longitude)
+        && !(latitude == 0.0 && longitude == 0.0)
+}
+
+fn exif_gps(path: &Path) -> Option<(f64, f64)> {
+    let bytes = fs::read(path).ok()?;
+    let tiff = jpeg_exif(&bytes)?;
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_u16(tiff, 2, little)? != 42 {
+        return None;
+    }
+    let ifd = read_u32(tiff, 4, little)? as usize;
+    let gps = ifd_pointer(tiff, ifd, little, 0x8825)?;
+    let count = read_u16(tiff, gps, little)? as usize;
+    let mut latitude = None;
+    let mut latitude_ref = None;
+    let mut longitude = None;
+    let mut longitude_ref = None;
+    for index in 0..count {
+        let entry = gps + 2 + index * 12;
+        let tag = read_u16(tiff, entry, little)?;
+        let kind = read_u16(tiff, entry + 2, little)?;
+        let count = read_u32(tiff, entry + 4, little)? as usize;
+        let value_field = entry + 8;
+        match (tag, kind) {
+            (1, 2) => latitude_ref = read_ascii(tiff, value_field, count, little),
+            (3, 2) => longitude_ref = read_ascii(tiff, value_field, count, little),
+            (2, 5) => latitude = read_dms(tiff, value_field, count, little),
+            (4, 5) => longitude = read_dms(tiff, value_field, count, little),
+            _ => {}
+        }
+    }
+    let mut latitude = latitude?;
+    let mut longitude = longitude?;
+    if latitude_ref
+        .as_deref()
+        .is_some_and(|text| text.starts_with('S'))
+    {
+        latitude = -latitude.abs();
+    }
+    if longitude_ref
+        .as_deref()
+        .is_some_and(|text| text.starts_with('W'))
+    {
+        longitude = -longitude.abs();
+    }
+    Some((latitude, longitude))
+}
+
+fn ifd_pointer(tiff: &[u8], ifd: usize, little: bool, tag: u16) -> Option<usize> {
+    let count = read_u16(tiff, ifd, little)? as usize;
+    for index in 0..count {
+        let entry = ifd + 2 + index * 12;
+        if read_u16(tiff, entry, little)? == tag {
+            return Some(read_u32(tiff, entry + 8, little)? as usize);
+        }
+    }
+    None
+}
+
+fn read_dms(tiff: &[u8], value_field: usize, count: usize, little: bool) -> Option<f64> {
+    if count < 3 {
+        return None;
+    }
+    let offset = read_u32(tiff, value_field, little)? as usize;
+    let mut parts = [0.0; 3];
+    for (index, part) in parts.iter_mut().enumerate() {
+        let at = offset + index * 8;
+        let numerator = read_u32(tiff, at, little)? as f64;
+        let denominator = read_u32(tiff, at + 4, little)? as f64;
+        if denominator == 0.0 {
+            return None;
+        }
+        *part = numerator / denominator;
+    }
+    Some(parts[0] + parts[1] / 60.0 + parts[2] / 3600.0)
+}
+
+fn sidecar_gps(path: &Path) -> Option<(f64, f64)> {
+    for suffix in [".albumen.json", ".supplemental-metadata.json", ".json"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let Ok(bytes) = fs::read(PathBuf::from(name)) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(point) = pair_from(&value, "latitude", "longitude") {
+            return Some(point);
+        }
+        if let Some(geo) = value.get("geoData") {
+            if let Some(point) = pair_from(geo, "latitude", "longitude") {
+                return Some(point);
+            }
+        }
+    }
+    None
+}
+
+fn pair_from(value: &Value, lat_key: &str, lon_key: &str) -> Option<(f64, f64)> {
+    Some((
+        value.get(lat_key).and_then(Value::as_f64)?,
+        value.get(lon_key).and_then(Value::as_f64)?,
+    ))
+}
+
 fn exif_from_file(path: &Path) -> (Option<String>, Option<String>) {
     let Ok(bytes) = fs::read(path) else {
         return (None, None);

@@ -184,6 +184,7 @@ impl Library {
             album_add_def(),
             smart_album_put_def(),
             smart_album_query_def(),
+            places_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -218,6 +219,7 @@ impl Library {
             "album_add" => self.album_add(arguments),
             "smart_album_put" => self.smart_album_put(arguments),
             "smart_album_query" => self.smart_album_query(arguments),
+            "places" => self.places(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -567,6 +569,10 @@ impl Library {
 
     fn smart_album_query(&self, arguments: &Value) -> Result<Value, String> {
         crate::smart::query(&self.root, arguments)
+    }
+
+    fn places(&self, arguments: &Value) -> Result<Value, String> {
+        crate::places::list(&self.root, arguments)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1220,6 +1226,32 @@ fn smart_album_query_def() -> Value {
                 "rules": {"type": "object"},
                 "cursor": {"type": "string"},
                 "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn places_def() -> Value {
+    json!({
+        "name": "places",
+        "description": "Read pictures that have a location. EXIF GPS is used first, then a sidecar latitude and longitude. (0, 0) is not a location. Pictures without a location are counted in without_gps and are not in the page. Optional gps is an inclusive south, north, west, east box. One page. This tool does not open a network connection.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0},
+                "gps": {
+                    "type": "object",
+                    "properties": {
+                        "south": {"type": "number"},
+                        "north": {"type": "number"},
+                        "west": {"type": "number"},
+                        "east": {"type": "number"}
+                    },
+                    "required": ["south", "north", "west", "east"],
+                    "additionalProperties": false
+                }
             },
             "additionalProperties": false
         }

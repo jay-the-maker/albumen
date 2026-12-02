@@ -159,7 +159,7 @@ A rule is JSON. A group is `{"op":"and"|"or","rules":[...]}`. A comparison is `{
 | --- | --- | --- | --- | --- |
 | `places` | optional GPS box, optional `cursor` | Page of `{sha256, path, latitude, longitude, captured}` from the scan manifest and sidecars. Photos without GPS are counted and omitted from the page | Read | |
 
-The window plots that page on a dark canvas. The tool opens no network connection and fetches no tiles.
+The window plots that page on a dark latitude and longitude grid drawn in the page. Dots that share a rounded degree are one cluster. The default plot fetches nothing. An online tile layer is off unless the page is opened with `tiles=1`, and that page says locations would leave the computer. No tile provider is configured, so the notice does not load one.
 
 ### Faces and names
 

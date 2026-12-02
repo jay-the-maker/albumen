@@ -144,6 +144,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             let page = smart_page(library, path);
             return write_html(stream, server, &page);
         }
+        if query_value(path, "view").as_deref() == Some("places") {
+            let page = places_page(library, path);
+            return write_html(stream, server, &page);
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -1033,6 +1037,8 @@ main {{ padding: 28px 22px 48px; }}
 .gaps li {{ margin: 4px 0; }}
 .match {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 12px 14px; margin: 0 0 10px; }}
 .match p {{ margin: 0; }}
+.map {{ width: 100%; max-width: 640px; border-radius: 12px; background: #1c1f26; }}
+.dot {{ fill: #f0d7a0; }}
 .error {{ color: #f0c4c0; }}
 </style></head><body>
 <div class="app">
@@ -1100,11 +1106,78 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
 <h2>Smart Albums</h2>
 {smart_links}
 <h2>Places</h2>
-<p class="later">Later</p>
+<a class="{places_class}" href="/?view=places">Map</a>
 </nav>"#,
         albums_class = albums_class,
         links = links,
         smart_links = smart_links,
+        places_class = if current == "places" { "current" } else { "" },
+    )
+}
+
+fn places_page(library: &Library, path: &str) -> String {
+    let tiles = query_flag(path, "tiles");
+    let listed = match library.call("places", &json!({})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let error = listed.get("error").and_then(Value::as_str).unwrap_or("");
+    let without = listed["without_gps"].as_u64().unwrap_or(0);
+    let mut dots = String::new();
+    if let Some(places) = listed.get("places").and_then(Value::as_array) {
+        let mut cells: std::collections::BTreeMap<(i32, i32), u64> =
+            std::collections::BTreeMap::new();
+        for place in places {
+            let lat = place["latitude"].as_f64().unwrap_or(0.0);
+            let lon = place["longitude"].as_f64().unwrap_or(0.0);
+            let key = (lat.round() as i32, lon.round() as i32);
+            *cells.entry(key).or_insert(0) += 1;
+        }
+        for ((lat, lon), count) in cells {
+            let x = ((lon as f64 + 180.0) / 360.0 * 640.0).clamp(8.0, 632.0);
+            let y = ((90.0 - lat as f64) / 180.0 * 320.0).clamp(8.0, 312.0);
+            dots.push_str(&format!(
+                "<circle class=\"dot\" cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"6\"><title>{count}</title></circle>"
+            ));
+        }
+    }
+    let notice = if tiles {
+        "<p id=\"tiles-notice\">Online tiles send these locations off this computer. None are loaded.</p>"
+    } else {
+        ""
+    };
+    let missing = if without == 1 {
+        "1 photo has no location.".to_string()
+    } else {
+        format!("{without} photos have no location.")
+    };
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error\">{}</p>", html_escape(error))
+    };
+    layout(
+        library,
+        "Albumen places",
+        "places",
+        &json!({}),
+        &format!(
+            r##"<h2>Places</h2>
+<p class="meta">{missing}</p>
+{notice}
+{error_html}
+<svg class="map" viewBox="0 0 640 320" role="img" aria-label="Locations on a latitude and longitude grid">
+<rect width="640" height="320" fill="#1c1f26"></rect>
+<line x1="0" y1="160" x2="640" y2="160" stroke="#2c313a"></line>
+<line x1="320" y1="0" x2="320" y2="320" stroke="#2c313a"></line>
+{dots}
+</svg>
+<p class="meta">This map is drawn here. It does not fetch tiles.</p>"##,
+            missing = html_escape(&missing),
+            notice = notice,
+            error_html = error_html,
+            dots = dots,
+        ),
     )
 }
 
