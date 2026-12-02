@@ -140,6 +140,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             let page = albums_page(library, path);
             return write_html(stream, server, &page);
         }
+        if query_value(path, "view").as_deref() == Some("smart") {
+            let page = smart_page(library, path);
+            return write_html(stream, server, &page);
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -152,7 +156,8 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             || path == "/api/paths-set"
             || path == "/api/note"
             || path == "/api/event"
-            || path == "/api/album")
+            || path == "/api/album"
+            || path == "/api/smart")
     {
         let body = body_after_headers(&buf);
         let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
@@ -948,6 +953,7 @@ fn albums_page(library: &Library, path: &str) -> String {
         .map(|id| format!("album:{id}"))
         .unwrap_or_else(|| "albums".to_string());
     layout(
+        library,
         "Albumen albums",
         &current,
         &all,
@@ -955,7 +961,56 @@ fn albums_page(library: &Library, path: &str) -> String {
     )
 }
 
-fn layout(title: &str, current: &str, albums: &Value, main: &str) -> String {
+fn smart_page(library: &Library, path: &str) -> String {
+    let id = query_value(path, "id").unwrap_or_else(|| "needs-review".to_string());
+    let listed = match library.call("smart_album_query", &json!({"id": id})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let error = listed.get("error").and_then(Value::as_str).unwrap_or("");
+    let name = listed["name"].as_str().unwrap_or("Smart album");
+    let mut rows = String::new();
+    if let Some(matches) = listed.get("matches").and_then(Value::as_array) {
+        for item in matches {
+            let path = item["path"].as_str().unwrap_or("");
+            let sha = item["sha256"].as_str().unwrap_or("");
+            let reason = if item["album_gap"].as_bool() == Some(true) {
+                "album gap"
+            } else if item["capture_conflict"].as_bool() == Some(true) {
+                "capture times differ"
+            } else {
+                ""
+            };
+            rows.push_str(&format!(
+                "<article class=\"match\"><p>{}</p><p class=\"meta\">{}</p><p class=\"meta\">{}</p></article>",
+                html_escape(path),
+                html_escape(sha),
+                html_escape(reason)
+            ));
+        }
+    }
+    if rows.is_empty() {
+        rows = "<p class=\"empty\">No matches.</p>".to_string();
+    }
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error\">{}</p>", html_escape(error))
+    };
+    layout(
+        library,
+        "Albumen smart albums",
+        &format!("smart:{id}"),
+        &json!({}),
+        &format!("<h2>{}</h2>{error_html}{rows}", html_escape(name)),
+    )
+}
+
+fn layout(library: &Library, title: &str, current: &str, albums: &Value, main: &str) -> String {
+    let smart = match library.call("smart_album_query", &json!({})) {
+        Ok(value) => value,
+        Err(_) => json!({}),
+    };
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
@@ -976,6 +1031,8 @@ main {{ padding: 28px 22px 48px; }}
 .meta {{ color: #aeb4be; margin: 0; }}
 .gaps {{ margin: 10px 0 0; padding-left: 18px; }}
 .gaps li {{ margin: 4px 0; }}
+.match {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 12px 14px; margin: 0 0 10px; }}
+.match p {{ margin: 0; }}
 .error {{ color: #f0c4c0; }}
 </style></head><body>
 <div class="app">
@@ -986,12 +1043,12 @@ main {{ padding: 28px 22px 48px; }}
 </div>
 </body></html>"#,
         title = html_escape(title),
-        nav = sidebar(current, albums),
+        nav = sidebar(current, albums, &smart),
         main = main,
     )
 }
 
-fn sidebar(current: &str, albums: &Value) -> String {
+fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
     let mut links = String::new();
     if let Some(list) = albums.get("albums").and_then(Value::as_array) {
         for album in list {
@@ -1010,6 +1067,27 @@ fn sidebar(current: &str, albums: &Value) -> String {
         }
     }
     let albums_class = if current == "albums" { "current" } else { "" };
+    let mut smart_links = String::new();
+    if let Some(list) = smart.get("smart_albums").and_then(Value::as_array) {
+        for album in list {
+            let id = album["id"].as_str().unwrap_or("");
+            let name = album["name"].as_str().unwrap_or("");
+            let class = if current == format!("smart:{id}") {
+                "sub current"
+            } else {
+                "sub"
+            };
+            smart_links.push_str(&format!(
+                "<a class=\"{class}\" href=\"/?view=smart&amp;id={}\">{}</a>",
+                attr_escape(id),
+                html_escape(name)
+            ));
+        }
+    }
+    if smart_links.is_empty() {
+        smart_links = "<a class=\"sub\" href=\"/?view=smart&amp;id=needs-review\">Needs review</a>"
+            .to_string();
+    }
     format!(
         r#"<nav>
 <h1>Albumen</h1>
@@ -1020,12 +1098,13 @@ fn sidebar(current: &str, albums: &Value) -> String {
 <a class="{albums_class}" href="/?view=albums">All albums</a>
 {links}
 <h2>Smart Albums</h2>
-<p class="later">Later</p>
+{smart_links}
 <h2>Places</h2>
 <p class="later">Later</p>
 </nav>"#,
         albums_class = albums_class,
         links = links,
+        smart_links = smart_links,
     )
 }
 

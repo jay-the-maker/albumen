@@ -146,8 +146,10 @@ Default events remain capture days until a person or an agent reorders, merges, 
 | `albums` | optional `cursor` | Page of albums: id, name, origin (`imported` or `user`), count | Read | |
 | `album_import` | `from` (an account-export tree, or a `.photoslibrary` package), optional `kind`, optional `to` | Plan of album names, member hashes, and gaps. With `--apply`: imported rows in the data folder. User albums stay | Write | `--apply` |
 | `album_add` | `name`, `sha256s` | The album id | Write | `--apply` |
-| `smart_album_put` | `name`, `rules` (rating, flag, camera, ISO day range, album, has GPS, person, label state) | The smart album id | Write | `--apply` |
-| `smart_album_query` | `id` or inline `rules`, optional `cursor` | One page of paths and hashes | Read | |
+| `smart_album_put` | `name`, `rules` | The smart album id. `Needs review` is reserved | Write | `--apply` |
+| `smart_album_query` | `id` or inline `rules`, optional `cursor` | One page of paths and hashes. No id and no rules returns the catalog | Read | |
+
+A rule is JSON. A group is `{"op":"and"|"or","rules":[...]}`. A comparison is `{"field","cmp","value"}`, and `captured` may use `between` with `from` and `to` as `YYYY-MM-DD`. Fields are `rating`, `flag`, `favorite`, `captured`, `album`, `event`, `kind`, `contributor`, `capture_conflict`, `album_gap`, and `needs_review`. Comparisons are evaluated in process. A rule is not code and is not a database statement. The built-in album `needs-review` is the or of a capture-time conflict and an album gap. Queries are one page.
 
 `album_import` rebuilds imported membership from one source. User albums stay. An account export uses album folders. A `metadata.json` title is the album name when it is present; otherwise the folder name is the name. A Photos library is a `.photoslibrary` package. Its database is never opened in place. The database files are copied into staging, or into the data folder when staging is unset, the copy is checked by SHA-256, and only the copy is opened `mode=ro&immutable=1`. The package is fingerprinted before and after. A schema other than `ZASSET` or `ZGENERICASSET`, with `ZGENERICALBUM` or `ZALBUM`, and a `Z_*ASSETS` join, fails with the tables that were found. Albums bind to SHA-256 through provenance. A file with no provenance row, or a library asset whose file is not in the package, is a gap on the album and is not dropped. The sidebar is Library (Events, Photos), Albums, then Smart Albums and Places. SwiftUI strings stay free of other product names.
 

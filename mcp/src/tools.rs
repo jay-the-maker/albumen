@@ -150,6 +150,7 @@ impl Library {
             "event_split" => crate::events::split(&self.root, &args, true, "window"),
             "album_import" => crate::albums::import(&self.root, &args, true, "window"),
             "album_add" => crate::albums::add(&self.root, &args, true, "window"),
+            "smart_album_put" => crate::smart::put(&self.root, &args, true, "window"),
             _ => Err("that write is not available from the window".to_string()),
         }
     }
@@ -181,6 +182,8 @@ impl Library {
             albums_def(),
             album_import_def(),
             album_add_def(),
+            smart_album_put_def(),
+            smart_album_query_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -213,6 +216,8 @@ impl Library {
             "albums" => self.albums(arguments),
             "album_import" => self.album_import(arguments),
             "album_add" => self.album_add(arguments),
+            "smart_album_put" => self.smart_album_put(arguments),
+            "smart_album_query" => self.smart_album_query(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -554,6 +559,14 @@ impl Library {
 
     fn album_add(&self, arguments: &Value) -> Result<Value, String> {
         crate::albums::add(&self.root, arguments, self.apply, "process")
+    }
+
+    fn smart_album_put(&self, arguments: &Value) -> Result<Value, String> {
+        crate::smart::put(&self.root, arguments, self.apply, "process")
+    }
+
+    fn smart_album_query(&self, arguments: &Value) -> Result<Value, String> {
+        crate::smart::query(&self.root, arguments)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1175,6 +1188,39 @@ fn album_add_def() -> Value {
                 "sha256s": {"type": "array", "items": {"type": "string"}}
             },
             "required": ["name", "sha256s"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn smart_album_put_def() -> Value {
+    json!({
+        "name": "smart_album_put",
+        "description": "Save a smart album rule in the data folder. rules is JSON: {op: and|or, rules: [...]} or one comparison {field, cmp, value}. Fields are rating, flag, favorite, captured, album, event, kind, contributor, capture_conflict, album_gap, and needs_review. Comparisons are eq, gte, lte, and between for captured. The name Needs review is reserved. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "rules": {"type": "object"}
+            },
+            "required": ["name", "rules"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn smart_album_query_def() -> Value {
+    json!({
+        "name": "smart_album_query",
+        "description": "Evaluate a saved smart album or an inline rules object. With neither id nor rules, returns the catalog, including the built-in Needs review album. Matches are one page of paths and hashes. Needs review includes capture-time conflicts and album gaps. Writes nothing. Rules are not executed as code.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "rules": {"type": "object"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
             "additionalProperties": false
         }
     })
