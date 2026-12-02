@@ -523,7 +523,7 @@ fn cleanup_scratch(members: &[Member], scratch: &Path) {
             let _ = dest::remove_file(&member.readable);
         }
     }
-    let _ = fs::remove_dir(scratch);
+    let _ = dest::remove_dir(scratch);
 }
 
 fn album_from_relative(path: &str) -> Option<String> {
