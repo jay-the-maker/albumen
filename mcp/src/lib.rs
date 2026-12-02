@@ -10,6 +10,7 @@
 mod albums;
 mod dedup;
 mod events;
+pub mod faces;
 pub mod gate;
 mod import;
 pub mod io;

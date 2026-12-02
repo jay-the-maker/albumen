@@ -23,6 +23,7 @@ serde_json = "1"
 
 [dev-dependencies]
 flate2 = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 tar = "0.4"
 tempfile = "3"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }

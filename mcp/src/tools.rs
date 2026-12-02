@@ -151,6 +151,7 @@ impl Library {
             "album_import" => crate::albums::import(&self.root, &args, true, "window"),
             "album_add" => crate::albums::add(&self.root, &args, true, "window"),
             "smart_album_put" => crate::smart::put(&self.root, &args, true, "window"),
+            "faces_run" => crate::faces::run(&self.root, &args, true, "window"),
             _ => Err("that write is not available from the window".to_string()),
         }
     }
@@ -185,6 +186,8 @@ impl Library {
             smart_album_put_def(),
             smart_album_query_def(),
             places_def(),
+            faces_status_def(),
+            faces_run_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -220,6 +223,8 @@ impl Library {
             "smart_album_put" => self.smart_album_put(arguments),
             "smart_album_query" => self.smart_album_query(arguments),
             "places" => self.places(arguments),
+            "faces_status" => self.faces_status(arguments),
+            "faces_run" => self.faces_run(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -573,6 +578,17 @@ impl Library {
 
     fn places(&self, arguments: &Value) -> Result<Value, String> {
         crate::places::list(&self.root, arguments)
+    }
+
+    fn faces_status(&self, arguments: &Value) -> Result<Value, String> {
+        if arguments.as_object().is_some_and(|map| !map.is_empty()) {
+            return Err("faces_status takes no arguments".to_string());
+        }
+        crate::faces::status(&self.root)
+    }
+
+    fn faces_run(&self, arguments: &Value) -> Result<Value, String> {
+        crate::faces::run(&self.root, arguments, self.apply, "process")
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1252,6 +1268,29 @@ fn places_def() -> Value {
                     "required": ["south", "north", "west", "east"],
                     "additionalProperties": false
                 }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn faces_status_def() -> Value {
+    json!({
+        "name": "faces_status",
+        "description": "Read face and cluster counts in the data folder, the model id, and whether a propagation cutoff is stored. Writes nothing. The default backend is synthetic and does not download YuNet or SFace.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    })
+}
+
+fn faces_run_def() -> Value {
+    json!({
+        "name": "faces_run",
+        "description": "Detect faces and write crops and embeddings in the data folder, keyed by SHA-256 and model id. backend synthetic is the default and does not use the network. backend onnx downloads the pinned YuNet and SFace files only when consent is true, checks the pinned SHA-256, and refuses a mismatch. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "backend": {"type": "string", "enum": ["synthetic", "onnx"]},
+                "consent": {"type": "boolean", "description": "True only after the person agrees to download YuNet and SFace."}
             },
             "additionalProperties": false
         }

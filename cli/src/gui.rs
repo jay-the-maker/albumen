@@ -148,6 +148,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             let page = places_page(library, path);
             return write_html(stream, server, &page);
         }
+        if query_value(path, "view").as_deref() == Some("faces") {
+            let page = faces_page(library);
+            return write_html(stream, server, &page);
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -161,7 +165,8 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             || path == "/api/note"
             || path == "/api/event"
             || path == "/api/album"
-            || path == "/api/smart")
+            || path == "/api/smart"
+            || path == "/api/faces")
     {
         let body = body_after_headers(&buf);
         let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
@@ -1177,6 +1182,31 @@ fn places_page(library: &Library, path: &str) -> String {
             notice = notice,
             error_html = error_html,
             dots = dots,
+        ),
+    )
+}
+
+fn faces_page(library: &Library) -> String {
+    let status = match library.call("faces_status", &json!({})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let error = status.get("error").and_then(Value::as_str).unwrap_or("");
+    let faces = status["faces"].as_u64().unwrap_or(0);
+    let clusters = status["clusters"].as_u64().unwrap_or(0);
+    let model = status["model_id"].as_str().unwrap_or("");
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error\">{}</p>", html_escape(error))
+    };
+    layout(
+        library,
+        "Albumen faces",
+        "faces",
+        &json!({}),
+        &format!(
+            "<h2>Faces</h2>{error_html}<p id=\"faces\">{faces} faces in {clusters} clusters</p><p class=\"meta\">Model {model}. The synthetic backend does not download weights. YuNet and SFace download only after consent.</p>"
         ),
     )
 }
