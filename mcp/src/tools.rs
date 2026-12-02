@@ -135,6 +135,23 @@ impl Library {
         crate::notes::set(&self.root, arguments, true, "window")
     }
 
+    /// An events-window drag or split. The person is at the window, so this applies.
+    pub fn event_from_window(&self, arguments: &Value) -> Result<Value, String> {
+        let Some(tool) = arguments.get("tool").and_then(Value::as_str) else {
+            return Err("the window needs a tool".to_string());
+        };
+        let mut args = arguments.clone();
+        if let Some(map) = args.as_object_mut() {
+            map.remove("tool");
+        }
+        match tool {
+            "event_order" => crate::events::order(&self.root, &args, true, "window"),
+            "event_merge" => crate::events::merge(&self.root, &args, true, "window"),
+            "event_split" => crate::events::split(&self.root, &args, true, "window"),
+            _ => Err("that write is not available from the window".to_string()),
+        }
+    }
+
     pub fn tool_defs(&self) -> Vec<Value> {
         let mut tools = vec![
             search_def(),
@@ -150,6 +167,10 @@ impl Library {
             dedup_refresh_def(),
             note_get_def(),
             note_set_def(),
+            events_def(),
+            event_order_def(),
+            event_merge_def(),
+            event_split_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -175,6 +196,10 @@ impl Library {
             "dedup_refresh" => self.dedup_refresh(arguments),
             "note_get" => self.note_get(arguments),
             "note_set" => self.note_set(arguments),
+            "events" => self.events(arguments),
+            "event_order" => self.event_order(arguments),
+            "event_merge" => self.event_merge(arguments),
+            "event_split" => self.event_split(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -488,6 +513,22 @@ impl Library {
 
     fn note_set(&self, arguments: &Value) -> Result<Value, String> {
         crate::notes::set(&self.root, arguments, self.apply, "process")
+    }
+
+    fn events(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::list(&self.root, arguments)
+    }
+
+    fn event_order(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::order(&self.root, arguments, self.apply, "process")
+    }
+
+    fn event_merge(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::merge(&self.root, arguments, self.apply, "process")
+    }
+
+    fn event_split(&self, arguments: &Value) -> Result<Value, String> {
+        crate::events::split(&self.root, arguments, self.apply, "process")
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -997,6 +1038,69 @@ fn note_set_def() -> Value {
                 "flag": {"type": "string", "enum": ["none", "pick", "reject"]},
                 "favorite": {"type": ["boolean", "null"]}
             },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn events_def() -> Value {
+    json!({
+        "name": "events",
+        "description": "Read events. Until someone reorders, merges, or splits, an event is one capture day. Photos with no resolved capture time are Undated. File mtime is not a day. One page. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn event_order_def() -> Value {
+    json!({
+        "name": "event_order",
+        "description": "Store the display order of events in the data folder. ids is each current event id once. Source files stay where they are. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}}
+            },
+            "required": ["ids"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn event_merge_def() -> Value {
+    json!({
+        "name": "event_merge",
+        "description": "Merge events into one named event in the data folder. The earlier groups stay as parts, so a later split on that boundary restores them. Source files stay where they are. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"}
+            },
+            "required": ["ids", "name"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn event_split_def() -> Value {
+    json!({
+        "name": "event_split",
+        "description": "Move sha256s out of an event into a new named event. The hashes must be a real subset, so at least one photo stays. A split on a merged boundary restores that earlier group. Source files stay where they are. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "sha256s": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"}
+            },
+            "required": ["id", "sha256s", "name"],
             "additionalProperties": false
         }
     })

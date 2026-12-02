@@ -164,26 +164,66 @@ fn get(base: &str, path: &str) -> String {
 
 fn post(base: &str, path: &str, body: &str) -> String {
     let host = base.trim_start_matches("http://").trim_end_matches('/');
+    let (headers, page) = exchange(host, "GET", "/?view=ratings", "", "");
+    let cookie = headers
+        .lines()
+        .find_map(|line| {
+            line.split_once(':').and_then(|(name, value)| {
+                (name.eq_ignore_ascii_case("set-cookie"))
+                    .then(|| value.trim().split(';').next().unwrap_or("").to_string())
+            })
+        })
+        .unwrap_or_default();
+    let csrf = page
+        .split("name=\"albumen-csrf\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("")
+        .to_string();
+    let origin = format!("http://{host}");
+    let extra = format!(
+        "Origin: {origin}\r\nCookie: {cookie}\r\nx-albumen: 1\r\nx-albumen-csrf: {csrf}\r\n"
+    );
+    let (_headers, text) = exchange(host, "POST", path, &extra, body);
+    text
+}
+
+fn exchange(host: &str, method: &str, path: &str, extra: &str, body: &str) -> (String, String) {
     for _ in 0..20 {
         if let Ok(mut stream) = TcpStream::connect(host) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let length = if method == "POST" {
+                format!(
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                    body.len()
+                )
+            } else {
+                String::new()
+            };
             if write!(
                 stream,
-                "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nx-albumen: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{length}{extra}Connection: close\r\n\r\n{body}"
             )
             .is_ok()
             {
-                if let Ok(text) = read_body(stream) {
-                    if !text.is_empty() {
-                        return text;
+                if let Ok(raw) = read_raw(stream) {
+                    if let Some((headers, body)) = raw.split_once("\r\n\r\n") {
+                        if !body.is_empty() || method == "POST" {
+                            return (headers.to_string(), body.to_string());
+                        }
                     }
                 }
             }
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("POST {path} failed");
+    panic!("{method} {path} failed");
+}
+
+fn read_raw(mut stream: TcpStream) -> std::io::Result<String> {
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn read_body(mut stream: TcpStream) -> std::io::Result<String> {

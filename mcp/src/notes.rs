@@ -35,7 +35,15 @@ pub fn get(process_library: &Path, arguments: &Value) -> Result<Value, String> {
     let (sha, path) = identity(arguments, &["sha256", "path"])?;
     let doc = load_notes(process_library)?;
     let note = stored_note(&doc, &sha);
-    Ok(view(&sha, path.as_deref(), &note, false, false, "read"))
+    Ok(view(
+        process_library,
+        &sha,
+        path.as_deref(),
+        &note,
+        false,
+        false,
+        "read",
+    ))
 }
 
 /// Store a rating, flag, or favorite.
@@ -80,7 +88,15 @@ pub fn set(
         notes.insert(sha.clone(), note.clone());
         write_notes(&file, &doc)?;
     }
-    Ok(view(&sha, path.as_deref(), &note, !apply, apply, gate))
+    Ok(view(
+        process_library,
+        &sha,
+        path.as_deref(),
+        &note,
+        !apply,
+        apply,
+        gate,
+    ))
 }
 
 fn identity(arguments: &Value, allowed: &[&str]) -> Result<(String, Option<PathBuf>), String> {
@@ -199,6 +215,7 @@ fn stored_note(doc: &Value, sha: &str) -> Value {
 }
 
 fn view(
+    process_library: &Path,
     sha: &str,
     path: Option<&Path>,
     note: &Value,
@@ -213,7 +230,7 @@ fn view(
         "flag": note.get("flag").and_then(Value::as_str).unwrap_or("none"),
         "favorite": note.get("favorite").cloned().unwrap_or(Value::Null),
         "imported": path.map(imported_favorite).unwrap_or(false),
-        "event_id": null,
+        "event_id": crate::events::id_for(process_library, sha, path),
     });
     if gate != "read" {
         value["dry_run"] = json!(dry_run);

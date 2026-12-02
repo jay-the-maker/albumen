@@ -18,6 +18,7 @@ albumen-mcp = { path = "../mcp" }
 albumen-receive = { path = "../receive" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
+getrandom = "0.2"
 serde_json = "1"
 
 [dev-dependencies]

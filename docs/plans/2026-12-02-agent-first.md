@@ -56,7 +56,15 @@ A caption uses a `confirmed` name. A `suggested` name stays suggested and is lef
 | Human confirmation | `confirm: true` on that call, in addition to `--apply`. An agent session that was started with `--apply` still cannot confirm a name or store a birthdate without it. Propagation returns candidates and does not apply them. |
 | Refused names | `delete`, `remove`, `unlink`, `move`, `quarantine`, and any name that would unlink a source or a stored original. |
 
-A GUI click is the same call with `--apply` (and `confirm: true` when the person confirmed a name). The ratings window is that case for a note: the key or the click is the person, so `note_set` applies. An agent calling `note_set` still needs the process `--apply` flag. The Mac and iPhone shell and `albumen gui` do not keep a second copy of the rules.
+A GUI click is the same call with `--apply` (and `confirm: true` when the person confirmed a name). The ratings window is that case for a note: the key or the click is the person, so `note_set` applies. An agent calling `note_set` still needs the process `--apply` flag. The Mac and iPhone apps call these tools in-process. They do not serve this HTTP shortcut. `albumen gui` does not keep a second copy of the rules.
+
+### Who may use the window shortcut
+
+`albumen gui` listens only on 127.0.0.1. A local process can still open a TCP connection to that port. The window shortcut applies a write without the process `--apply` flag, so that connection is not enough.
+
+Each launch makes two secrets. The HTML response sets `albumen_session` as an HttpOnly `SameSite=Strict` cookie and puts the other secret in the page as `albumen-csrf`. A window write must send that cookie, the `x-albumen-csrf` header, `x-albumen: 1`, a local `Host`, and an `Origin` of `http://127.0.0.1:<port>` or `http://localhost:<port>`. A missing token or any other Origin is refused, and nothing is written.
+
+`person_confirm`, `person_set_birthdate`, and `person_propagate` are not on that shortcut, even when the token and `confirm: true` are present. Those calls stay on the MCP tool, where `confirm: true` is the explicit human action in addition to `--apply`. The Mac and iPhone apps will make the same calls in-process rather than through this HTTP server.
 
 ## Tools by feature
 
@@ -118,15 +126,18 @@ These are the notes from the 2026-11-29 plan.
 
 The note is one JSON object in the data folder, keyed by SHA-256. A rating set on one copy is the rating of every copy of those bytes. `note_set` hashes a path and does not write the photo or a sidecar. It returns the note it would store and writes nothing unless the process was started with `--apply` or `--execute`.
 
-A click or a key in the ratings window is the person acting. The window calls `note_set` with the effect of `--apply` for that call. That is the gate: the person pressed the key, so the write is applied. An agent calling the same tool still receives a plan until `--apply`. The window does not keep a second copy of the rules.
+A click or a key in the ratings window is the person acting. The window calls `note_set` with the effect of `--apply` for that call only after the per-launch cookie, CSRF header, and Origin check succeed. An agent calling the same tool still receives a plan until `--apply`.
 
 Keys in the window: `0`–`5` set the rating of the selected picture, `P` sets the flag to pick, `X` sets it to reject, `U` clears the flag, and `F` toggles favorite. Stars sit under each thumbnail.
-| `events` | optional `cursor` | Page of events: id, name, ISO day range, count, order | Read | |
+
+| Tool | Inputs | Outputs | Read or write | Confirmation |
+| --- | --- | --- | --- | --- |
+| `events` | optional `cursor` | Page of events: id, name, ISO day range, count, order, key photo | Read | |
 | `event_order` | `ids` in display order | The stored order | Write | `--apply` |
 | `event_merge` | `ids`, `name` | The new event id and the member hashes. Source folders stay | Write | `--apply` |
 | `event_split` | `id`, `sha256s`, `name` | The new event id. Source folders stay | Write | `--apply` |
 
-Default events remain capture days until a person or an agent reorders, merges, or splits.
+Default events remain capture days until a person or an agent reorders, merges, or splits. A photo with no resolved capture time is Undated. File mtime is not a day. Merge keeps the earlier groups as parts. A split on that boundary restores those groups, including their names. The window drags one event onto another to merge, drops it on the line above an event to reorder, and splits at a point between photos. Those window writes use the same cookie, CSRF header, and Origin check as a rating.
 
 ### Albums and smart albums
 

@@ -706,6 +706,56 @@ fn display_exif(civil: &str, offset: Option<&str>) -> String {
     }
 }
 
+/// Calendar day of the resolved capture time, `YYYY-MM-DD`.
+///
+/// A conflict or a missing capture time returns nothing. File mtime is not read.
+pub(crate) fn capture_day(path: &Path) -> Option<String> {
+    let (exif, offset) = exif_from_file(path);
+    let sidecar = sidecar_beside(path);
+    let value = resolve_capture(exif.as_deref(), offset.as_deref(), sidecar.as_deref());
+    if value.get("conflict").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let resolved = value.get("resolved").and_then(Value::as_str)?;
+    let day = resolved.get(..10)?;
+    let bytes = day.as_bytes();
+    if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        Some(day.to_string())
+    } else {
+        None
+    }
+}
+
+fn sidecar_beside(path: &Path) -> Option<String> {
+    for suffix in [".albumen.json", ".supplemental-metadata.json", ".json"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = PathBuf::from(&name);
+        let Ok(bytes) = fs::read(&file) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(text) = value
+            .get("photoTakenTimeUtc")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_string());
+        }
+        if let Some(taken) = value
+            .pointer("/photoTakenTime/timestamp")
+            .and_then(Value::as_str)
+        {
+            if let Ok(secs) = taken.parse::<i64>() {
+                return Some(utc_from_secs(secs));
+            }
+        }
+    }
+    None
+}
+
 fn exif_from_file(path: &Path) -> (Option<String>, Option<String>) {
     let Ok(bytes) = fs::read(path) else {
         return (None, None);

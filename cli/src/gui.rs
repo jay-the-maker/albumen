@@ -57,19 +57,38 @@ pub fn run(library: PathBuf, port: u16, apply: bool, open: bool) -> Result<(), I
             filename: "library".to_string(),
             message: err,
         })?;
-    serve(listener, library);
+    let server = GuiServer {
+        library,
+        session: launch_secret(),
+        csrf: launch_secret(),
+        port,
+    };
+    serve(listener, server);
     Ok(())
 }
 
-fn serve(listener: TcpListener, library: Library) {
+struct GuiServer {
+    library: Library,
+    session: String,
+    csrf: String,
+    port: u16,
+}
+
+fn launch_secret() -> String {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("albumen gui needs a per-launch token");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn serve(listener: TcpListener, server: GuiServer) {
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = handle(&mut stream, &library);
+        let _ = handle(&mut stream, &server);
     }
 }
 
-fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
+fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
     let mut buf = vec![0u8; 16 * 1024];
     let n = stream.read(&mut buf)?;
     buf.truncate(n);
@@ -90,96 +109,151 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
             br#"{"error":"local only"}"#,
         );
     }
+    let library = &server.library;
     if method == "GET" && path.starts_with("/preview?") {
         return preview(stream, library, path);
     }
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
         if query_value(path, "view").as_deref() == Some("paths") {
             let page = paths_page(library, path);
-            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+            return write_html(stream, server, &page);
         }
         if query_value(path, "view").as_deref() == Some("import")
             || query_value(path, "view").as_deref() == Some("provenance")
         {
             let page = import_page(library, path);
-            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+            return write_html(stream, server, &page);
         }
         if query_value(path, "view").as_deref() == Some("duplicates") {
             let page = duplicates_page(library, path);
-            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+            return write_html(stream, server, &page);
         }
         if query_value(path, "view").as_deref() == Some("ratings") {
             let page = ratings_page(library);
-            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+            return write_html(stream, server, &page);
+        }
+        if query_value(path, "view").as_deref() == Some("events") {
+            let page = events_page(library);
+            return write_html(stream, server, &page);
         }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
         let page = page(&note, &name, library.apply, confirm);
-        return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+        return write_html(stream, server, &page);
     }
-    if method == "POST" && path == "/api/apply-check" {
-        if headers.get("x-albumen").map(String::as_str) != Some("1") {
-            return write_response(
-                stream,
-                400,
-                "application/json",
-                br#"{"error":"missing x-albumen"}"#,
-            );
-        }
+    if method == "POST"
+        && (path == "/api/apply-check"
+            || path == "/api/paths"
+            || path == "/api/paths-set"
+            || path == "/api/note"
+            || path == "/api/event")
+    {
         let body = body_after_headers(&buf);
         let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
-        let action = value.get("action").and_then(Value::as_str).unwrap_or("");
-        let confirm = value
-            .get("confirm")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let result = check(library, action, confirm);
-        let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
-        return write_response(stream, 200, "application/json", &bytes);
-    }
-    if method == "POST" && (path == "/api/paths" || path == "/api/paths-set") {
-        if headers.get("x-albumen").map(String::as_str) != Some("1") {
-            return write_response(
-                stream,
-                400,
-                "application/json",
-                br#"{"error":"missing x-albumen"}"#,
-            );
+        if let Err(err) = window_post_guard(server, &headers, &value) {
+            let bytes =
+                serde_json::to_vec(&json!({"error": err})).unwrap_or_else(|_| b"{}".to_vec());
+            return write_response(stream, 403, "application/json", &bytes);
         }
-        let body = body_after_headers(&buf);
-        let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
-        let tool = if path == "/api/paths" {
-            "paths"
+        let result = if path == "/api/apply-check" {
+            let action = value.get("action").and_then(Value::as_str).unwrap_or("");
+            let confirm = value
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            check(library, action, confirm)
+        } else if path == "/api/paths" || path == "/api/paths-set" {
+            let tool = if path == "/api/paths" {
+                "paths"
+            } else {
+                "paths_set"
+            };
+            match library.call(tool, &value) {
+                Ok(value) => value,
+                Err(err) => json!({"error": err}),
+            }
+        } else if path == "/api/note" {
+            match library.note_set_from_window(&value) {
+                Ok(value) => value,
+                Err(err) => json!({"error": err}),
+            }
         } else {
-            "paths_set"
-        };
-        let result = match library.call(tool, &value) {
-            Ok(value) => value,
-            Err(err) => json!({"error": err}),
-        };
-        let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
-        return write_response(stream, 200, "application/json", &bytes);
-    }
-    if method == "POST" && path == "/api/note" {
-        if headers.get("x-albumen").map(String::as_str) != Some("1") {
-            return write_response(
-                stream,
-                400,
-                "application/json",
-                br#"{"error":"missing x-albumen"}"#,
-            );
-        }
-        let body = body_after_headers(&buf);
-        let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
-        let result = match library.note_set_from_window(&value) {
-            Ok(value) => value,
-            Err(err) => json!({"error": err}),
+            match library.event_from_window(&value) {
+                Ok(value) => value,
+                Err(err) => json!({"error": err}),
+            }
         };
         let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
         return write_response(stream, 200, "application/json", &bytes);
     }
     write_response(stream, 404, "text/plain", b"not found")
+}
+
+fn window_post_guard(
+    server: &GuiServer,
+    headers: &std::collections::HashMap<String, String>,
+    body: &Value,
+) -> Result<(), String> {
+    if names_confirm_tier(body) {
+        return Err(
+            "person_confirm, person_set_birthdate, and person_propagate are not window shortcuts"
+                .to_string(),
+        );
+    }
+    let origin = headers.get("origin").map(String::as_str);
+    let local_origin = format!("http://127.0.0.1:{}", server.port);
+    let named_origin = format!("http://localhost:{}", server.port);
+    if origin != Some(local_origin.as_str()) && origin != Some(named_origin.as_str()) {
+        return Err("origin refused".to_string());
+    }
+    let cookie = headers
+        .get("cookie")
+        .and_then(|cookie| cookie_value(cookie, "albumen_session"))
+        .unwrap_or("");
+    let csrf = headers
+        .get("x-albumen-csrf")
+        .map(String::as_str)
+        .unwrap_or("");
+    if !tokens_match(cookie, &server.session) || !tokens_match(csrf, &server.csrf) {
+        return Err("window token refused".to_string());
+    }
+    if headers.get("x-albumen").map(String::as_str) != Some("1") {
+        return Err("missing x-albumen".to_string());
+    }
+    Ok(())
+}
+
+fn names_confirm_tier(body: &Value) -> bool {
+    const NAMES: &[&str] = &["person_confirm", "person_set_birthdate", "person_propagate"];
+    for key in ["tool", "action", "name"] {
+        if let Some(name) = body.get(key).and_then(Value::as_str) {
+            if NAMES.contains(&name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn cookie_value<'a>(cookie: &'a str, name: &str) -> Option<&'a str> {
+    cookie.split(';').find_map(|part| {
+        let (key, value) = part.trim().split_once('=')?;
+        (key == name).then_some(value)
+    })
+}
+
+fn tokens_match(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (one, other) in left.iter().zip(right.iter()) {
+        diff |= one ^ other;
+    }
+    diff == 0
 }
 
 fn paths_page(library: &Library, path: &str) -> String {
@@ -758,6 +832,14 @@ p.lead {{ color: #aeb4be; max-width: 62ch; }}
 }
 
 const RATINGS_SCRIPT: &str = r#"<script>
+function albumenHeaders() {
+  const token = document.querySelector('meta[name="albumen-csrf"]');
+  return {
+    "content-type": "application/json",
+    "x-albumen": "1",
+    "x-albumen-csrf": token ? token.content : ""
+  };
+}
 const cells = [...document.querySelectorAll(".cell")];
 let selected = document.querySelector(".cell.selected") || cells[0];
 function select(cell) {
@@ -768,7 +850,7 @@ function select(cell) {
 function post(body) {
   fetch("/api/note", {
     method: "POST",
-    headers: { "content-type": "application/json", "x-albumen": "1" },
+    headers: albumenHeaders(),
     body: JSON.stringify(body)
   }).then(() => location.reload());
 }
@@ -791,6 +873,163 @@ document.addEventListener("keydown", (event) => {
   else return;
   event.preventDefault();
   post(body);
+});
+</script>"#;
+
+fn events_page(library: &Library) -> String {
+    let listed = match library.call("events", &json!({})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let error = listed.get("error").and_then(Value::as_str).unwrap_or("");
+    let mut cards = String::new();
+    if let Some(events) = listed.get("events").and_then(Value::as_array) {
+        for event in events {
+            let id = event["id"].as_str().unwrap_or("");
+            let name = event["name"].as_str().unwrap_or("");
+            let start = event["start"].as_str().unwrap_or("");
+            let end = event["end"].as_str().unwrap_or("");
+            let span = if start.is_empty() {
+                "Undated".to_string()
+            } else if start == end {
+                start.to_string()
+            } else {
+                format!("{start} – {end}")
+            };
+            let count = event["count"].as_u64().unwrap_or(0);
+            let count_label = if count == 1 {
+                "1 photo".to_string()
+            } else {
+                format!("{count} photos")
+            };
+            let path = event["path"].as_str().unwrap_or("");
+            let thumb = if path.is_empty() {
+                "<div class=\"thumb\"></div>".to_string()
+            } else {
+                format!(
+                    "<img class=\"thumb\" alt=\"\" src=\"/preview?library=1&amp;stored={}\">",
+                    attr_escape(path)
+                )
+            };
+            let members = event["members"].as_array();
+            let mut split = String::new();
+            if let Some(members) = members {
+                if members.len() > 1 {
+                    let hashes: Vec<&str> = members.iter().filter_map(Value::as_str).collect();
+                    split.push_str("<div class=\"members\">");
+                    for (index, hash) in hashes.iter().enumerate() {
+                        if index > 0 {
+                            let after = hashes[index..].join(",");
+                            split.push_str(&format!(
+                                "<button type=\"button\" class=\"split\" data-id=\"{}\" data-after=\"{}\">Split</button>",
+                                attr_escape(id),
+                                attr_escape(&after)
+                            ));
+                        }
+                        let _ = hash;
+                    }
+                    split.push_str("</div>");
+                }
+            }
+            cards.push_str(&format!(
+                r#"<article class="event" draggable="true" data-id="{id}" data-name="{name}"><div class="gap" data-before="{id}"></div>{thumb}<h2>{name}</h2><p class="span">{span}</p><p class="count">{count_label}</p>{split}</article>"#,
+                id = attr_escape(id),
+                name = attr_escape(name),
+                thumb = thumb,
+                span = html_escape(&span),
+                count_label = count_label,
+                split = split,
+            ));
+        }
+    }
+    let grid = if cards.is_empty() {
+        "<p class=\"empty\">This library has no pictures yet.</p>".to_string()
+    } else {
+        format!("<div class=\"grid\" id=\"events\">{cards}</div>")
+    };
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error\">{}</p>", html_escape(error))
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen events</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+main {{ max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }}
+h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
+p.lead, .span, .count {{ color: #aeb4be; }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fill, 220px); gap: 18px; }}
+.event {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 12px; }}
+.event h2 {{ font-size: 16px; margin: 10px 0 0; }}
+.thumb {{ width: 196px; height: 146px; object-fit: cover; border-radius: 8px; background: #2a2e37; display: block; }}
+.gap {{ height: 8px; }}
+.split {{ margin-top: 8px; background: #2a2e37; color: #e8eaed; border: 0; border-radius: 8px; padding: 4px 8px; }}
+.error {{ color: #f0c4c0; }}
+</style></head><body>
+<main>
+<h1>Albumen</h1>
+<p class="lead">Drag one event onto another to merge. Drop it on the line above an event to reorder. Split puts the later photos in a new event. The folders stay where they are.</p>
+<p class="state" id="state">Events</p>
+{error_html}
+{grid}
+</main>
+{script}
+</body></html>"#,
+        error_html = error_html,
+        grid = grid,
+        script = EVENTS_SCRIPT,
+    )
+}
+
+const EVENTS_SCRIPT: &str = r#"<script>
+function albumenHeaders() {
+  const token = document.querySelector('meta[name="albumen-csrf"]');
+  return {
+    "content-type": "application/json",
+    "x-albumen": "1",
+    "x-albumen-csrf": token ? token.content : ""
+  };
+}
+function post(body) {
+  fetch("/api/event", {
+    method: "POST",
+    headers: albumenHeaders(),
+    body: JSON.stringify(body)
+  }).then(() => location.reload());
+}
+let dragId = "";
+document.querySelectorAll(".event").forEach((card) => {
+  card.addEventListener("dragstart", () => { dragId = card.dataset.id || ""; });
+  card.addEventListener("dragover", (event) => event.preventDefault());
+  card.addEventListener("drop", (event) => {
+    event.preventDefault();
+    const target = card.dataset.id;
+    if (!dragId || dragId === target) return;
+    post({ tool: "event_merge", ids: [target, dragId], name: card.dataset.name || "Merged" });
+  });
+  const gap = card.querySelector(".gap");
+  if (!gap) return;
+  gap.addEventListener("dragover", (event) => event.preventDefault());
+  gap.addEventListener("drop", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const ids = [...document.querySelectorAll(".event")].map((item) => item.dataset.id);
+    const from = ids.indexOf(dragId);
+    if (from < 0) return;
+    ids.splice(from, 1);
+    const before = ids.indexOf(card.dataset.id);
+    ids.splice(before < 0 ? ids.length : before, 0, dragId);
+    post({ tool: "event_order", ids });
+  });
+});
+document.querySelectorAll(".split").forEach((button) => {
+  button.addEventListener("click", () => {
+    const sha256s = (button.dataset.after || "").split(",").filter(Boolean);
+    post({ tool: "event_split", id: button.dataset.id, sha256s, name: "Split" });
+  });
 });
 </script>"#;
 
@@ -883,9 +1122,14 @@ pre {{ white-space: pre-wrap; color: #c5cad3; font: 13px/1.4 ui-monospace, monos
 <script>
 const confirm = {confirm_js};
 async function call(action, confirm) {{
+  const token = document.querySelector('meta[name="albumen-csrf"]');
   const r = await fetch('/api/apply-check', {{
     method: 'POST',
-    headers: {{ 'content-type': 'application/json', 'x-albumen': '1' }},
+    headers: {{
+      'content-type': 'application/json',
+      'x-albumen': '1',
+      'x-albumen-csrf': token ? token.content : ''
+    }},
     body: JSON.stringify({{ action, confirm }})
   }});
   return r.json();
@@ -1004,6 +1248,26 @@ fn body_after_headers(buf: &[u8]) -> &[u8] {
         .position(|window| window == marker)
         .map(|index| &buf[index + 4..])
         .unwrap_or(b"")
+}
+
+fn write_html(stream: &mut TcpStream, server: &GuiServer, body: &str) -> std::io::Result<()> {
+    let meta = format!("<meta name=\"albumen-csrf\" content=\"{}\">", server.csrf);
+    let mut html = body.to_string();
+    if let Some(index) = html.find("<head>") {
+        html.insert_str(index + "<head>".len(), &meta);
+    }
+    let cookie = format!(
+        "albumen_session={}; HttpOnly; SameSite=Strict; Path=/",
+        server.session
+    );
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nSet-Cookie: {cookie}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        html.len()
+    )?;
+    stream.write_all(html.as_bytes())?;
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn write_response(
