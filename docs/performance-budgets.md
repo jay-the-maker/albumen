@@ -52,7 +52,7 @@ These are the product bars on a 380,000-item library. CI does not fail a job for
 | Search, warm | p50 ≤ 500 ms and p95 ≤ 1.5 s |
 | Import | ≥ 100 MB/s on a local SSD, and ≥ 20 items/s for originals of about 5 MB |
 | Import vs raw write | Target ≥ 80% of a same-disk durable write for 1,000 files of about 5 MB, on `ubuntu-24.04`, `ubuntu-26.04`, and `windows-2025` |
-| Import vs copy ceiling (`macos-14`) | Team target: import ≥ 90% of the copy ceiling measured in the same job, under per-file plus directory `F_FULLFSYNC`. The ratio to the raw write is still reported. |
+| Import vs copy ceiling (`macos-15`) | Team target: import ≥ 90% of the copy ceiling measured in the same job, under per-file plus directory `F_FULLFSYNC`. The ratio to the raw write is still reported. |
 
 1 MB is 1,000,000 bytes. 100 MB/s of 5 MB files is 20 items/s. The 80% bar is import MB/s divided by a raw write that uses the same per-file `fsync` and directory `fsync`. It is measured below. The absolute 100 MB/s bar stays a product target. CI does not fail a ratio below 0.80. A per-leg regression gate, when one is recorded, is a separate check and is not this 80% bar.
 
@@ -60,7 +60,7 @@ These are the product bars on a 380,000-item library. CI does not fail a job for
 
 This is a team target, adopted by the XO on 2026-10-19. It is not a product requirement from Jay.
 
-On `macos-14`, the import target is **import MB/s at 90% or more of the copy ceiling measured in the same job**, under the current durability: `F_FULLFSYNC` on every file and on its directory. The copy ceiling uses the import's workers and syncs and reads each source once, with no hash and no read-back. The import throughput job prints it as `copy_ceiling_mb_s` and `copy_ceiling_ratio`, added in [#110](https://github.com/jay-the-maker/albumen/pull/110), which is on main. The other legs keep the 0.80-of-raw target. The macOS ratio to the raw write is still printed and is kept in the table below.
+On `macos-15`, the import target is **import MB/s at 90% or more of the copy ceiling measured in the same job**, under the current durability: `F_FULLFSYNC` on every file and on its directory. The copy ceiling uses the import's workers and syncs and reads each source once, with no hash and no read-back. The import throughput job prints it as `copy_ceiling_mb_s` and `copy_ceiling_ratio`, added in [#110](https://github.com/jay-the-maker/albumen/pull/110), which is on main. The other legs keep the 0.80-of-raw target. The macOS ratio to the raw write is still printed and is kept in the table below.
 
 Why the target changed: on `macos-14` the copy ceiling swung between 0.72 and 1.07 of the raw write across runners, and the sources were often not in the page cache, so 0.80 of raw could sit above what one read plus the required syncs can reach.
 
@@ -143,7 +143,7 @@ cargo run --release --locked -p albumen-bench -- --throughput
 
 The command prints JSON. `ALBUMEN_THROUGHPUT_FILES` and `ALBUMEN_THROUGHPUT_BYTES` override the size. A value below the CI default is refused unless `ALBUMEN_THROUGHPUT_ALLOW_SMALL=1`. CI does not set that variable.
 
-The legs are `ubuntu-24.04`, `ubuntu-26.04`, `macos-14`, and `windows-2025`. Each leg prints `import-throughput` with its ratio and `target=0.800`. The job fails when reconciliation is short of 100 percent. It does not fail when the ratio is below 0.80. `windows-latest` is not a separate leg.
+The legs are `ubuntu-24.04`, `ubuntu-26.04`, `macos-15`, and `windows-2025`. Each leg prints `import-throughput` with its ratio and `target=0.800`. The job fails when reconciliation is short of 100 percent. It does not fail when the ratio is below 0.80. `windows-latest` is not a separate leg.
 
 The corpus is 5 GB of sources and 5 GB of destination at the same time. CI sets `ALBUMEN_THROUGHPUT_DIR` to a directory under the workspace. A run that wrote the same corpus under `/tmp` on `ubuntu-26.04` stopped at `img-0332.jpg` with `Disk quota exceeded (os error 122)` and produced no ratio.
 
