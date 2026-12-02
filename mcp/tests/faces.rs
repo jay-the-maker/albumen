@@ -23,10 +23,10 @@ fn synthetic_faces_cluster_without_a_download() {
     fs::create_dir(&home).unwrap();
     fs::create_dir(&library).unwrap();
     std::env::set_var("ALBUMEN_HOME", &home);
-    write_square(&library.join("red-a.jpg"), [255, 0, 0]);
-    write_square(&library.join("red-b.jpg"), [255, 0, 0]);
-    write_square(&library.join("blue.jpg"), [0, 0, 255]);
-    let before = sha256_hex(&library.join("red-a.jpg")).unwrap();
+    write_square(&library.join("a-red.jpg"), [255, 0, 0]);
+    write_square(&library.join("b-red.jpg"), [255, 0, 0]);
+    write_square(&library.join("c-blue.jpg"), [0, 0, 255]);
+    let before = sha256_hex(&library.join("a-red.jpg")).unwrap();
 
     let open = Library::new(library.clone(), false, false, false, None).unwrap();
     let plan = open.call("faces_run", &json!({})).unwrap();
@@ -49,7 +49,15 @@ fn synthetic_faces_cluster_without_a_download() {
     assert_eq!(status["clusters"], 2);
     assert_eq!(status["model_id"], "synthetic-1");
     assert!(status["cutoff"].is_null());
-    assert_eq!(sha256_hex(&library.join("red-a.jpg")).unwrap(), before);
+    assert_eq!(sha256_hex(&library.join("a-red.jpg")).unwrap(), before);
+    let sheet = writing
+        .call("contact_sheet", &json!({"cluster": "c0"}))
+        .unwrap();
+    assert_eq!(sheet["faces"].as_array().unwrap().len(), 2, "{sheet}");
+    assert!(sheet["faces"][0]["crop_path"]
+        .as_str()
+        .unwrap()
+        .starts_with("faces/crops/"));
     std::env::remove_var("ALBUMEN_HOME");
 }
 

@@ -188,6 +188,7 @@ impl Library {
             places_def(),
             faces_status_def(),
             faces_run_def(),
+            contact_sheet_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -225,6 +226,7 @@ impl Library {
             "places" => self.places(arguments),
             "faces_status" => self.faces_status(arguments),
             "faces_run" => self.faces_run(arguments),
+            "contact_sheet" => self.contact_sheet(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -589,6 +591,10 @@ impl Library {
 
     fn faces_run(&self, arguments: &Value) -> Result<Value, String> {
         crate::faces::run(&self.root, arguments, self.apply, "process")
+    }
+
+    fn contact_sheet(&self, arguments: &Value) -> Result<Value, String> {
+        crate::faces::contact_sheet(&self.root, arguments)
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1291,6 +1297,22 @@ fn faces_run_def() -> Value {
             "properties": {
                 "backend": {"type": "string", "enum": ["synthetic", "onnx"]},
                 "consent": {"type": "boolean", "description": "True only after the person agrees to download YuNet and SFace."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn contact_sheet_def() -> Value {
+    json!({
+        "name": "contact_sheet",
+        "description": "Read one page of faces for a cluster, or every cluster when cluster is omitted. Each face has its crop path in the data folder, its label, and its state. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cluster": {"type": "string"},
+                "cursor": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0}
             },
             "additionalProperties": false
         }

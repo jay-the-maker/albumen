@@ -113,6 +113,9 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
     if method == "GET" && path.starts_with("/preview?") {
         return preview(stream, library, path);
     }
+    if method == "GET" && path.starts_with("/crop?") {
+        return crop(stream, library, path);
+    }
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
         if query_value(path, "view").as_deref() == Some("paths") {
             let page = paths_page(library, path);
@@ -150,6 +153,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
         }
         if query_value(path, "view").as_deref() == Some("faces") {
             let page = faces_page(library);
+            return write_html(stream, server, &page);
+        }
+        if query_value(path, "view").as_deref() == Some("contact") {
+            let page = contact_page(library, path);
             return write_html(stream, server, &page);
         }
         let confirm = query_flag(path, "confirm");
@@ -1184,6 +1191,48 @@ fn places_page(library: &Library, path: &str) -> String {
             dots = dots,
         ),
     )
+}
+
+fn contact_page(library: &Library, path: &str) -> String {
+    let cluster = query_value(path, "cluster").unwrap_or_else(|| "c0".to_string());
+    let sheet = match library.call("contact_sheet", &json!({"cluster": cluster})) {
+        Ok(value) => value,
+        Err(err) => json!({"error": err}),
+    };
+    let mut cards = String::new();
+    if let Some(faces) = sheet.get("faces").and_then(Value::as_array) {
+        for face in faces {
+            let id = face["face_id"].as_str().unwrap_or("");
+            cards.push_str(&format!(
+                "<article class=\"match\"><img class=\"thumb\" alt=\"\" src=\"/crop?id={}\"><p>{}</p></article>",
+                attr_escape(id),
+                html_escape(id)
+            ));
+        }
+    }
+    if cards.is_empty() {
+        cards = "<p class=\"empty\">No faces on this sheet.</p>".to_string();
+    }
+    layout(
+        library,
+        "Albumen contact sheet",
+        "faces",
+        &json!({}),
+        &format!("<h2>Contact sheet</h2><div class=\"grid\">{cards}</div>"),
+    )
+}
+
+fn crop(stream: &mut TcpStream, library: &Library, path: &str) -> std::io::Result<()> {
+    let Some(id) = query_value(path, "id") else {
+        return write_response(stream, 404, "text/plain", b"missing");
+    };
+    match albumen_mcp::faces::crop_file(library.root(), &id) {
+        Ok(file) => match std::fs::read(file) {
+            Ok(bytes) => write_response(stream, 200, "image/jpeg", &bytes),
+            Err(_) => write_response(stream, 404, "text/plain", b"missing"),
+        },
+        Err(_) => write_response(stream, 403, "text/plain", b"refused"),
+    }
 }
 
 fn faces_page(library: &Library) -> String {

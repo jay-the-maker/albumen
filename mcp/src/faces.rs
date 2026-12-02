@@ -68,6 +68,70 @@ pub fn status(process_library: &Path) -> Result<Value, String> {
     }))
 }
 
+pub fn contact_sheet(process_library: &Path, arguments: &Value) -> Result<Value, String> {
+    let map = arguments
+        .as_object()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    for key in map.keys() {
+        if key != "cluster" && key != "cursor" && key != "limit" {
+            return Err(format!("unknown contact_sheet field {key}"));
+        }
+    }
+    let cluster = match map.get("cluster") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.is_empty() => Some(text.as_str()),
+        Some(Value::String(_)) => return Err("cluster must not be empty".to_string()),
+        Some(_) => return Err("cluster must be a string".to_string()),
+    };
+    let limit = match map.get("limit") {
+        None | Some(Value::Null) => 100usize,
+        Some(Value::Number(number)) => number.as_u64().unwrap_or(100) as usize,
+        Some(_) => return Err("limit must be a non-negative integer".to_string()),
+    };
+    let cursor = match map.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err("cursor must be a string".to_string()),
+    };
+    let index = load(process_library)?;
+    let mut faces: Vec<&Value> = index
+        .get("faces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|face| cluster.is_none_or(|cluster| face["cluster"].as_str() == Some(cluster)))
+        .collect();
+    faces.sort_by(|left, right| left["id"].as_str().cmp(&right["id"].as_str()));
+    let start = match cursor {
+        Some(cursor) => faces
+            .iter()
+            .position(|face| face["id"].as_str() == Some(cursor))
+            .map(|index| index + 1)
+            .unwrap_or(0),
+        None => 0,
+    };
+    let page: Vec<&Value> = faces.iter().skip(start).take(limit).copied().collect();
+    let next = if start + page.len() < faces.len() {
+        page.last().and_then(|face| face["id"].as_str())
+    } else {
+        None
+    };
+    let rows = page
+        .iter()
+        .map(|face| {
+            json!({
+                "face_id": face["id"],
+                "sha256": face["sha256"],
+                "cluster": face["cluster"],
+                "crop_path": format!("faces/crops/{}.jpg", face["id"].as_str().unwrap_or("")),
+                "label": face["name"],
+                "state": face["state"],
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"faces": rows, "next_cursor": next}))
+}
+
 pub fn run(
     process_library: &Path,
     arguments: &Value,
@@ -95,6 +159,7 @@ pub fn run(
     }
     let mut found = Vec::new();
     scan_library(process_library, process_library, &mut found)?;
+    found.sort_by(|left, right| left.path.cmp(&right.path));
     let faces = cluster(found);
     if apply {
         write_index(process_library, &faces)?;
@@ -391,6 +456,22 @@ pub(crate) fn load(process_library: &Path) -> Result<Value, String> {
     }
     let text = fs::read_to_string(file).map_err(|err| err.to_string())?;
     serde_json::from_str(&text).map_err(|err| err.to_string())
+}
+
+pub fn crop_file(process_library: &Path, id: &str) -> Result<PathBuf, String> {
+    if id.is_empty() || id.contains('/') || id.contains("..") || id.contains('\\') {
+        return Err("crop id refused".to_string());
+    }
+    let path = faces_dir(process_library)?
+        .join("crops")
+        .join(format!("{id}.jpg"));
+    let root = faces_dir(process_library)?.join("crops");
+    let root = root.canonicalize().map_err(|err| err.to_string())?;
+    let canon = path.canonicalize().map_err(|err| err.to_string())?;
+    if !canon.starts_with(&root) {
+        return Err("crop id refused".to_string());
+    }
+    Ok(canon)
 }
 
 pub(crate) fn faces_dir(process_library: &Path) -> Result<PathBuf, String> {
