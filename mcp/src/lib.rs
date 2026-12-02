@@ -19,6 +19,7 @@ pub mod mount;
 mod notes;
 pub mod page;
 mod paths;
+mod people;
 mod places;
 mod smart;
 pub mod thumbnail;

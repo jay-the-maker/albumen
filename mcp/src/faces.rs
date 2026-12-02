@@ -483,7 +483,7 @@ pub(crate) fn faces_dir(process_library: &Path) -> Result<PathBuf, String> {
     Ok(folder.join("faces"))
 }
 
-fn write_json(path: &Path, value: &Value) -> Result<(), String> {
+pub(crate) fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         dest::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -502,7 +502,6 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(crate) fn save(process_library: &Path, index: &Value) -> Result<(), String> {
     write_json(&faces_dir(process_library)?.join("index.json"), index)
 }

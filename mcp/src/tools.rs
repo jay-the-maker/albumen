@@ -189,6 +189,9 @@ impl Library {
             faces_status_def(),
             faces_run_def(),
             contact_sheet_def(),
+            faces_calibrate_def(),
+            person_propagate_def(),
+            person_confirm_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -227,6 +230,9 @@ impl Library {
             "faces_status" => self.faces_status(arguments),
             "faces_run" => self.faces_run(arguments),
             "contact_sheet" => self.contact_sheet(arguments),
+            "faces_calibrate" => self.faces_calibrate(arguments),
+            "person_propagate" => self.person_propagate(arguments),
+            "person_confirm" => self.person_confirm(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -595,6 +601,18 @@ impl Library {
 
     fn contact_sheet(&self, arguments: &Value) -> Result<Value, String> {
         crate::faces::contact_sheet(&self.root, arguments)
+    }
+
+    fn faces_calibrate(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::calibrate(&self.root, arguments, self.apply)
+    }
+
+    fn person_propagate(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::propagate(&self.root, arguments)
+    }
+
+    fn person_confirm(&self, arguments: &Value) -> Result<Value, String> {
+        crate::people::confirm(&self.root, arguments, self.apply, "process")
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -1297,6 +1315,46 @@ fn faces_run_def() -> Value {
             "properties": {
                 "backend": {"type": "string", "enum": ["synthetic", "onnx"]},
                 "consent": {"type": "boolean", "description": "True only after the person agrees to download YuNet and SFace."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn faces_calibrate_def() -> Value {
+    json!({
+        "name": "faces_calibrate",
+        "description": "Hold out confirmed labels and write the lowest cosine cutoff that reaches at least 99 percent precision for this library and this model version. There is no default cutoff.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+    })
+}
+
+fn person_propagate_def() -> Value {
+    json!({
+        "name": "person_propagate",
+        "description": "Rank unlabeled faces at or above this library's cutoff for one confirmed name or cluster. Writes nothing. Candidates within 0.05 of the cutoff are uncertain. Refuses when this model version has no cutoff.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "cluster": {"type": "string"}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn person_confirm_def() -> Value {
+    json!({
+        "name": "person_confirm",
+        "description": "Write a confirmed name onto faces in the data folder. confirm must be true. The name is not written into the photo.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cluster": {"type": "string"},
+                "face_ids": {"type": "array", "items": {"type": "string"}},
+                "name": {"type": "string"},
+                "confirm": {"type": "boolean"}
             },
             "additionalProperties": false
         }

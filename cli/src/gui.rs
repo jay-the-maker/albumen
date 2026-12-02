@@ -159,6 +159,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             let page = contact_page(library, path);
             return write_html(stream, server, &page);
         }
+        if query_value(path, "view").as_deref() == Some("people") {
+            let page = people_page(library);
+            return write_html(stream, server, &page);
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -1112,6 +1116,7 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
 <h2>Library</h2>
 <a class="sub" href="/?view=events">Events</a>
 <a class="sub" href="/?view=ratings">Photos</a>
+<a class="{people_class}" href="/?view=people">People</a>
 <h2>Albums</h2>
 <a class="{albums_class}" href="/?view=albums">All albums</a>
 {links}
@@ -1124,6 +1129,11 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
         links = links,
         smart_links = smart_links,
         places_class = if current == "places" { "current" } else { "" },
+        people_class = if current == "people" {
+            "sub current"
+        } else {
+            "sub"
+        },
     )
 }
 
@@ -1233,6 +1243,72 @@ fn crop(stream: &mut TcpStream, library: &Library, path: &str) -> std::io::Resul
         },
         Err(_) => write_response(stream, 403, "text/plain", b"refused"),
     }
+}
+
+fn people_page(library: &Library) -> String {
+    let status = library
+        .call("faces_status", &json!({}))
+        .unwrap_or_else(|err| json!({"error": err}));
+    let mut body = String::from(
+        "<p>This page lists ranked candidates. It does not write a name. person_confirm with confirm true writes the data folder only.</p>",
+    );
+    if !status["cutoff"].is_number() {
+        body.push_str("<p class=\"empty\">This library has no cutoff for this model. faces_calibrate writes one.</p>");
+    } else {
+        body.push_str(&format!(
+            "<p>Cutoff {} for {}.</p>",
+            status["cutoff"],
+            html_escape(status["model_id"].as_str().unwrap_or(""))
+        ));
+        let sheet = library
+            .call("contact_sheet", &json!({"limit": 500}))
+            .unwrap_or_else(|err| json!({"error": err}));
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(faces) = sheet.get("faces").and_then(Value::as_array) {
+            for face in faces {
+                if face["state"].as_str() == Some("confirmed") {
+                    if let Some(name) = face["label"].as_str() {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        for name in names {
+            body.push_str(&format!("<h2>{}</h2>", html_escape(&name)));
+            let listed = library
+                .call("person_propagate", &json!({"name": name}))
+                .unwrap_or_else(|err| json!({"error": err}));
+            let candidates = listed
+                .get("candidates")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if candidates.is_empty() {
+                body.push_str("<p class=\"empty\">No candidates at or above the cutoff.</p>");
+            }
+            for candidate in candidates {
+                let review = if candidate["uncertain"].as_bool() == Some(true) {
+                    "review"
+                } else {
+                    "ready"
+                };
+                let id = candidate["face_id"].as_str().unwrap_or("");
+                body.push_str(&format!(
+                    "<article class=\"match\"><img class=\"thumb\" alt=\"\" src=\"/crop?id={}\"><p>{} {}</p></article>",
+                    attr_escape(id),
+                    candidate["score"],
+                    review
+                ));
+            }
+        }
+    }
+    layout(
+        library,
+        "Albumen people",
+        "people",
+        &json!({}),
+        &format!("<h2>People</h2><div class=\"grid\">{body}</div>"),
+    )
 }
 
 fn faces_page(library: &Library) -> String {
