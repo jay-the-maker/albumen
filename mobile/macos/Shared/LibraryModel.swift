@@ -133,6 +133,7 @@ final class LibraryModel: ObservableObject {
         proc.executableURL = binary
         proc.arguments = ["--library", url.path, "--scan-stream"]
         var env = ProcessInfo.processInfo.environment
+        // The same folder the app resolved, including an `ALBUMEN_HOME` override.
         env["ALBUMEN_HOME"] = data.path
         proc.environment = env
         let pipe = Pipe()

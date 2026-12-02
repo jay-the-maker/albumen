@@ -114,6 +114,7 @@ final class AgentHost {
         proc.executableURL = binary
         proc.arguments = ["--library", libraryPath]
         var env = ProcessInfo.processInfo.environment
+        // The folder `root()` resolved, including an `ALBUMEN_HOME` override.
         env["ALBUMEN_HOME"] = data.path
         proc.environment = env
         let input = Pipe()

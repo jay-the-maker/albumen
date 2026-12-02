@@ -50,6 +50,9 @@ mcp_pids() {
 state="$(mktemp -d "${TMPDIR:-/tmp}/albumen-home.XXXXXX")"
 lib="$(mktemp -d "${TMPDIR:-/tmp}/albumen-lib.XXXXXX")"
 app_pid=""
+real_dir="${HOME}/Library/Application Support/albumen"
+before_sum="${state}/real-before.sha256"
+after_sum="${state}/real-after.sha256"
 cleanup() {
   if [[ -n "$app_pid" ]] && kill -0 "$app_pid" 2>/dev/null; then
     kill -TERM "$app_pid" 2>/dev/null || true
@@ -57,6 +60,52 @@ cleanup() {
   rm -rf "$state" "$lib"
 }
 trap cleanup EXIT
+
+# ALBUMEN_HOME wins over Application Support. The launch below exports it.
+export ALBUMEN_HOME="$state"
+resolved="$ALBUMEN_HOME"
+if [[ -z "$resolved" ]]; then
+  echo "refusing to launch: ALBUMEN_HOME is empty, so the app would use ${real_dir}" >&2
+  exit 1
+fi
+state_phys="$(cd "$state" && pwd -P)"
+mkdir -p "$resolved"
+resolved_phys="$(cd "$resolved" && pwd -P)"
+case "${resolved_phys}/" in
+  "${state_phys}/"*) ;;
+  *)
+    echo "refusing to launch: data folder ${resolved_phys} is not under ${state_phys}" >&2
+    exit 1
+    ;;
+esac
+if [[ -d "$real_dir" ]]; then
+  real_phys="$(cd "$real_dir" && pwd -P)"
+  if [[ "$resolved_phys" == "$real_phys" ]]; then
+    echo "refusing to launch: data folder is ${real_dir}" >&2
+    exit 1
+  fi
+fi
+
+fingerprint_real() {
+  local out="$1"
+  local name file
+  : > "$out"
+  for name in library-path.txt mcp.json; do
+    file="${real_dir}/${name}"
+    if [[ -f "$file" ]]; then
+      shasum -a 256 "$file" >> "$out"
+    else
+      printf 'absent %s\n' "$name" >> "$out"
+    fi
+  done
+}
+fingerprint_real "$before_sum"
+
+if ! command -v xcrun >/dev/null 2>&1; then
+  echo "xcrun is required to test that ALBUMEN_HOME overrides the data folder" >&2
+  exit 1
+fi
+xcrun swift test --package-path "$ROOT/mobile/macos"
 
 mkdir -p "$lib/roll"
 python3 - "$lib/roll" <<'PY'
@@ -119,4 +168,14 @@ quit_and_assert() {
 
 quit_and_assert "first launch"
 quit_and_assert "second launch"
+fingerprint_real "$after_sum"
+if ! cmp -s "$before_sum" "$after_sum"; then
+  echo "the real data folder changed during the quit check:" >&2
+  echo "before:" >&2
+  cat "$before_sum" >&2
+  echo "after:" >&2
+  cat "$after_sum" >&2
+  exit 1
+fi
 echo "Quitting AlbumenMac stopped albumen-mcp both times."
+echo "The real data folder was not modified."
