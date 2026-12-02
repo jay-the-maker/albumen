@@ -23,6 +23,7 @@ pub mod page;
 mod paths;
 mod people;
 mod places;
+mod scan_lock;
 pub mod selection;
 mod smart;
 pub mod thumbnail;

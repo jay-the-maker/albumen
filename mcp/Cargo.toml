@@ -25,6 +25,15 @@ ort = { version = "2.0.0-rc.15", optional = true, default-features = false, feat
 ndarray = { version = "0.17", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "event"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "event", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }
+
 [features]
 default = []
 onnx = ["dep:ort", "dep:ndarray", "dep:ureq"]

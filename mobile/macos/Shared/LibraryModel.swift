@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 
 @MainActor
 final class LibraryModel: ObservableObject {
@@ -108,7 +111,7 @@ final class LibraryModel: ObservableObject {
     func scanStream(_ url: URL) async {
         scanGeneration += 1
         let generation = scanGeneration
-        scanProcess?.terminate()
+        HeldProcesses.stopScan()
         guard let binary = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp"),
               FileManager.default.isExecutableFile(atPath: binary.path)
         else {
@@ -133,6 +136,8 @@ final class LibraryModel: ObservableObject {
         env["ALBUMEN_HOME"] = data.path
         proc.environment = env
         let pipe = Pipe()
+        let input = Pipe()
+        proc.standardInput = input
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
         do {
@@ -144,6 +149,7 @@ final class LibraryModel: ObservableObject {
             return
         }
         scanProcess = proc
+        HeldProcesses.trackScan(proc, input: input)
         let handle = pipe.fileHandleForReading
         var pending: [LibraryPhoto] = []
         var lastPublish = Date()
@@ -203,6 +209,7 @@ final class LibraryModel: ObservableObject {
         if scanProcess === proc {
             scanProcess = nil
         }
+        HeldProcesses.stopScanIfCurrent(proc)
     }
 
     private static func dayDate(_ day: String) -> Date? {
@@ -231,3 +238,143 @@ final class LibraryModel: ObservableObject {
         viewer = nil
     }
 }
+
+#if os(macOS)
+struct HeldProcess {
+    let process: Process
+    let input: Pipe
+}
+
+enum ProcessStop {
+    /// Close the child's stdin, ask it to exit, and wait. A child that is
+    /// still running after a short wait is stopped so the scan lock is released.
+    static func stop(_ held: HeldProcess) {
+        try? held.input.fileHandleForWriting.close()
+        let proc = held.process
+        if proc.isRunning {
+            proc.terminate()
+            let deadline = Date().addingTimeInterval(2)
+            while proc.isRunning, Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+        }
+        if proc.processIdentifier > 0 {
+            proc.waitUntilExit()
+        }
+    }
+}
+
+/// The MCP server and the scan child. Quit and the last window close stop both.
+enum HeldProcesses {
+    private static let gate = NSLock()
+    private static var server: HeldProcess?
+    private static var serverPidFile: String?
+    private static var attachedPid: Int32 = 0
+    private static var scan: HeldProcess?
+
+    static func trackServer(_ process: Process, input: Pipe, pidFile: String) {
+        let previous = swapServer(HeldProcess(process: process, input: input), pidFile: pidFile)
+        if let previous {
+            ProcessStop.stop(previous)
+        }
+    }
+
+    static func noteAttachedServer(pid: Int32, pidFile: String) {
+        gate.lock()
+        attachedPid = pid
+        serverPidFile = pidFile
+        gate.unlock()
+    }
+
+    static func trackScan(_ process: Process, input: Pipe) {
+        let previous = swapScan(HeldProcess(process: process, input: input))
+        if let previous {
+            ProcessStop.stop(previous)
+        }
+    }
+
+    static func stopScan() {
+        if let held = swapScan(nil) {
+            ProcessStop.stop(held)
+        }
+    }
+
+    static func stopScanIfCurrent(_ process: Process) {
+        gate.lock()
+        let held: HeldProcess?
+        if scan?.process === process {
+            held = scan
+            scan = nil
+        } else {
+            held = nil
+        }
+        gate.unlock()
+        if let held {
+            ProcessStop.stop(held)
+        }
+    }
+
+    static func stopAll() {
+        gate.lock()
+        let heldServer = server
+        server = nil
+        let pidFile = serverPidFile
+        serverPidFile = nil
+        let pid = attachedPid
+        attachedPid = 0
+        let heldScan = scan
+        scan = nil
+        gate.unlock()
+        if let heldServer {
+            ProcessStop.stop(heldServer)
+        }
+        stopPid(pid)
+        if let pidFile {
+            try? FileManager.default.removeItem(atPath: pidFile)
+        }
+        if let heldScan {
+            ProcessStop.stop(heldScan)
+        }
+    }
+
+    private static func swapServer(_ next: HeldProcess?, pidFile: String?) -> HeldProcess? {
+        gate.lock()
+        let previous = server
+        server = next
+        if let pidFile {
+            serverPidFile = pidFile
+        } else if next == nil {
+            serverPidFile = nil
+        }
+        if next != nil {
+            attachedPid = 0
+        }
+        gate.unlock()
+        return previous
+    }
+
+    private static func swapScan(_ next: HeldProcess?) -> HeldProcess? {
+        gate.lock()
+        let previous = scan
+        scan = next
+        gate.unlock()
+        return previous
+    }
+
+    private static func stopPid(_ pid: Int32) {
+        guard pid > 1, pid != getpid() else { return }
+        guard kill(pid, 0) == 0 else { return }
+        kill(pid, SIGTERM)
+        let deadline = Date().addingTimeInterval(2)
+        while kill(pid, 0) == 0, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if kill(pid, 0) == 0 {
+            kill(pid, SIGKILL)
+        }
+    }
+}
+#endif

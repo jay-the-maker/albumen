@@ -6,6 +6,7 @@ import SwiftUI
 
 @main
 struct AlbumenMacApp: App {
+    @NSApplicationDelegateAdaptor(AlbumenAppDelegate.self) private var appDelegate
     @StateObject private var model = LibraryModel()
 
     var body: some Scene {
@@ -58,12 +59,26 @@ struct AlbumenMacApp: App {
     }
 }
 
+final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        HeldProcesses.stopAll()
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        HeldProcesses.stopAll()
+    }
+}
+
 /// Starts the bundled `albumen-mcp` on stdio, or leaves an already-running
 /// server attached to this data folder. There is no TCP listener.
 @MainActor
 final class AgentHost {
     static let shared = AgentHost()
-    private var process: Process?
     private let blocked = ["person_confirm", "person_set_birthdate", "person_propagate"]
 
     func start(library: URL?) {
@@ -88,8 +103,10 @@ final class AgentHost {
             AgentConfig.shared.snippet = ""
             return
         }
+        let pidFile = data.appendingPathComponent("mcp.pid").path
         if let pid = runningPid(in: data) {
             ActivityLog.append(level: "info", message: "attached")
+            HeldProcesses.noteAttachedServer(pid: pid, pidFile: pidFile)
             writeConfig(data: data, library: libraryPath, command: binary.path, attached: true, pid: pid)
             return
         }
@@ -99,7 +116,8 @@ final class AgentHost {
         var env = ProcessInfo.processInfo.environment
         env["ALBUMEN_HOME"] = data.path
         proc.environment = env
-        proc.standardInput = Pipe()
+        let input = Pipe()
+        proc.standardInput = input
         proc.standardOutput = Pipe()
         proc.standardError = Pipe()
         do {
@@ -110,8 +128,8 @@ final class AgentHost {
             ActivityLog.append(level: "error", message: "start failed")
             return
         }
-        process = proc
         let pid = proc.processIdentifier
+        HeldProcesses.trackServer(proc, input: input, pidFile: pidFile)
         try? "\(pid)\n".write(to: data.appendingPathComponent("mcp.pid"), atomically: true, encoding: .utf8)
         ActivityLog.append(level: "info", message: "started")
         writeConfig(data: data, library: libraryPath, command: binary.path, attached: false, pid: pid)

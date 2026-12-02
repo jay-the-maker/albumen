@@ -16,6 +16,14 @@ use serde_json::{json, Value};
 
 use crate::diag;
 use crate::import::{self, capture_day};
+use crate::scan_lock;
+
+pub use crate::scan_lock::{LockError, ScanLock};
+
+/// Printed when a second scanner finds the data-folder lock already held.
+pub const BUSY_LOG: &str = "albumen-mcp: another scan is already walking this library";
+/// Printed when stdin closes, which is how a scan notices its parent left.
+pub const STDIN_CLOSED: &str = "albumen-mcp: stdin closed";
 
 const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp",
@@ -61,6 +69,10 @@ pub fn remember_library(library: &Path) -> Result<(), String> {
     write_text(&data.join("library-path.txt"), &text)
 }
 
+pub fn watch_parent_process() {
+    scan_lock::watch_parent_process();
+}
+
 pub fn remembered_library(library: &Path) -> Result<Option<String>, String> {
     let file = import::data_folder(library)?.join("library-path.txt");
     if !file.is_file() {
@@ -78,15 +90,37 @@ pub fn remembered_library(library: &Path) -> Result<Option<String>, String> {
 /// Walk `library`. `stop_after` commits that many directories, then returns
 /// so a later call can continue from the checkpoint.
 pub fn scan(library: &Path, stop_after: Option<usize>) -> Result<ScanSummary, String> {
-    scan_inner(library, stop_after, false)
+    match scan_inner(library, stop_after, false, false)? {
+        Outcome::Summary(summary) => Ok(summary),
+        Outcome::Busy => Err("another scan is already walking this library".to_string()),
+        Outcome::ParentLeft => Err("stdin closed".to_string()),
+    }
+}
+
+enum Outcome {
+    Summary(ScanSummary),
+    Busy,
+    ParentLeft,
 }
 
 fn scan_inner(
     library: &Path,
     stop_after: Option<usize>,
     echo: bool,
-) -> Result<ScanSummary, String> {
+    watch_parent: bool,
+) -> Result<Outcome, String> {
+    if watch_parent && scan_lock::parent_left() {
+        return Ok(Outcome::ParentLeft);
+    }
     let data = import::data_folder(library)?;
+    let _held = match ScanLock::try_acquire(&data) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => return Ok(Outcome::Busy),
+        Err(LockError::Io(err)) => return Err(err),
+    };
+    if watch_parent {
+        remember_library(library)?;
+    }
     let checkpoint = data.join("scan/dirs.jsonl");
     let dirs = load_checkpoint(&checkpoint)?;
     let started = Instant::now();
@@ -102,12 +136,17 @@ fn scan_inner(
         seen: 0,
         stop_after,
         stop: false,
+        watch_parent,
+        parent_left: false,
         started,
         last_note: Instant::now(),
         noted: false,
     };
     diag::begin(library, "scan");
     ctx.walk(library, "")?;
+    if ctx.parent_left {
+        return Ok(Outcome::ParentLeft);
+    }
     let finished = !ctx.stop;
     if finished {
         ctx.compact()?;
@@ -119,14 +158,14 @@ fn scan_inner(
         ctx.opened_files.len() as u64,
         started.elapsed().as_secs_f64(),
     );
-    Ok(ScanSummary {
+    Ok(Outcome::Summary(ScanSummary {
         listed_dirs: ctx.listed_dirs,
         opened_files: ctx.opened_files,
         completed_dirs: ctx.completed_dirs,
         seen: ctx.seen,
         photos: ctx.photos,
         finished,
-    })
+    }))
 }
 
 struct Ctx {
@@ -141,6 +180,8 @@ struct Ctx {
     seen: u64,
     stop_after: Option<usize>,
     stop: bool,
+    watch_parent: bool,
+    parent_left: bool,
     started: Instant,
     last_note: Instant,
     noted: bool,
@@ -148,7 +189,7 @@ struct Ctx {
 
 impl Ctx {
     fn walk(&mut self, path: &Path, relative: &str) -> Result<(), String> {
-        if self.stop {
+        if self.stop || self.parent_stopped() {
             return Ok(());
         }
         let current = mtime_of(path)?;
@@ -173,7 +214,7 @@ impl Ctx {
         let mut files = Vec::new();
         let mut subdirs = Vec::new();
         for name in names {
-            if self.stop {
+            if self.stop || self.parent_stopped() {
                 return Ok(());
             }
             let text = name.to_string_lossy();
@@ -234,8 +275,24 @@ impl Ctx {
         Ok(())
     }
 
+    fn parent_stopped(&mut self) -> bool {
+        if !self.watch_parent || self.parent_left {
+            return false;
+        }
+        if scan_lock::parent_left() {
+            self.stop = true;
+            self.parent_left = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn emit_cached(&mut self, relative: &str, note: &DirNote) {
         for file in &note.files {
+            if self.parent_stopped() {
+                return;
+            }
             self.keep(photo_from(relative, file));
             self.seen += 1;
         }
@@ -452,8 +509,19 @@ fn write_text(path: &Path, text: &str) -> Result<(), String> {
 }
 
 pub fn stream_stdout(library: &Path) -> Result<(), String> {
-    remember_library(library)?;
-    let summary = scan_inner(library, None, true)?;
-    emit_line(&json!({"event": "done", "count": summary.seen}));
-    Ok(())
+    scan_lock::watch_parent_process();
+    match scan_inner(library, None, true, true)? {
+        Outcome::Busy => {
+            eprintln!("{BUSY_LOG}");
+            Ok(())
+        }
+        Outcome::ParentLeft => {
+            eprintln!("{STDIN_CLOSED}");
+            Ok(())
+        }
+        Outcome::Summary(summary) => {
+            emit_line(&json!({"event": "done", "count": summary.seen}));
+            Ok(())
+        }
+    }
 }
