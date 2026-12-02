@@ -50,6 +50,10 @@ struct Cli {
     /// Build or bring the search index current, print one JSON line with the time it took, and exit.
     #[arg(long)]
     build_index: bool,
+    /// Walk the library, print one JSON event per photo, and exit. The walk
+    /// can continue from the checkpoint in the data folder.
+    #[arg(long)]
+    scan_stream: bool,
 }
 
 fn main() -> ExitCode {
@@ -75,6 +79,23 @@ fn main() -> ExitCode {
         Some(dir) => library.with_thumbnail_dir(Some(dir)),
         None => library,
     };
+    if std::env::var("ALBUMEN_HOME")
+        .ok()
+        .is_some_and(|value| !value.is_empty())
+    {
+        if let Err(err) = albumen_mcp::library_scan::remember_library(library.root()) {
+            eprintln!("albumen-mcp: {err}");
+        }
+    }
+    if cli.scan_stream {
+        return match albumen_mcp::library_scan::stream_stdout(library.root()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if cli.build_index {
         return match library.warm_index() {
             Ok((ms, loaded)) => {

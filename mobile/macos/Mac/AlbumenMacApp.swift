@@ -13,8 +13,19 @@ struct AlbumenMacApp: App {
             LibraryScreen(model: model, chooseFolder: chooseFolder, chooseLibrary: nil)
                 .frame(minWidth: 960, minHeight: 640)
                 .task {
-                    await model.restoreFolder()
-                    AgentHost.shared.start(library: LibraryBookmark.restore())
+                    if let chosen = launchLibrary() {
+                        await model.openFolder(chosen)
+                    } else if let saved = LibraryBookmark.restore() {
+                        var isDir: ObjCBool = false
+                        if FileManager.default.fileExists(atPath: saved.path, isDirectory: &isDir), isDir.boolValue {
+                            await model.openFolder(saved)
+                        } else {
+                            model.status = "The saved folder is not there. Choose it again."
+                            ActivityLog.append(level: "error", message: "saved library folder is missing")
+                        }
+                    } else {
+                        AgentHost.shared.start(library: nil)
+                    }
                 }
         }
         .commands {
@@ -34,10 +45,16 @@ struct AlbumenMacApp: App {
         panel.prompt = "Choose"
         panel.message = "Albumen only reads this folder."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            await model.openFolder(url)
-            AgentHost.shared.start(library: url)
-        }
+        Task { await model.openFolder(url) }
+    }
+
+    /// `--library <path>` from launch or from an agent. An empty value is ignored.
+    private func launchLibrary() -> URL? {
+        let args = CommandLine.arguments
+        guard let index = args.firstIndex(of: "--library"), index + 1 < args.count else { return nil }
+        let path = args[index + 1]
+        guard !path.isEmpty, !path.hasPrefix("-") else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
     }
 }
 
@@ -57,7 +74,7 @@ final class AgentHost {
         guard let binary = bundledBinary() else {
             let message = "albumen-mcp is not inside this app. Rebuild with scripts/build-apple.sh."
             AgentConfig.shared.fail(message)
-            appendActivity(data: data, level: "error", message: "bundled albumen-mcp is missing")
+            ActivityLog.append(level: "error", message: "bundled albumen-mcp is missing")
             return
         }
         guard let library else {
@@ -72,7 +89,7 @@ final class AgentHost {
             return
         }
         if let pid = runningPid(in: data) {
-            appendActivity(data: data, level: "info", message: "attached")
+            ActivityLog.append(level: "info", message: "attached")
             writeConfig(data: data, library: libraryPath, command: binary.path, attached: true, pid: pid)
             return
         }
@@ -90,13 +107,13 @@ final class AgentHost {
         } catch {
             let message = "albumen-mcp did not start: \(error.localizedDescription)"
             AgentConfig.shared.fail(message)
-            appendActivity(data: data, level: "error", message: "start failed")
+            ActivityLog.append(level: "error", message: "start failed")
             return
         }
         process = proc
         let pid = proc.processIdentifier
         try? "\(pid)\n".write(to: data.appendingPathComponent("mcp.pid"), atomically: true, encoding: .utf8)
-        appendActivity(data: data, level: "info", message: "started")
+        ActivityLog.append(level: "info", message: "started")
         writeConfig(data: data, library: libraryPath, command: binary.path, attached: false, pid: pid)
     }
 
@@ -150,32 +167,6 @@ final class AgentHost {
             : "This app started albumen-mcp on stdio. It is not listening on a port."
     }
 
-    private func appendActivity(data: URL, level: String, message: String) {
-        let dir = data.appendingPathComponent("diagnostics", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("activity.jsonl")
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
-           let size = attrs[.size] as? UInt64,
-           size > 256 * 1024 {
-            let backup = dir.appendingPathComponent("activity.jsonl.1")
-            if FileManager.default.fileExists(atPath: backup.path) {
-                _ = try? FileManager.default.replaceItemAt(backup, withItemAt: file)
-            } else {
-                try? FileManager.default.moveItem(at: file, to: backup)
-            }
-        }
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        let line = "{\"at\":\"\(stamp)\",\"level\":\"\(level)\",\"job\":\"mcp\",\"message\":\"\(message)\"}\n"
-        guard let bytes = line.data(using: .utf8) else { return }
-        if FileManager.default.fileExists(atPath: file.path),
-           let handle = try? FileHandle(forWritingTo: file) {
-            defer { try? handle.close() }
-            handle.seekToEndOfFile()
-            try? handle.write(contentsOf: bytes)
-            return
-        }
-        try? bytes.write(to: file)
-    }
 }
 
 @MainActor

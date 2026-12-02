@@ -20,6 +20,10 @@ pub fn begin(process_library: &Path, job: &str) {
     let _ = write_status(process_library, job, "running", 0, 0, 0.0);
 }
 
+pub fn progress(process_library: &Path, job: &str, scanned: u64, read: u64, rate: f64) {
+    let _ = write_status(process_library, job, "running", scanned, read, rate);
+}
+
 pub fn finish(process_library: &Path, job: &str, scanned: u64, read: u64, elapsed_secs: f64) {
     let rate = if elapsed_secs > 0.0 {
         read as f64 / elapsed_secs

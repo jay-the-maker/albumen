@@ -9,6 +9,7 @@ enum AlbumenDataFolder {
         case unavailable
         case unreadable
         case insideLibrary
+        case save(String)
 
         var errorDescription: String? {
             switch self {
@@ -16,6 +17,8 @@ enum AlbumenDataFolder {
                 return "Albumen could not open its data folder."
             case .unreadable:
                 return "Albumen could not read that folder."
+            case let .save(reason):
+                return "Albumen could not save the library folder. \(reason)"
             case .insideLibrary:
                 return "That folder contains Albumen's data folder. Choose the folder that holds the photos."
             }
@@ -68,15 +71,23 @@ enum AlbumenDataFolder {
 /// Remembers the folder the person chose. The record lives in the data folder.
 enum LibraryBookmark {
     static func save(_ url: URL) throws {
-        let root = try AlbumenDataFolder.browserRoot()
+        if url.path.isEmpty {
+            throw AlbumenDataFolder.Failure.unreadable
+        }
         #if os(macOS)
+        let root = try AlbumenDataFolder.root()
         let text = url.path + "\n"
-        try text.write(
-            to: root.appendingPathComponent("library-path.txt"),
-            atomically: true,
-            encoding: .utf8
-        )
+        do {
+            try text.write(
+                to: root.appendingPathComponent("library-path.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+        } catch {
+            throw AlbumenDataFolder.Failure.save(error.localizedDescription)
+        }
         #else
+        let root = try AlbumenDataFolder.browserRoot()
         let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
         #endif
@@ -85,14 +96,18 @@ enum LibraryBookmark {
     /// The saved folder, or nil when there is none. On iPhone this starts
     /// security-scoped access and the caller keeps the URL for the session.
     static func restore() -> URL? {
-        guard let root = try? AlbumenDataFolder.browserRoot() else { return nil }
         #if os(macOS)
-        let file = root.appendingPathComponent("library-path.txt")
+        let root = (try? AlbumenDataFolder.root()) ?? (try? AlbumenDataFolder.browserRoot())
+        guard let root else { return nil }
+        let preferred = root.appendingPathComponent("library-path.txt")
+        let legacy = (try? AlbumenDataFolder.browserRoot())?.appendingPathComponent("library-path.txt")
+        let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
         let path = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !path.isEmpty else { return nil }
         return URL(fileURLWithPath: path, isDirectory: true)
         #else
+        guard let root = try? AlbumenDataFolder.browserRoot() else { return nil }
         let file = root.appendingPathComponent("library.bookmark")
         guard let data = try? Data(contentsOf: file) else { return nil }
         var stale = false
@@ -107,3 +122,35 @@ enum LibraryBookmark {
         #endif
     }
 }
+
+#if os(macOS)
+enum ActivityLog {
+    static func append(level: String, message: String) {
+        guard let data = try? AlbumenDataFolder.root() else { return }
+        let dir = data.appendingPathComponent("diagnostics", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("activity.jsonl")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+           let size = attrs[.size] as? UInt64,
+           size > 256 * 1024 {
+            let backup = dir.appendingPathComponent("activity.jsonl.1")
+            if FileManager.default.fileExists(atPath: backup.path) {
+                _ = try? FileManager.default.replaceItemAt(backup, withItemAt: file)
+            } else {
+                try? FileManager.default.moveItem(at: file, to: backup)
+            }
+        }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let line = "{\"at\":\"\(stamp)\",\"level\":\"\(level)\",\"job\":\"mcp\",\"message\":\"\(message)\"}\n"
+        guard let bytes = line.data(using: .utf8) else { return }
+        if FileManager.default.fileExists(atPath: file.path),
+           let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            handle.seekToEndOfFile()
+            try? handle.write(contentsOf: bytes)
+            return
+        }
+        try? bytes.write(to: file)
+    }
+}
+#endif

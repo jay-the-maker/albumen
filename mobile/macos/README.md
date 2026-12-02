@@ -36,7 +36,11 @@ The Mac id is `<prefix>.mac`. The iPhone id is `<prefix>.ios`. The default prefi
 
 ## Try it
 
-On the Mac, choose `fixtures/` in this repository. Those files are synthetic. Albumen lists stills, groups them into Events by capture day (`YYYY-MM-DD`), and opens a photo in the viewer. Arrow keys and Escape move and close the viewer.
+On the Mac, choose a folder once. Albumen remembers it in the data folder and does not ask again after a relaunch or an update. `AlbumenMac --library /path/to/photos` sets that folder with no dialog, and so does an agent that starts `albumen-mcp` with the same `--library` and `ALBUMEN_HOME`. The grid fills while the walk is in progress. A later launch continues from the checkpoint in the data folder.
+
+```bash
+scripts/test-apple.sh
+```
 
 On the iPhone, Library, Photos on this iPhone. The prompt says Albumen shows the photos and does not change them. Or choose a folder. Events and Photos use the same dark grid.
 

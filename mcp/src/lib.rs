@@ -15,6 +15,7 @@ pub mod faces;
 pub mod gate;
 mod import;
 pub mod io;
+pub mod library_scan;
 pub mod metadata;
 pub mod mount;
 mod notes;
