@@ -72,6 +72,13 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.2
 
+      # Named on the macOS leg so a discarded stdin cannot pass on Linux
+      # and skip this check. The round-trip suite below runs it again.
+      - name: Scanner lock and parent death
+        if: runner.os == 'macOS'
+        shell: bash
+        run: cargo test -p albumen-mcp --locked --test scan_lock
+
       - name: Install Perl for ExifTool
         if: runner.os == 'Windows'
         shell: bash

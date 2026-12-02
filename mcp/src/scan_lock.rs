@@ -5,6 +5,19 @@
 //! `scan/scan.lock` is an advisory lock held on an open file description.
 //! The kernel drops it when that process exits, including after a crash, so a
 //! leftover file does not block the next launch. The file stores no pid.
+//!
+//! Parent death is two signals, and nothing else:
+//!
+//! - stdin is a pipe and its write end has closed. The Mac app closes that
+//!   pipe when it quits, then waits for the child.
+//! - on macOS, the parent process id is 1. Launchd adopts a child whose
+//!   parent exited without closing a pipe.
+//!
+//! `/dev/null`, a terminal, and a redirected file are not parent death. A
+//! read of those can return end-of-file while the parent is still running.
+//! On macOS, `poll` does not describe `/dev/null`, so the check looks at the
+//! file type and only polls a pipe. A scan whose stdin was discarded keeps
+//! walking.
 
 use std::fs::File;
 use std::path::Path;
@@ -116,7 +129,10 @@ fn unlock(file: &File) {
     }
 }
 
-/// The parent closed stdin, or, on macOS, this process was reparented to pid 1.
+/// The parent closed its stdin pipe, or, on macOS, this process was reparented to pid 1.
+///
+/// A character device such as `/dev/null` is not a closed pipe. See the
+/// module docs for the full rule.
 pub(crate) fn parent_left() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -124,32 +140,40 @@ pub(crate) fn parent_left() -> bool {
             return true;
         }
     }
-    stdin_closed()
+    stdin_pipe_closed()
 }
 
 #[cfg(unix)]
-fn stdin_closed() -> bool {
+fn stdin_pipe_closed() -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec};
+    use rustix::fs::{fstat, FileType};
 
     let stdin = std::io::stdin();
+    let Ok(stat) = fstat(&stdin) else {
+        return false;
+    };
+    if !FileType::from_raw_mode(mode_bits(stat.st_mode)).is_fifo() {
+        return false;
+    }
     let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
     let timeout = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     match rustix::event::poll(&mut fds, Some(&timeout)) {
-        Ok(ready) if ready > 0 => {
-            let flags = fds[0].revents();
-            flags.contains(PollFlags::HUP)
-                || flags.contains(PollFlags::ERR)
-                || flags.contains(PollFlags::NVAL)
-        }
+        Ok(ready) if ready > 0 => fds[0].revents().contains(PollFlags::HUP),
         _ => false,
     }
 }
 
+/// File-type bits from `st_mode`. The width of `st_mode` differs by OS.
+#[cfg(unix)]
+fn mode_bits(mode: impl Into<u64>) -> rustix::fs::RawMode {
+    (mode.into() & 0xffff) as rustix::fs::RawMode
+}
+
 #[cfg(windows)]
-fn stdin_closed() -> bool {
+fn stdin_pipe_closed() -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_BROKEN_PIPE};
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -157,7 +181,8 @@ fn stdin_closed() -> bool {
     let stdin = std::io::stdin();
     let mut available = 0u32;
     // SAFETY: the stdin handle is borrowed for this call. A null buffer asks
-    // only whether the pipe is still open.
+    // only whether the pipe is still open. A console or a null device is not
+    // a pipe, and that failure is not `ERROR_BROKEN_PIPE`.
     let ok = unsafe {
         PeekNamedPipe(
             stdin.as_raw_handle(),

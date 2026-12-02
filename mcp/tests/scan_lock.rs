@@ -21,17 +21,8 @@ fn a_second_scanner_leaves_the_lock_and_writes_nothing() {
         Ok(_) => panic!("same process took the lock twice"),
     }
     let before = fs::read(library.join("p0.jpg")).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
-        .arg("--library")
-        .arg(&library)
-        .arg("--scan-stream")
-        .env("ALBUMEN_HOME", &home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&output.stderr);
+    let output = scan_holding_stdin(&home, &library);
+    let err = output.stderr;
     assert!(output.status.success(), "{err}");
     assert!(err.contains(BUSY_LOG), "{err}");
     assert_quiet(&home);
@@ -83,18 +74,39 @@ fn a_killed_holders_lock_can_be_taken_again() {
     assert!(again.is_ok(), "stale lock file blocked the next scan");
     drop(again);
 
+    let output = scan_holding_stdin(&home, &library);
+    let err = output.stderr;
+    assert!(output.status.success(), "{err}");
+    assert!(!err.contains(BUSY_LOG), "{err}");
+    assert!(
+        home.join("scan/dirs.jsonl").is_file(),
+        "scan did not checkpoint: {err}"
+    );
+    let _ = dir;
+}
+
+/// A discarded stdin is not a parent quitting. `/dev/null` stays open for
+/// the whole scan, on macOS and on Linux.
+#[test]
+fn a_discarded_stdin_still_scans() {
+    let (dir, home, library) = fixture(1);
     let output = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
         .arg("--library")
         .arg(&library)
         .arg("--scan-stream")
         .env("ALBUMEN_HOME", &home)
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
-    assert!(!err.contains(BUSY_LOG), "{err}");
-    assert!(home.join("scan/dirs.jsonl").is_file());
+    assert!(
+        !err.contains(STDIN_CLOSED),
+        "null stdin was treated as parent death: {err}"
+    );
+    assert!(home.join("scan/dirs.jsonl").is_file(), "{err}");
     let _ = dir;
 }
 
@@ -202,6 +214,35 @@ fn server_exits_when_stdin_closes() {
     assert!(status.success(), "{err}");
     assert!(err.contains(STDIN_CLOSED), "{err}");
     let _ = dir;
+}
+
+struct Captured {
+    status: std::process::ExitStatus,
+    stderr: String,
+}
+
+/// Run one scan with the stdin pipe held open until the process exits.
+fn scan_holding_stdin(home: &Path, library: &Path) -> Captured {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
+        .arg("--library")
+        .arg(library)
+        .arg("--scan-stream")
+        .env("ALBUMEN_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let status = child.wait().unwrap();
+    drop(stdin);
+    let mut err = String::new();
+    stderr.read_to_string(&mut err).unwrap();
+    Captured {
+        status,
+        stderr: err,
+    }
 }
 
 fn fixture(photos: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
