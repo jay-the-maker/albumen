@@ -116,7 +116,15 @@ for index in range(2000):
     (root / f"p{index}.jpg").write_bytes(b"x")
 PY
 
-quit_and_assert() {
+# A JSON activity line from the scan, for example
+# {"level":"info","job":"scan","message":"resumed 12 finished directories"}.
+resumed_line() {
+  local file="${state}/diagnostics/activity.jsonl"
+  [[ -f "$file" ]] || return 1
+  grep -E '"job":"scan"' "$file" | grep -E '"level":"info"' | grep -E '"message":"resumed [1-9][0-9]* finished directories"' >/dev/null 2>&1
+}
+
+launch_app() {
   local label="$1"
   ALBUMEN_HOME="$state" "$APP/Contents/MacOS/AlbumenMac" --library "$lib" >/dev/null 2>&1 &
   app_pid=$!
@@ -133,6 +141,10 @@ quit_and_assert() {
     echo "$label: albumen-mcp did not start from $MCP" >&2
     exit 1
   fi
+}
+
+stop_app() {
+  local label="$1"
   osascript -e 'tell application id "photos.albumen.browse.mac" to quit' >/dev/null 2>&1 || true
   local _
   for _ in $(seq 1 20); do
@@ -166,8 +178,41 @@ quit_and_assert() {
   echo "$label: no albumen-mcp from $MCP is running."
 }
 
-quit_and_assert "first launch"
-quit_and_assert "second launch"
+launch_app "first launch"
+checkpoint="${state}/scan/dirs.jsonl"
+checkpoint_ready=0
+for _ in $(seq 1 120); do
+  if [[ -s "$checkpoint" ]]; then
+    checkpoint_ready=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$checkpoint_ready" != 1 ]]; then
+  echo "first launch: the checkpoint was not written at $checkpoint" >&2
+  stop_app "first launch"
+  exit 1
+fi
+stop_app "first launch"
+
+launch_app "second launch"
+resumed_ready=0
+for _ in $(seq 1 60); do
+  if resumed_line; then
+    resumed_ready=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$resumed_ready" != 1 ]]; then
+  echo "second launch: activity.jsonl has no resumed line with N > 0" >&2
+  if [[ -f "${state}/diagnostics/activity.jsonl" ]]; then
+    cat "${state}/diagnostics/activity.jsonl" >&2
+  fi
+  stop_app "second launch"
+  exit 1
+fi
+stop_app "second launch"
 fingerprint_real "$after_sum"
 if ! cmp -s "$before_sum" "$after_sum"; then
   echo "the real data folder changed during the quit check:" >&2

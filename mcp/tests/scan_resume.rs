@@ -3,11 +3,14 @@
 //! A stopped scan keeps the library path and does not read finished directories.
 
 use std::fs;
+use std::io::Read;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use albumen_ingest::sha256_hex;
 use albumen_mcp::library_scan::{self, ScanPhoto};
+use serde_json::Value;
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -156,6 +159,73 @@ fn a_relaunch_appends_directories_after_the_checkpoint() {
     let log = fs::read_to_string(home.join("diagnostics/activity.jsonl")).unwrap();
     assert!(log.contains("resumed "), "{log}");
     std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn scan_stream_writes_the_resumed_line_to_the_activity_log() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("one.jpg"), b"x").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    run_scan_stream(&home, &library);
+    run_scan_stream(&home, &library);
+    let log = fs::read_to_string(home.join("diagnostics/activity.jsonl")).unwrap();
+    assert!(
+        activity_resumed_count(&log) > 0,
+        "no resumed line in the scan activity log: {log}"
+    );
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+fn run_scan_stream(home: &std::path::Path, library: &std::path::Path) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
+        .arg("--library")
+        .arg(library)
+        .arg("--scan-stream")
+        .env("ALBUMEN_HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    let status = child.wait().unwrap();
+    drop(stdin);
+    assert!(status.success(), "{err}");
+}
+
+fn activity_resumed_count(log: &str) -> u64 {
+    let mut found = 0;
+    for line in log.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value["job"] != "scan" || value["level"] != "info" {
+            continue;
+        }
+        let Some(message) = value["message"].as_str() else {
+            continue;
+        };
+        let Some(rest) = message.strip_prefix("resumed ") else {
+            continue;
+        };
+        let Some(number) = rest.split_whitespace().next() else {
+            continue;
+        };
+        found = found.max(number.parse::<u64>().unwrap_or(0));
+    }
+    found
 }
 
 fn names(photos: &[ScanPhoto]) -> Vec<String> {

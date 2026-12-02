@@ -149,6 +149,7 @@ fn scan_inner(
         watch_parent,
         parent_left: false,
         resumed: 0,
+        logged_resume: false,
         deferred: Vec::new(),
         read_dirs: 0,
         started,
@@ -157,14 +158,7 @@ fn scan_inner(
     };
     diag::begin(library, "scan");
     ctx.walk(library, "")?;
-    if ctx.resumed > 0 {
-        diag::log(
-            library,
-            "info",
-            "scan",
-            &format!("resumed {} finished directories", ctx.resumed),
-        );
-    }
+    ctx.note_resumed();
     if ctx.parent_left {
         return Ok(Outcome::ParentLeft);
     }
@@ -209,6 +203,7 @@ struct Ctx {
     watch_parent: bool,
     parent_left: bool,
     resumed: u64,
+    logged_resume: bool,
     deferred: Vec<String>,
     read_dirs: u64,
     started: Instant,
@@ -233,6 +228,9 @@ impl Ctx {
                 return Ok(());
             }
         }
+        // Write the resume line before listing a changed directory. A long
+        // listing must not hold the line until the walk returns.
+        self.note_resumed();
         self.listed_dirs.push(relative.to_string());
         self.read_dirs += 1;
         let mut names = Vec::new();
@@ -316,6 +314,19 @@ impl Ctx {
         } else {
             false
         }
+    }
+
+    fn note_resumed(&mut self) {
+        if self.logged_resume || self.resumed == 0 {
+            return;
+        }
+        self.logged_resume = true;
+        diag::log(
+            &self.library,
+            "info",
+            "scan",
+            &format!("resumed {} finished directories", self.resumed),
+        );
     }
 
     /// Remember a matching directory. Its files are streamed after the walk,
