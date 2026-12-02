@@ -56,7 +56,7 @@ A caption uses a `confirmed` name. A `suggested` name stays suggested and is lef
 | Human confirmation | `confirm: true` on that call, in addition to `--apply`. An agent session that was started with `--apply` still cannot confirm a name or store a birthdate without it. Propagation returns candidates and does not apply them. |
 | Refused names | `delete`, `remove`, `unlink`, `move`, `quarantine`, and any name that would unlink a source or a stored original. |
 
-A GUI click is the same call with `--apply` (and `confirm: true` when the person confirmed a name). The Mac and iPhone shell and `albumen gui` do not keep a second copy of the rules.
+A GUI click is the same call with `--apply` (and `confirm: true` when the person confirmed a name). The ratings window is that case for a note: the key or the click is the person, so `note_set` applies. An agent calling `note_set` still needs the process `--apply` flag. The Mac and iPhone shell and `albumen gui` do not keep a second copy of the rules.
 
 ## Tools by feature
 
@@ -113,8 +113,14 @@ These are the notes from the 2026-11-29 plan.
 
 | Tool | Inputs | Outputs | Read or write | Confirmation |
 | --- | --- | --- | --- | --- |
-| `note_get` | `sha256` | Rating, flag, favorite override, event id. An imported favorite from `.albumen.json` is included as `imported` | Read | |
-| `note_set` | `sha256`, optional `rating` (0–5 or null), `flag` (`none`, `pick`, `reject`), `favorite` | The stored note | Write | `--apply` |
+| `note_get` | `sha256` or `path` | Rating, flag, favorite override, event id. An imported favorite from `.albumen.json` beside that path is included as `imported` | Read | |
+| `note_set` | `sha256` or `path`, optional `rating` (0–5 or null), `flag` (`none`, `pick`, `reject`), `favorite` | The stored note. Omitted fields stay as they are | Write | `--apply` |
+
+The note is one JSON object in the data folder, keyed by SHA-256. A rating set on one copy is the rating of every copy of those bytes. `note_set` hashes a path and does not write the photo or a sidecar. It returns the note it would store and writes nothing unless the process was started with `--apply` or `--execute`.
+
+A click or a key in the ratings window is the person acting. The window calls `note_set` with the effect of `--apply` for that call. That is the gate: the person pressed the key, so the write is applied. An agent calling the same tool still receives a plan until `--apply`. The window does not keep a second copy of the rules.
+
+Keys in the window: `0`–`5` set the rating of the selected picture, `P` sets the flag to pick, `X` sets it to reject, `U` clears the flag, and `F` toggles favorite. Stars sit under each thumbnail.
 | `events` | optional `cursor` | Page of events: id, name, ISO day range, count, order | Read | |
 | `event_order` | `ids` in display order | The stored order | Write | `--apply` |
 | `event_merge` | `ids`, `name` | The new event id and the member hashes. Source folders stay | Write | `--apply` |

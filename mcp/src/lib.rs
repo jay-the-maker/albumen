@@ -13,6 +13,7 @@ mod import;
 pub mod io;
 pub mod metadata;
 pub mod mount;
+mod notes;
 pub mod page;
 mod paths;
 pub mod thumbnail;

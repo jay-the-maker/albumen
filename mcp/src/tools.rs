@@ -122,6 +122,19 @@ impl Library {
         Ok(slot.as_ref().expect("index set above"))
     }
 
+    /// The library directory this process opened.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// A ratings-window click. The person pressed the key, so this `note_set` applies.
+    pub fn note_set_from_window(&self, arguments: &Value) -> Result<Value, String> {
+        if let Some(reason) = crate::gate::refused("note_set") {
+            return Err(reason.to_string());
+        }
+        crate::notes::set(&self.root, arguments, true, "window")
+    }
+
     pub fn tool_defs(&self) -> Vec<Value> {
         let mut tools = vec![
             search_def(),
@@ -135,6 +148,8 @@ impl Library {
             provenance_def(),
             duplicates_def(),
             dedup_refresh_def(),
+            note_get_def(),
+            note_set_def(),
         ];
         if self.enable_export {
             tools.push(export_def());
@@ -158,6 +173,8 @@ impl Library {
             "provenance" => self.provenance(arguments),
             "duplicates" => self.duplicates(arguments),
             "dedup_refresh" => self.dedup_refresh(arguments),
+            "note_get" => self.note_get(arguments),
+            "note_set" => self.note_set(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -463,6 +480,14 @@ impl Library {
             return Err("dedup_refresh takes no arguments".to_string());
         }
         crate::dedup::refresh(&self.root, self.apply)
+    }
+
+    fn note_get(&self, arguments: &Value) -> Result<Value, String> {
+        crate::notes::get(&self.root, arguments)
+    }
+
+    fn note_set(&self, arguments: &Value) -> Result<Value, String> {
+        crate::notes::set(&self.root, arguments, self.apply, "process")
     }
 
     fn ledger(&self, arguments: &Value) -> Result<Value, String> {
@@ -939,6 +964,39 @@ fn dedup_refresh_def() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {},
+            "additionalProperties": false
+        }
+    })
+}
+
+fn note_get_def() -> Value {
+    json!({
+        "name": "note_get",
+        "description": "Read the rating, flag, and favorite for one SHA-256. Pass sha256 or path. A path is hashed and not written. The same hash shares one note, so a rating set on one copy is the rating of every copy. An imported favorite in a sibling .albumen.json is returned as imported and is not copied into the note. Writes nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sha256": {"type": "string"},
+                "path": {"type": "string", "description": "A file to hash. Read only."}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn note_set_def() -> Value {
+    json!({
+        "name": "note_set",
+        "description": "Store a rating from 0 to 5, a flag of none, pick, or reject, or a favorite, keyed by SHA-256 in the data folder. Pass sha256 or path. Omitted fields stay as they are. Null clears rating or favorite. Nothing is written into the photo or a sidecar. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. A click or a key in the ratings window is the person, and that call applies.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sha256": {"type": "string"},
+                "path": {"type": "string"},
+                "rating": {"type": ["integer", "null"], "minimum": 0, "maximum": 5},
+                "flag": {"type": "string", "enum": ["none", "pick", "reject"]},
+                "favorite": {"type": ["boolean", "null"]}
+            },
             "additionalProperties": false
         }
     })

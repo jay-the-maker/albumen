@@ -108,6 +108,10 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
             let page = duplicates_page(library, path);
             return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
         }
+        if query_value(path, "view").as_deref() == Some("ratings") {
+            let page = ratings_page(library);
+            return write_response(stream, 200, "text/html; charset=utf-8", page.as_bytes());
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -151,6 +155,24 @@ fn handle(stream: &mut TcpStream, library: &Library) -> std::io::Result<()> {
             "paths_set"
         };
         let result = match library.call(tool, &value) {
+            Ok(value) => value,
+            Err(err) => json!({"error": err}),
+        };
+        let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
+        return write_response(stream, 200, "application/json", &bytes);
+    }
+    if method == "POST" && path == "/api/note" {
+        if headers.get("x-albumen").map(String::as_str) != Some("1") {
+            return write_response(
+                stream,
+                400,
+                "application/json",
+                br#"{"error":"missing x-albumen"}"#,
+            );
+        }
+        let body = body_after_headers(&buf);
+        let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+        let result = match library.note_set_from_window(&value) {
             Ok(value) => value,
             Err(err) => json!({"error": err}),
         };
@@ -577,17 +599,21 @@ fn preview(stream: &mut TcpStream, library: &Library, path: &str) -> std::io::Re
     {
         return write_response(stream, 403, "text/plain", b"refused");
     }
-    let root = match query_value(path, "to") {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => match library.call("paths", &json!({})) {
-            Ok(value) => match value["staging"]["path"].as_str() {
-                Some(path) => PathBuf::from(path),
-                None => return write_response(stream, 404, "text/plain", b"staging unset"),
+    let root = if query_flag(path, "library") {
+        library.root().to_path_buf()
+    } else {
+        match query_value(path, "to") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => match library.call("paths", &json!({})) {
+                Ok(value) => match value["staging"]["path"].as_str() {
+                    Some(path) => PathBuf::from(path),
+                    None => return write_response(stream, 404, "text/plain", b"staging unset"),
+                },
+                Err(err) => {
+                    return write_response(stream, 404, "text/plain", err.as_bytes());
+                }
             },
-            Err(err) => {
-                return write_response(stream, 404, "text/plain", err.as_bytes());
-            }
-        },
+        }
     };
     let Ok(root) = root.canonicalize() else {
         return write_response(stream, 404, "text/plain", b"missing");
@@ -629,6 +655,198 @@ fn percent_encode(text: &str) -> String {
         }
     }
     out
+}
+
+fn ratings_page(library: &Library) -> String {
+    let root = library.root();
+    let pictures = library_pictures(root);
+    let mut cells = String::new();
+    let mut error = String::new();
+    for (index, relative) in pictures.iter().enumerate() {
+        let absolute = root.join(relative);
+        let note = match library.call("note_get", &json!({"path": absolute})) {
+            Ok(value) => value,
+            Err(err) => {
+                error = err;
+                continue;
+            }
+        };
+        let rating = note["rating"].as_u64();
+        let mut stars = String::new();
+        for star in 1u64..=5 {
+            let class = if rating.is_some_and(|value| star <= value) {
+                "star on"
+            } else {
+                "star"
+            };
+            stars.push_str(&format!(
+                "<button type=\"button\" class=\"{class}\" data-rating=\"{star}\">★</button>"
+            ));
+        }
+        let flag = note["flag"].as_str().unwrap_or("none");
+        let favorite = note["favorite"].as_bool() == Some(true);
+        let imported = note["imported"].as_bool() == Some(true) && !favorite;
+        let flag_html = match flag {
+            "pick" => "<p class=\"mark\">Pick</p>",
+            "reject" => "<p class=\"mark\">Reject</p>",
+            _ => "",
+        };
+        let heart = if favorite {
+            "<p class=\"heart\">Favorite</p>"
+        } else if imported {
+            "<p class=\"imported\">Imported favorite</p>"
+        } else {
+            ""
+        };
+        let selected = if index == 0 { " selected" } else { "" };
+        cells.push_str(&format!(
+            r#"<article class="cell{selected}" data-path="{path}" data-favorite="{favorite}" tabindex="0"><img class="thumb" alt="" src="/preview?library=1&amp;stored={stored}"><div class="stars">{stars}</div>{flag_html}{heart}</article>"#,
+            selected = selected,
+            path = attr_escape(&absolute.display().to_string()),
+            favorite = if favorite { "true" } else { "false" },
+            stored = attr_escape(relative),
+            stars = stars,
+            flag_html = flag_html,
+            heart = heart,
+        ));
+    }
+    let grid = if cells.is_empty() {
+        "<p class=\"empty\">This library has no pictures yet.</p>".to_string()
+    } else {
+        format!("<div class=\"grid\">{cells}</div>")
+    };
+    let error_html = if error.is_empty() {
+        String::new()
+    } else {
+        format!("<p class=\"error\">{}</p>", html_escape(&error))
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen ratings</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+main {{ max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }}
+h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
+p.lead {{ color: #aeb4be; max-width: 62ch; }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fill, 168px); gap: 18px; }}
+.cell {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 10px; }}
+.cell.selected {{ border-color: #8ab4f8; }}
+.thumb {{ width: 148px; height: 148px; object-fit: cover; border-radius: 8px; background: #2a2e37; display: block; }}
+.stars {{ margin-top: 8px; }}
+.star {{ background: none; border: 0; color: #5c6370; font-size: 18px; padding: 0 1px; cursor: pointer; }}
+.star.on {{ color: #f0d7a0; }}
+.cell:hover .star {{ color: #c5cad3; }}
+.cell:hover .star.on {{ color: #f0d7a0; }}
+.mark, .heart {{ margin: 4px 0 0; font-size: 13px; }}
+.imported {{ margin: 4px 0 0; color: #aeb4be; font-size: 13px; }}
+.error {{ color: #f0c4c0; }}
+</style></head><body>
+<main>
+<h1>Albumen</h1>
+<p class="lead" id="keys">Keys 0–5 rate the selected picture. P picks, X rejects, U clears the flag, F toggles favorite. A key here is you, so it stores the note. An agent note_set stays a plan until --apply.</p>
+<p class="state" id="state">Ratings</p>
+{error_html}
+{grid}
+</main>
+{script}
+</body></html>"#,
+        error_html = error_html,
+        grid = grid,
+        script = RATINGS_SCRIPT,
+    )
+}
+
+const RATINGS_SCRIPT: &str = r#"<script>
+const cells = [...document.querySelectorAll(".cell")];
+let selected = document.querySelector(".cell.selected") || cells[0];
+function select(cell) {
+  cells.forEach((item) => item.classList.remove("selected"));
+  selected = cell;
+  if (cell) cell.classList.add("selected");
+}
+function post(body) {
+  fetch("/api/note", {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-albumen": "1" },
+    body: JSON.stringify(body)
+  }).then(() => location.reload());
+}
+document.addEventListener("click", (event) => {
+  const star = event.target.closest(".star");
+  const cell = event.target.closest(".cell");
+  if (cell) select(cell);
+  if (!star || !cell) return;
+  post({ path: cell.dataset.path, rating: Number(star.dataset.rating) });
+});
+document.addEventListener("keydown", (event) => {
+  if (!selected || event.metaKey || event.ctrlKey || event.altKey) return;
+  const key = event.key.toLowerCase();
+  const body = { path: selected.dataset.path };
+  if (key >= "0" && key <= "5") body.rating = Number(key);
+  else if (key === "p") body.flag = "pick";
+  else if (key === "x") body.flag = "reject";
+  else if (key === "u") body.flag = "none";
+  else if (key === "f") body.favorite = selected.dataset.favorite !== "true";
+  else return;
+  event.preventDefault();
+  post(body);
+});
+</script>"#;
+
+fn library_pictures(root: &std::path::Path) -> Vec<String> {
+    let mut pictures = Vec::new();
+    walk_pictures(root, root, &mut pictures);
+    pictures.sort();
+    pictures
+}
+
+fn walk_pictures(root: &std::path::Path, dir: &std::path::Path, pictures: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_pictures(root, &path, pictures);
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(
+            extension.as_str(),
+            "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "tif" | "tiff"
+        ) {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let text = relative
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if text
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            continue;
+        }
+        pictures.push(text);
+    }
 }
 
 fn check(library: &Library, action: &str, confirm: bool) -> Value {
@@ -710,6 +928,10 @@ fn html_escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn attr_escape(text: &str) -> String {
+    html_escape(text).replace('"', "&quot;")
 }
 
 fn query_value(path: &str, key: &str) -> Option<String> {
