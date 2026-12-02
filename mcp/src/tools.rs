@@ -197,6 +197,8 @@ impl Library {
         ];
         if self.enable_export {
             tools.push(export_def());
+            tools.push(export_selection_def());
+            tools.push(export_pdf_def());
         }
         if self.enable_upload {
             tools.push(upload_def());
@@ -237,6 +239,8 @@ impl Library {
             "person_confirm" => self.person_confirm(arguments),
             "person_set_birthdate" => self.person_set_birthdate(arguments),
             "person_age" => self.person_age(arguments),
+            "export_selection" => self.export_selection(arguments),
+            "export_pdf" => self.export_pdf(arguments),
             "search" => self.search(arguments),
             "browse" => self.browse(arguments),
             "ledger" => self.ledger(arguments),
@@ -391,6 +395,33 @@ impl Library {
             return Err(err);
         }
         Ok(page_value(&page))
+    }
+
+    fn export_selection(&self, arguments: &Value) -> Result<Value, String> {
+        self.prepare_export(arguments)?;
+        crate::selection::selection(&self.root, arguments, self.apply)
+    }
+
+    fn export_pdf(&self, arguments: &Value) -> Result<Value, String> {
+        self.prepare_export(arguments)?;
+        crate::selection::pdf(&self.root, arguments, self.apply)
+    }
+
+    fn prepare_export(&self, arguments: &Value) -> Result<(), String> {
+        if !self.enable_export {
+            return Err("export is disabled; start albumen-mcp with --enable-export".to_string());
+        }
+        let to = required_string(arguments, "to")?;
+        let source = SourceRoot::open(&self.root).map_err(show)?;
+        source.refuse_destination(Path::new(to)).map_err(show)?;
+        self.require_on_destination(Path::new(to))?;
+        albumen_ingest::family::refuse_shared_write_root(Path::new(to)).map_err(show)?;
+        if let Some(manifest) = optional_string(arguments, "manifest")? {
+            let manifest = PathBuf::from(manifest);
+            source.refuse_destination(&manifest).map_err(show)?;
+            self.require_on_destination(&manifest)?;
+        }
+        Ok(())
     }
 
     fn export(&self, arguments: &Value) -> Result<Value, String> {
@@ -1494,6 +1525,41 @@ fn browse_def() -> Value {
                 "limit": {"type": "integer", "minimum": 0, "description": "Page size. Soft default is 200, or ALBUMEN_BROWSE_PAGE. There is no maximum."},
                 "cursor": {"type": "string", "description": "Return files strictly after this relative path."}
             },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn export_selection_def() -> Value {
+    json!({
+        "name": "export_selection",
+        "description": "Copy the originals and sidecars for one confirmed person or one capture year through copy_verify. A person filter uses confirmed names only. Writes a manifest of those originals. Returns a plan unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "person": {"type": "string"},
+                "year": {"type": "string"},
+                "manifest": {"type": "string"}
+            },
+            "required": ["to"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn export_pdf_def() -> Value {
+    json!({
+        "name": "export_pdf",
+        "description": "Write a PDF derivative of captions for one confirmed person or one capture year. Each page uses a confirmed name and age when capture.resolved and a birthdate exist. Files with no confirmed name, and names with no birthdate, are listed. Returns a plan unless albumen-mcp was started with --apply or --execute.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string"},
+                "person": {"type": "string"},
+                "year": {"type": "string"}
+            },
+            "required": ["to"],
             "additionalProperties": false
         }
     })

@@ -163,6 +163,10 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             let page = people_page(library);
             return write_html(stream, server, &page);
         }
+        if query_value(path, "view").as_deref() == Some("export") {
+            let page = export_page(library, path);
+            return write_html(stream, server, &page);
+        }
         let confirm = query_flag(path, "confirm");
         let note = check(library, "note", false);
         let name = check(library, "confirm_name", confirm);
@@ -1117,6 +1121,7 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
 <a class="sub" href="/?view=events">Events</a>
 <a class="sub" href="/?view=ratings">Photos</a>
 <a class="{people_class}" href="/?view=people">People</a>
+<a class="{export_class}" href="/?view=export">Captions</a>
 <h2>Albums</h2>
 <a class="{albums_class}" href="/?view=albums">All albums</a>
 {links}
@@ -1134,6 +1139,75 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
         } else {
             "sub"
         },
+        export_class = if current == "export" {
+            "sub current"
+        } else {
+            "sub"
+        },
+    )
+}
+
+fn export_page(library: &Library, path: &str) -> String {
+    let mut args = json!({});
+    if let Some(person) = query_value(path, "person") {
+        args["person"] = json!(person);
+    }
+    if let Some(year) = query_value(path, "year") {
+        args["year"] = json!(year);
+    }
+    let listed = albumen_mcp::selection::describe(library.root(), &args)
+        .unwrap_or_else(|err| json!({"error": err}));
+    let mut body = String::from(
+        "<p>Captions use confirmed names. export_pdf writes this list. This page does not copy a file.</p>",
+    );
+    if let Some(error) = listed.get("error").and_then(Value::as_str) {
+        body.push_str(&format!("<p class=\"error\">{}</p>", html_escape(error)));
+    }
+    if let Some(captions) = listed.get("captions").and_then(Value::as_array) {
+        for caption in captions {
+            let file = caption["file"].as_str().unwrap_or("");
+            let lines = caption
+                .get("lines")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            body.push_str(&format!(
+                "<article class=\"match\"><p>{}</p><p>{}</p></article>",
+                html_escape(file),
+                html_escape(&lines)
+            ));
+        }
+    }
+    let unnamed = listed["unnamed"].as_array().map(Vec::len).unwrap_or(0);
+    let missing = listed["missing_birthdate"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let missing = if missing.is_empty() {
+        "none".to_string()
+    } else {
+        html_escape(&missing)
+    };
+    body.push_str(&format!(
+        "<p>{unnamed} files have no confirmed name. Missing a birthdate: {missing}</p>"
+    ));
+    layout(
+        library,
+        "Albumen captions",
+        "export",
+        &json!({}),
+        &format!("<h2>Captions</h2><div class=\"grid\">{body}</div>"),
     )
 }
 

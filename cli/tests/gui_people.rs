@@ -119,6 +119,14 @@ fn the_people_page_lists_candidates_and_writes_nothing() {
     assert_eq!(fs::read(home.join("faces/index.json")).unwrap(), before);
     shoot(&open.url, "/?view=people", "faces-people.png");
     shoot(&open.url, "/?view=people", "faces-age.png");
+    let captions = get(&open.url, "/?view=export&year=2000");
+    assert!(captions.contains("table-one, 10"), "{captions}");
+    assert!(
+        captions.contains("no confirmed name")
+            || captions.contains("1 files have no confirmed name"),
+        "{captions}"
+    );
+    shoot(&open.url, "/?view=export&year=2000", "faces-export.png");
 }
 
 fn write_square(path: &Path, color: [u8; 3], span: u32) {

@@ -21,6 +21,7 @@ pub mod page;
 mod paths;
 mod people;
 mod places;
+pub mod selection;
 mod smart;
 pub mod thumbnail;
 pub mod tools;
