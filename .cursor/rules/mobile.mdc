@@ -1,0 +1,7 @@
+---
+description: Where camera-roll backup starts
+globs: mobile/**/*
+alwaysApply: false
+---
+
+iOS backup is `mobile/ios`. Android backup is `mobile/android`. The camera-roll item stays on the device.

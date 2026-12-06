@@ -14,12 +14,12 @@ Reliability, fidelity, respect, control, scale, and the measured performance and
 - [Platforms](https://github.com/jay-the-maker/albumen/blob/main/docs/platforms.md): Linux, Windows, and macOS paths, keyring, and the receiver service file.
 - [Threat model](https://github.com/jay-the-maker/albumen/blob/main/docs/threat-model.md): What each binary can read, write, and reach on the network.
 - [Release verify](https://github.com/jay-the-maker/albumen/blob/main/docs/release-verify.md): Checksums, keyless signatures, and Gatekeeper for Linux, Windows, and macOS archives.
-- [Agent guide](https://github.com/jay-the-maker/albumen/blob/main/AGENTS.md): Build and test commands, the round-trip gate, never-delete rules, and where to start.
+- [Agent guide](https://github.com/jay-the-maker/albumen/blob/main/AGENTS.md): Safety the checks do not cover. Path-scoped notes are in `.cursor/rules/`.
 - [Contributing](https://github.com/jay-the-maker/albumen/blob/main/CONTRIBUTING.md): Philosophy acknowledgment, Developer Certificate of Origin, and how agents contribute.
 - [README](https://github.com/jay-the-maker/albumen/blob/main/README.md): What the repository does today.
 - [Roadmap](https://github.com/jay-the-maker/albumen/blob/main/ROADMAP.md): Work that is not in the tree yet.
 - [Architecture](https://github.com/jay-the-maker/albumen/blob/main/docs/architecture.md): Ingest, export, the camera receiver, and the MCP server.
-- [MCP server.json](https://github.com/jay-the-maker/albumen/blob/main/server.json): Official registry metadata for `io.github.jay-the-maker/albumen`. Published by the `v*` workflow.
+- [MCP server.json](https://github.com/jay-the-maker/albumen/blob/main/server.json): Official registry metadata for `io.github.jay-the-maker/albumen`.
 
 ## Optional
 

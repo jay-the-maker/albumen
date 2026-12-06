@@ -1,0 +1,480 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Fail when a mechanical agent gate drifts.
+
+Each message names the fix. --self-test runs the same checks against
+violation fixtures and exits non-zero if a fixture is accepted.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+VOLATILE_TAGS = [
+    "SourceFile",
+    "System:Directory",
+    "System:FileAccessDate",
+    "System:FileInodeChangeDate",
+    "System:FileCreateDate",
+    "System:FilePermissions",
+    "System:ZoneIdentifier",
+]
+
+LOCAL_ONLY_ENV = {
+    "ALBUMEN_BENCH_ITEMS": (
+        "Fix: remove ALBUMEN_BENCH_ITEMS from CI. "
+        "The performance job uses the compiled default. "
+        "A larger run is local only."
+    ),
+    "ALBUMEN_REAL_CORPUS": (
+        "Fix: remove ALBUMEN_REAL_CORPUS from CI. "
+        "The real-device corpus stays on the machine that holds it."
+    ),
+    "ALBUMEN_RAID_ITEMS": (
+        "Fix: remove ALBUMEN_RAID_ITEMS from CI. "
+        "The raid-scale job uses the compiled default of at least one million items."
+    ),
+    "ALBUMEN_TAKEOUT_ITEMS": (
+        "Fix: remove ALBUMEN_TAKEOUT_ITEMS from CI. "
+        "The takeout-scale job uses the compiled default."
+    ),
+}
+
+MEDIA_EXT = {
+    "jpg",
+    "jpeg",
+    "png",
+    "gif",
+    "webp",
+    "heic",
+    "heif",
+    "tif",
+    "tiff",
+    "mov",
+    "mp4",
+    "dng",
+    "cr2",
+    "cr3",
+    "nef",
+    "arw",
+    "raf",
+    "orf",
+    "rw2",
+    "aae",
+    "xmp",
+}
+
+BANNED_VENDOR_DIRS = {"immich", "ente", "minio", "rclone"}
+
+FACE_FORBIDDEN = re.compile(
+    r"\b(?:reqwest|hyper::|attohttpc|isahc::|TcpStream|UdpSocket|ureq::(?!get\b))\b"
+)
+
+
+def strip_comment(line: str) -> str:
+    return line.split("#", 1)[0]
+
+
+def toolchain_channel(text: str) -> str | None:
+    match = re.search(r'(?m)^channel\s*=\s*"([^"]+)"', text)
+    return match.group(1) if match else None
+
+
+def check_toolchain(channel: str | None, workflows: list[tuple[str, str]]) -> list[str]:
+    if not channel:
+        return [
+            "rust-toolchain.toml: Fix: set channel to the toolchain CI pins "
+            "with dtolnay/rust-toolchain@."
+        ]
+    errors: list[str] = []
+    pins = 0
+    for name, text in workflows:
+        for number, line in enumerate(text.splitlines(), start=1):
+            code = strip_comment(line)
+            for match in re.finditer(r"dtolnay/rust-toolchain@(\S+)", code):
+                pins += 1
+                got = match.group(1)
+                if got != channel:
+                    errors.append(
+                        f"{name}:{number}: workflow toolchain is {got}. "
+                        f"Fix: set dtolnay/rust-toolchain@ to the channel in "
+                        f"rust-toolchain.toml ({channel})."
+                    )
+    if pins == 0:
+        errors.append(
+            "Fix: pin dtolnay/rust-toolchain@ to the channel in "
+            f"rust-toolchain.toml ({channel})."
+        )
+    return errors
+
+
+def check_ci_env(workflows: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    for name, text in workflows:
+        for number, line in enumerate(text.splitlines(), start=1):
+            code = strip_comment(line)
+            for var, fix in LOCAL_ONLY_ENV.items():
+                if re.search(rf"\b{var}\b\s*[:=]", code):
+                    errors.append(f"{name}:{number}: {fix}")
+    return errors
+
+
+def volatile_blocks(text: str) -> list[tuple[int, list[str]]]:
+    found: list[tuple[int, list[str]]] = []
+    for match in re.finditer(
+        r"const VOLATILE_TAGS\s*:\s*&\[&str\]\s*=\s*&\[(.*?)\];",
+        text,
+        re.DOTALL,
+    ):
+        line = text[: match.start()].count("\n") + 1
+        tags = re.findall(r'"([^"]+)"', match.group(1))
+        found.append((line, tags))
+    return found
+
+
+def check_volatile_tags(files: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    saw_roundtrip = False
+    for name, text in files:
+        blocks = volatile_blocks(text)
+        if name.endswith("ingest/tests/roundtrip.rs") and blocks:
+            saw_roundtrip = True
+        for line, tags in blocks:
+            if tags == VOLATILE_TAGS:
+                continue
+            extra = [tag for tag in tags if tag not in VOLATILE_TAGS]
+            missing = [tag for tag in VOLATILE_TAGS if tag not in tags]
+            errors.append(
+                f"{name}:{line}: VOLATILE_TAGS is {tags}. "
+                "Fix: set VOLATILE_TAGS to only the filesystem identity tags "
+                f"{VOLATILE_TAGS}. Remove {extra or 'nothing'}. "
+                f"Restore {missing or 'nothing'}. "
+                "FileModifyDate, FileName, and embedded EXIF, XMP, IPTC, GPS, "
+                "and QuickTime tags must stay in the comparison."
+            )
+    if not saw_roundtrip:
+        errors.append(
+            "ingest/tests/roundtrip.rs: Fix: keep const VOLATILE_TAGS as the "
+            "filesystem identity tags only. FileModifyDate, FileName, and "
+            "embedded EXIF, XMP, IPTC, GPS, and QuickTime tags must stay in "
+            "the comparison."
+        )
+    return errors
+
+
+def on_block(text: str) -> str:
+    lines = [strip_comment(line) for line in text.splitlines()]
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("on:"):
+            start = index
+            break
+    if start is None:
+        return ""
+    block = [lines[start]]
+    for line in lines[start + 1 :]:
+        if line and not line[0].isspace():
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def vstar_only(block: str) -> bool:
+    if not block.startswith("on:"):
+        return False
+    if not re.search(r"""tags\s*:\s*\[\s*["']v\*["']\s*\]""", block):
+        return False
+    for word in ("workflow_dispatch", "pull_request", "schedule", "branches"):
+        if word in block:
+            return False
+    return True
+
+
+def check_publish(workflows: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    publishers = []
+    for name, text in workflows:
+        if "mcp-publisher publish" not in strip_hash_comments(text):
+            continue
+        publishers.append(name)
+        if not vstar_only(on_block(text)):
+            errors.append(
+                f"{name}: publishes server.json outside a v* tag push. "
+                "Fix: publish server.json only from "
+                ".github/workflows/publish-mcp.yml on push tags [\"v*\"]. "
+                "Remove every other trigger from that workflow."
+            )
+    if not publishers:
+        errors.append(
+            "Fix: publish server.json from .github/workflows/publish-mcp.yml "
+            'on push tags ["v*"] only.'
+        )
+    return errors
+
+
+def strip_hash_comments(text: str) -> str:
+    return "\n".join(strip_comment(line) for line in text.splitlines())
+
+
+def check_face_sources(files: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    for name, text in files:
+        if not name.startswith("mcp/src/") or not name.endswith(".rs"):
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            code = line.split("//", 1)[0]
+            if FACE_FORBIDDEN.search(code):
+                errors.append(
+                    f"{name}:{number}: HTTP client is not a model GET. "
+                    "Fix: keep face and embedding bytes on this machine. "
+                    "The only HTTP call in mcp/src is ureq::get of the pinned "
+                    "model URL in mcp/src/faces_onnx.rs. Do not POST, PUT, or "
+                    "open a socket that uploads a photo, a crop, or an embedding."
+                )
+            if "ureq::get" in code and re.search(r"\b(embedding|crop)\b", code):
+                errors.append(
+                    f"{name}:{number}: ureq::get is carrying a crop or embedding. "
+                    "Fix: pass only the pinned model URL. Do not upload a photo, "
+                    "a crop, or an embedding."
+                )
+    return errors
+
+
+def check_vendored(dirs: list[str]) -> list[str]:
+    errors: list[str] = []
+    for rel in dirs:
+        name = Path(rel).name.lower()
+        if name in BANNED_VENDOR_DIRS:
+            errors.append(
+                f"{rel}: Fix: keep Immich, Ente, MinIO, and rclone source out of this tree. "
+                "MinIO and rclone are the external CI binaries. "
+                "AGPL photo-library source stays in those projects."
+            )
+    return errors
+
+
+def check_media(files: list[str], sums_text: str) -> list[str]:
+    listed: set[str] = set()
+    for line in sums_text.splitlines():
+        if "  " not in line:
+            continue
+        _digest, name = line.split("  ", 1)
+        listed.add(name.strip())
+    errors: list[str] = []
+    for path in files:
+        suffix = Path(path).suffix.lower().lstrip(".")
+        if suffix not in MEDIA_EXT:
+            continue
+        if not path.startswith("fixtures/") or path[len("fixtures/") :] not in listed:
+            errors.append(
+                f"{path}: Fix: tracked media belongs in fixtures/ and in "
+                "fixtures/SHA256SUMS. Do not commit a real photograph. "
+                "A local corpus stays on that machine as ALBUMEN_REAL_CORPUS "
+                "(gitignored: real-corpus/, fixtures/real-device/, *.real-corpus)."
+            )
+    return errors
+
+
+def workflow_texts(root: Path) -> list[tuple[str, str]]:
+    directory = root / ".github" / "workflows"
+    if not directory.is_dir():
+        return []
+    return [
+        (path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
+        for path in sorted(directory.glob("*.yml"))
+    ]
+
+
+def rust_texts(root: Path) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*.rs")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("target/"):
+            continue
+        found.append((rel, path.read_text(encoding="utf-8")))
+    return found
+
+
+def vendor_dirs(root: Path) -> list[str]:
+    found: list[str] = []
+    for path in root.rglob("*"):
+        if not path.is_dir():
+            continue
+        rel = path.relative_to(root).as_posix()
+        if rel == ".git" or rel.startswith(".git/") or rel == "target" or rel.startswith("target/"):
+            continue
+        if path.name.lower() in BANNED_VENDOR_DIRS:
+            found.append(rel)
+    return found
+
+
+def tracked_files(root: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "ls-files", "-z"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return [item for item in result.stdout.decode().split("\0") if item]
+
+
+def collect(root: Path) -> list[str]:
+    workflows = workflow_texts(root)
+    channel = None
+    toolchain = root / "rust-toolchain.toml"
+    if toolchain.is_file():
+        channel = toolchain_channel(toolchain.read_text(encoding="utf-8"))
+    sums = root / "fixtures" / "SHA256SUMS"
+    sums_text = sums.read_text(encoding="utf-8") if sums.is_file() else ""
+    errors: list[str] = []
+    errors.extend(check_toolchain(channel, workflows))
+    errors.extend(check_ci_env(workflows))
+    errors.extend(check_volatile_tags(rust_texts(root)))
+    errors.extend(check_publish(workflows))
+    errors.extend(check_face_sources(rust_texts(root)))
+    errors.extend(check_vendored(vendor_dirs(root)))
+    errors.extend(check_media(tracked_files(root), sums_text))
+    return errors
+
+
+def require(errors: list[str], label: str) -> None:
+    if not errors:
+        raise SystemExit(f"self-test: {label} was accepted")
+    if not any("Fix:" in error for error in errors):
+        raise SystemExit(f"self-test: {label} did not name the fix: {errors}")
+    print(f"self-test violation ({label}): {errors[0]}")
+
+
+def self_test() -> None:
+    require(
+        check_toolchain(
+            "1.99.1",
+            [(".github/workflows/ci.yml", "uses: dtolnay/rust-toolchain@1.80.0\n")],
+        ),
+        "toolchain mismatch",
+    )
+    if check_toolchain(
+        "1.99.1",
+        [(".github/workflows/ci.yml", "uses: dtolnay/rust-toolchain@1.99.1\n")],
+    ):
+        raise SystemExit("self-test: matching toolchain was rejected")
+
+    require(
+        check_ci_env(
+            [
+                (
+                    ".github/workflows/ci.yml",
+                    "env:\n  ALBUMEN_BENCH_ITEMS: 380000\n",
+                )
+            ]
+        ),
+        "bench items in CI",
+    )
+    require(
+        check_ci_env(
+            [(".github/workflows/raid-scale.yml", "ALBUMEN_RAID_ITEMS: 10\n")]
+        ),
+        "raid items in CI",
+    )
+    require(
+        check_ci_env(
+            [(".github/workflows/ci.yml", "ALBUMEN_REAL_CORPUS: /tmp/photos\n")]
+        ),
+        "real corpus in CI",
+    )
+    require(
+        check_ci_env(
+            [(".github/workflows/takeout-scale.yml", "ALBUMEN_TAKEOUT_ITEMS=10\n")]
+        ),
+        "takeout items in CI",
+    )
+    if check_ci_env(
+        [(".github/workflows/ci.yml", "# do not assign ALBUMEN_BENCH_ITEMS here\n")]
+    ):
+        raise SystemExit("self-test: a comment naming the variable was rejected")
+
+    good_tags = ",\n".join(f'"{tag}"' for tag in VOLATILE_TAGS)
+    good_rs = f"const VOLATILE_TAGS: &[&str] = &[{good_tags}];\n"
+    if check_volatile_tags([("ingest/tests/roundtrip.rs", good_rs)]):
+        raise SystemExit("self-test: the filesystem identity tags were rejected")
+    require(
+        check_volatile_tags(
+            [
+                (
+                    "ingest/tests/roundtrip.rs",
+                    good_rs + 'const VOLATILE_TAGS: &[&str] = &["EXIF:GPSLatitude"];\n',
+                )
+            ]
+        ),
+        "GPS tag ignored",
+    )
+
+    good_publish = 'on:\n  push:\n    tags: ["v*"]\n\njobs:\n  publish:\n    run: ./mcp-publisher publish ./server.json\n'
+    if check_publish([(".github/workflows/publish-mcp.yml", good_publish)]):
+        raise SystemExit("self-test: v* publish workflow was rejected")
+    require(
+        check_publish(
+            [
+                (
+                    ".github/workflows/publish-mcp.yml",
+                    "on:\n  workflow_dispatch:\n  push:\n    tags: [\"v*\"]\n"
+                    "jobs:\n  run: ./mcp-publisher publish ./server.json\n",
+                )
+            ]
+        ),
+        "publish on workflow_dispatch",
+    )
+
+    if check_face_sources(
+        [("mcp/src/faces_onnx.rs", "let response = ureq::get(url)\n")]
+    ):
+        raise SystemExit("self-test: model GET was rejected")
+    require(
+        check_face_sources(
+            [("mcp/src/faces_onnx.rs", "let response = ureq::post(url)\n")]
+        ),
+        "face POST",
+    )
+    require(
+        check_face_sources(
+            [("mcp/src/upload.rs", "TcpStream::connect(addr)\n")]
+        ),
+        "face socket",
+    )
+
+    require(check_vendored(["third_party/minio"]), "vendored minio")
+    if check_vendored(["scripts"]):
+        raise SystemExit("self-test: scripts/ was treated as vendored source")
+
+    sums = "abc  jpeg-gps/IMG_0001.jpg\n"
+    if check_media(["fixtures/jpeg-gps/IMG_0001.jpg"], sums):
+        raise SystemExit("self-test: a listed fixture was rejected")
+    require(check_media(["notes/real-photo.jpg"], sums), "media outside fixtures")
+    require(
+        check_media(["fixtures/secret/real-photo.jpg"], sums),
+        "fixture missing from SHA256SUMS",
+    )
+    print("check-agent-gates self-test ok")
+
+
+def main() -> int:
+    if "--self-test" in sys.argv:
+        self_test()
+        return 0
+    errors = collect(ROOT)
+    if errors:
+        print("agent gates failed:", file=sys.stderr)
+        for error in errors:
+            print(error, file=sys.stderr)
+        return 1
+    print("agent gates passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

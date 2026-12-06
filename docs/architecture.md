@@ -45,18 +45,7 @@ The bytes on disk are the library. The catalog is a cache. If the catalog is del
 
 ## Ingest contract
 
-`copy_verify` in `albumen-ingest`:
-
-1. Take a primary file. Discover companions in the same directory.
-2. Copy bytes with `read` and `write`. Do not decode the image.
-3. `fsync` the destination.
-4. Read the destination back and compute SHA-256. Compare it to the hash of the bytes just written.
-5. On mismatch, delete the destination and return `IngestError::ChecksumMismatch` with both hex digests.
-6. Set the destination mtime to the source mtime. Read it back. If the filesystem did not keep it, delete the destination and return `MtimeNotPreserved`.
-7. Keep the filename exactly. A requested name that differs from the source name is an error. Overwriting an existing destination is an error.
-8. If a later file in the asset fails, delete the destination files this call already wrote. The source is unchanged.
-
-`copy_verify` is the only default path. `copy_verify_quarantine` cannot target a source. It returns an error and does not copy or rename. There is no flag that turns that off. The CLI does not call it.
+The contract is `copy_verify` in `albumen-ingest`.
 
 Android motion photos are one JPEG with an embedded video and XMP. They stay intact because the file is never rewritten. There is no separate pair to discover.
 
@@ -68,11 +57,9 @@ A stored original is not unlinked after that check. The two guarantees below say
 
 Deletes never propagate. Library content is append-only. A removal is a tombstone or a hide, and the stored original stays. A new file arrives through `copy_verify`. An existing stored original is left as it is.
 
-The receiver refuses WebDAV `DELETE` and `MOVE`, SFTP remove and rename, and FTP `DELE`, `RMD`, and rename. A hide writes `{filename}.albumen-tombstone` beside the original. A second hide replaces that sidecar by rename. The original stays. When the receipt sidecar cannot be written after `copy_verify`, the same tombstone is written and the original stays. Both importers open the source read-only and `copy_verify` into the destination. The MCP server has no remove tool. `BlobStore::delete`, and an export rollback, remove only a destination this call just wrote, before that call has finished. The source is unchanged.
+The receiver refuses WebDAV `DELETE` and `MOVE`, SFTP remove and rename, and FTP `DELE`, `RMD`, and rename. A hide writes `{filename}.albumen-tombstone` beside the original. A second hide replaces that sidecar by rename. The original stays. When the receipt sidecar cannot be written after `copy_verify`, the same tombstone is written and the original stays. Both importers open the source read-only and `copy_verify` into the destination. `BlobStore::delete`, and an export rollback, remove only a destination this call just wrote, before that call has finished. The source is unchanged.
 
 `albumen receive hide --library <dir> --name <stored name> [--member <id>]` and `receive unhide` print the plan and write nothing unless `--apply` or `--execute` is passed. The receiver's `POST /albumen/hide` and `POST /albumen/unhide` take `{"name": "...", "apply": false}` with the receiver password, and also default to a dry run. A hide writes or renames `{name}.albumen-tombstone`. An unhide rewrites that file with `"hidden":false` and never removes it. The original is never unlinked or rewritten. The name must be a regular file directly in the library root, which is `members/<id>/` in a member namespace; anything else, a symlink included, is refused before any write (#196). The MCP server still has no hide tool.
-
-Receivers and importers are tested. The receiver round-trip sends `DELETE` and `DELE`, and the stored file stays. The receiver store tests a hide and a failed receipt. `cli/tests/deletes_never_propagate.rs` fails the build when the receiver, either importer, the CLI, or the MCP server unlinks a stored original.
 
 Two kinds of removal, and where each lives:
 
@@ -86,16 +73,6 @@ Two kinds of removal, and where each lives:
 | S3 copy | Nothing is removed from the bucket by a later export | The bucket's objects and the export manifest | A local delete or tombstone never removes an object |
 
 In every row the stored original and sidecar stay, on the copy where the removal happened and on every other copy.
-
-Two-copy tests run on ubuntu-24.04, windows-2025 and macos-15 with synthetic fixtures. Each checks that the other copy keeps every original's bytes, name and mtime, and that the source copy's originals stay bit-exact:
-
-- `cli/tests/two_copy_deletes.rs`: a delete at the source or in one copy.
-- `cli/tests/two_copy_hides.rs`: a receiver hide, plus family hides, an album omit, a revoke and a signed manifest merge. The family update is additive and leaves copy A byte-identical.
-- `cli/tests/receiver_tombstones.rs`: receiver tombstones stay on copy A.
-- `cli/tests/family_tombstone.rs`: a family tombstone keeps every original.
-- `cli/tests/two_library_merge.rs`: two live family libraries merge signed records both ways.
-- `cli/tests/two_copy_s3.rs`: an S3 copy on the pinned local MinIO.
-- `mcp/tests/two_copy_mcp.rs`: MCP remove and hide calls are refused and change nothing.
 
 Current gaps. There is no `albumen family sync` command between two live family libraries yet; the merge test carries new signed files with an additive copy. A copy made with plain `albumen export` records family state but does not interpret it. The library is a directory of ordinary files, so another program that can write the directory can unlink a file. Albumen's own commands leave the stored original in place.
 
@@ -128,7 +105,6 @@ Android motion photos and Ultra HDR gain maps are one file each. The motion phot
 
 - `LocalStore` is a directory. Synced Google Drive and Dropbox folders are this store. Albumen does not talk to those vendors' APIs.
 - `S3Store` speaks the S3 API with path-style addressing, so MinIO, AWS S3, and other S3-compatible endpoints work. Checksums on the request are sent only when required, which is what MinIO accepts.
-- SMB, SFTP, WebDAV, and B2 are planned through rclone, or through B2's S3 API for the second. They are not implemented.
 
 S3 does not have a Unix mtime. `Last-Modified` is the upload instant and must not be shown as the time the photo was taken or the file was last modified. The original mtime is user metadata `albumen-mtime-ns` (signed Unix nanoseconds). The source SHA-256 is `albumen-sha256`. After `PUT`, the object is read back and hashed. If the metadata did not stick, or the body hash differs, the object is deleted and the call fails.
 
@@ -192,12 +168,6 @@ Hundreds of thousands of items and multiple terabytes means:
 ## Why the ingest core is Rust
 
 The macOS and iOS apps will be Swift, and the Android app will be Kotlin. The piece that must not lose a byte runs in CI on Linux and is callable from all three clients. The Rust library does that: explicit errors, streaming SHA-256, filesystem timestamps, and an S3 client, without a garbage-collected runtime in the copy path. The crate is small on purpose. UI, face detection, and the catalog stay outside it.
-
-## CI
-
-GitHub Actions runs `cargo fmt`, `cargo clippy -D warnings`, and `cargo test` on `ubuntu-24.04` and `ubuntu-26.04`. A separate `ubuntu-24.04` job unit-tests the Android backup and assembles the debug APK. Another job runs the MediaStore instrumented tests on an API 30 emulator on `ubuntu-latest`, with KVM and `reactivecircus/android-emulator-runner`. That job checks that the first verified backup lands within 5 minutes of setup, and that a down receiver and a SHA-256 mismatch each show on the status screen and as a notification. A `macos-15` job builds the iOS package. Another `macos-15` job builds the iOS host and the background upload extension. A third `macos-15` job runs the simulator backup: a foreground upload to loopback `albumen-receive`, a byte-identical GPS EXIF segment, and a down receiver and a SHA-256 mismatch on the status store and as a local notification. That Xcode work does not run on Linux. The runner pin, the ExifTool 13.59 checksum, the MinIO checksum, and the Android SDK pin are in [ci.md](ci.md). MinIO is AGPL. The workflow downloads it and runs it; the Albumen tree does not contain MinIO source. The S3 credentials in CI are fixed test strings (`albumen` / `albumen-ci-not-a-secret`) for a server that exists only for that job.
-
-The fixture corpus is synthetic and CC0. It includes a Motion Photo (JPEG plus appended MP4), an Apple `.aae` edit sidecar, and an Ultra HDR JPEG with a synthetic ICC profile and an MPF gain map, along with the earlier GPS, HEIC, RAW+JPEG, XMP, Live Photo, and video files. Tests compare each file with itself after a round trip. They do not depend on a checked-in ExifTool golden file, so an ExifTool upgrade that changes formatting still compares equal as long as both sides are read by the same binary.
 
 ## License boundary
 

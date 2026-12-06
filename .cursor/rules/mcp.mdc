@@ -1,0 +1,7 @@
+---
+description: Where MCP tool changes start
+globs: mcp/**/*
+alwaysApply: false
+---
+
+Tools are declared in `mcp/src/tools.rs` and dispatched from `mcp/src/main.rs`. Refused names are `mcp/src/gate.rs`. Page size defaults are `mcp/src/page.rs`.

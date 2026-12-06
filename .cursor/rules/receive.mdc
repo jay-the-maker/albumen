@@ -1,0 +1,7 @@
+---
+description: Where the camera receiver starts
+globs: receive/**/*
+alwaysApply: false
+---
+
+The receiver store is `receive/src/store.rs`. A stored original stays on disk.

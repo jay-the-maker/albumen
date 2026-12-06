@@ -1,0 +1,7 @@
+---
+description: Where benchmark changes start
+globs: bench/**/*
+alwaysApply: false
+---
+
+The CI comparison is `albumen-bench --check` against `bench/baseline.json`. Budgets and the local full-library command are in `docs/performance-budgets.md`.

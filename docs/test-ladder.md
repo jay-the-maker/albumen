@@ -44,7 +44,7 @@ Entry: rungs 1 and 2 are green.
 cargo test --release --locked -p albumen --test raid_scale -- --ignored --nocapture --test-threads=1
 ```
 
-The default tree has at least 1,000,000 wide zero-byte files, a deep directory that stays under `PATH_MAX`, mixed pairs and sidecars, unicode and odd filenames, a zero-byte file, and two 1 GiB sparse files. No real photos. `ALBUMEN_RAID_ITEMS` may shrink the wide set for a local smoke test. CI must not set it. `ALBUMEN_EXIFTOOL_BATCH` is 4096 for this run.
+The default tree has at least 1,000,000 wide zero-byte files, a deep directory that stays under `PATH_MAX`, mixed pairs and sidecars, unicode and odd filenames, a zero-byte file, and two 1 GiB sparse files. No real photos. `ALBUMEN_RAID_ITEMS` may shrink the wide set for a local smoke test. `ALBUMEN_EXIFTOOL_BATCH` is 4096 for this run.
 
 Scan writes the manifest outside the tree. Verify hashes the tree again. The before/after snapshot compares mtime, mode, size, and xattrs. Access time is not compared: ExifTool reads the files without `O_NOATIME`, and directory listings can change directory access time. Albumen does not write it back.
 

@@ -2,8 +2,8 @@
 
 //! Generated RAID-like tree. Ignored by `cargo test` so a pull request does
 //! not create a million inodes. `.github/workflows/raid-scale.yml` runs it
-//! with `--ignored` on `workflow_dispatch` and a weekly schedule. That job
-//! must not set `ALBUMEN_RAID_ITEMS` to a smaller count. A local smoke test may.
+//! with `--ignored` on `workflow_dispatch` and a weekly schedule. A local
+//! smoke test may set `ALBUMEN_RAID_ITEMS`.
 //!
 //! Unix only: the snapshot records inode identity and extended attributes.
 

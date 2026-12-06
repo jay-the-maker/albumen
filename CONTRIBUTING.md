@@ -66,7 +66,7 @@ By making a contribution to this project, I certify that:
 
 Agent-authored pull requests are welcome. An agent is a contributor. Start at [AGENTS.md](AGENTS.md). The same first principle, the same DCO sign-off, the same philosophy acknowledgment, and the same CI gate apply. The `Signed-off-by` line must name the identity that is submitting the patch. A green ingest CI run is required before merge.
 
-An agent does not get a special path around the philosophy. It does not add a delete tool, weaken the round-trip comparison, copy AGPL photo-library source, commit a real photograph, or submit [docs/mcp-registry.md](docs/mcp-registry.md) to a registry. Short pointers for Claude, Cursor, and Copilot all lead back to `AGENTS.md`. `llms.txt` at the repository root is the llmstxt.org index.
+An agent does not get a special path around the philosophy. It does not commit a real photograph, and it does not submit the server to a registry by hand. Short pointers for Claude, Cursor, and Copilot all lead back to `AGENTS.md`. `llms.txt` at the repository root is the llmstxt.org index.
 
 ## Sources, consent, and tone
 
@@ -80,26 +80,11 @@ Keep a pull request to one concern. A reviewer should be able to hold the diff i
 
 ## The merge gate
 
-CI must pass:
-
-- `cargo fmt --all -- --check`
-- `cargo clippy --all-targets --locked -- -D warnings`
-- `scripts/with-minio.sh cargo test --locked --all-targets`
-
-The tests copy the CC0 fixture corpus through the local filesystem and through MinIO. They compare SHA-256, filename, mtime, and a full ExifTool dump. Do not weaken that comparison to make a change pass. Extending the corpus is fine; shrinking what is compared is not.
-
-Locally:
-
-```bash
-export PATH="$(scripts/install-exiftool.sh):$PATH"
-scripts/with-minio.sh cargo test --locked
-```
-
-ExifTool and MinIO are pinned by exact version and SHA-256 in those scripts. Do not replace the gate with an unpinned distro package.
+The steps are in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). ExifTool, MinIO, and rclone are pinned in the install scripts. Use those scripts.
 
 ## Real-device corpus
 
-This check is local. CI does not set `ALBUMEN_REAL_CORPUS`. When the variable is unset, `real_device_corpus_round_trip` prints a skip message and passes. The CC0 files under `fixtures/` are a different corpus and stay as they are.
+This check is local. When the variable is unset, `real_device_corpus_round_trip` prints a skip message and passes. The CC0 files under `fixtures/` are a different corpus and stay as they are.
 
 Set the variable to a directory on the machine that contains the media files and a `sanitized.sha256` manifest in sha256sum form. Each line is a SHA-256, then two spaces or a space and an asterisk, then a relative path. The test checks that checksum, then runs `copy_verify` through the local filesystem and through MinIO. It compares SHA-256, filename, mtime, and an ExifTool dump. Live Photo pairs are files in the same directory that share a ContentIdentifier. Sidecars are the generic XMP and AAE names beside a file. The test does not carry a list of device filenames.
 
@@ -113,7 +98,7 @@ ALBUMEN_REAL_CORPUS=/path/to/local/corpus \
 
 ## License boundary
 
-This tree is Apache-2.0 and contains Albumen's own code. Immich, Ente, and other AGPL photo libraries are welcome as ideas. Their source stays in their repositories. MinIO runs as an external CI process and stays outside the tree.
+This tree is Apache-2.0 and contains Albumen's own code. Immich, Ente, and other AGPL photo libraries are welcome as ideas.
 
 ## Conduct
 

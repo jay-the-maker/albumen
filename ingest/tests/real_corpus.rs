@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 const MANIFEST_NAME: &str = "sanitized.sha256";
 const SKIP_MESSAGE: &str = "skipping real-device corpus: ALBUMEN_REAL_CORPUS is unset. \
     Point it at a local directory with the media files and sanitized.sha256. \
-    Those files are not in the repository, and CI does not set the variable.";
+    Those files are not in the repository.";
 
 /// Tags that describe the filesystem location rather than the original.
 /// FileModifyDate, FileName, and FileSize are not in this list: they must survive.

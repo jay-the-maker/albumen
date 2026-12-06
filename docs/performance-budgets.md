@@ -141,7 +141,7 @@ The raw write creates the same number of new files, of the same size, one file a
 cargo run --release --locked -p albumen-bench -- --throughput
 ```
 
-The command prints JSON. `ALBUMEN_THROUGHPUT_FILES` and `ALBUMEN_THROUGHPUT_BYTES` override the size. A value below the CI default is refused unless `ALBUMEN_THROUGHPUT_ALLOW_SMALL=1`. CI does not set that variable.
+The command prints JSON. `ALBUMEN_THROUGHPUT_FILES` and `ALBUMEN_THROUGHPUT_BYTES` override the size. A value below the CI default is refused unless `ALBUMEN_THROUGHPUT_ALLOW_SMALL=1`.
 
 The legs are `ubuntu-24.04`, `ubuntu-26.04`, `macos-15`, and `windows-2025`. Each leg prints `import-throughput` with its ratio and `target=0.800`. The job fails when reconciliation is short of 100 percent. It does not fail when the ratio is below 0.80. `windows-latest` is not a separate leg.
 
@@ -231,11 +231,9 @@ export PATH="$(scripts/install-exiftool.sh):$PATH"
 ALBUMEN_BENCH_ITEMS=380000 cargo run --release --locked -p albumen-bench -- --measure
 ```
 
-Do not set `ALBUMEN_BENCH_ITEMS` in CI. The workflow uses the default 128.
-
 ## Takeout import, 100,000 items
 
-This is the switching-time measurement for `albumen import-takeout`. It is not the performance-regression job. That job does not pass `--takeout` and does not set `ALBUMEN_TAKEOUT_ITEMS`.
+This is the switching-time measurement for `albumen import-takeout`. It is not the performance-regression job. That job does not pass `--takeout`.
 
 The fixture is generated in a stored zip: 50,000 tiny JPEG members and 50,000 tiny JSON sidecars, 100,000 archive members in all. No real photo is used. The clock starts at `import_takeout` and stops when it returns. Generation is not included. Reconciliation is 100 percent when `count_in` and `count_out` are both 100,000 and `mismatched` is 0.
 
