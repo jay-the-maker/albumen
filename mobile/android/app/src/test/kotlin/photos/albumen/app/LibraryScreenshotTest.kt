@@ -54,10 +54,10 @@ class LibraryScreenshotTest {
                     onAddress = {},
                     message = "Read only.",
                 ) {
-                    EventGrid(
+                    EventCoverGrid(
                         events = events,
                         imageFor = { image },
-                        onOpen = {},
+                        onOpen = { _ -> },
                         hasMore = false,
                         loading = false,
                         onNearEnd = {},

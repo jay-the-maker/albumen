@@ -170,6 +170,7 @@ private fun AlbumenRoot(
     var loading by remember { mutableStateOf(false) }
     var libraryMessage by remember { mutableStateOf("") }
     var request by remember { mutableStateOf<LoadRequest?>(null) }
+    var openEventId by remember { mutableStateOf<String?>(null) }
     var open by remember { mutableStateOf<LibraryPhoto?>(null) }
     var nonce by remember { mutableStateOf(0) }
 
@@ -213,6 +214,7 @@ private fun AlbumenRoot(
             onSection = {
                 section = it
                 editing = false
+                openEventId = null
                 open = null
             },
             onAddress = { editing = true },
@@ -229,6 +231,8 @@ private fun AlbumenRoot(
                                 editing = false
                                 section = AlbumenSection.Library
                                 events = emptyList()
+                                openEventId = null
+                                open = null
                                 nextCursor = null
                                 hasMore = false
                                 nonce += 1
@@ -245,20 +249,32 @@ private fun AlbumenRoot(
                     onSave = onSaveBackup,
                     onPair = onPair,
                 )
-                else -> EventGrid(
-                    events = events,
-                    imageFor = { photo -> loadedThumb(host, photo, client) },
-                    onOpen = { open = it },
-                    hasMore = hasMore,
-                    loading = loading,
-                    onNearEnd = {
-                        val cursor = nextCursor
-                        if (!loading && cursor != null) {
-                            nonce += 1
-                            request = LoadRequest(host, cursor, append = true, nonce = nonce)
-                        }
-                    },
-                )
+                else -> {
+                    val chosen = events.firstOrNull { it.id == openEventId }
+                    if (chosen == null) {
+                        EventCoverGrid(
+                            events = events,
+                            imageFor = { photo -> loadedThumb(host, photo, client) },
+                            onOpen = { openEventId = it.id },
+                            hasMore = hasMore,
+                            loading = loading,
+                            onNearEnd = {
+                                val cursor = nextCursor
+                                if (!loading && cursor != null) {
+                                    nonce += 1
+                                    request = LoadRequest(host, cursor, append = true, nonce = nonce)
+                                }
+                            },
+                        )
+                    } else {
+                        EventPictures(
+                            event = chosen,
+                            imageFor = { photo -> loadedThumb(host, photo, client) },
+                            onOpen = { open = it },
+                            onBack = { openEventId = null },
+                        )
+                    }
+                }
             }
         }
         val photo = open

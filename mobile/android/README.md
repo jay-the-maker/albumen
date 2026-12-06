@@ -2,7 +2,7 @@
 
 `app` is the library. You save the address of your Albumen instance once, in app storage. The app reads that address only. `GET /api/events` is one page of events, and the grid asks for `next_cursor` as you scroll. `GET /preview` is the picture. Tap a thumbnail to see it. The screen is black, white, and grey, with square corners.
 
-`albumen gui` listens on 127.0.0.1 and answers a Host of `localhost` or `127.0.0.1`. Save `http://127.0.0.1:<port>` when the phone reaches that port, including an emulator whose host loopback is the computer. The app does not call any other address, and it does not follow a redirect.
+`albumen gui` listens on 127.0.0.1 and answers a Host of `localhost` or `127.0.0.1`. Save `http://127.0.0.1:<port>` when the phone reaches that port, including an emulator whose host loopback is the computer. The app does not call any other address, and it does not follow a redirect. Events open onto that event's pictures, and a picture opens on the black viewer. `scripts/check-android-library-shots.py` reads those three screenshots and checks that they stay grey, with square tiles.
 
 `backup` is the camera-roll library. `host` is the activity the emulator job opens: it requests permission, shows backup status, and enqueues the worker. `app` enqueues that same worker from Backup. A copy counts when `X-Albumen-Sha256` matches the bytes copied from the camera roll. The photo stays on the phone. The path is [docs/mobile-android-backup.md](../../docs/mobile-android-backup.md).
 

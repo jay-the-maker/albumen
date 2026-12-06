@@ -155,6 +155,131 @@ private fun SectionLabel(title: String, selected: Boolean, onClick: () -> Unit) 
 }
 
 @Composable
+fun EventCoverGrid(
+    events: List<LibraryEvent>,
+    imageFor: @Composable (LibraryPhoto) -> ImageBitmap?,
+    onOpen: (LibraryEvent) -> Unit,
+    hasMore: Boolean,
+    loading: Boolean,
+    onNearEnd: () -> Unit,
+) {
+    if (events.isEmpty() && !loading) {
+        Text(
+            "This library has no pictures yet.",
+            color = Grey,
+            modifier = Modifier.padding(16.dp),
+        )
+        return
+    }
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(140.dp),
+        modifier = Modifier.fillMaxSize(),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        contentPadding = PaddingValues(2.dp),
+    ) {
+        items(events, key = { event -> "cover-${event.id}" }) { event ->
+            Column(Modifier.clickable { onOpen(event) }.padding(bottom = 12.dp)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(1f)
+                        .background(Color(0xFF111111)),
+                ) {
+                    val photo = event.photos.firstOrNull()
+                    val image = if (photo == null) null else imageFor(photo)
+                    if (image != null) {
+                        Image(
+                            image,
+                            contentDescription = event.name,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+                }
+                Text(
+                    event.name,
+                    color = White,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(top = 8.dp, start = 2.dp, end = 2.dp),
+                )
+                Text(
+                    event.countLabel,
+                    color = Grey,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(start = 2.dp, end = 2.dp),
+                )
+            }
+        }
+        if (hasMore) {
+            item(key = "more-events", span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                    if (loading) "Reading the library…" else "More",
+                    color = Grey,
+                    modifier = Modifier.padding(16.dp).clickable(enabled = !loading, onClick = onNearEnd),
+                )
+                LaunchedEffect(events.size) { onNearEnd() }
+            }
+        }
+    }
+}
+
+@Composable
+fun EventPictures(
+    event: LibraryEvent,
+    imageFor: @Composable (LibraryPhoto) -> ImageBitmap?,
+    onOpen: (LibraryPhoto) -> Unit,
+    onBack: () -> Unit,
+) {
+    Column(Modifier.fillMaxSize().background(Black)) {
+        Text(
+            "Events",
+            color = White,
+            modifier = Modifier.clickable(onClick = onBack).padding(horizontal = 16.dp, vertical = 12.dp),
+        )
+        Text(
+            event.name,
+            color = White,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 16.dp),
+        )
+        Text(
+            "${event.span}  ${event.countLabel}",
+            color = Grey,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+        )
+        LazyVerticalGrid(
+            columns = GridCells.Adaptive(140.dp),
+            modifier = Modifier.fillMaxSize(),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+            contentPadding = PaddingValues(2.dp),
+        ) {
+            items(event.photos, key = { photo -> "pic-${event.id}-${photo.path}" }) { photo ->
+                val image = imageFor(photo)
+                Box(
+                    Modifier
+                        .aspectRatio(1f)
+                        .background(Color(0xFF111111))
+                        .clickable { onOpen(photo) },
+                ) {
+                    if (image != null) {
+                        Image(
+                            image,
+                            contentDescription = photo.path,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun EventGrid(
     events: List<LibraryEvent>,
     imageFor: @Composable (LibraryPhoto) -> ImageBitmap?,
