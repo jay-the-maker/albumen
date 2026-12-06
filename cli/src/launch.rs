@@ -9,7 +9,8 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use albumen_ingest::{dest, IngestError};
 use albumen_mcp::{default_data_dir, saved_data_dir, saved_library};
@@ -61,6 +62,18 @@ impl Probe for LiveProbe {
 
 pub fn open_desktop(browser: &mut dyn Browser) -> Result<(), IngestError> {
     let data_dir = default_data_dir().0;
+    // Refuse before any create. A data folder inside the photo tree gets no file.
+    if let Some(library) = saved_library() {
+        if overlaps(&data_dir, &library) {
+            return Err(IngestError::Store {
+                operation: "gui",
+                filename: data_dir.display().to_string(),
+                message:
+                    "the data folder is inside the photo folder, so Albumen did not write there"
+                        .to_string(),
+            });
+        }
+    }
     dest::create_dir_all(&data_dir)?;
     let lock_path = data_dir.join(LOCK_FILE);
     let lock = albumen_win::acquire_lock(&lock_path).map_err(|err| IngestError::Io {
@@ -81,26 +94,48 @@ pub fn open_desktop(browser: &mut dyn Browser) -> Result<(), IngestError> {
         pid: std::process::id(),
         token: token.clone(),
     };
-    if let Some(library) = saved_library() {
-        if overlaps(&data_dir, &library) {
-            return Err(IngestError::Store {
-                operation: "gui",
-                filename: data_dir.display().to_string(),
-                message:
-                    "the data folder is inside the photo folder, so Albumen did not write there"
-                        .to_string(),
-            });
-        }
-    }
     write_instance(&data_dir, &record)?;
+    let library_path = saved_library();
+    let slot = if library_path.is_some() {
+        gui::LibrarySlot::loading()
+    } else {
+        gui::LibrarySlot::ready(None)
+    };
+    let slot_for_server = Arc::clone(&slot);
+    let port = bound.port;
+    let url = bound.url.clone();
+    let token_for_server = token.clone();
+    let accept = std::thread::spawn(move || {
+        gui::serve_shared(bound.listener, port, token_for_server, slot_for_server);
+    });
+    // The accept loop answers before the lock is released and before the
+    // library is opened. A second launch can attach while a large library
+    // is still opening.
+    if !wait_until_instance(port, &token) {
+        return Err(IngestError::Store {
+            operation: "gui",
+            filename: url,
+            message: "the page did not start answering".to_string(),
+        });
+    }
     drop(lock);
-    browser.open(&bound.url);
-    say(format!("albumen gui: {}", bound.url));
-    match saved_library() {
+    browser.open(&url);
+    say(format!("albumen gui: {url}"));
+    match &library_path {
         Some(library) => say(format!("  library: {}", library.display())),
         None => say("  library: choose"),
     }
     say("  apply: false");
+    if let Some(path) = library_path {
+        let slot_for_open = Arc::clone(&slot);
+        std::thread::spawn(move || {
+            library_open_delay();
+            match gui::open_library(path, false) {
+                Ok(library) => slot_for_open.set_library(library),
+                Err(err) => slot_for_open.set_failed(err.to_string()),
+            }
+        });
+    }
     if shortcut_enabled() {
         let target = shortcut_target();
         std::thread::spawn(move || {
@@ -109,7 +144,38 @@ pub fn open_desktop(browser: &mut dyn Browser) -> Result<(), IngestError> {
             }
         });
     }
-    gui::serve_desktop(bound, saved_library(), token)
+    match accept.join() {
+        Ok(()) => Ok(()),
+        Err(_) => Err(IngestError::Store {
+            operation: "gui",
+            filename: url,
+            message: "the page stopped".to_string(),
+        }),
+    }
+}
+
+fn library_open_delay() {
+    let Ok(raw) = std::env::var("ALBUMEN_LIBRARY_OPEN_DELAY_MS") else {
+        return;
+    };
+    let Ok(millis) = raw.parse::<u64>() else {
+        return;
+    };
+    if millis > 0 {
+        std::thread::sleep(Duration::from_millis(millis));
+    }
+}
+
+fn wait_until_instance(port: u16, token: &str) -> bool {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if fetch_token(addr).is_some_and(|found| tokens_equal(&found, token)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    false
 }
 
 fn say(line: impl std::fmt::Display) {

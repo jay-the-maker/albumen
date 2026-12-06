@@ -8,6 +8,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use albumen_ingest::IngestError;
@@ -30,7 +31,7 @@ pub fn run(library: PathBuf, port: u16, apply: bool, open: bool) -> Result<(), I
         crate::browser::open_browser(&bound.url);
     }
     let server = GuiServer {
-        library: Some(open_library(library, apply)?),
+        slot: LibrarySlot::ready(Some(open_library(library, apply)?)),
         apply,
         session: launch_secret(),
         csrf: launch_secret(),
@@ -68,25 +69,80 @@ pub(crate) fn bind_loopback(port: u16) -> Result<BoundGui, IngestError> {
     })
 }
 
-pub(crate) fn serve_desktop(
-    bound: BoundGui,
-    library: Option<PathBuf>,
+/// Answer on `listener` immediately. The library may still be opening.
+pub(crate) fn serve_shared(
+    listener: TcpListener,
+    port: u16,
     instance_token: String,
-) -> Result<(), IngestError> {
-    let library = match library {
-        Some(path) => Some(open_library(path, false)?),
-        None => None,
-    };
+    slot: Arc<LibrarySlot>,
+) {
     let server = GuiServer {
-        library,
+        slot,
         apply: false,
         session: launch_secret(),
         csrf: launch_secret(),
-        port: bound.port,
+        port,
         instance_token,
     };
-    serve(bound.listener, server);
-    Ok(())
+    serve(listener, server);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Loading,
+    Ready,
+    Failed,
+}
+
+struct SlotInner {
+    phase: Phase,
+    library: Option<Arc<Library>>,
+    error: String,
+}
+
+/// The library the page is serving. The accept loop and the open thread share it.
+pub(crate) struct LibrarySlot {
+    inner: Mutex<SlotInner>,
+}
+
+impl LibrarySlot {
+    pub(crate) fn loading() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(SlotInner {
+                phase: Phase::Loading,
+                library: None,
+                error: String::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn ready(library: Option<Library>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(SlotInner {
+                phase: Phase::Ready,
+                library: library.map(Arc::new),
+                error: String::new(),
+            }),
+        })
+    }
+
+    pub(crate) fn set_library(&self, library: Library) {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.library = Some(Arc::new(library));
+        guard.phase = Phase::Ready;
+        guard.error.clear();
+    }
+
+    pub(crate) fn set_failed(&self, message: String) {
+        let mut guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        guard.phase = Phase::Failed;
+        guard.error = message;
+    }
+
+    fn view(&self) -> (Phase, Option<Arc<Library>>, String) {
+        let guard = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        (guard.phase, guard.library.clone(), guard.error.clone())
+    }
 }
 
 fn say_line(line: impl std::fmt::Display) {
@@ -95,7 +151,7 @@ fn say_line(line: impl std::fmt::Display) {
     let _ = out.flush();
 }
 
-fn open_library(path: PathBuf, apply: bool) -> Result<Library, IngestError> {
+pub(crate) fn open_library(path: PathBuf, apply: bool) -> Result<Library, IngestError> {
     Library::new(path, false, false, apply, None).map_err(|err| IngestError::Store {
         operation: "gui",
         filename: "library".to_string(),
@@ -104,7 +160,7 @@ fn open_library(path: PathBuf, apply: bool) -> Result<Library, IngestError> {
 }
 
 struct GuiServer {
-    library: Option<Library>,
+    slot: Arc<LibrarySlot>,
     apply: bool,
     session: String,
     csrf: String,
@@ -154,12 +210,26 @@ fn handle(stream: &mut TcpStream, server: &mut GuiServer) -> std::io::Result<()>
     if method == "POST" && (path == "/api/library" || path == "/api/pick-folder") {
         return library_choice(stream, server, path, &buf, &headers);
     }
-    let Some(library) = server.library.as_ref() else {
+    let (phase, library, error) = server.slot.view();
+    if phase == Phase::Loading {
+        if method == "GET" && (path == "/" || path.starts_with("/?")) {
+            return write_html(stream, server, &loading_page());
+        }
+        return write_response(stream, 503, "text/plain", b"loading library");
+    }
+    if phase == Phase::Failed {
+        if method == "GET" && (path == "/" || path.starts_with("/?")) {
+            return write_html(stream, server, &library_open_failed_page(&error));
+        }
+        return write_response(stream, 500, "text/plain", error.as_bytes());
+    }
+    let Some(library) = library else {
         if method == "GET" && (path == "/" || path.starts_with("/?")) {
             return write_html(stream, server, &choose_page());
         }
         return write_response(stream, 404, "text/plain", b"choose a photo folder");
     };
+    let library = library.as_ref();
     if method == "GET" && path.starts_with("/preview?") {
         return preview(stream, library, path);
     }
@@ -380,7 +450,7 @@ fn library_choice(
         match albumen_mcp::remember_library(std::path::Path::new(chosen)) {
             Ok(canonical) => match open_library(canonical.clone(), server.apply) {
                 Ok(library) => {
-                    server.library = Some(library);
+                    server.slot.set_library(library);
                     json!({"saved": true, "library": canonical.display().to_string()})
                 }
                 Err(err) => json!({"error": err.to_string()}),
@@ -390,6 +460,39 @@ fn library_choice(
     };
     let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
     write_response(stream, 200, "application/json", &bytes)
+}
+
+fn loading_page() -> String {
+    r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen</title>
+<style>
+:root { color-scheme: dark; }
+body { margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }
+h1 { font-size: 22px; font-weight: 600; margin: 0 0 8px; }
+p.lead { color: #aeb4be; margin: 0 0 24px; }
+</style></head><body>
+<main>
+<h1>Albumen</h1>
+<p class="lead" id="lead">Loading library</p>
+<p id="library-note">The photo folder is not modified.</p>
+</main>
+<script>setTimeout(() => location.reload(), 400);</script>
+</body></html>"#
+        .to_string()
+}
+
+fn library_open_failed_page(error: &str) -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Albumen</title></head><body>
+<main>
+<h1>Albumen</h1>
+<p id="error">{error}</p>
+</main>
+</body></html>"#,
+        error = html_escape(error),
+    )
 }
 
 fn choose_page() -> String {
@@ -2184,6 +2287,8 @@ fn write_response(
         200 => "OK",
         400 => "Bad Request",
         403 => "Forbidden",
+        500 => "Error",
+        503 => "Loading",
         _ => "Not Found",
     };
     write!(

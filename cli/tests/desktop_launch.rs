@@ -91,6 +91,129 @@ fn library_choice_survives_restart_and_upgrade() {
 }
 
 #[test]
+fn a_slow_library_open_keeps_the_first_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("photos");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("photo.jpg"), [0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+    let canonical = library.canonicalize().unwrap();
+    fs::write(
+        home.join("paths.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "library": canonical.display().to_string(),
+            "data_dir": null,
+            "staging": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let log = home.join("browser.log");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
+    cmd.env("ALBUMEN_HOME", &home)
+        .env("ALBUMEN_BROWSER_LOG", &log)
+        .env("ALBUMEN_LIBRARY_OPEN_DELAY_MS", "1500")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let url = read_url(&mut stdout);
+    let open = Gui {
+        child,
+        url: url.clone(),
+        stderr: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+    };
+    let token = get(&open.url, "/albumen-instance").expect("instance");
+    let loading = get(&open.url, "/").expect("loading page");
+    assert!(loading.contains("Loading library"), "{loading}");
+    let instance = fs::read(home.join("gui-instance.json")).unwrap();
+
+    let started = Instant::now();
+    let mut second = Command::new(env!("CARGO_BIN_EXE_albumen-desktop"));
+    second
+        .env("ALBUMEN_HOME", &home)
+        .env("ALBUMEN_BROWSER_LOG", &log)
+        .env("ALBUMEN_LIBRARY_OPEN_DELAY_MS", "1500")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut second_child = second.spawn().unwrap();
+    let status = wait_exit(&mut second_child, Duration::from_secs(3));
+    let Some(status) = status else {
+        let _ = second_child.kill();
+        let _ = second_child.wait();
+        panic!("the second launch did not attach during the slow open");
+    };
+    assert!(status.success(), "{status}");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "second launch waited for the library open"
+    );
+    assert_eq!(fs::read(home.join("gui-instance.json")).unwrap(), instance);
+    let logged = fs::read_to_string(&log).unwrap();
+    assert!(
+        logged
+            .lines()
+            .filter(|line| !line.is_empty())
+            .all(|line| { line == url || line.trim_end_matches('/') == url.trim_end_matches('/') }),
+        "{logged}"
+    );
+
+    let ready = wait_until_loaded(&open.url, Duration::from_secs(4));
+    assert!(
+        ready.contains("Settings") || ready.contains("The library is unchanged."),
+        "{ready}"
+    );
+    assert!(!ready.contains("Loading library"), "{ready}");
+    assert_eq!(get(&open.url, "/albumen-instance").unwrap(), token);
+    assert_eq!(
+        fs::read(library.join("photo.jpg")).unwrap(),
+        [0xFF, 0xD8, 0xFF, 0xD9]
+    );
+}
+
+#[test]
+fn a_data_folder_inside_the_photo_tree_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos = dir.path().join("photos");
+    let home = photos.join("albumen-home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(photos.join("photo.jpg"), b"synthetic-photo").unwrap();
+    let canonical = photos.canonicalize().unwrap();
+    fs::write(
+        home.join("paths.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "library": canonical.display().to_string(),
+            "data_dir": null,
+            "staging": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let before = files_under(&photos);
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen"))
+        .env("ALBUMEN_HOME", &home)
+        .env("ALBUMEN_BROWSER_LOG", home.join("browser.log"))
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("photo folder"), "{text}");
+    assert!(!home.join("gui-instance.lock").exists(), "{text}");
+    assert!(!home.join("gui-instance.json").exists(), "{text}");
+    assert!(!home.join("browser.log").exists(), "{text}");
+    assert_eq!(files_under(&photos), before);
+    assert_eq!(
+        fs::read(photos.join("photo.jpg")).unwrap(),
+        b"synthetic-photo"
+    );
+}
+
+#[test]
 fn a_second_launch_opens_the_running_instance() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -307,6 +430,38 @@ fn read_url(stdout: &mut impl Read) -> String {
         }
     }
     panic!("gui did not print a url: {}", String::from_utf8_lossy(&buf));
+}
+
+fn files_under(root: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                names.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+fn wait_until_loaded(url: &str, timeout: Duration) -> String {
+    let start = Instant::now();
+    let mut last = String::new();
+    while start.elapsed() < timeout {
+        if let Ok(page) = get(url, "/") {
+            if !page.contains("Loading library") {
+                return page;
+            }
+            last = page;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    last
 }
 
 fn wait_exit(
