@@ -275,9 +275,9 @@ Cold start ≤ 1.5 s and search p95 ≤ 200 ms fail the job. A run of the indexe
 
 | Leg | Run | Cold start | Search p95 | Peak memory |
 | --- | --- | --- | --- | --- |
-| `ubuntu-24.04` | [47657791289](https://github.com/jay-the-maker/albumen/actions/runs/47657791289) | 2.1 ms | 11.8 ms | 77.9 MiB |
-| `windows-2025` | [47657791289](https://github.com/jay-the-maker/albumen/actions/runs/47657791289) | 12.6 ms | 29.1 ms | 81.2 MiB |
-| `macos-15` | [46961941651](https://github.com/jay-the-maker/albumen/actions/runs/46961941651) | 11.8 ms | 21.0 ms | 78.6 MiB |
+| `ubuntu-24.04` | [47660187731](https://github.com/jay-the-maker/albumen/actions/runs/47660187731) | 2.1 ms | 12.4 ms | 78.3 MiB |
+| `macos-15` | [47660187731](https://github.com/jay-the-maker/albumen/actions/runs/47660187731) | 6.8 ms | 20.6 ms | 84.9 MiB |
+| `windows-2025` | [47660187731](https://github.com/jay-the-maker/albumen/actions/runs/47660187731) | 14.7 ms | 38.6 ms | 81.2 MiB |
 
 ### Before the index
 
