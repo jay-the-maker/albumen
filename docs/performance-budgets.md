@@ -261,7 +261,21 @@ A local run of the default command, on this machine's ext4 filesystem, imported 
 
 The index is saved outside the library: `--index-dir`, else `ALBUMEN_INDEX_DIR`, else `index` in the platform data directory. A directory inside the library is refused, and nothing is written inside the library. If the index directory cannot be written, search answers from the in-memory index. `albumen-mcp --build-index` builds or refreshes it and prints the time.
 
-The `library scale` workflow (`scripts/library-scale.py`) reports the first index build as its own number, then times cold start, time to first answer, search p50 and p95 over 200 fixed queries, and peak memory against the saved index. Targets: time to first answer ≤ 1.5 s, search p95 ≤ 200 ms. `mcp/tests/search_index.rs` checks that index results equal a full walk, including files added, renamed, and removed between runs and while the server runs.
+The `library scale` workflow (`scripts/library-scale.py`) generates 380,000 synthetic items at test time on `ubuntu-24.04`, `macos-14`, and `windows-2025`. It runs on `workflow_dispatch` and on a pull request that changes the harness. Nothing from a camera roll is committed. The index and the thumbnail cache are written beside the library, and the job checks that the library's file count is unchanged after the index build and after the thumbnail reads.
+
+Cold start is process spawn until `initialize` and `tools/list` have answered, which is when the first query can be sent. Search p95 is the nearest rank over 200 fixed queries (seed 380000). Peak memory is Linux `VmHWM`, the macOS child `ru_maxrss`, or the Windows peak working set. The same generator prints `paths_sha256` so the three legs can be compared.
+
+Cold start ≤ 1.5 s and search p95 ≤ 200 ms fail the job. A run of the indexed library already meets both, which is why the miss fails the build. Time to first answer, the one-time index build, thumbnails, and peak memory are printed in the job summary and do not fail the job.
+
+`mcp/tests/search_index.rs` checks that index results equal a full walk, including files added, renamed, and removed between runs and while the server runs.
+
+### Scorecard
+
+| Leg | Run | Cold start | Search p95 | Peak memory | Cold start ≤ 1.5 s | Search p95 ≤ 200 ms |
+| --- | --- | --- | --- | --- | --- | --- |
+| `ubuntu-24.04` | this pull request | | | | | |
+| `macos-14` | this pull request | | | | | |
+| `windows-2025` | this pull request | | | | | |
 
 ### Before the index
 

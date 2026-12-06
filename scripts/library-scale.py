@@ -28,10 +28,11 @@ Measured through the real stdio MCP server (`albumen-mcp --library`):
 - peak memory: peak RSS (Linux, macOS) or peak working set (Windows) of the
   albumen-mcp process.
 
-Targets: cold start <= 1.5 s, time to first answer <= 1.5 s, search p95
-<= 200 ms. This is report-only:
-the exit code is non-zero only when the harness itself fails, not when a
-number misses a target.
+Targets: cold start <= 1.5 s and search p95 <= 200 ms. Those two already
+hold on a 380,000-item library, so a miss fails the run. Time to first
+answer, the first index build, thumbnails, and peak memory are printed and
+do not fail the run. The exit code is also non-zero when the harness itself
+fails.
 """
 
 import argparse
@@ -418,7 +419,18 @@ def main():
             handle.write(f"| Thumbnail p95, {len(samples) - 1} more cold | {report['thumbnail_cold_p95_ms']} ms | | |\n")
             handle.write(f"| Thumbnail p95, cached | {report['thumbnail_cached_p95_ms']} ms | | |\n")
             handle.write(f"| Generate library (not timed against a target) | {report['generate_seconds']} s | | |\n\n")
-            handle.write("Report only. A miss is a measurement, not a failed build.\n\n")
+            handle.write("Cold start and search p95 fail the job when they miss the target. Peak memory and the other rows are reported.\n\n")
+    missed = []
+    if not report["cold_start_met"]:
+        missed.append(
+            f"cold start {report['cold_start_ms']} ms is over {COLD_START_TARGET_MS:.0f} ms"
+        )
+    if not report["search_p95_met"]:
+        missed.append(
+            f"search p95 {report['search_p95_ms']} ms is over {SEARCH_P95_TARGET_MS:.0f} ms"
+        )
+    if missed:
+        raise SystemExit("scorecard outside budget: " + "; ".join(missed))
 
 
 if __name__ == "__main__":
