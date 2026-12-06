@@ -75,6 +75,12 @@ Four steps from a machine that does not have Rust. No sudo, and no account. The 
 
 Windows uses the same four steps. The commands are the `windows` fields in `scripts/quickstart.json`. `albumen-receive` answers `201` with `X-Albumen-Sha256` only after `copy_verify`. The source is not modified.
 
+## Open the library
+
+With no arguments, `albumen` listens on `127.0.0.1` and opens the page in your browser. A second launch opens that same page. The first time, the page asks you to choose a photo folder. Albumen stores that choice in its data folder (`albumen platform-dirs`) and opens the same folder after an update. Change the folder from Settings on that page. The photo folder stays as it is.
+
+On Windows, `albumen-desktop.exe` is that same launch with the windows subsystem, so the page opens without a terminal window. The Windows zip holds the programs, `SHA256SUMS`, a short README, and per-user install and uninstall scripts. Double-click Install Albumen, or open `albumen-desktop.exe`. The Start menu shortcut is named Albumen and belongs to your account. Uninstall removes the programs and that shortcut, leaves your photos in place, and asks before it removes Albumen's data folder.
+
 ## Install from source
 
 The toolchain in CI is Rust 1.99.1. The workspace asks for 1.94 or newer. Metadata search needs ExifTool on `PATH`. `scripts/install-exiftool.sh` downloads Image-ExifTool 13.59 and checks its SHA-256. It does not use a distro package.

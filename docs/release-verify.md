@@ -11,13 +11,15 @@
 | `albumen-macos-arm64.tar.gz` | `macos-15` | `aarch64-apple-darwin` |
 | `albumen-macos-x86_64.tar.gz` | `macos-15-intel` | `x86_64-apple-darwin` |
 
-Linux archives are gnu. Windows archives are MSVC, and the Windows binaries inside the archive are `albumen.exe`, `albumen-mcp.exe`, and `albumen-receive.exe`. macOS publishes both architectures. The macOS arm64 archive name is unchanged.
+Linux archives are gnu. Windows archives are MSVC. The programs inside are `albumen`, `albumen-desktop`, `albumen-mcp`, and `albumen-receive` (`.exe` on Windows). macOS publishes both architectures. The macOS arm64 archive name is unchanged.
+
+Each platform also publishes `<archive>.zip` beside the `.tar.gz`. The zip holds the same programs and `SHA256SUMS`. The Windows zip adds `README.txt` plus `Install-Albumen` and `Uninstall-Albumen`. `albumen-desktop.exe` is the windows-subsystem launcher: double-click it, or the Start menu shortcut named Albumen, and the library opens in the browser. Uninstall leaves the photo folder in place and asks before removing Albumen's data folder.
 
 The build uses `cargo build --release --locked --target <triple>` with the pinned 1.99.1 toolchain. `SOURCE_DATE_EPOCH` is the commit time. `RUSTFLAGS` remaps the workspace path to `/albumen`. Incremental compilation is off and the release profile strips symbols.
 
 That is reproducible-ish. It is not a claim that a second machine will produce bit-identical binaries. Check the checksum file from the same CI run, and check the signature.
 
-Each archive contains `SHA256SUMS` for the three binaries. `<archive>.sha256` sits beside the archive. The workflow signs each binary and the archive with keyless cosign (`cosign sign-blob --yes --bundle`). Bundle names are `<archive-stem>.<file>.bundle`, for example `albumen-macos-arm64.albumen.bundle` and `albumen-macos-arm64.albumen-macos-arm64.tar.gz.bundle`. It attests the three binaries and the archive with `actions/attest-build-provenance`. A `v*` tag runs the workflow. `workflow_dispatch` uploads onto an existing release and does not move the tag.
+Each archive contains `SHA256SUMS` for the programs. `<archive>.sha256` sits beside the archive. The workflow signs each binary and the archive with keyless cosign (`cosign sign-blob --yes --bundle`). Bundle names are `<archive-stem>.<file>.bundle`, for example `albumen-macos-arm64.albumen.bundle` and `albumen-macos-arm64.albumen-macos-arm64.tar.gz.bundle`. It attests the three binaries and the archive with `actions/attest-build-provenance`. A `v*` tag runs the workflow. `workflow_dispatch` uploads onto an existing release and does not move the tag.
 
 ```bash
 gh release download v0.1.0 --repo jay-the-maker/albumen --pattern 'albumen-macos-arm64*'
@@ -38,7 +40,7 @@ cosign verify-blob \
 gh attestation verify albumen-macos-arm64.tar.gz --repo jay-the-maker/albumen
 ```
 
-Repeat `cosign verify-blob` for `albumen-mcp`, `albumen-receive`, and `albumen-macos-arm64.tar.gz`, using the bundle whose name starts with `albumen-macos-arm64.`. The same commands apply to the other five archives. On Windows the binary names end in `.exe`.
+Repeat `cosign verify-blob` for `albumen-desktop`, `albumen-mcp`, `albumen-receive`, the `.tar.gz`, and the `.zip`, using the bundle whose name starts with `albumen-macos-arm64.`. The same commands apply to the other five archives. On Windows the binary names end in `.exe`.
 
 ## Gatekeeper
 

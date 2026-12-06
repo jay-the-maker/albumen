@@ -155,6 +155,18 @@ pub fn remove_file_best_effort(path: &Path) {
     let _ = fs::remove_file(opened(path));
 }
 
+/// Remove a directory tree of Albumen's own files.
+///
+/// Callers refuse a photo folder before calling this. A missing path is
+/// success. This is not a source delete.
+pub fn remove_tree(path: &Path) -> Result<(), IngestError> {
+    let opened = opened(path);
+    if !opened.exists() && !path.exists() {
+        return Ok(());
+    }
+    fs::remove_dir_all(&opened).map_err(|err| IngestError::io(path, err))
+}
+
 #[cfg(windows)]
 pub fn rename(from: &Path, to: &Path) -> Result<(), IngestError> {
     rename_durable(from, to)

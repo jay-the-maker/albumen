@@ -27,6 +27,16 @@ A machine without Rust uses the release archive. `scripts/quickstart.json` is th
 
 Windows commands for the same four steps are the `windows` fields in `scripts/quickstart.json`. The receiver password is still one you chose. It is not an Albumen account.
 
+## Windows app
+
+Opening the library on Windows is three steps:
+
+1. Unzip `albumen-windows-x86_64.zip`, or run Install Albumen from that folder.
+2. Open Albumen. The Start menu shortcut is created for your account.
+3. Choose your photo folder.
+
+The folder is remembered in Albumen's data folder. An update opens the same folder. Uninstall leaves the photos where they are and asks before it removes the data folder.
+
 ## Phone backup
 
 The Android host sends to a receiver, so the quickstart above comes first. The Android host and the iOS simulator then count the same user-facing steps. The list is [mobile/android/host/src/androidTest/assets/phone-friction-steps.txt](../mobile/android/host/src/androidTest/assets/phone-friction-steps.txt), and the iOS copy is the same file. CI fails the job when that list is longer than five. There is no account screen. The debug build is installed by you. It is not a store install. The detail is [mobile-android-backup.md](mobile-android-backup.md).

@@ -7,15 +7,25 @@ license.workspace = true
 publish.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+autobins = false
+
+[lib]
+name = "albumen"
+path = "src/lib.rs"
 
 [[bin]]
 name = "albumen"
 path = "src/main.rs"
 
+[[bin]]
+name = "albumen-desktop"
+path = "src/bin/desktop.rs"
+
 [dependencies]
 albumen-ingest = { path = "../ingest" }
 albumen-mcp = { path = "../mcp" }
 albumen-receive = { path = "../receive" }
+albumen-win = { path = "../win" }
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"
 getrandom = "0.2"

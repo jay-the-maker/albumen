@@ -9,10 +9,10 @@ rust-version.workspace = true
 repository.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1.5", default-features = false, features = ["std", "time"] }
+rustix = { version = "1.1.5", default-features = false, features = ["std", "time", "fs", "process"] }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 rustix = { version = "1.1.5", default-features = false, features = ["std", "time", "fs"] }

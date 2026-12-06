@@ -305,3 +305,422 @@ pub fn reserve_blocks(file: &std::fs::File, len: u64) -> std::io::Result<()> {
         Ok(())
     }
 }
+
+/// Exclusive lock on `path`. The lock is released when the value is dropped.
+///
+/// A second caller waits. The file lives in Albumen's data folder.
+pub struct FileLock {
+    file: std::fs::File,
+}
+
+pub fn acquire_lock(path: &Path) -> std::io::Result<FileLock> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lock_exclusive(&file)?;
+    Ok(FileLock { file })
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = unlock_exclusive(&self.file);
+    }
+}
+
+/// `true` when `pid` is a running process.
+pub fn process_is_running(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        process_is_running_windows(pid)
+    }
+    #[cfg(unix)]
+    {
+        process_is_running_unix(pid)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Open a loopback `http://127.0.0.1` or `http://localhost` URL in the default browser.
+pub fn open_loopback_url(url: &str) -> std::io::Result<()> {
+    if !is_loopback_http(url) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing a url that is not loopback http",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        shell_open(url)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        spawn_opener("open", url)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        spawn_opener("xdg-open", url)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = url;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "no browser opener on this platform",
+        ))
+    }
+}
+
+/// Native folder dialog. `Ok(None)` when this platform has no dialog or the person cancels.
+pub fn pick_folder() -> std::io::Result<Option<std::path::PathBuf>> {
+    #[cfg(windows)]
+    {
+        pick_folder_windows()
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(None)
+    }
+}
+
+/// The path printed by a folder dialog, when it is an existing directory.
+pub fn folder_from_output(text: &str) -> Option<std::path::PathBuf> {
+    let line = text.lines().map(str::trim).rfind(|line| !line.is_empty())?;
+    if line.eq_ignore_ascii_case("cancel") {
+        return None;
+    }
+    let path = std::path::PathBuf::from(line);
+    path.is_dir().then_some(path)
+}
+
+/// Per-user Start menu shortcut named Albumen. Other platforms return `Ok(None)`.
+pub fn ensure_start_menu_shortcut(target: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    #[cfg(windows)]
+    {
+        ensure_shortcut_windows(target).map(Some)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Ok(None)
+    }
+}
+
+/// The Start menu shortcut path on Windows.
+pub fn start_menu_shortcut() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        start_menu_lnk()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Show `message` when there is no console. Other platforms leave it to stderr.
+pub fn report_error(message: &str) {
+    #[cfg(windows)]
+    {
+        message_box(message);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = message;
+    }
+}
+
+pub fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    if rest.contains('/') {
+        return false;
+    }
+    let Some((host, port)) = rest.rsplit_once(':') else {
+        return false;
+    };
+    if host != "127.0.0.1" && host != "localhost" {
+        return false;
+    }
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+#[cfg(unix)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    rustix::fs::flock(file.as_fd(), rustix::fs::FlockOperation::LockExclusive)
+        .map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn unlock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    rustix::fs::flock(file.as_fd(), rustix::fs::FlockOperation::Unlock)
+        .map_err(std::io::Error::from)
+}
+
+#[cfg(unix)]
+fn process_is_running_unix(pid: u32) -> bool {
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(errno) if errno == rustix::io::Errno::PERM => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"))))]
+fn spawn_opener(program: &str, url: &str) -> std::io::Result<()> {
+    std::process::Command::new(program).arg(url).spawn()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let locked = unsafe {
+        LockFileEx(
+            file.as_raw_handle() as _,
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if locked == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn unlock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    let unlocked = unsafe { UnlockFileEx(file.as_raw_handle() as _, 0, 1, 0, &mut overlapped) };
+    if unlocked == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn process_is_running_windows(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE
+}
+
+#[cfg(windows)]
+fn shell_open(url: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let operation = wide("open");
+    let file = wide(url);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc as usize) <= 32 {
+        Err(std::io::Error::other("the browser did not open"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn pick_folder_windows() -> std::io::Result<Option<std::path::PathBuf>> {
+    let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+$dialog.Description = 'Choose your photo folder'
+$dialog.ShowNewFolderButton = $true
+if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dialog.SelectedPath
+}
+"#;
+    let output = powershell(script)?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(folder_from_output(&text))
+}
+
+#[cfg(windows)]
+fn ensure_shortcut_windows(target: &Path) -> std::io::Result<std::path::PathBuf> {
+    let lnk = start_menu_lnk().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "APPDATA is unset, so the Start menu shortcut was not created",
+        )
+    })?;
+    if let Some(parent) = lnk.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let work = target.parent().unwrap_or_else(|| Path::new("."));
+    let script = format!(
+        "$shell = New-Object -ComObject WScript.Shell; $shortcut = $shell.CreateShortcut({}); $shortcut.TargetPath = {}; $shortcut.WorkingDirectory = {}; $shortcut.Description = 'Albumen'; $shortcut.Save()",
+        ps_literal(&lnk.display().to_string()),
+        ps_literal(&target.display().to_string()),
+        ps_literal(&work.display().to_string()),
+    );
+    let output = powershell(&script)?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        ));
+    }
+    Ok(lnk)
+}
+
+#[cfg(windows)]
+fn start_menu_lnk() -> Option<std::path::PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(
+        Path::new(&appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs")
+            .join("Albumen.lnk"),
+    )
+}
+
+#[cfg(windows)]
+fn message_box(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    let text = wide(message);
+    let title = wide("Albumen");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(windows)]
+fn powershell(script: &str) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+#[cfg(windows)]
+fn ps_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(text)
+        .encode_wide()
+        .chain(Some(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    use super::*;
+
+    #[test]
+    fn this_process_is_running_and_a_huge_pid_is_not() {
+        assert!(process_is_running(std::process::id()));
+        assert!(!process_is_running(u32::MAX));
+    }
+
+    #[test]
+    fn a_second_lock_waits_until_the_first_drops() {
+        let dir = std::env::temp_dir().join(format!("albumen-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gui-instance.lock");
+        let held = acquire_lock(&path).unwrap();
+        let path_again = path.clone();
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            let _second = acquire_lock(&path_again).unwrap();
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!handle.is_finished());
+        drop(held);
+        handle.join().unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn folder_output_uses_an_existing_directory() {
+        let dir = std::env::temp_dir().join(format!("albumen-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let parsed = folder_from_output(&format!("\n{}\n", dir.display()));
+        assert_eq!(parsed, Some(dir.clone()));
+        assert!(folder_from_output("").is_none());
+        assert!(folder_from_output("cancel\n").is_none());
+        assert!(folder_from_output("Z:\\not-a-real-albumen-folder").is_none());
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn loopback_urls_are_the_only_ones_opened() {
+        assert!(is_loopback_http("http://127.0.0.1:9/"));
+        assert!(is_loopback_http("http://localhost:80"));
+        assert!(!is_loopback_http("http://203.0.113.5/"));
+        assert!(!is_loopback_http("https://127.0.0.1:9/"));
+        assert!(!is_loopback_http("http://127.0.0.1:9/extra"));
+    }
+}

@@ -197,6 +197,44 @@ fn remember(path: &Path) -> String {
     absolute.display().to_string()
 }
 
+/// A data folder remembered over the platform default, when one was saved.
+pub fn saved_data_dir() -> Option<PathBuf> {
+    let saved = read_saved().ok()?;
+    saved.data_dir.map(PathBuf::from)
+}
+
+/// The photo folder remembered in the data folder, when that directory exists.
+pub fn saved_library() -> Option<PathBuf> {
+    let saved = read_saved().ok()?;
+    let path = PathBuf::from(saved.library?);
+    path.is_dir().then_some(path)
+}
+
+/// Remember the photo folder in the data folder.
+///
+/// The folder is opened as a source and is not modified. The record is
+/// `paths.json` in `ALBUMEN_HOME` or the platform data directory. A record
+/// inside the photo folder is refused. The record has no version, so an
+/// update of the program opens the same folder.
+pub fn remember_library(library: &Path) -> Result<PathBuf, String> {
+    if library.as_os_str().is_empty() || !library.is_dir() {
+        return Err(format!("library is not a directory: {}", library.display()));
+    }
+    let source = open_source(library)?;
+    let canonical = source.canonical().to_path_buf();
+    let (data_dir, _) = default_data_dir();
+    source
+        .refuse_inside(&data_dir)
+        .map_err(|err| err.to_string())?;
+    source
+        .refuse_inside(&config_file())
+        .map_err(|err| err.to_string())?;
+    let mut saved = read_saved()?;
+    saved.library = Some(canonical.display().to_string());
+    write_saved(&saved)?;
+    Ok(canonical)
+}
+
 fn write_saved(saved: &Saved) -> Result<(), String> {
     let file = config_file();
     let Some(parent) = file.parent() else {

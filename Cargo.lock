@@ -75,6 +75,7 @@ dependencies = [
  "albumen-ingest",
  "albumen-mcp",
  "albumen-receive",
+ "albumen-win",
  "clap",
  "clap_complete",
  "flate2",

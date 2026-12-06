@@ -52,9 +52,42 @@ checksum() {
   fi
 }
 
+py() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 "$@"
+  else
+    python "$@"
+  fi
+}
+
+write_zip() {
+  local archive="$1"
+  shift
+  py - "$archive" "$@" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+archive = Path(sys.argv[1])
+with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zipped:
+    for name in sys.argv[2:]:
+        path = Path(name)
+        zipped.write(path, path.name)
+PY
+}
+
 copy_bin albumen
+copy_bin albumen-desktop
 copy_bin albumen-mcp
 copy_bin albumen-receive
+
+if [[ "$target" == *windows* ]]; then
+  cp "$root/packaging/windows/README.txt" "$stage/README.txt"
+  cp "$root/packaging/windows/Install-Albumen.ps1" "$stage/Install-Albumen.ps1"
+  cp "$root/packaging/windows/Install-Albumen.cmd" "$stage/Install-Albumen.cmd"
+  cp "$root/packaging/windows/Uninstall-Albumen.ps1" "$stage/Uninstall-Albumen.ps1"
+  cp "$root/packaging/windows/Uninstall-Albumen.cmd" "$stage/Uninstall-Albumen.cmd"
+fi
 
 mkdir -p "$out_dir"
 (
@@ -63,6 +96,7 @@ mkdir -p "$out_dir"
   set -- *
   checksum "$@" > SHA256SUMS
   COPYFILE_DISABLE=1 tar -czf "$out_dir/${artifact}.tar.gz" SHA256SUMS "$@"
+  write_zip "$out_dir/${artifact}.zip" SHA256SUMS "$@"
   for file in "$@"; do
     cp "$file" "$out_dir/"
   done
@@ -70,4 +104,5 @@ mkdir -p "$out_dir"
 (
   cd "$out_dir"
   checksum "${artifact}.tar.gz" > "${artifact}.tar.gz.sha256"
+  checksum "${artifact}.zip" > "${artifact}.zip.sha256"
 )

@@ -22,6 +22,32 @@ pub fn run(library: PathBuf, port: u16, apply: bool, open: bool) -> Result<(), I
             message: "library is not a directory".to_string(),
         });
     }
+    let bound = bind_loopback(port)?;
+    say_line(format!("albumen gui: {}", bound.url));
+    say_line(format!("  library: {}", library.display()));
+    say_line(format!("  apply: {apply}"));
+    if open {
+        crate::browser::open_browser(&bound.url);
+    }
+    let server = GuiServer {
+        library: Some(open_library(library, apply)?),
+        apply,
+        session: launch_secret(),
+        csrf: launch_secret(),
+        port: bound.port,
+        instance_token: launch_secret(),
+    };
+    serve(bound.listener, server);
+    Ok(())
+}
+
+pub(crate) struct BoundGui {
+    pub listener: TcpListener,
+    pub port: u16,
+    pub url: String,
+}
+
+pub(crate) fn bind_loopback(port: u16) -> Result<BoundGui, IngestError> {
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| IngestError::Store {
         operation: "gui",
         filename: "127.0.0.1".to_string(),
@@ -35,43 +61,55 @@ pub fn run(library: PathBuf, port: u16, apply: bool, open: bool) -> Result<(), I
             message: err.to_string(),
         })?
         .port();
-    let url = format!("http://127.0.0.1:{port}/");
-    println!("albumen gui: {url}");
-    println!("  library: {}", library.display());
-    println!("  apply: {apply}");
-    let _ = std::io::stdout().flush();
-    if open {
-        let _ = std::process::Command::new(if cfg!(target_os = "macos") {
-            "open"
-        } else if cfg!(windows) {
-            "explorer"
-        } else {
-            "xdg-open"
-        })
-        .arg(&url)
-        .spawn();
-    }
-    let library =
-        Library::new(library, false, false, apply, None).map_err(|err| IngestError::Store {
-            operation: "gui",
-            filename: "library".to_string(),
-            message: err,
-        })?;
+    Ok(BoundGui {
+        listener,
+        port,
+        url: format!("http://127.0.0.1:{port}/"),
+    })
+}
+
+pub(crate) fn serve_desktop(
+    bound: BoundGui,
+    library: Option<PathBuf>,
+    instance_token: String,
+) -> Result<(), IngestError> {
+    let library = match library {
+        Some(path) => Some(open_library(path, false)?),
+        None => None,
+    };
     let server = GuiServer {
         library,
+        apply: false,
         session: launch_secret(),
         csrf: launch_secret(),
-        port,
+        port: bound.port,
+        instance_token,
     };
-    serve(listener, server);
+    serve(bound.listener, server);
     Ok(())
 }
 
+fn say_line(line: impl std::fmt::Display) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn open_library(path: PathBuf, apply: bool) -> Result<Library, IngestError> {
+    Library::new(path, false, false, apply, None).map_err(|err| IngestError::Store {
+        operation: "gui",
+        filename: "library".to_string(),
+        message: err,
+    })
+}
+
 struct GuiServer {
-    library: Library,
+    library: Option<Library>,
+    apply: bool,
     session: String,
     csrf: String,
     port: u16,
+    instance_token: String,
 }
 
 fn launch_secret() -> String {
@@ -80,15 +118,15 @@ fn launch_secret() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn serve(listener: TcpListener, server: GuiServer) {
+fn serve(listener: TcpListener, mut server: GuiServer) {
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = handle(&mut stream, &server);
+        let _ = handle(&mut stream, &mut server);
     }
 }
 
-fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
+fn handle(stream: &mut TcpStream, server: &mut GuiServer) -> std::io::Result<()> {
     // One read can return before the request line's Host header, or before
     // the body, has arrived. Decide local-only and the window checks from
     // the finished request.
@@ -110,7 +148,18 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
             br#"{"error":"local only"}"#,
         );
     }
-    let library = &server.library;
+    if method == "GET" && path == "/albumen-instance" {
+        return write_response(stream, 200, "text/plain", server.instance_token.as_bytes());
+    }
+    if method == "POST" && (path == "/api/library" || path == "/api/pick-folder") {
+        return library_choice(stream, server, path, &buf, &headers);
+    }
+    let Some(library) = server.library.as_ref() else {
+        if method == "GET" && (path == "/" || path.starts_with("/?")) {
+            return write_html(stream, server, &choose_page());
+        }
+        return write_response(stream, 404, "text/plain", b"choose a photo folder");
+    };
     if method == "GET" && path.starts_with("/preview?") {
         return preview(stream, library, path);
     }
@@ -307,6 +356,119 @@ fn tokens_match(left: &str, right: &str) -> bool {
     diff == 0
 }
 
+fn library_choice(
+    stream: &mut TcpStream,
+    server: &mut GuiServer,
+    path: &str,
+    buf: &[u8],
+    headers: &std::collections::HashMap<String, String>,
+) -> std::io::Result<()> {
+    let body = body_after_headers(buf);
+    let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+    if let Err(err) = window_post_guard(server, headers, &value) {
+        let bytes = serde_json::to_vec(&json!({"error": err})).unwrap_or_else(|_| b"{}".to_vec());
+        return write_response(stream, 403, "application/json", &bytes);
+    }
+    let result = if path == "/api/pick-folder" {
+        match albumen_win::pick_folder() {
+            Ok(Some(folder)) => json!({"path": folder.display().to_string()}),
+            Ok(None) => json!({"path": null, "hint": "Type the folder path."}),
+            Err(err) => json!({"path": null, "hint": format!("Type the folder path. {err}")}),
+        }
+    } else {
+        let chosen = value.get("library").and_then(Value::as_str).unwrap_or("");
+        match albumen_mcp::remember_library(std::path::Path::new(chosen)) {
+            Ok(canonical) => match open_library(canonical.clone(), server.apply) {
+                Ok(library) => {
+                    server.library = Some(library);
+                    json!({"saved": true, "library": canonical.display().to_string()})
+                }
+                Err(err) => json!({"error": err.to_string()}),
+            },
+            Err(err) => json!({"error": err}),
+        }
+    };
+    let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, 200, "application/json", &bytes)
+}
+
+fn choose_page() -> String {
+    format!(
+        r#"<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Choose your photo folder</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
+main {{ max-width: 760px; margin: 0 auto; padding: 32px 20px 48px; }}
+h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
+p.lead {{ color: #aeb4be; margin: 0 0 24px; }}
+label {{ display: block; margin: 0 0 8px; }}
+input {{ width: 100%; box-sizing: border-box; margin: 0 0 16px; padding: 8px 10px; border-radius: 8px; border: 1px solid #2c313a; background: #1c1f26; color: inherit; }}
+button {{ margin: 0 8px 0 0; padding: 8px 14px; border-radius: 8px; border: 0; background: #d7dde8; color: #14161b; }}
+</style></head><body>
+<main>
+<h1>Choose your photo folder</h1>
+<p class="lead" id="lead">Albumen opens this folder in your browser. The choice is kept in Albumen's data folder and stays after an update. You can change it later in Settings. The photo folder is not modified.</p>
+<label for="library-path">Folder</label>
+<input id="library-path" type="text" value="" autocomplete="off">
+<button type="button" id="save-library">Save</button>
+<button type="button" id="browse-folder">Browse</button>
+<p id="library-save"></p>
+</main>
+{script}
+</body></html>"#,
+        script = LIBRARY_SCRIPT,
+    )
+}
+
+const LIBRARY_SCRIPT: &str = r#"<script>
+async function albumenPost(path, body) {
+  const token = document.querySelector('meta[name="albumen-csrf"]');
+  const response = await fetch(path, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-albumen": "1",
+      "x-albumen-csrf": token ? token.content : ""
+    },
+    body: JSON.stringify(body)
+  });
+  return response.json();
+}
+document.getElementById("browse-folder").addEventListener("click", async () => {
+  const value = await albumenPost("/api/pick-folder", {});
+  if (value.path) document.getElementById("library-path").value = value.path;
+  const note = document.getElementById("library-save");
+  if (!value.path && note) note.textContent = value.hint || "Type the folder path.";
+});
+document.getElementById("save-library").addEventListener("click", async () => {
+  const chosen = document.getElementById("library-path").value;
+  const value = await albumenPost("/api/library", { library: chosen });
+  const note = document.getElementById("library-save");
+  if (value.error) {
+    if (note) note.textContent = value.error;
+    return;
+  }
+  location.href = "/";
+});
+</script>"#;
+
+fn library_form(current: &str) -> String {
+    format!(
+        r#"<article id="library-settings"><h2>Photo folder</h2>
+<p>Choose the folder Albumen opens. The choice is kept in the data folder, including after an update. The photo folder is not modified.</p>
+<label for="library-path">Folder</label>
+<input id="library-path" type="text" value="{value}" autocomplete="off">
+<button type="button" id="save-library">Save</button>
+<button type="button" id="browse-folder">Browse</button>
+<p id="library-save"></p>
+</article>
+{script}"#,
+        value = attr_escape(current),
+        script = LIBRARY_SCRIPT,
+    )
+}
+
 fn paths_page(library: &Library, path: &str) -> String {
     let library_arg = query_value(path, "library");
     let data_dir = query_value(path, "data_dir");
@@ -379,6 +541,7 @@ h2 {{ font-size: 16px; margin: 0 0 8px; }}
 <article id="data"><h2>Data folder</h2><p class="path">{data_path}</p><p class="from">{data_from}</p></article>
 <article id="staging"><h2>Staging</h2><p class="path">{staging_path}</p><p class="from">{staging_from}</p></article>
 <p id="library-note">The photo folder is unchanged.</p>
+{form}
 </main></body></html>"#,
         lead = html_escape(lead),
         state = state,
@@ -391,6 +554,7 @@ h2 {{ font-size: 16px; margin: 0 0 8px; }}
         data_from = html_escape(&role_from(shown, "data_dir")),
         staging_path = html_escape(&role_path(shown, "staging")),
         staging_from = html_escape(&role_from(shown, "staging")),
+        form = library_form(&role_path(shown, "library")),
     )
 }
 
@@ -1795,6 +1959,7 @@ pre {{ white-space: pre-wrap; color: #c5cad3; font: 13px/1.4 ui-monospace, monos
 <article id="note"><h2>Save a note</h2><p class="state">{note_state}</p><p id="note-detail">{note_detail}</p></article>
 <article id="name"><h2>Confirm a name</h2><p class="state">{name_state}</p><p id="name-detail">{name_detail}</p></article>
 <p id="library">The library is unchanged.</p>
+<p><a id="settings" href="/?view=paths">Settings</a></p>
 <pre id="raw">{raw}</pre>
 </main>
 <script>
@@ -2029,4 +2194,16 @@ fn write_response(
     stream.write_all(body)?;
     let _ = stream.flush();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_first_page_asks_for_the_photo_folder() {
+        let page = super::choose_page();
+        assert!(page.contains("Choose your photo folder"));
+        assert!(page.contains("id=\"library-path\""));
+        assert!(page.contains("Settings"));
+        assert!(page.contains("data folder"));
+    }
 }

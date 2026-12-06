@@ -242,6 +242,31 @@ try {
         Copy-Item -LiteralPath (Join-Path $Extract $bin) -Destination $installedBin -Force
         Unblock-File -LiteralPath $installedBin -ErrorAction SilentlyContinue
     }
+    foreach ($name in @('albumen-desktop.exe', 'README.txt', 'Uninstall-Albumen.ps1', 'Uninstall-Albumen.cmd')) {
+        $source = Join-Path $Extract $name
+        if (Test-Path -LiteralPath $source) {
+            $installed = Join-Path $Dest "bin\$name"
+            Copy-Item -LiteralPath $source -Destination $installed -Force
+            Unblock-File -LiteralPath $installed -ErrorAction SilentlyContinue
+        }
+    }
+    $desktop = Join-Path $Dest 'bin\albumen-desktop.exe'
+    if ((Test-Path -LiteralPath $desktop) -and $env:APPDATA) {
+        try {
+            $programs = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+            New-Item -ItemType Directory -Force -Path $programs | Out-Null
+            $shortcutPath = Join-Path $programs 'Albumen.lnk'
+            $shell = New-Object -ComObject WScript.Shell
+            $shortcut = $shell.CreateShortcut($shortcutPath)
+            $shortcut.TargetPath = $desktop
+            $shortcut.WorkingDirectory = Split-Path -Parent $desktop
+            $shortcut.Description = 'Albumen'
+            $shortcut.Save()
+            Write-Output "shortcut: $shortcutPath"
+        } catch {
+            Add-Note 'shortcut: not created'
+        }
+    }
     Copy-Item -LiteralPath (Join-Path $Extract 'SHA256SUMS') -Destination (Join-Path $Dest 'SHA256SUMS') -Force
     foreach ($note in $script:Notes) { Write-Output $note }
     Write-Output "installed: $(Join-Path $Dest 'bin')"

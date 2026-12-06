@@ -5,9 +5,10 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn file_id(path: &Path) -> u64 {
     let meta = fs::metadata(path).unwrap();
@@ -27,6 +28,36 @@ fn file_id(path: &Path) -> u64 {
 
 fn albumen() -> Command {
     Command::new(env!("CARGO_BIN_EXE_albumen"))
+}
+
+fn no_args_opens_the_page(home: &Path) -> String {
+    let log = home.join("browser.log");
+    let mut child = albumen()
+        .env("ALBUMEN_HOME", home)
+        .env("ALBUMEN_BROWSER_LOG", &log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn albumen");
+    let mut stdout = child.stdout.take().unwrap();
+    let mut buf = Vec::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        let mut byte = [0u8; 1];
+        if stdout.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        buf.push(byte[0]);
+        let text = String::from_utf8_lossy(&buf);
+        if text.contains("albumen gui: http://127.0.0.1:") {
+            break;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    assert!(text.contains("albumen gui: http://127.0.0.1:"), "{text}");
+    text
 }
 
 fn run(args: &[impl AsRef<OsStr>]) -> (bool, String) {
@@ -79,8 +110,13 @@ fn every_default_cli_path_leaves_the_source_in_place() {
     let inode = file_id(&source);
     let bytes = fs::read(&source).unwrap();
 
-    let (ok, text) = run(&[] as &[&str]);
-    assert!(!ok, "{text}");
+    let home = root.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let text = no_args_opens_the_page(&home);
+    assert!(
+        !text.to_lowercase().contains("quarantine"),
+        "no-args launch offers quarantine:\n{text}"
+    );
     for args in [
         &["--help"][..],
         &["help"],

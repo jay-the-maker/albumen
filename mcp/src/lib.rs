@@ -29,4 +29,5 @@ mod smart;
 pub mod thumbnail;
 pub mod tools;
 
+pub use paths::{default_data_dir, remember_library, saved_data_dir, saved_library};
 pub use tools::Library;

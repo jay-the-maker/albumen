@@ -63,6 +63,16 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.albumen.receive.plist
 
 On Windows, import `albumen-receive.xml` with Task Scheduler and enable the task. Set `ALBUMEN_RECEIVE_PASSWORD` in the user environment first.
 
+## Desktop
+
+`albumen` with no arguments listens on `127.0.0.1` and opens the page in the default browser. A second launch opens the browser to the instance that is already running. The address is stored in the data folder, next to the chosen photo folder's path.
+
+The first launch with no saved folder shows **Choose your photo folder**. The path is kept in `paths.json` in the data folder. An update of the program reads that file and opens the same folder. Settings on the page changes it later. The photo folder is not modified.
+
+On Windows, `albumen-desktop.exe` uses the windows subsystem, so the shortcut does not open a console. `albumen.exe` stays a console program for export, scan, and the other commands. The Start menu shortcut is `Albumen.lnk` under the per-user Programs folder. Creating it does not ask for an administrator.
+
+The Windows zip is the programs, `SHA256SUMS`, `README.txt`, and `Install-Albumen` / `Uninstall-Albumen`. Install copies the programs to `%LOCALAPPDATA%\albumen\bin`. Uninstall removes those programs and the shortcut. It asks before removing the data folder, and it leaves the photo folder in place.
+
 ## Tests
 
 Pull requests run the Rust suite on Ubuntu, Windows, and macOS. The ladder, including the Windows Sandbox rung, is [test-ladder.md](test-ladder.md).

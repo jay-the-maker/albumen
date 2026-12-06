@@ -84,7 +84,7 @@ jobs:
           ARTIFACT: ${{ matrix.artifact }}
         run: |
           shopt -s nullglob
-          for file in albumen albumen.exe albumen-mcp albumen-mcp.exe albumen-receive albumen-receive.exe "${ARTIFACT}.tar.gz"; do
+          for file in albumen albumen.exe albumen-desktop albumen-desktop.exe albumen-mcp albumen-mcp.exe albumen-receive albumen-receive.exe "${ARTIFACT}.tar.gz" "${ARTIFACT}.zip"; do
             [ -f "$file" ] || continue
             cosign sign-blob --yes --bundle "${ARTIFACT}.$(basename "$file").bundle" "$file"
           done
@@ -95,9 +95,11 @@ jobs:
         with:
           subject-path: |
             albumen
+            albumen-desktop
             albumen-mcp
             albumen-receive
             ${{ matrix.artifact }}.tar.gz
+            ${{ matrix.artifact }}.zip
 
       - name: Attest Windows binaries
         if: runner.os == 'Windows'
@@ -105,9 +107,11 @@ jobs:
         with:
           subject-path: |
             albumen.exe
+            albumen-desktop.exe
             albumen-mcp.exe
             albumen-receive.exe
             ${{ matrix.artifact }}.tar.gz
+            ${{ matrix.artifact }}.zip
 
       - name: Upload to the GitHub release
         shell: bash
@@ -117,7 +121,7 @@ jobs:
           ARTIFACT: ${{ matrix.artifact }}
         run: |
           shopt -s nullglob
-          files=("${ARTIFACT}.tar.gz" "${ARTIFACT}.tar.gz.sha256")
+          files=("${ARTIFACT}.tar.gz" "${ARTIFACT}.tar.gz.sha256" "${ARTIFACT}.zip" "${ARTIFACT}.zip.sha256")
           for bundle in "${ARTIFACT}".*.bundle; do
             files+=("$bundle")
           done
