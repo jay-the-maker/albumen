@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -46,7 +47,8 @@ jobs:
       matrix:
         # ubuntu-latest moves to Ubuntu 26.04 starting 2026-10-19.
         # 24.04 is the pinned image. 26.04 stays in the matrix only while
-        # that leg is green. macos-15 is the arm64 leg. windows-2025 is the
+        # that leg is green. macos-15 is the pinned arm64 image. macos-latest
+        # is macos-26 and is not used here. windows-2025 is the
         # pinned Windows image. windows-latest stays beside it. Each runs the
         # same suite, including MinIO and rclone round-trips, from pinned
         # binaries.
@@ -134,6 +136,9 @@ jobs:
     name: android camera-roll backup
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v5
 
@@ -142,6 +147,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Java for the Android SDK
         run: |
@@ -158,6 +164,9 @@ jobs:
     name: backup soak
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v5
 
@@ -166,6 +175,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Java for the Android SDK
         run: |
@@ -183,6 +193,9 @@ jobs:
     # This job uses ubuntu-latest for KVM. The other jobs stay on ubuntu-24.04.
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v5
 
@@ -191,6 +204,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+          cache: gradle
 
       - name: Java for the Android SDK
         run: |
@@ -233,6 +247,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
+
       - name: Build and test the PhotoKit package
         run: swift test --package-path mobile/ios
 
@@ -243,6 +262,11 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
+
       - name: Build the host and the background upload extension
         run: scripts/ios-xcode.sh
 
@@ -252,6 +276,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
+
+      - name: Select Xcode 16.4
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+          xcodebuild -version
 
       - uses: dtolnay/rust-toolchain@1.99.1
 

@@ -18,6 +18,11 @@ permissions:
   id-token: write
   attestations: write
 
+# A second run of the same tag waits so the signature upload finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   binaries:
     name: ${{ matrix.artifact }}

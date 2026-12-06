@@ -9,6 +9,11 @@ permissions:
   packages: write
   id-token: write
 
+# A second run of the same tag waits so the registry publish finishes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: GHCR and MCP Registry
