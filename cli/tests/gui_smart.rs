@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use albumen_ingest::sha256_hex;
 use albumen_mcp::Library;
 use serde_json::json;
 
@@ -83,11 +84,56 @@ fn the_sidebar_shows_needs_review() {
     assert!(page.contains("capture times differ"), "{page}");
     assert!(page.contains("album gap"), "{page}");
     assert!(page.contains("Smart Albums"), "{page}");
+    assert!(page.contains("id=\"smart-save\""), "{page}");
+    assert!(page.contains("background: #000"), "{page}");
+    assert!(!page.contains("border-radius"), "{page}");
     shoot(
         &open.url,
         "/?view=smart&id=needs-review",
         "smart-needs-review.png",
     );
+
+    let staged = staging.join("Trip/photo.jpg");
+    let before = sha256_hex(&album.join("photo.jpg")).unwrap();
+    let noted = post(
+        &open.url,
+        "/api/note",
+        &format!(
+            "{{\"path\":{},\"flag\":\"pick\",\"rating\":5}}",
+            serde_json::Value::String(staged.display().to_string())
+        ),
+    );
+    assert!(noted.contains("\"applied\":true"), "{noted}");
+    assert!(noted.contains("\"gate\":\"window\""), "{noted}");
+    let saved = post(
+        &open.url,
+        "/api/smart",
+        r#"{"tool":"smart_album_put","name":"Picks","rules":{"field":"flag","cmp":"eq","value":"pick"}}"#,
+    );
+    assert!(saved.contains("\"applied\":true"), "{saved}");
+    assert!(saved.contains("\"gate\":\"window\""), "{saved}");
+    let id = saved
+        .split("\"id\":\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    let picks = get(&open.url, &format!("/?view=smart&id={id}"));
+    assert!(picks.contains("Picks"), "{picks}");
+    assert!(picks.contains("Trip/photo.jpg"), "{picks}");
+    assert!(
+        picks.contains(">Picks</a>") || picks.contains("Picks</a>"),
+        "{picks}"
+    );
+    shoot(
+        &open.url,
+        &format!("/?view=smart&id={id}"),
+        "smart-picks.png",
+    );
+    assert_eq!(sha256_hex(&album.join("photo.jpg")).unwrap(), before);
+    assert!(home.join("smart-albums.json").is_file());
+    assert!(home.join("notes.json").is_file());
+    assert!(!library.join("smart-albums.json").exists());
+    assert!(!export.join("smart-albums.json").exists());
 }
 
 fn start(library: &Path, home: &Path) -> Gui {
@@ -127,6 +173,28 @@ fn read_url(stdout: &mut impl Read) -> String {
 
 fn get(base: &str, path: &str) -> String {
     exchange(base, "GET", path, "", "").1
+}
+
+fn post(base: &str, path: &str, body: &str) -> String {
+    let host = base.trim_start_matches("http://").trim_end_matches('/');
+    let (headers, page) = exchange(base, "GET", "/?view=smart", "", "");
+    let cookie = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("set-cookie")
+                .then(|| value.trim().split(';').next().unwrap_or("").to_string())
+        })
+        .unwrap_or_default();
+    let csrf = page
+        .split("name=\"albumen-csrf\" content=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or("");
+    let extra = format!(
+        "Origin: http://{host}\r\nCookie: {cookie}\r\nx-albumen: 1\r\nx-albumen-csrf: {csrf}\r\n"
+    );
+    exchange(base, "POST", path, &extra, body).1
 }
 
 fn post_raw(base: &str, path: &str, body: &str, extra: &str) -> String {

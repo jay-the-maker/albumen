@@ -229,11 +229,13 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
                 Ok(value) => value,
                 Err(err) => json!({"error": err}),
             }
-        } else {
+        } else if path == "/api/event" || path == "/api/smart" || path == "/api/faces" {
             match library.event_from_window(&value) {
                 Ok(value) => value,
                 Err(err) => json!({"error": err}),
             }
+        } else {
+            json!({"error": "not found"})
         };
         let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
         return write_response(stream, 200, "application/json", &bytes);
@@ -838,48 +840,27 @@ fn ratings_page(library: &Library) -> String {
     let grid = if cells.is_empty() {
         "<p class=\"empty\">This library has no pictures yet.</p>".to_string()
     } else {
-        format!("<div class=\"grid\">{cells}</div>")
+        format!("<div class=\"grid photos\" data-grid=\"dark\">{cells}</div>")
     };
     let error_html = if error.is_empty() {
         String::new()
     } else {
         format!("<p class=\"error\">{}</p>", html_escape(&error))
     };
-    format!(
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Albumen ratings</title>
-<style>
-:root {{ color-scheme: dark; }}
-body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
-main {{ max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }}
-h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
-p.lead {{ color: #aeb4be; max-width: 62ch; }}
-.grid {{ display: grid; grid-template-columns: repeat(auto-fill, 168px); gap: 18px; }}
-.cell {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 10px; }}
-.cell.selected {{ border-color: #8ab4f8; }}
-.thumb {{ width: 148px; height: 148px; object-fit: cover; border-radius: 8px; background: #2a2e37; display: block; }}
-.stars {{ margin-top: 8px; }}
-.star {{ background: none; border: 0; color: #5c6370; font-size: 18px; padding: 0 1px; cursor: pointer; }}
-.star.on {{ color: #f0d7a0; }}
-.cell:hover .star {{ color: #c5cad3; }}
-.cell:hover .star.on {{ color: #f0d7a0; }}
-.mark, .heart {{ margin: 4px 0 0; font-size: 13px; }}
-.imported {{ margin: 4px 0 0; color: #aeb4be; font-size: 13px; }}
-.error {{ color: #f0c4c0; }}
-</style></head><body>
-<main>
-<h1>Albumen</h1>
-<p class="lead" id="keys">Keys 0–5 rate the selected picture. P picks, X rejects, U clears the flag, F toggles favorite. A key here is you, so it stores the note. An agent note_set stays a plan until --apply.</p>
+    let body = format!(
+        r#"<p class="lead" id="keys">Keys 0–5 rate the selected picture. P picks, X rejects, U clears the flag, F toggles favorite. A key here is you, so it stores the note. An agent note_set stays a plan until --apply.</p>
 <p class="state" id="state">Ratings</p>
 {error_html}
 {grid}
-</main>
-{script}
-</body></html>"#,
+{script}"#,
         error_html = error_html,
         grid = grid,
         script = RATINGS_SCRIPT,
-    )
+    );
+    let albums = library
+        .call("albums", &json!({}))
+        .unwrap_or_else(|_| json!({}));
+    layout(library, "Albumen ratings", "photos", &albums, &body)
 }
 
 const RATINGS_SCRIPT: &str = r#"<script>
@@ -946,12 +927,12 @@ fn albums_page(library: &Library, path: &str) -> String {
     if let Some(albums) = listed.get("albums").and_then(Value::as_array) {
         for album in albums {
             let name = album["name"].as_str().unwrap_or("");
-            let origin = album["origin"].as_str().unwrap_or("");
+            let origin = album_source(album);
             let count = album["count"].as_u64().unwrap_or(0);
             detail.push_str(&format!(
                 "<article class=\"album\"><h2>{}</h2><p class=\"meta\">{} · {}</p>",
                 html_escape(name),
-                html_escape(origin),
+                html_escape(&origin),
                 if count == 1 {
                     "1 photo".to_string()
                 } else {
@@ -993,9 +974,66 @@ fn albums_page(library: &Library, path: &str) -> String {
         "Albumen albums",
         &current,
         &all,
-        &format!("{error_html}{detail}"),
+        &format!(
+            "{error_html}{detail}{form}{script}",
+            form = ALBUM_IMPORT,
+            script = ALBUM_SCRIPT
+        ),
     )
 }
+
+fn album_source(album: &Value) -> String {
+    let origin = album["origin"].as_str().unwrap_or("");
+    let from = album["from"].as_str().unwrap_or("");
+    if origin == "user" {
+        "Your album".to_string()
+    } else if from.to_ascii_lowercase().contains(".photoslibrary") {
+        "Photos library".to_string()
+    } else if origin == "imported" {
+        "Account export".to_string()
+    } else {
+        origin.to_string()
+    }
+}
+
+const ALBUM_IMPORT: &str = r#"<form id="album-import">
+<p class="meta">Read albums from a folder. The folder stays where it is. A Photos library database is copied out, checked, and only that copy is opened.</p>
+<label>Folder <input id="album-from" name="from" type="text" spellcheck="false" autocomplete="off"></label>
+<label>Kind <select id="album-kind" name="kind">
+<option value="account-export">Takeout or account export</option>
+<option value="photos-library">Photos library</option>
+</select></label>
+<button type="submit">Read albums</button>
+<p class="state" id="album-import-state"></p>
+</form>"#;
+
+const ALBUM_SCRIPT: &str = r#"<script>
+function albumenHeaders() {
+  const token = document.querySelector('meta[name="albumen-csrf"]');
+  return {
+    "content-type": "application/json",
+    "x-albumen": "1",
+    "x-albumen-csrf": token ? token.content : ""
+  };
+}
+const albumForm = document.getElementById("album-import");
+if (albumForm) {
+  albumForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const from = document.getElementById("album-from").value;
+    const kind = document.getElementById("album-kind").value;
+    fetch("/api/album", {
+      method: "POST",
+      headers: albumenHeaders(),
+      body: JSON.stringify({ tool: "album_import", from: from, kind: kind })
+    }).then((response) => response.json()).then((body) => {
+      if (body.applied) location.reload();
+      const state = document.getElementById("album-import-state");
+      if (state) state.textContent = body.error || "Read.";
+    });
+  });
+}
+</script>"#;
 
 fn smart_page(library: &Library, path: &str) -> String {
     let id = query_value(path, "id").unwrap_or_else(|| "needs-review".to_string());
@@ -1038,9 +1076,72 @@ fn smart_page(library: &Library, path: &str) -> String {
         "Albumen smart albums",
         &format!("smart:{id}"),
         &json!({}),
-        &format!("<h2>{}</h2>{error_html}{rows}", html_escape(name)),
+        &format!(
+            "<h2>{}</h2>{error_html}{form}{rows}{script}",
+            html_escape(name),
+            error_html = error_html,
+            form = SMART_FORM,
+            rows = rows,
+            script = SMART_SCRIPT,
+        ),
     )
 }
+
+const SMART_FORM: &str = r#"<form id="smart-save">
+<p class="meta">Save a rule in the data folder. Needs review stays built in.</p>
+<label>Name <input id="smart-name" name="name" type="text" autocomplete="off"></label>
+<label>Field <select id="smart-field">
+<option value="rating">rating</option>
+<option value="flag">flag</option>
+<option value="favorite">favorite</option>
+<option value="captured">captured</option>
+<option value="album">album</option>
+<option value="event">event</option>
+</select></label>
+<label>Compare <select id="smart-cmp">
+<option value="eq">eq</option>
+<option value="gte">gte</option>
+<option value="lte">lte</option>
+</select></label>
+<label>Value <input id="smart-value" type="text" autocomplete="off"></label>
+<button type="submit">Save smart album</button>
+<p class="state" id="smart-save-state"></p>
+</form>"#;
+
+const SMART_SCRIPT: &str = r#"<script>
+function albumenHeaders() {
+  const token = document.querySelector('meta[name="albumen-csrf"]');
+  return {
+    "content-type": "application/json",
+    "x-albumen": "1",
+    "x-albumen-csrf": token ? token.content : ""
+  };
+}
+const smartForm = document.getElementById("smart-save");
+if (smartForm) {
+  smartForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const name = document.getElementById("smart-name").value;
+    const field = document.getElementById("smart-field").value;
+    const cmp = document.getElementById("smart-cmp").value;
+    let value = document.getElementById("smart-value").value;
+    if (field === "rating") value = Number(value);
+    else if (field === "favorite") value = value === "true";
+    fetch("/api/smart", {
+      method: "POST",
+      headers: albumenHeaders(),
+      body: JSON.stringify({ tool: "smart_album_put", name: name, rules: { field: field, cmp: cmp, value: value } })
+    }).then((response) => response.json()).then((body) => {
+      if (body.applied && body.id) {
+        location.assign("/?view=smart&id=" + encodeURIComponent(body.id));
+        return;
+      }
+      const state = document.getElementById("smart-save-state");
+      if (state) state.textContent = body.error || "Saved rules stay a plan until the window accepts them.";
+    });
+  });
+}
+</script>"#;
 
 fn layout(library: &Library, title: &str, current: &str, albums: &Value, main: &str) -> String {
     let smart = match library.call("smart_album_query", &json!({})) {
@@ -1052,26 +1153,45 @@ fn layout(library: &Library, title: &str, current: &str, albums: &Value, main: &
 <html lang="en"><head><meta charset="utf-8"><title>{title}</title>
 <style>
 :root {{ color-scheme: dark; }}
-body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
-.app {{ display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }}
-nav {{ background: #101218; padding: 22px 14px; border-right: 1px solid #2c313a; }}
-nav h1 {{ font-size: 18px; margin: 0 0 18px; }}
-nav h2 {{ font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: #8b919c; margin: 16px 8px 6px; }}
-nav a, nav .later {{ display: block; color: #e8eaed; text-decoration: none; padding: 6px 8px; border-radius: 8px; }}
-nav a.current {{ background: #1c1f26; }}
-nav .sub {{ padding-left: 18px; }}
-nav .later {{ color: #6d7380; }}
-main {{ padding: 28px 22px 48px; }}
-.album {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 14px 16px; margin: 0 0 12px; }}
-.album h2 {{ margin: 0 0 6px; font-size: 18px; }}
-.meta {{ color: #aeb4be; margin: 0; }}
-.gaps {{ margin: 10px 0 0; padding-left: 18px; }}
+body {{ margin: 0; background: #000; color: #fff; font: 15px/1.45 ui-sans-serif, sans-serif; }}
+.app {{ display: grid; grid-template-columns: 200px 1fr; min-height: 100vh; }}
+nav {{ background: #000; padding: 20px 0; border-right: 1px solid #222; }}
+nav h1 {{ font-size: 15px; font-weight: 500; margin: 0 16px 16px; letter-spacing: 0.08em; }}
+nav h2 {{ font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; color: #888; margin: 18px 16px 6px; font-weight: 500; }}
+nav a, nav .later {{ display: block; color: #ccc; text-decoration: none; padding: 5px 16px; }}
+nav a.current {{ color: #fff; background: #161616; }}
+nav .sub {{ padding-left: 28px; }}
+nav .later {{ color: #666; }}
+main {{ padding: 24px 20px 48px; background: #000; }}
+h2 {{ font-size: 15px; font-weight: 500; margin: 0 0 12px; }}
+.lead, .meta, .span, .count, .imported {{ color: #888; }}
+.grid {{ display: grid; grid-template-columns: repeat(auto-fill, 168px); gap: 12px; }}
+.grid.events {{ grid-template-columns: repeat(auto-fill, 220px); }}
+.cell, .event, .album, .match {{ background: #0c0c0c; border: 1px solid #2a2a2a; padding: 8px; margin: 0 0 12px; }}
+.grid > .cell, .grid > .event {{ margin: 0; }}
+.cell.selected {{ border-color: #fff; }}
+.album h2, .event h2 {{ margin: 8px 0 0; font-size: 15px; }}
+.cell .thumb, .event .thumb {{ width: 100%; height: 148px; object-fit: cover; background: #111; display: block; }}
+.event .thumb {{ height: 120px; }}
+.match .thumb {{ width: 72px; height: 72px; object-fit: cover; background: #111; display: block; }}
+.stars {{ margin-top: 8px; }}
+.star {{ background: none; border: 0; color: #555; font-size: 16px; padding: 0 1px; cursor: pointer; }}
+.star.on {{ color: #fff; }}
+.cell:hover .star {{ color: #aaa; }}
+.cell:hover .star.on {{ color: #fff; }}
+.mark, .heart {{ margin: 4px 0 0; font-size: 13px; color: #fff; }}
+.gaps {{ margin: 10px 0 0; padding-left: 18px; color: #ccc; }}
 .gaps li {{ margin: 4px 0; }}
-.match {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 12px 14px; margin: 0 0 10px; }}
 .match p {{ margin: 0; }}
-.map {{ width: 100%; max-width: 640px; border-radius: 12px; background: #1c1f26; }}
-.dot {{ fill: #f0d7a0; }}
-.error {{ color: #f0c4c0; }}
+.map {{ width: 100%; max-width: 640px; background: #000; display: block; }}
+.dot {{ fill: #fff; }}
+.gap {{ height: 6px; }}
+.split, button, input, select {{ background: #000; color: #fff; border: 1px solid #444; padding: 4px 8px; font: inherit; }}
+form {{ margin: 0 0 20px; }}
+form label {{ display: block; margin: 8px 0; color: #ccc; }}
+form input, form select {{ display: block; width: 100%; max-width: 420px; margin-top: 4px; padding: 6px 8px; }}
+.error {{ color: #ccc; }}
+.empty {{ color: #888; }}
 </style></head><body>
 <div class="app">
 {nav}
@@ -1130,8 +1250,8 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
         r#"<nav>
 <h1>Albumen</h1>
 <h2>Library</h2>
-<a class="sub" href="/?view=events">Events</a>
-<a class="sub" href="/?view=ratings">Photos</a>
+<a class="{events_class}" href="/?view=events">Events</a>
+<a class="{photos_class}" href="/?view=ratings">Photos</a>
 <a class="{people_class}" href="/?view=people">People</a>
 <a class="{export_class}" href="/?view=export">Captions</a>
 <a class="{agents_class}" href="/?view=agents">Agents</a>
@@ -1145,6 +1265,16 @@ fn sidebar(current: &str, albums: &Value, smart: &Value) -> String {
 <a class="{places_class}" href="/?view=places">Map</a>
 </nav>"#,
         albums_class = albums_class,
+        events_class = if current == "events" {
+            "sub current"
+        } else {
+            "sub"
+        },
+        photos_class = if current == "photos" {
+            "sub current"
+        } else {
+            "sub"
+        },
         links = links,
         smart_links = smart_links,
         places_class = if current == "places" { "current" } else { "" },
@@ -1386,9 +1516,9 @@ fn places_page(library: &Library, path: &str) -> String {
 {notice}
 {error_html}
 <svg class="map" viewBox="0 0 640 320" role="img" aria-label="Locations on a latitude and longitude grid">
-<rect width="640" height="320" fill="#1c1f26"></rect>
-<line x1="0" y1="160" x2="640" y2="160" stroke="#2c313a"></line>
-<line x1="320" y1="0" x2="320" y2="320" stroke="#2c313a"></line>
+<rect width="640" height="320" fill="#000"></rect>
+<line x1="0" y1="160" x2="640" y2="160" stroke="#333"></line>
+<line x1="320" y1="0" x2="320" y2="320" stroke="#333"></line>
 {dots}
 </svg>
 <p class="meta">This map is drawn here. It does not fetch tiles.</p>"##,
@@ -1609,10 +1739,12 @@ fn events_page(library: &Library) -> String {
                     split.push_str("</div>");
                 }
             }
+            let order = event["order"].as_u64().unwrap_or(0);
             cards.push_str(&format!(
-                r#"<article class="event" draggable="true" data-id="{id}" data-name="{name}"><div class="gap" data-before="{id}"></div>{thumb}<h2>{name}</h2><p class="span">{span}</p><p class="count">{count_label}</p>{split}</article>"#,
+                r#"<article class="event" draggable="true" data-id="{id}" data-name="{name}" data-order="{order}"><div class="gap" data-before="{id}"></div>{thumb}<h2>{name}</h2><p class="span">{span}</p><p class="count">{count_label}</p>{split}</article>"#,
                 id = attr_escape(id),
                 name = attr_escape(name),
+                order = order,
                 thumb = thumb,
                 span = html_escape(&span),
                 count_label = count_label,
@@ -1623,43 +1755,27 @@ fn events_page(library: &Library) -> String {
     let grid = if cards.is_empty() {
         "<p class=\"empty\">This library has no pictures yet.</p>".to_string()
     } else {
-        format!("<div class=\"grid\" id=\"events\">{cards}</div>")
+        format!("<div class=\"grid events\" id=\"events\" data-grid=\"dark\">{cards}</div>")
     };
     let error_html = if error.is_empty() {
         String::new()
     } else {
         format!("<p class=\"error\">{}</p>", html_escape(error))
     };
-    format!(
-        r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>Albumen events</title>
-<style>
-:root {{ color-scheme: dark; }}
-body {{ margin: 0; background: #14161b; color: #e8eaed; font: 16px/1.45 -apple-system, sans-serif; }}
-main {{ max-width: 980px; margin: 0 auto; padding: 32px 20px 64px; }}
-h1 {{ font-size: 22px; font-weight: 600; margin: 0 0 8px; }}
-p.lead, .span, .count {{ color: #aeb4be; }}
-.grid {{ display: grid; grid-template-columns: repeat(auto-fill, 220px); gap: 18px; }}
-.event {{ background: #1c1f26; border: 1px solid #2c313a; border-radius: 12px; padding: 12px; }}
-.event h2 {{ font-size: 16px; margin: 10px 0 0; }}
-.thumb {{ width: 196px; height: 146px; object-fit: cover; border-radius: 8px; background: #2a2e37; display: block; }}
-.gap {{ height: 8px; }}
-.split {{ margin-top: 8px; background: #2a2e37; color: #e8eaed; border: 0; border-radius: 8px; padding: 4px 8px; }}
-.error {{ color: #f0c4c0; }}
-</style></head><body>
-<main>
-<h1>Albumen</h1>
-<p class="lead">Drag one event onto another to merge. Drop it on the line above an event to reorder. Split puts the later photos in a new event. The folders stay where they are.</p>
+    let body = format!(
+        r#"<p class="lead">Drag one event onto another to merge. Drop it on the line above an event to reorder. Split puts the later photos in a new event. The folders stay where they are.</p>
 <p class="state" id="state">Events</p>
 {error_html}
 {grid}
-</main>
-{script}
-</body></html>"#,
+{script}"#,
         error_html = error_html,
         grid = grid,
         script = EVENTS_SCRIPT,
-    )
+    );
+    let albums = library
+        .call("albums", &json!({}))
+        .unwrap_or_else(|_| json!({}));
+    layout(library, "Albumen events", "events", &albums, &body)
 }
 
 const EVENTS_SCRIPT: &str = r#"<script>

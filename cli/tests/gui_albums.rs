@@ -8,11 +8,14 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use albumen_ingest::sha256_hex;
 use albumen_mcp::Library;
 use serde_json::json;
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct Gui {
     child: std::process::Child,
@@ -28,6 +31,7 @@ impl Drop for Gui {
 
 #[test]
 fn the_sidebar_lists_imported_and_user_albums() {
+    let _lock = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let library = dir.path().join("library");
@@ -100,6 +104,11 @@ fn the_sidebar_lists_imported_and_user_albums() {
     assert!(page.contains("Places"), "{page}");
     assert!(page.contains("Summer"), "{page}");
     assert!(page.contains("Picks"), "{page}");
+    assert!(page.contains("id=\"album-import\""), "{page}");
+    assert!(page.contains("account-export"), "{page}");
+    assert!(page.contains("photos-library"), "{page}");
+    assert!(page.contains("background: #000"), "{page}");
+    assert!(!page.contains("border-radius"), "{page}");
     let id = page
         .split("id=")
         .nth(1)
@@ -116,6 +125,174 @@ fn the_sidebar_lists_imported_and_user_albums() {
         "albums-sidebar.png",
     );
     assert_eq!(sha256_hex(&album.join("kept.jpg")).unwrap(), before);
+}
+
+#[test]
+fn the_window_reads_a_takeout_tree() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    let staging = dir.path().join("staging");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&staging).unwrap();
+    let export = dir.path().join("Takeout");
+    let album = export.join("Google Photos").join("Coast");
+    fs::create_dir_all(&album).unwrap();
+    fs::write(album.join("kept.jpg"), b"synthetic-takeout-kept\n").unwrap();
+    fs::write(album.join("metadata.json"), br#"{"title":"Coast"}"#).unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    let writing = Library::new(library.clone(), false, false, true, None).unwrap();
+    writing
+        .call(
+            "import",
+            &json!({
+                "from": &export,
+                "kind": "account-export",
+                "contributor": "contributor-a",
+                "to": &staging,
+            }),
+        )
+        .unwrap();
+    let before = sha256_hex(&album.join("kept.jpg")).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+
+    let open = start(&library, &home);
+    let imported = post(
+        &open.url,
+        "/api/album",
+        &format!(
+            "{{\"tool\":\"album_import\",\"from\":{},\"kind\":\"account-export\"}}",
+            serde_json::Value::String(export.display().to_string())
+        ),
+    );
+    assert!(imported.contains("\"applied\":true"), "{imported}");
+    assert!(imported.contains("\"Coast\""), "{imported}");
+    let page = get(&open.url, "/?view=albums");
+    assert!(page.contains("Coast"), "{page}");
+    assert!(page.contains("Account export"), "{page}");
+    shoot(&open.url, "/?view=albums", "albums-takeout.png");
+    assert_eq!(sha256_hex(&album.join("kept.jpg")).unwrap(), before);
+    assert!(home.join("albums.json").is_file());
+    assert!(!export.join("albums.json").exists());
+    assert!(!library.join("albums.json").exists());
+}
+
+#[test]
+fn the_window_reads_a_photos_library() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    let staging = dir.path().join("staging");
+    let copy_to = dir.path().join("db-copy");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::create_dir(&copy_to).unwrap();
+    let package = dir.path().join("Library.photoslibrary");
+    fs::create_dir_all(package.join("originals/0")).unwrap();
+    fs::create_dir_all(package.join("database")).unwrap();
+    let kept = b"synthetic-library-kept\n";
+    fs::write(package.join("originals/0/IMG_0001.JPG"), kept).unwrap();
+    write_photos_db(&package.join("database/Photos.sqlite"));
+    let before_photo = sha256_hex(&package.join("originals/0/IMG_0001.JPG")).unwrap();
+    let before_db = sha256_hex(&package.join("database/Photos.sqlite")).unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    let writing = Library::new(library.clone(), false, false, true, None).unwrap();
+    writing
+        .call(
+            "import",
+            &json!({
+                "from": &package,
+                "kind": "folder",
+                "contributor": "contributor-a",
+                "to": &staging,
+            }),
+        )
+        .unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+
+    let open = start(&library, &home);
+    let imported = post(
+        &open.url,
+        "/api/album",
+        &format!(
+            "{{\"tool\":\"album_import\",\"from\":{},\"kind\":\"photos-library\",\"to\":{}}}",
+            serde_json::Value::String(package.display().to_string()),
+            serde_json::Value::String(copy_to.display().to_string())
+        ),
+    );
+    assert!(imported.contains("\"applied\":true"), "{imported}");
+    assert!(imported.contains("\"Trip\""), "{imported}");
+    let page = get(&open.url, "/?view=albums");
+    assert!(page.contains("Trip"), "{page}");
+    assert!(page.contains("Photos library"), "{page}");
+    let id = page
+        .split("id=")
+        .nth(1)
+        .and_then(|part| part.split('"').next())
+        .unwrap_or("");
+    shoot(
+        &open.url,
+        &format!("/?view=albums&id={id}"),
+        "albums-photos-library.png",
+    );
+    assert_eq!(
+        sha256_hex(&package.join("originals/0/IMG_0001.JPG")).unwrap(),
+        before_photo
+    );
+    assert_eq!(
+        sha256_hex(&package.join("database/Photos.sqlite")).unwrap(),
+        before_db
+    );
+    assert_eq!(
+        sha256_hex(&copy_to.join("Photos.sqlite")).unwrap(),
+        before_db
+    );
+    assert!(!package.join("database/Photos.sqlite-wal").exists());
+    assert!(!package.join("database/Photos.sqlite-shm").exists());
+    assert!(home.join("albums.json").is_file());
+    assert!(!package.join("albums.json").exists());
+    assert!(!library.join("albums.json").exists());
+}
+
+fn write_photos_db(path: &Path) {
+    let script = r#"
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA journal_mode=DELETE")
+conn.executescript("""
+CREATE TABLE ZASSET (
+    Z_PK INTEGER PRIMARY KEY,
+    ZFILENAME TEXT,
+    ZDIRECTORY TEXT
+);
+CREATE TABLE ZGENERICALBUM (
+    Z_PK INTEGER PRIMARY KEY,
+    ZTITLE TEXT
+);
+CREATE TABLE Z_1ASSETS (
+    Z_1ALBUMS INTEGER,
+    Z_2ASSETS INTEGER
+);
+INSERT INTO ZASSET (Z_PK, ZFILENAME, ZDIRECTORY) VALUES
+    (1, 'IMG_0001.JPG', '0'),
+    (2, 'IMG_MISSING.JPG', '0');
+INSERT INTO ZGENERICALBUM (Z_PK, ZTITLE) VALUES (3, 'Trip');
+INSERT INTO Z_1ASSETS (Z_1ALBUMS, Z_2ASSETS) VALUES (3, 1), (3, 2);
+""")
+conn.commit()
+conn.close()
+"#;
+    let status = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 fn start(library: &Path, home: &Path) -> Gui {

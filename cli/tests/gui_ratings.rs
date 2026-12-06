@@ -51,6 +51,12 @@ fn the_window_rates_a_picture_without_the_process_flag() {
     );
     assert!(page.contains("class=\"star\""), "{page}");
     assert!(!page.contains("class=\"star on\""), "{page}");
+    assert!(page.contains("data-grid=\"dark\""), "{page}");
+    assert!(page.contains(">Library</h2>"), "{page}");
+    assert!(page.contains("background: #000"), "{page}");
+    assert!(!page.contains("border-radius"), "{page}");
+    assert!(!page.contains("#8ab4f8"), "{page}");
+    assert!(!page.contains("#f0d7a0"), "{page}");
     assert!(!home.join("notes.json").exists());
     shoot(&open.url, "/?view=ratings", "ratings-grid.png");
 

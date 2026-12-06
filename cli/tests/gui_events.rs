@@ -44,7 +44,34 @@ fn the_window_merges_and_splits_events() {
     assert!(page.contains("2018-05-06"), "{page}");
     assert!(page.contains("2020-09-13"), "{page}");
     assert!(page.contains("albumen-csrf"), "{page}");
+    assert!(page.contains(">Library</h2>"), "{page}");
+    assert!(page.contains("background: #000"), "{page}");
+    assert!(!page.contains("border-radius"), "{page}");
     shoot(&open.url, "/?view=events", "events-days.png");
+
+    let ids = event_ids(&page);
+    assert_eq!(
+        ids,
+        ["day:2018-05-06", "day:2020-09-13"].as_slice(),
+        "{page}"
+    );
+    let reversed = ["day:2020-09-13", "day:2018-05-06"];
+    let ordered = post(
+        &open.url,
+        "/api/event",
+        &format!(
+            "{{\"tool\":\"event_order\",\"ids\":{}}}",
+            serde_json::to_string(&reversed).unwrap()
+        ),
+    );
+    assert!(ordered.contains("\"applied\":true"), "{ordered}");
+    assert!(ordered.contains("\"gate\":\"window\""), "{ordered}");
+    let reordered = get(&open.url, "/?view=events");
+    assert_eq!(event_ids(&reordered), reversed.as_slice(), "{reordered}");
+    let later = reordered.find("2020-09-13").unwrap();
+    let earlier = reordered.find("2018-05-06").unwrap();
+    assert!(later < earlier, "{reordered}");
+    shoot(&open.url, "/?view=events", "events-reordered.png");
 
     let merged = post(
         &open.url,
@@ -89,6 +116,13 @@ fn the_window_merges_and_splits_events() {
     );
     assert!(home.join("events.json").is_file());
     assert!(!library.join("events.json").exists());
+}
+
+fn event_ids(page: &str) -> Vec<&str> {
+    page.split("data-id=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect()
 }
 
 fn start(library: &Path, home: &Path) -> Gui {
