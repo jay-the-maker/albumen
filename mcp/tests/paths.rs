@@ -151,6 +151,93 @@ fn a_data_folder_inside_a_source_is_refused_for_relative_paths_and_symlinks() {
     assert!(!library.join("paths.json").exists());
 }
 
+#[test]
+fn a_remembered_library_is_still_there_for_the_next_open() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("reunion");
+    let other = dir.path().join("other");
+    let staging = dir.path().join("staging");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::write(library.join("contributor-a.txt"), b"synthetic-reunion-a\n").unwrap();
+    let before = fingerprint(&library);
+    let _env = EnvGuard::set(&home, dir.path());
+
+    let saved = albumen_mcp::remember_library(&library).unwrap();
+    assert_eq!(saved, library.canonicalize().unwrap());
+    let text = fs::read_to_string(home.join("paths.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(value.get("version").is_none(), "{value}");
+    assert!(value["data_dir"].is_null(), "{value}");
+    assert!(value["staging"].is_null(), "{value}");
+    assert_eq!(albumen_mcp::saved_library().unwrap(), saved);
+
+    let open = Library::new(other.clone(), false, false, false, None).unwrap();
+    let read = open.call("paths", &json!({})).unwrap();
+    assert_eq!(read["library"]["from"], "saved");
+    assert_eq!(read["library"]["path"], saved.display().to_string());
+
+    let writing = Library::new(other, false, false, true, None).unwrap();
+    writing
+        .call("paths_set", &json!({"staging": &staging}))
+        .unwrap();
+    let again = albumen_mcp::remember_library(&library).unwrap();
+    assert_eq!(again, saved);
+    let kept: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(home.join("paths.json")).unwrap()).unwrap();
+    assert!(kept.get("version").is_none(), "{kept}");
+    assert_eq!(
+        kept["staging"],
+        staging.canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(kept["library"], saved.display().to_string());
+
+    let parent = albumen_mcp::remember_library(dir.path()).unwrap_err();
+    assert!(parent.contains("inside source"), "{parent}");
+    assert_eq!(albumen_mcp::saved_library().unwrap(), saved);
+    assert_eq!(fingerprint(&library), before);
+    assert!(!library.join("paths.json").exists());
+    assert!(!dir.path().join("paths.json").exists());
+}
+
+#[test]
+fn a_record_without_a_version_opens_the_same_folder() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("reunion");
+    let other = dir.path().join("other");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(library.join("contributor-a.txt"), b"synthetic-reunion-a\n").unwrap();
+    let before = fingerprint(&library);
+    let canonical = library.canonicalize().unwrap();
+    let body = format!(
+        "{{\n  \"library\": \"{}\",\n  \"data_dir\": null,\n  \"staging\": null\n}}\n",
+        canonical.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    fs::write(home.join("paths.json"), body).unwrap();
+    let _env = EnvGuard::set(&home, dir.path());
+
+    assert_eq!(albumen_mcp::saved_library().unwrap(), canonical);
+    let open = Library::new(other, false, false, false, None).unwrap();
+    let read = open.call("paths", &json!({})).unwrap();
+    assert_eq!(read["library"]["from"], "saved");
+    assert_eq!(read["library"]["path"], canonical.display().to_string());
+    assert!(
+        !fs::read_to_string(home.join("paths.json"))
+            .unwrap()
+            .contains("version")
+    );
+    assert_eq!(fingerprint(&library), before);
+    assert!(!library.join("paths.json").exists());
+}
+
 fn fingerprint(root: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(root)
         .unwrap()

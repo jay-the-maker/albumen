@@ -13,27 +13,58 @@ struct AlbumenMacApp: App {
         WindowGroup {
             LibraryScreen(model: model, chooseFolder: chooseFolder, chooseLibrary: nil)
                 .frame(minWidth: 960, minHeight: 640)
-                .task {
-                    if let chosen = launchLibrary() {
-                        await model.openFolder(chosen)
-                    } else if let saved = LibraryBookmark.restore() {
-                        var isDir: ObjCBool = false
-                        if FileManager.default.fileExists(atPath: saved.path, isDirectory: &isDir), isDir.boolValue {
-                            await model.openFolder(saved)
-                        } else {
-                            model.status = "The saved folder is not there. Choose it again."
-                            ActivityLog.append(level: "error", message: "saved library folder is missing")
-                        }
-                    } else {
-                        AgentHost.shared.start(library: nil)
-                    }
-                }
+                .task { await launch() }
         }
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button("Choose Folder…") { chooseFolder() }
                     .keyboardShortcut("o", modifiers: [.command])
             }
+        }
+        Settings {
+            LibrarySettings(model: model, chooseFolder: chooseFolder)
+        }
+    }
+
+    /// Opens a saved folder, or asks once when nothing is saved.
+    ///
+    /// The choice is `paths.json` in the data folder. A later launch and an
+    /// update read that record and do not ask again. Settings replaces it.
+    /// A data folder inside the photo folder is refused before it is created.
+    private func launch() async {
+        let data: URL
+        do {
+            data = try AlbumenDataFolder.resolvedDataURL()
+        } catch {
+            model.status = AlbumenDataFolder.Failure.unavailable.localizedDescription
+                ?? "Albumen could not open its data folder."
+            return
+        }
+        if let chosen = launchLibrary() {
+            await model.openFolder(chosen)
+            return
+        }
+        switch LibraryPaths.launchStep(dataDirectory: data) {
+        case let .open(path):
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            guard !AlbumenDataFolder.isInside(library: url, data: data) else {
+                model.status = AlbumenDataFolder.Failure.insideLibrary.localizedDescription
+                    ?? "That folder contains Albumen's data folder. Choose the folder that holds the photos."
+                return
+            }
+            await model.openFolder(url)
+        case let .missing(path):
+            model.status = "The saved folder is not there. Choose it again."
+            let saved = URL(fileURLWithPath: path, isDirectory: true)
+            guard !AlbumenDataFolder.isInside(library: saved, data: data) else { return }
+            ActivityLog.append(level: "error", message: "saved library folder is missing")
+            AgentHost.shared.start(library: nil)
+        case let .unreadable(reason):
+            model.status = "Albumen could not read the saved folder. \(reason)"
+        case .ask:
+            model.status = "Choose a folder of photos. Albumen only reads it."
+            await Task.yield()
+            chooseFolder()
         }
     }
 
@@ -197,5 +228,36 @@ final class AgentConfig: ObservableObject {
     func fail(_ message: String) {
         status = message
         snippet = ""
+    }
+}
+
+/// Settings is where the remembered photo folder changes.
+struct LibrarySettings: View {
+    @ObservedObject var model: LibraryModel
+    let chooseFolder: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Library")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            Text("Albumen reads this folder. The choice stays in Albumen's data folder until it is changed here.")
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(model.sourceLabel.isEmpty ? "No folder yet." : model.sourceLabel)
+                .font(.system(.body, design: .monospaced))
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Choose folder", action: chooseFolder)
+                .buttonStyle(.bordered)
+            Text("Read only. Albumen keeps its own files in its data folder.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+        }
+        .padding(24)
+        .frame(width: 480, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(AlbumenTheme.canvas)
     }
 }

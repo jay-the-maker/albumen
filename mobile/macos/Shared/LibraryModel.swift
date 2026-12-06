@@ -43,12 +43,15 @@ final class LibraryModel: ObservableObject {
         return photos
     }
 
-    /// Saves the folder before any scan. A failure is shown and logged.
+    /// Saves the folder before any scan. A refusal writes nothing.
     func remember(_ url: URL) -> Bool {
         do {
             try LibraryBookmark.save(url)
             sourceLabel = url.path
             return true
+        } catch AlbumenDataFolder.Failure.insideLibrary {
+            status = AlbumenDataFolder.Failure.insideLibrary.localizedDescription
+            return false
         } catch {
             status = error.localizedDescription
             sourceLabel = url.path
@@ -64,7 +67,7 @@ final class LibraryModel: ObservableObject {
             status = "Choose a folder first."
             return
         }
-        _ = remember(url)
+        guard remember(url) else { return }
         sourceLabel = url.path
         #if os(macOS)
         AgentHost.shared.start(library: url)
