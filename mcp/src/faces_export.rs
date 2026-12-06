@@ -38,7 +38,7 @@ use super::{PinnedModel, SFACE, YUNET, YUNET_SHA256};
 mod imageio;
 
 #[cfg(target_os = "macos")]
-pub use imageio::encode_heic_fixture;
+pub use imageio::{encode_heic_fixture, encode_tiff_fixture};
 
 /// Pairwise cosine match score from opencv_zoo SFace at the pinned commit.
 ///
@@ -1118,10 +1118,20 @@ pub struct OrientedStill {
 /// Decode one still and apply EXIF orientation.
 ///
 /// `extension` is the file suffix without the dot. JPEG and PNG work on every
-/// platform. HEIC, CR3, and DNG use ImageIO on macOS.
+/// platform. HEIC, CR3, and DNG use ImageIO on macOS, as does TIFF there.
 pub fn decode_still(bytes: &[u8], extension: &str) -> Result<OrientedStill, String> {
-    let name = format!("sample.{extension}");
-    let decoded = decode_kind(bytes, classify(&name))?;
+    let ext = extension
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    #[cfg(target_os = "macos")]
+    if matches!(ext.as_str(), "tif" | "tiff") {
+        return oriented(decode_imageio_kind(bytes)?);
+    }
+    oriented(decode_kind(bytes, classify(&format!("sample.{ext}")))?)
+}
+
+fn oriented(decoded: DecodedStill) -> Result<OrientedStill, String> {
     let year = (decoded.year != "undated").then_some(decoded.year);
     Ok(OrientedStill {
         image: decoded.image,

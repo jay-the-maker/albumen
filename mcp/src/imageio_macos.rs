@@ -3,9 +3,9 @@
 //! HEIC, CR3, and DNG through macOS ImageIO.
 //!
 //! The bytes are already in memory. ImageIO never receives a path, so it
-//! cannot write the photo root. Orientation is returned as the EXIF value
-//! and applied by the caller. No extra crate is linked: these are the
-//! system frameworks.
+//! cannot write the photo root. A thumbnail is requested with the EXIF
+//! orientation already applied and is drawn into an 8-bit sRGB buffer.
+//! No extra crate is linked: these are the system frameworks.
 
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_char;
@@ -66,11 +66,16 @@ struct CFDictionaryValueCallBacks {
 }
 
 const CF_STRING_UTF8: u32 = 0x0800_0100;
-const CF_NUMBER_INT16: i32 = 2;
+/// `kCFNumberSInt32Type`.
+const CF_NUMBER_INT32: i32 = 3;
 /// `kCGImageAlphaPremultipliedLast`.
 const ALPHA_PREMULTIPLIED_LAST: u32 = 1;
-/// `kCGBitmapByteOrder32Big`. Memory order is R, G, B, A.
+/// `kCGBitmapByteOrder32Big`. With premultiplied-last this is R, G, B, A in memory.
 const BYTE_ORDER_32_BIG: u32 = 4 << 12;
+/// `kCGBlendModeCopy`.
+const BLEND_COPY: i32 = 17;
+/// Used when ImageIO does not report the pixel size.
+const THUMBNAIL_EDGE_FALLBACK: i32 = 2048;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -116,6 +121,7 @@ unsafe extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
+    fn CGColorSpaceCreateWithName(name: CFStringRef) -> CGColorSpaceRef;
     fn CGImageGetWidth(image: CGImageRef) -> usize;
     fn CGImageGetHeight(image: CGImageRef) -> usize;
     fn CGBitmapContextCreate(
@@ -129,7 +135,9 @@ unsafe extern "C" {
     ) -> CGContextRef;
     fn CGContextTranslateCTM(context: CGContextRef, tx: f64, ty: f64);
     fn CGContextScaleCTM(context: CGContextRef, sx: f64, sy: f64);
+    fn CGContextSetBlendMode(context: CGContextRef, mode: i32);
     fn CGContextDrawImage(context: CGContextRef, rect: CGRect, image: CGImageRef);
+    static kCGColorSpaceSRGB: CFStringRef;
     fn CGDataProviderCreateWithData(
         info: *mut c_void,
         data: *const c_void,
@@ -162,6 +170,11 @@ unsafe extern "C" {
         index: usize,
         options: CFDictionaryRef,
     ) -> CGImageRef;
+    fn CGImageSourceCreateThumbnailAtIndex(
+        source: CGImageSourceRef,
+        index: usize,
+        options: CFDictionaryRef,
+    ) -> CGImageRef;
     fn CGImageSourceCopyPropertiesAtIndex(
         source: CGImageSourceRef,
         index: usize,
@@ -180,8 +193,18 @@ unsafe extern "C" {
     );
     fn CGImageDestinationFinalize(destination: CGImageDestinationRef) -> u8;
     static kCGImagePropertyOrientation: CFStringRef;
+    static kCGImagePropertyPixelWidth: CFStringRef;
+    static kCGImagePropertyPixelHeight: CFStringRef;
     static kCGImagePropertyExifDictionary: CFStringRef;
     static kCGImagePropertyExifDateTimeOriginal: CFStringRef;
+    static kCGImageSourceCreateThumbnailFromImageAlways: CFStringRef;
+    static kCGImageSourceCreateThumbnailWithTransform: CFStringRef;
+    static kCGImageSourceThumbnailMaxPixelSize: CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
 }
 
 struct Released(*const c_void);
@@ -211,17 +234,24 @@ unsafe fn decode_bytes(bytes: &[u8], length: isize) -> Result<ImageioStill, Stri
     if source.0.is_null() {
         return Err("ImageIO did not recognize the still".to_string());
     }
-    let image = Released(unsafe {
-        CGImageSourceCreateImageAtIndex(source.0 as CGImageSourceRef, 0, std::ptr::null())
-    });
-    if image.0.is_null() {
-        return Err("ImageIO did not decode a still image".to_string());
-    }
-    let properties = Released(unsafe {
-        CGImageSourceCopyPropertiesAtIndex(source.0 as CGImageSourceRef, 0, std::ptr::null())
-    });
-    let orientation = orientation_of(properties.0);
+    let source_ref = source.0 as CGImageSourceRef;
+    let properties =
+        Released(unsafe { CGImageSourceCopyPropertiesAtIndex(source_ref, 0, std::ptr::null()) });
     let datetime_original = datetime_of(properties.0);
+    let max_pixel = thumbnail_edge(properties.0);
+    let options = thumbnail_options(max_pixel)?;
+    let thumbnail = unsafe { CGImageSourceCreateThumbnailAtIndex(source_ref, 0, options.0) };
+    // The thumbnail request asks ImageIO to apply EXIF orientation. The
+    // full-image fallback does not, so the caller rotates only that path.
+    let (image, orientation) = if !thumbnail.is_null() {
+        (Released(thumbnail), 1u16)
+    } else {
+        let full = unsafe { CGImageSourceCreateImageAtIndex(source_ref, 0, std::ptr::null()) };
+        if full.is_null() {
+            return Err("ImageIO did not decode a still image".to_string());
+        }
+        (Released(full), orientation_of(properties.0))
+    };
     let rgb = copy_pixels(image.0 as CGImageRef)?;
     Ok(ImageioStill {
         image: rgb,
@@ -247,9 +277,14 @@ unsafe fn copy_pixels(image: CGImageRef) -> Result<RgbImage, String> {
     let aligned = (address + 15) & !15;
     let offset = aligned - address;
     let pixels = unsafe { buffer.as_mut_ptr().add(offset) };
-    let space = Released(unsafe { CGColorSpaceCreateDeviceRGB() });
+    let named = unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) };
+    let space = Released(if named.is_null() {
+        unsafe { CGColorSpaceCreateDeviceRGB() }
+    } else {
+        named
+    });
     if space.0.is_null() {
-        return Err("ImageIO could not open a color space".to_string());
+        return Err("ImageIO could not open an sRGB color space".to_string());
     }
     let context = Released(unsafe {
         CGBitmapContextCreate(
@@ -265,11 +300,14 @@ unsafe fn copy_pixels(image: CGImageRef) -> Result<RgbImage, String> {
     if context.0.is_null() {
         return Err("ImageIO could not draw the still".to_string());
     }
+    let context_ref = context.0 as CGContextRef;
     unsafe {
-        CGContextTranslateCTM(context.0 as CGContextRef, 0.0, height as f64);
-        CGContextScaleCTM(context.0 as CGContextRef, 1.0, -1.0);
+        CGContextSetBlendMode(context_ref, BLEND_COPY);
+        // CoreGraphics puts the origin at the bottom left. Flip so row 0 is the top.
+        CGContextTranslateCTM(context_ref, 0.0, height as f64);
+        CGContextScaleCTM(context_ref, 1.0, -1.0);
         CGContextDrawImage(
-            context.0 as CGContextRef,
+            context_ref,
             CGRect {
                 origin: CGPoint { x: 0.0, y: 0.0 },
                 size: CGSize {
@@ -283,13 +321,75 @@ unsafe fn copy_pixels(image: CGImageRef) -> Result<RgbImage, String> {
     let mut rgb = RgbImage::new(width as u32, height as u32);
     for y in 0..height {
         for x in 0..width {
-            let index = y * row + x * 4;
-            let sample = &buffer[offset + index..offset + index + 4];
-            rgb.put_pixel(x as u32, y as u32, Rgb([sample[0], sample[1], sample[2]]));
+            let index = offset + y * row + x * 4;
+            let sample = &buffer[index..index + 4];
+            let (red, green, blue) = unpremultiply(sample[0], sample[1], sample[2], sample[3]);
+            rgb.put_pixel(x as u32, y as u32, Rgb([red, green, blue]));
         }
     }
     drop(context);
     Ok(rgb)
+}
+
+fn unpremultiply(red: u8, green: u8, blue: u8, alpha: u8) -> (u8, u8, u8) {
+    if alpha == 255 {
+        (red, green, blue)
+    } else if alpha == 0 {
+        (0, 0, 0)
+    } else {
+        let scale = |channel: u8| ((u16::from(channel) * 255) / u16::from(alpha)).min(255) as u8;
+        (scale(red), scale(green), scale(blue))
+    }
+}
+
+unsafe fn thumbnail_edge(properties: CFDictionaryRef) -> i32 {
+    let width = dimension(properties, unsafe { kCGImagePropertyPixelWidth });
+    let height = dimension(properties, unsafe { kCGImagePropertyPixelHeight });
+    match (width, height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => width.max(height),
+        _ => THUMBNAIL_EDGE_FALLBACK,
+    }
+}
+
+unsafe fn dimension(properties: CFDictionaryRef, key: CFStringRef) -> Option<i32> {
+    if properties.is_null() {
+        return None;
+    }
+    number_i32(unsafe { CFDictionaryGetValue(properties, key) })
+}
+
+unsafe fn thumbnail_options(max_pixel: i32) -> Result<Released, String> {
+    let mut max_pixel = max_pixel.max(1);
+    let size = Released(unsafe {
+        CFNumberCreate(
+            std::ptr::null(),
+            CF_NUMBER_INT32,
+            std::ptr::addr_of_mut!(max_pixel).cast(),
+        )
+    });
+    if size.0.is_null() {
+        return Err("ImageIO could not record the thumbnail size".to_string());
+    }
+    let keys = [
+        unsafe { kCGImageSourceCreateThumbnailFromImageAlways },
+        unsafe { kCGImageSourceCreateThumbnailWithTransform },
+        unsafe { kCGImageSourceThumbnailMaxPixelSize },
+    ];
+    let values = [unsafe { kCFBooleanTrue }, unsafe { kCFBooleanTrue }, size.0];
+    let dict = Released(unsafe {
+        CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            keys.len() as CFIndex,
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        )
+    });
+    if dict.0.is_null() {
+        return Err("ImageIO could not build thumbnail options".to_string());
+    }
+    Ok(dict)
 }
 
 unsafe fn orientation_of(properties: CFDictionaryRef) -> u16 {
@@ -297,7 +397,7 @@ unsafe fn orientation_of(properties: CFDictionaryRef) -> u16 {
         return 1;
     }
     let value = unsafe { CFDictionaryGetValue(properties, kCGImagePropertyOrientation) };
-    let Some(number) = number_i16(value) else {
+    let Some(number) = number_i32(value) else {
         return 1;
     };
     if (1..=8).contains(&number) {
@@ -319,19 +419,23 @@ unsafe fn datetime_of(properties: CFDictionaryRef) -> Option<String> {
     cfstring(value)
 }
 
-unsafe fn number_i16(value: *const c_void) -> Option<i16> {
+unsafe fn number_i32(value: *const c_void) -> Option<i32> {
     if value.is_null() || unsafe { CFGetTypeID(value) } != unsafe { CFNumberGetTypeID() } {
         return None;
     }
-    let mut wide = 0i64;
-    for kind in [CF_NUMBER_INT16, 3, 4, 9] {
-        wide = 0;
-        let ok = unsafe { CFNumberGetValue(value, kind, (&mut wide as *mut i64).cast()) };
-        if ok != 0 {
-            return i16::try_from(wide).ok();
-        }
+    let mut number = 0i32;
+    let ok = unsafe {
+        CFNumberGetValue(
+            value,
+            CF_NUMBER_INT32,
+            std::ptr::addr_of_mut!(number).cast(),
+        )
+    };
+    if ok == 0 {
+        None
+    } else {
+        Some(number)
     }
-    None
 }
 
 unsafe fn cfstring(value: *const c_void) -> Option<String> {
@@ -361,11 +465,21 @@ pub fn encode_heic_fixture(
     orientation: u16,
     datetime: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    unsafe { encode_heic(image, orientation, datetime) }
+    unsafe { encode_container(image, "public.heic", orientation, datetime) }
 }
 
-unsafe fn encode_heic(
+/// Write a synthetic TIFF in memory. Tests use it to exercise ImageIO decode.
+pub fn encode_tiff_fixture(
     image: &RgbImage,
+    orientation: u16,
+    datetime: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    unsafe { encode_container(image, "public.tiff", orientation, datetime) }
+}
+
+unsafe fn encode_container(
+    image: &RgbImage,
+    uti_name: &str,
     orientation: u16,
     datetime: Option<&str>,
 ) -> Result<Vec<u8>, String> {
@@ -413,7 +527,7 @@ unsafe fn encode_heic(
     if data.0.is_null() {
         return Err("ImageIO could not allocate the fixture".to_string());
     }
-    let uti = cstring("public.heic")?;
+    let uti = cstring(uti_name)?;
     let uti_ref = Released(unsafe {
         CFStringCreateWithCString(std::ptr::null(), uti.as_ptr(), CF_STRING_UTF8)
     });
@@ -424,7 +538,7 @@ unsafe fn encode_heic(
         CGImageDestinationCreateWithData(data.0 as *mut c_void, uti_ref.0, 1, std::ptr::null())
     });
     if destination.0.is_null() {
-        return Err("ImageIO could not create a HEIC fixture".to_string());
+        return Err("ImageIO could not create the fixture".to_string());
     }
     let properties = metadata_dictionary(orientation, datetime)?;
     unsafe {
@@ -436,15 +550,15 @@ unsafe fn encode_heic(
     }
     let finished = unsafe { CGImageDestinationFinalize(destination.0 as CGImageDestinationRef) };
     if finished == 0 {
-        return Err("ImageIO did not finish the HEIC fixture".to_string());
+        return Err("ImageIO did not finish the fixture".to_string());
     }
     let size = unsafe { CFDataGetLength(data.0) };
     if size <= 0 {
-        return Err("ImageIO wrote an empty HEIC fixture".to_string());
+        return Err("ImageIO wrote an empty fixture".to_string());
     }
     let ptr = unsafe { CFDataGetBytePtr(data.0) };
     if ptr.is_null() {
-        return Err("ImageIO wrote an empty HEIC fixture".to_string());
+        return Err("ImageIO wrote an empty fixture".to_string());
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, size as usize) }.to_vec();
     drop(destination);
@@ -456,15 +570,15 @@ unsafe fn metadata_dictionary(
     orientation: u16,
     datetime: Option<&str>,
 ) -> Result<Released, String> {
-    let mut number = orientation as i16;
+    let mut number = i32::from(orientation);
     if !(1..=8).contains(&orientation) {
         number = 1;
     }
     let orientation_number = Released(unsafe {
         CFNumberCreate(
             std::ptr::null(),
-            CF_NUMBER_INT16,
-            (&number as *const i16).cast(),
+            CF_NUMBER_INT32,
+            std::ptr::addr_of!(number).cast(),
         )
     });
     if orientation_number.0.is_null() {
