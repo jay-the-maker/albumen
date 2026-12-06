@@ -15,10 +15,13 @@ use clap::Subcommand;
 pub enum Command {
     /// Write unnamed face candidates from read-only photo roots.
     ///
-    /// JPEG and PNG are read. HEIC and video are skipped with a reason.
-    /// The capture year is EXIF DateTimeOriginal, or `undated` when that tag
-    /// is absent. Clustering uses SFace cosine similarity 0.363 within a year.
-    /// The CSV `name` column is left blank. Embeddings stay in the data folder.
+    /// JPEG and PNG are read on every platform. On macOS, HEIC, CR3, and DNG
+    /// are read through ImageIO. Elsewhere those stills are counted and skipped.
+    /// Video is skipped. The capture year is EXIF DateTimeOriginal, or
+    /// `undated` when that tag is absent. Clustering is average linkage at
+    /// cosine 0.363 within a year, so one bridging face does not chain two
+    /// groups. The CSV `name` column is left blank. Embeddings stay in the
+    /// data folder.
     Export {
         /// Photo directory. Repeat for each root. Never written.
         #[arg(long, required = true, value_name = "DIR")]
@@ -63,6 +66,16 @@ fn export(roots: Vec<PathBuf>, out: PathBuf, data_dir: Option<PathBuf>) -> Resul
     println!("  faces: {}", report.faces);
     println!("  clusters: {}", report.clusters);
     println!("  cosine_threshold: {:.3}", report.threshold);
+    println!("  linkage: average");
+    if report.skipped_heic > 0 {
+        println!("  skipped_heic: {}", report.skipped_heic);
+    }
+    if report.skipped_cr3 > 0 {
+        println!("  skipped_cr3: {}", report.skipped_cr3);
+    }
+    if report.skipped_dng > 0 {
+        println!("  skipped_dng: {}", report.skipped_dng);
+    }
     println!("  csv: {}", report.csv.display());
     println!("  crops: {}", report.crops.display());
     println!("  embeddings: {}", report.embeddings.display());

@@ -123,10 +123,12 @@ fn export_leaves_every_photo_root_unchanged() {
     fs::write(root.join("IMG.HEIC"), b"not-a-heic").unwrap();
     fs::write(root.join("clip.mov"), b"not-a-video").unwrap();
     fs::write(root.join("IMG.dng"), b"not-a-raw").unwrap();
+    fs::write(root.join("IMG.CR3"), b"not-a-cr3").unwrap();
     fs::write(root.join("note.xmp"), b"sidecar").unwrap();
     set_mtime(&root.join("IMG.HEIC"), MTIME_1999);
     set_mtime(&root.join("clip.mov"), MTIME_1999);
     set_mtime(&root.join("IMG.dng"), MTIME_1999);
+    set_mtime(&root.join("IMG.CR3"), MTIME_1999);
     set_mtime(&root.join("note.xmp"), MTIME_1999);
     set_mtime(&root.join("trip"), MTIME_1999);
     set_mtime(&root, MTIME_1999);
@@ -154,6 +156,8 @@ fn export_leaves_every_photo_root_unchanged() {
     assert_eq!(report.faces, 10);
     assert_eq!(report.clusters, 5);
     assert_eq!(report.skipped_heic, 1);
+    assert_eq!(report.skipped_cr3, 1);
+    assert_eq!(report.skipped_dng, 1);
     assert_eq!(report.skipped_video, 1);
     assert!(report.embeddings.starts_with(&data));
     assert!(report.csv.starts_with(&out));
@@ -178,16 +182,29 @@ fn export_leaves_every_photo_root_unchanged() {
     );
 
     let log = logs.join("\n");
-    assert!(
-        log.contains("skipping IMG.HEIC: HEIC is not decoded in this build"),
-        "{log}"
-    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            log.contains("skipped HEIC: 1 (this build reads JPEG and PNG)"),
+            "{log}"
+        );
+        assert!(
+            log.contains("skipped CR3: 1 (this build reads JPEG and PNG)"),
+            "{log}"
+        );
+        assert!(
+            log.contains("skipped DNG: 1 (this build reads JPEG and PNG)"),
+            "{log}"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(log.lines().any(|line| line == "skipped HEIC: 1"), "{log}");
+        assert!(log.lines().any(|line| line == "skipped CR3: 1"), "{log}");
+        assert!(log.lines().any(|line| line == "skipped DNG: 1"), "{log}");
+    }
     assert!(
         log.contains("skipping clip.mov: video is not read for still-image face candidates"),
-        "{log}"
-    );
-    assert!(
-        log.contains("skipping IMG.dng: this export reads JPEG and PNG"),
         "{log}"
     );
     assert!(!log.contains("note.xmp"), "{log}");

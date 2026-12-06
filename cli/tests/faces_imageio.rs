@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! ImageIO decode of synthetic HEIC and DNG fixtures.
+//!
+//! The pixels are generated here. Nothing in this file is a photograph of a
+//! person. HEIC is written through ImageIO. DNG is an uncompressed TIFF, the
+//! container ImageIO reads for a DNG still, with a DateTimeOriginal tag.
+
+#[cfg(target_os = "macos")]
+use albumen_mcp::faces::export::{decode_still, encode_heic_fixture};
+#[cfg(target_os = "macos")]
+use image::{Rgb, RgbImage};
+
+#[test]
+fn synthetic_dng_bytes_carry_the_capture_date_and_a_red_corner() {
+    let bytes = synthetic_dng();
+    assert!(
+        bytes
+            .windows(19)
+            .any(|window| window == b"2024:01:02 03:04:05"),
+        "DateTimeOriginal missing from the synthetic DNG"
+    );
+    assert_eq!(&bytes[bytes.len() - 12..bytes.len() - 9], &[255, 0, 0]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn imageio_decodes_a_synthetic_heic_and_applies_orientation() {
+    let mut stored = RgbImage::from_pixel(4, 2, Rgb([0, 0, 0]));
+    stored.put_pixel(0, 0, Rgb([255, 0, 0]));
+    stored.put_pixel(0, 1, Rgb([0, 255, 0]));
+    let bytes =
+        encode_heic_fixture(&stored, 6, Some("2022:07:04 01:02:03")).expect("synthetic HEIC");
+    let decoded = decode_still(&bytes, "heic").expect("ImageIO HEIC decode");
+    assert_eq!(decoded.year.as_deref(), Some("2022"));
+    assert_eq!(decoded.image.dimensions(), (2, 4));
+    let corner = decoded.image.get_pixel(0, 0).0;
+    assert!(
+        corner[1] > corner[0] && corner[1] > corner[2] && corner[1] > 200,
+        "orientation 6 should bring the green pixel to the top left, saw {corner:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn imageio_decodes_a_synthetic_dng() {
+    let bytes = synthetic_dng();
+    assert!(bytes
+        .windows(20)
+        .any(|window| window.starts_with(b"2024:01:02 03:04:05")));
+    let decoded = decode_still(&bytes, "dng").expect("ImageIO DNG decode");
+    assert_eq!(decoded.year.as_deref(), Some("2024"));
+    assert_eq!(decoded.image.dimensions(), (2, 2));
+    let corner = decoded.image.get_pixel(0, 0).0;
+    assert!(
+        corner[0] > 200 && corner[1] < 40 && corner[2] < 40,
+        "the top-left pixel stays red, saw {corner:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn imageio_decodes_a_synthetic_cr3_container() {
+    // CR3 uses the same ImageIO still path. A full CR3 bitstream is not
+    // synthesized here; this fixture is the TIFF container with a .cr3 suffix
+    // so the export routes it through ImageIO.
+    let bytes = synthetic_dng();
+    let decoded = decode_still(&bytes, "cr3").expect("ImageIO CR3 path");
+    assert_eq!(decoded.image.dimensions(), (2, 2));
+    assert_eq!(decoded.year.as_deref(), Some("2024"));
+}
+
+/// Uncompressed 2×2 RGB TIFF with an Exif DateTimeOriginal.
+///
+/// DNG is this TIFF container. The bytes stay an RGB image so ImageIO can
+/// read them without a camera mosaic.
+fn synthetic_dng() -> Vec<u8> {
+    let mut entries = Vec::new();
+    short(&mut entries, 256, 2);
+    short(&mut entries, 257, 2);
+    offset_entry(&mut entries, 258, 3, 3);
+    short(&mut entries, 259, 1);
+    short(&mut entries, 262, 2);
+    offset_entry(&mut entries, 273, 4, 1);
+    short(&mut entries, 274, 1);
+    short(&mut entries, 277, 3);
+    short(&mut entries, 278, 2);
+    long_entry(&mut entries, 279, 12);
+    offset_entry(&mut entries, 34665, 4, 1);
+    entries.sort_by_key(|entry| entry.tag);
+
+    let ifd_start = 8usize;
+    let ifd_len = 2 + entries.len() * 12 + 4;
+    let bits_at = ifd_start + ifd_len;
+    let exif_at = bits_at + 6;
+    let string_at = exif_at + 2 + 12 + 4;
+    let pixels_at = string_at + 20;
+
+    let mut bytes = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+    bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for entry in &entries {
+        bytes.extend_from_slice(&entry.tag.to_le_bytes());
+        bytes.extend_from_slice(&entry.type_id.to_le_bytes());
+        bytes.extend_from_slice(&entry.count.to_le_bytes());
+        let value = match entry.tag {
+            258 => bits_at as u32,
+            273 => pixels_at as u32,
+            34665 => exif_at as u32,
+            _ => entry.value,
+        };
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&[8, 8, 8, 0, 0, 0]);
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&0x9003u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&20u32.to_le_bytes());
+    bytes.extend_from_slice(&(string_at as u32).to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(b"2024:01:02 03:04:05\0");
+    bytes.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 255, 0, 255, 255, 255]);
+    assert_eq!(bytes.len(), pixels_at + 12);
+    bytes
+}
+
+struct Entry {
+    tag: u16,
+    type_id: u16,
+    count: u32,
+    value: u32,
+}
+
+fn short(entries: &mut Vec<Entry>, tag: u16, value: u16) {
+    entries.push(Entry {
+        tag,
+        type_id: 3,
+        count: 1,
+        value: u32::from(value),
+    });
+}
+
+fn long_entry(entries: &mut Vec<Entry>, tag: u16, value: u32) {
+    entries.push(Entry {
+        tag,
+        type_id: 4,
+        count: 1,
+        value,
+    });
+}
+
+fn offset_entry(entries: &mut Vec<Entry>, tag: u16, type_id: u16, count: u32) {
+    entries.push(Entry {
+        tag,
+        type_id,
+        count,
+        value: 0,
+    });
+}

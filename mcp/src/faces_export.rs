@@ -10,12 +10,18 @@
 //! Capture year is EXIF `DateTimeOriginal` (tag `0x9003`). A file without
 //! that tag is `undated`. File mtime is not a capture time.
 //!
-//! Clustering is single-linkage connected components inside one year.
-//! Two faces link when their cosine similarity is at least
-//! [`SFACE_COSINE_THRESHOLD`] (0.363), the cosine threshold in opencv_zoo
-//! `models/face_recognition_sface/sface.py` at commit `48b10fa`. Cluster
-//! ids look like `2022-c001`. There is no cap on how many faces a year
-//! can hold; the working set is that year's embeddings.
+//! Clustering is average linkage (UPGMA) inside one year. Two clusters merge
+//! only when the mean cosine of every face in one with every face in the
+//! other is at least [`SFACE_COSINE_THRESHOLD`] (0.363). That is the pairwise
+//! match score in opencv_zoo `models/face_recognition_sface/sface.py` at
+//! commit `48b10fa`. Using it as the average keeps a single bridging face
+//! from chaining two groups whose own similarity is below the match score.
+//! Cluster ids look like `2022-c001`. There is no cap on how many faces a
+//! year can hold; the working set is that year's embeddings.
+//!
+//! JPEG and PNG are decoded on every platform. On macOS, HEIC, CR3, and DNG
+//! stills are decoded with ImageIO. Elsewhere each of those formats is
+//! counted and skipped. Video is not decoded.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -27,7 +33,17 @@ use serde_json::{json, Value};
 
 use super::{PinnedModel, SFACE, YUNET, YUNET_SHA256};
 
-/// Cosine similarity used by opencv_zoo SFace at the pinned commit.
+#[cfg(target_os = "macos")]
+#[path = "imageio_macos.rs"]
+mod imageio;
+
+#[cfg(target_os = "macos")]
+pub use imageio::encode_heic_fixture;
+
+/// Pairwise cosine match score from opencv_zoo SFace at the pinned commit.
+///
+/// Average linkage merges two clusters only when their mean cross-pair
+/// cosine is at least this score.
 pub const SFACE_COSINE_THRESHOLD: f32 = 0.363;
 
 /// CSV written to `--out`. The `name` column is always empty.
@@ -73,6 +89,8 @@ pub struct Report {
     pub clusters: u64,
     pub skipped_video: u64,
     pub skipped_heic: u64,
+    pub skipped_cr3: u64,
+    pub skipped_dng: u64,
     pub skipped_other: u64,
     pub cached: u64,
     pub encoded: u64,
@@ -91,6 +109,7 @@ struct StoredHit {
     h: u32,
     confidence: f32,
     embedding: Vec<f32>,
+    year: String,
 }
 
 #[derive(Clone)]
@@ -121,15 +140,20 @@ struct Counts {
     stills: u64,
     skipped_video: u64,
     skipped_heic: u64,
+    skipped_cr3: u64,
+    skipped_dng: u64,
     skipped_other: u64,
     cached: u64,
     encoded: u64,
 }
 
+#[derive(Clone, Copy)]
 enum MediaKind {
     Jpeg,
     Png,
     Heic,
+    Cr3,
+    Dng,
     Video,
     OtherStill,
     Ignore,
@@ -255,6 +279,7 @@ pub fn export_with(
         }
     }
     assign_clusters(&mut faces);
+    log_skip_counts(&counts, log);
     let csv = request.out.join("faces.csv");
     let crops = request.out.join("crops");
     let embeddings = embeddings_path(request.data_dir);
@@ -272,6 +297,8 @@ pub fn export_with(
         clusters,
         skipped_video: counts.skipped_video,
         skipped_heic: counts.skipped_heic,
+        skipped_cr3: counts.skipped_cr3,
+        skipped_dng: counts.skipped_dng,
         skipped_other: counts.skipped_other,
         cached: counts.cached,
         encoded: counts.encoded,
@@ -295,15 +322,9 @@ struct ReadCtx<'a> {
 
 fn read_one(ctx: &mut ReadCtx<'_>, relative: &str) -> Result<(), String> {
     let display = display_path(ctx.labels, ctx.root_index, relative);
-    match classify(relative) {
+    let kind = classify(relative);
+    match kind {
         MediaKind::Ignore => return Ok(()),
-        MediaKind::Heic => {
-            ctx.counts.skipped_heic += 1;
-            (ctx.log)(&format!(
-                "skipping {display}: HEIC is not decoded in this build"
-            ));
-            return Ok(());
-        }
         MediaKind::Video => {
             ctx.counts.skipped_video += 1;
             (ctx.log)(&format!(
@@ -318,43 +339,52 @@ fn read_one(ctx: &mut ReadCtx<'_>, relative: &str) -> Result<(), String> {
             ));
             return Ok(());
         }
+        MediaKind::Heic | MediaKind::Cr3 | MediaKind::Dng => {
+            if !imageio_stills() {
+                note_raw_skip(ctx, kind);
+                return Ok(());
+            }
+        }
         MediaKind::Jpeg | MediaKind::Png => {}
     }
     let bytes = match read_root_file(ctx.root, relative) {
         Ok(bytes) => bytes,
         Err(err) => {
-            ctx.counts.skipped_other += 1;
-            (ctx.log)(&format!("skipping {display}: {err}"));
+            note_decode_failure(ctx, kind, &display, &err);
             return Ok(());
         }
     };
     let sha = sha256_hex_bytes(&bytes);
-    let meta = still_meta(&bytes);
-    let year = meta.year.unwrap_or_else(|| "undated".to_string());
-    let (hits, cached) = if let Some(found) = ctx.cache.get(&sha) {
+    let (hits, cached, year) = if let Some(found) = ctx.cache.get(&sha) {
         ctx.counts.cached += 1;
-        (found.clone(), true)
+        let year = found
+            .first()
+            .map(|hit| hit.year.clone())
+            .unwrap_or_else(|| "undated".to_string());
+        (found.clone(), true, year)
     } else {
-        let image = match decode_oriented(&bytes, meta.orientation) {
-            Ok(image) => image,
+        let decoded = match decode_kind(&bytes, kind) {
+            Ok(decoded) => decoded,
             Err(err) => {
-                ctx.counts.skipped_other += 1;
-                (ctx.log)(&format!("skipping {display}: {err}"));
+                note_decode_failure(ctx, kind, &display, &err);
                 return Ok(());
             }
         };
-        let encoded = match ctx.encoder.encode(&image) {
+        let year = decoded.year.clone();
+        let encoded = match ctx.encoder.encode(&decoded.image) {
             Ok(encoded) => encoded,
             Err(err) => {
-                ctx.counts.skipped_other += 1;
-                (ctx.log)(&format!("skipping {display}: {err}"));
+                note_decode_failure(ctx, kind, &display, &err);
                 return Ok(());
             }
         };
         ctx.counts.encoded += 1;
-        let stored = store_hits(&image, encoded);
+        let mut stored = store_hits(&decoded.image, encoded);
+        for hit in &mut stored {
+            hit.year.clone_from(&year);
+        }
         ctx.cache.insert(sha.clone(), stored.clone());
-        (stored, false)
+        (stored, false, year)
     };
     ctx.counts.stills += 1;
     if cached {
@@ -417,6 +447,7 @@ fn store_hits(image: &RgbImage, mut hits: Vec<FaceHit>) -> Vec<StoredHit> {
             h,
             confidence: hit.confidence,
             embedding: hit.embedding,
+            year: String::new(),
         });
     }
     stored
@@ -461,25 +492,7 @@ fn assign_clusters(faces: &mut [FaceRecord]) {
         by_year.entry(face.year.clone()).or_default().push(index);
     }
     for (year, indexes) in by_year {
-        let mut parent: Vec<usize> = (0..indexes.len()).collect();
-        let mut rank = vec![0u8; indexes.len()];
-        for left in 0..indexes.len() {
-            for right in (left + 1)..indexes.len() {
-                let score = cosine(
-                    &faces[indexes[left]].embedding,
-                    &faces[indexes[right]].embedding,
-                );
-                if score >= SFACE_COSINE_THRESHOLD {
-                    union(&mut parent, &mut rank, left, right);
-                }
-            }
-        }
-        let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (local, &global) in indexes.iter().enumerate() {
-            let root = find(&mut parent, local);
-            groups.entry(root).or_default().push(global);
-        }
-        let mut ordered: Vec<Vec<usize>> = groups.into_values().collect();
+        let mut ordered = average_linkage(faces, &indexes);
         ordered.sort_by_key(|group| member_key(faces, group));
         for (ord, group) in ordered.iter().enumerate() {
             let id = format!("{year}-c{:03}", ord + 1);
@@ -488,6 +501,154 @@ fn assign_clusters(faces: &mut [FaceRecord]) {
                 faces[index].cluster_ord = ord + 1;
             }
         }
+    }
+}
+
+/// Average linkage within one year.
+///
+/// The nearest-neighbor chain finds the same merges as greedy UPGMA. A merge
+/// happens only when the mean cross-pair cosine is at least
+/// [`SFACE_COSINE_THRESHOLD`]. Ties use the smaller cluster key so the same
+/// embeddings always produce the same groups.
+fn average_linkage(faces: &[FaceRecord], indexes: &[usize]) -> Vec<Vec<usize>> {
+    let n = indexes.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut sim = vec![0f32; n * n];
+    for left in 0..n {
+        sim[left * n + left] = 1.0;
+        for right in (left + 1)..n {
+            let score = cosine(
+                &faces[indexes[left]].embedding,
+                &faces[indexes[right]].embedding,
+            );
+            sim[left * n + right] = score;
+            sim[right * n + left] = score;
+        }
+    }
+    let keys: Vec<(String, String, usize)> = indexes
+        .iter()
+        .map(|&index| {
+            (
+                faces[index].path.clone(),
+                faces[index].sha256.clone(),
+                faces[index].index,
+            )
+        })
+        .collect();
+    let mut link = Linkage {
+        sim,
+        size: vec![1usize; n],
+        members: (0..n).map(|slot| vec![indexes[slot]]).collect(),
+        keys,
+        active: (0..n).collect(),
+        n,
+    };
+    let mut finished = Vec::new();
+    let mut chain = Vec::new();
+    while link.active.len() > 1 {
+        if chain.is_empty() {
+            let start = *link
+                .active
+                .iter()
+                .min_by_key(|&&slot| &link.keys[slot])
+                .expect("active cluster");
+            chain.push(start);
+        }
+        let Some(&current) = chain.last() else {
+            break;
+        };
+        if !link.active.contains(&current) {
+            chain.pop();
+            continue;
+        }
+        let Some(neighbor) = link.nearest(current) else {
+            break;
+        };
+        let score = link.sim[current * n + neighbor];
+        if score < SFACE_COSINE_THRESHOLD {
+            finished.push(current);
+            link.active.retain(|&slot| slot != current);
+            chain.pop();
+            continue;
+        }
+        if chain.len() >= 2 && chain[chain.len() - 2] == neighbor {
+            chain.pop();
+            chain.pop();
+            link.merge(current, neighbor);
+        } else if chain.contains(&neighbor) {
+            chain.pop();
+        } else {
+            chain.push(neighbor);
+        }
+    }
+    finished.extend(link.active);
+    finished
+        .into_iter()
+        .map(|slot| link.members[slot].clone())
+        .collect()
+}
+
+struct Linkage {
+    sim: Vec<f32>,
+    size: Vec<usize>,
+    members: Vec<Vec<usize>>,
+    keys: Vec<(String, String, usize)>,
+    active: Vec<usize>,
+    n: usize,
+}
+
+impl Linkage {
+    fn nearest(&self, slot: usize) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_score = f32::NEG_INFINITY;
+        for &other in &self.active {
+            if other == slot {
+                continue;
+            }
+            let score = self.sim[slot * self.n + other];
+            let replace = match best {
+                None => true,
+                Some(chosen) => {
+                    score.total_cmp(&best_score).is_gt()
+                        || (score.total_cmp(&best_score).is_eq()
+                            && self.keys[other] < self.keys[chosen])
+                }
+            };
+            if replace {
+                best = Some(other);
+                best_score = score;
+            }
+        }
+        best
+    }
+
+    fn merge(&mut self, mut keeper: usize, mut absorbed: usize) {
+        if self.keys[absorbed] < self.keys[keeper] {
+            std::mem::swap(&mut keeper, &mut absorbed);
+        }
+        let keep_size = self.size[keeper] as f32;
+        let absorbed_size = self.size[absorbed] as f32;
+        let denom = keep_size + absorbed_size;
+        let n = self.n;
+        let others: Vec<usize> = self
+            .active
+            .iter()
+            .copied()
+            .filter(|slot| *slot != keeper && *slot != absorbed)
+            .collect();
+        for other in others {
+            let updated = (keep_size * self.sim[keeper * n + other]
+                + absorbed_size * self.sim[absorbed * n + other])
+                / denom;
+            self.sim[keeper * n + other] = updated;
+            self.sim[other * n + keeper] = updated;
+        }
+        self.size[keeper] += self.size[absorbed];
+        let absorbed_members = std::mem::take(&mut self.members[absorbed]);
+        self.members[keeper].extend(absorbed_members);
+        self.active.retain(|&slot| slot != absorbed);
     }
 }
 
@@ -503,29 +664,6 @@ fn member_key(faces: &[FaceRecord], group: &[usize]) -> (String, String, usize) 
         })
         .min()
         .unwrap_or_default()
-}
-
-fn find(parent: &mut [usize], mut index: usize) -> usize {
-    while parent[index] != index {
-        parent[index] = parent[parent[index]];
-        index = parent[index];
-    }
-    index
-}
-
-fn union(parent: &mut [usize], rank: &mut [u8], left: usize, right: usize) {
-    let mut left = find(parent, left);
-    let mut right = find(parent, right);
-    if left == right {
-        return;
-    }
-    if rank[left] < rank[right] {
-        std::mem::swap(&mut left, &mut right);
-    }
-    parent[right] = left;
-    if rank[left] == rank[right] {
-        rank[left] = rank[left].saturating_add(1);
-    }
 }
 
 fn cosine(left: &[f32], right: &[f32]) -> f32 {
@@ -860,6 +998,11 @@ fn stored_from_json(face: &Value) -> Option<StoredHit> {
         h: bbox[3].as_u64()? as u32,
         confidence,
         embedding: values,
+        year: face
+            .get("year")
+            .and_then(Value::as_str)
+            .unwrap_or("undated")
+            .to_string(),
     })
 }
 
@@ -961,16 +1104,112 @@ fn relative_path(relative: &str) -> PathBuf {
     relative.split('/').collect()
 }
 
+struct DecodedStill {
+    image: RgbImage,
+    year: String,
+}
+
+/// One oriented still. `year` is EXIF `DateTimeOriginal`, when that tag is present.
+pub struct OrientedStill {
+    pub image: RgbImage,
+    pub year: Option<String>,
+}
+
+/// Decode one still and apply EXIF orientation.
+///
+/// `extension` is the file suffix without the dot. JPEG and PNG work on every
+/// platform. HEIC, CR3, and DNG use ImageIO on macOS.
+pub fn decode_still(bytes: &[u8], extension: &str) -> Result<OrientedStill, String> {
+    let name = format!("sample.{extension}");
+    let decoded = decode_kind(bytes, classify(&name))?;
+    let year = (decoded.year != "undated").then_some(decoded.year);
+    Ok(OrientedStill {
+        image: decoded.image,
+        year,
+    })
+}
+
+fn imageio_stills() -> bool {
+    cfg!(target_os = "macos")
+}
+
+fn note_raw_skip(ctx: &mut ReadCtx<'_>, kind: MediaKind) {
+    match kind {
+        MediaKind::Heic => ctx.counts.skipped_heic += 1,
+        MediaKind::Cr3 => ctx.counts.skipped_cr3 += 1,
+        MediaKind::Dng => ctx.counts.skipped_dng += 1,
+        _ => ctx.counts.skipped_other += 1,
+    }
+}
+
+fn note_decode_failure(ctx: &mut ReadCtx<'_>, kind: MediaKind, display: &str, err: &str) {
+    note_raw_skip(ctx, kind);
+    (ctx.log)(&format!("skipping {display}: {err}"));
+}
+
+fn log_skip_counts(counts: &Counts, log: &mut dyn FnMut(&str)) {
+    for (label, count) in [
+        ("HEIC", counts.skipped_heic),
+        ("CR3", counts.skipped_cr3),
+        ("DNG", counts.skipped_dng),
+    ] {
+        if count == 0 {
+            continue;
+        }
+        if cfg!(target_os = "macos") {
+            log(&format!("skipped {label}: {count}"));
+        } else {
+            log(&format!(
+                "skipped {label}: {count} (this build reads JPEG and PNG)"
+            ));
+        }
+    }
+}
+
+fn decode_kind(bytes: &[u8], kind: MediaKind) -> Result<DecodedStill, String> {
+    match kind {
+        MediaKind::Jpeg | MediaKind::Png => {
+            let meta = still_meta(bytes);
+            let image = decode_oriented(bytes, meta.orientation)?;
+            Ok(DecodedStill {
+                image,
+                year: meta.year.unwrap_or_else(|| "undated".to_string()),
+            })
+        }
+        MediaKind::Heic | MediaKind::Cr3 | MediaKind::Dng => decode_imageio_kind(bytes),
+        _ => Err("this export reads JPEG and PNG".to_string()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn decode_imageio_kind(bytes: &[u8]) -> Result<DecodedStill, String> {
+    let raw = imageio::decode(bytes)?;
+    let year = raw.datetime_original.as_deref().and_then(year_from_ascii);
+    let image = apply_orientation(DynamicImage::ImageRgb8(raw.image), raw.orientation).to_rgb8();
+    Ok(DecodedStill {
+        image,
+        year: year.unwrap_or_else(|| "undated".to_string()),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn decode_imageio_kind(bytes: &[u8]) -> Result<DecodedStill, String> {
+    let _ = bytes;
+    Err("this build reads JPEG and PNG".to_string())
+}
+
 fn classify(relative: &str) -> MediaKind {
     let ext = extension(relative).to_ascii_lowercase();
     match ext.as_str() {
         "jpg" | "jpeg" => MediaKind::Jpeg,
         "png" => MediaKind::Png,
         "heic" | "heif" | "hif" => MediaKind::Heic,
+        "cr3" => MediaKind::Cr3,
+        "dng" => MediaKind::Dng,
         "mov" | "mp4" | "m4v" | "avi" | "mkv" | "webm" | "mpg" | "mpeg" | "wmv" | "3gp" | "3g2"
         | "mts" | "m2ts" | "ts" | "vob" | "flv" => MediaKind::Video,
-        "gif" | "webp" | "tif" | "tiff" | "bmp" | "avif" | "jxl" | "dng" | "cr2" | "cr3"
-        | "nef" | "arw" | "raf" | "orf" | "rw2" | "pef" | "srw" | "raw" => MediaKind::OtherStill,
+        "gif" | "webp" | "tif" | "tiff" | "bmp" | "avif" | "jxl" | "cr2" | "nef" | "arw"
+        | "raf" | "orf" | "rw2" | "pef" | "srw" | "raw" => MediaKind::OtherStill,
         _ => MediaKind::Ignore,
     }
 }
@@ -1278,6 +1517,37 @@ mod tests {
     #[test]
     fn the_sface_threshold_is_the_pinned_cosine() {
         assert_eq!(SFACE_COSINE_THRESHOLD.to_bits(), 0.363f32.to_bits());
+    }
+
+    #[test]
+    fn a_bridge_face_does_not_chain_three_groups() {
+        let a = vec![1.0f32, 0.0, 0.0];
+        let b = vec![0.8, 0.6, 0.0];
+        let y = (1.0f32 - 0.05 * 0.05 - 0.6 * 0.6).sqrt();
+        let c = vec![0.05, 0.6, y];
+        let ab = cosine(&a, &b);
+        let bc = cosine(&b, &c);
+        let ac = cosine(&a, &c);
+        assert!(ab >= SFACE_COSINE_THRESHOLD, "{ab}");
+        assert!(bc >= SFACE_COSINE_THRESHOLD, "{bc}");
+        assert!(
+            (ac + bc) / 2.0 < SFACE_COSINE_THRESHOLD,
+            "average of A-C and B-C should stay under the match score: {ac} {bc}"
+        );
+        let mut faces = vec![
+            sample("2022", "a.jpg", a, 0.9),
+            sample("2022", "b.jpg", b, 0.8),
+            sample("2022", "c.jpg", c, 0.7),
+        ];
+        faces[0].sha256 = "sha-a".to_string();
+        faces[1].sha256 = "sha-b".to_string();
+        faces[2].sha256 = "sha-c".to_string();
+        assign_clusters(&mut faces);
+        assert_eq!(faces[0].cluster, faces[1].cluster);
+        assert_ne!(
+            faces[0].cluster, faces[2].cluster,
+            "a bridging face chained three groups"
+        );
     }
 
     #[test]

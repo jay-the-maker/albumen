@@ -60,9 +60,9 @@ ONNX Runtime itself is MIT licensed: https://github.com/microsoft/onnxruntime/bl
 
 `albumen faces export` is part of the `onnx` feature. It opens each `--root` read-only and writes `faces.csv` plus `crops/<year>/<cluster-id>/` under `--out`. Embeddings and the two model files stay in the data folder: `--data-dir`, or `ALBUMEN_HOME`, or the platform data directory. The first run downloads each missing file from the pinned URL above and refuses to load it when the SHA-256 differs.
 
-JPEG and PNG are decoded. EXIF orientation is applied before detection, and the CSV box is in that oriented image. HEIC is skipped with a logged reason in this build, and so is video. The capture year is EXIF `DateTimeOriginal`. A file without that tag is `undated`. File mtime is not used.
+JPEG and PNG are decoded on every platform. EXIF orientation is applied before detection, and the CSV box is in that oriented image. On macOS, HEIC, CR3, and DNG stills are decoded with ImageIO, and that same orientation is applied. Elsewhere each of those formats is counted in the log and skipped. Video is not decoded. The capture year is EXIF `DateTimeOriginal`. A file without that tag is `undated`. File mtime is not used.
 
-Clustering is single-linkage within one year. The cosine threshold is **0.363**, from `models/face_recognition_sface/sface.py` at the pinned commit. Cluster ids look like `2022-c001`. They are unnamed candidates. The CSV `name` column is blank, and the CSV does not contain embeddings. Each cluster keeps at most five representative crops, and a shorter cluster keeps every face it has.
+Clustering is average linkage within one year. The cosine threshold is **0.363**, the pairwise match score in `models/face_recognition_sface/sface.py` at the pinned commit. Two groups merge only when the mean similarity of every face in one group with every face in the other meets that score, so one bridging face does not chain them. Cluster ids look like `2022-c001`. They are unnamed candidates. The CSV `name` column is blank, and the CSV does not contain embeddings. Each cluster keeps at most five representative crops, and a shorter cluster keeps every face it has.
 
 ```bash
 cargo build --release --locked -p albumen --features onnx
