@@ -1,0 +1,7 @@
+---
+description: Where export, verify-manifest, and scan changes start
+globs: cli/**/*
+alwaysApply: false
+---
+
+`albumen export` and `albumen verify-manifest` live in this crate. Scan reads the source and writes its ledger outside that source.

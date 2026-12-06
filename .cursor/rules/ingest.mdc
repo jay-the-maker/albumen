@@ -1,0 +1,7 @@
+---
+description: Where copy, checksum, and import changes start
+globs: ingest/**/*
+alwaysApply: false
+---
+
+Copy and checksum behavior starts at `copy_verify`. Takeout import is `ingest/src/takeout.rs`. iCloud import is `ingest/src/icloud.rs`. The comparison gate is `ingest/tests/roundtrip.rs`.

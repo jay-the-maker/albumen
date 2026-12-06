@@ -25,6 +25,18 @@ jobs:
         with:
           command: check licenses
 
+  agent-gates:
+    name: agent gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Self-test and run the agent gates
+        run: |
+          python3 scripts/check-agent-gates.py --self-test
+          python3 scripts/check-agent-gates.py
+
   ingest:
     name: ingest round-trip (${{ matrix.label }})
     runs-on: ${{ matrix.os }}

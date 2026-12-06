@@ -204,7 +204,7 @@ The design note is [docs/importers/icloud.md](docs/importers/icloud.md).
 
 ## Tests
 
-The merge gate copies the fixture corpus through the local filesystem, through MinIO, and through rclone (SFTP, WebDAV, and a MinIO stand-in for B2), then compares SHA-256, filename, mtime, and an ExifTool metadata dump. Filesystem identity tags that any copy changes (directory, inode change time, access time, permissions, and the absolute path) are the only tags ignored. `FileModifyDate`, `FileName`, and every embedded EXIF, XMP, IPTC, GPS, and QuickTime tag must match.
+The merge gate is [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
 ```bash
 export PATH="$(scripts/install-exiftool.sh):$PATH"

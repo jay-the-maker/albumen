@@ -8,7 +8,7 @@ The default registry mount is `type=bind,src={library_path},dst=/library,readonl
 
 `--enable-export` and `--enable-upload` require `--destination`. The process refuses to start when that directory is missing, when it is the library, when it is inside the library, or when it is the same mount as the library. A second mount of the same directory is the same mount. Another directory on the same disk is not. Local export writes only on `--destination`. An `s3://` export does not. Upload copies into `--destination` and does not write the library.
 
-`.github/workflows/publish-mcp.yml` is the publish path. It runs on a `v*` tag, pushes that image with `GITHUB_TOKEN`, then runs `mcp-publisher login github-oidc` and `mcp-publisher publish`. The tag, `server.json`, and `mcp/Cargo.toml` must be the same version. Do not publish by hand.
+`.github/workflows/publish-mcp.yml` is the publish path. Do not publish by hand.
 
 `glama.json` records the Glama maintainer. It is not a submission. Smithery, PulseMCP, mcp.so, and the `modelcontextprotocol/servers` list are not submitted from this repository.
 
