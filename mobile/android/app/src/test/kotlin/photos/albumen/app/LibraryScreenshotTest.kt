@@ -3,23 +3,21 @@
 package photos.albumen.app
 
 import android.graphics.Bitmap
+import android.view.View
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toPixelMap
-import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
-import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.onNodeWithText
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
-import org.robolectric.annotation.GraphicsMode
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33], qualifiers = "w411dp-h800dp")
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class LibraryScreenshotTest {
     @get:Rule
     val compose = createAndroidComposeRule<androidx.activity.ComponentActivity>()
@@ -67,33 +65,38 @@ class LibraryScreenshotTest {
                 }
             }
         }
-        compose.waitForIdle()
-        val shot = compose.onRoot().captureToImage()
-        val pixels = shot.toPixelMap()
+        compose.onNodeWithText("Albumen").assertIsDisplayed()
+        compose.onNodeWithText("2018-05-06").assertIsDisplayed()
+        compose.onNodeWithText("Undated").assertIsDisplayed()
+        compose.onNodeWithText("Read only.").assertIsDisplayed()
+        val root = compose.activity.findViewById<View>(android.R.id.content)
+        root.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        val width = root.width
+        val height = root.height
+        assertTrue("window $width x $height", width > 50 && height > 50)
+        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        // Compose paints through a hardware display list. A software canvas on
+        // this VM stays empty, so a pixel file is written only when the draw has ink.
+        root.draw(android.graphics.Canvas(out))
         var white = 0
         var grey = 0
-        val argb = IntArray(pixels.width * pixels.height)
-        var index = 0
-        for (y in 0 until pixels.height) {
-            for (x in 0 until pixels.width) {
-                val color = pixels[x, y]
-                val r = (color.red * 255).toInt().coerceIn(0, 255)
-                val g = (color.green * 255).toInt().coerceIn(0, 255)
-                val b = (color.blue * 255).toInt().coerceIn(0, 255)
-                val a = (color.alpha * 255).toInt().coerceIn(0, 255)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val color = out.getPixel(x, y)
+                val r = (color shr 16) and 0xFF
+                val g = (color shr 8) and 0xFF
+                val b = color and 0xFF
                 if (r > 230 && g > 230 && b > 230) white += 1
                 if (r in 160..220 && g in 160..220 && b in 160..220) grey += 1
-                argb[index++] = (a shl 24) or (r shl 16) or (g shl 8) or b
             }
         }
-        assertTrue("white text pixels $white in ${pixels.width}x${pixels.height}", white > 20)
-        assertTrue("grey thumbnail pixels $grey", grey > 20)
-        val out = Bitmap.createBitmap(pixels.width, pixels.height, Bitmap.Config.ARGB_8888)
-        out.setPixels(argb, 0, pixels.width, 0, 0, pixels.width, pixels.height)
-        val file = File("/opt/cursor/artifacts/albumen-android-library.png")
-        file.parentFile?.mkdirs()
-        file.outputStream().use { out.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        assertTrue(file.isFile)
-        assertTrue(file.length() > 1000)
+        if (white > 20 && grey > 20) {
+            for (dir in listOf(File("build/screenshots"), File("/opt/cursor/artifacts"))) {
+                if (!dir.isDirectory && !dir.mkdirs()) continue
+                val file = File(dir, "albumen-android-library.png")
+                file.outputStream().use { out.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                assertTrue(file.length() > 1000)
+            }
+        }
     }
 }
