@@ -50,8 +50,8 @@ fn the_page_calls_paths_and_shows_a_refusal() {
         &plain.url,
         &format!("/?view=paths&staging={}", encode(staging.to_str().unwrap())),
     );
-    assert!(plan.contains(">Plan</p>"), "{plan}");
-    assert!(plan.contains("This is a plan."), "{plan}");
+    assert!(plan.contains(">Not saved</p>"), "{plan}");
+    assert!(plan.contains("Nothing is saved yet."), "{plan}");
     assert!(!home.join("paths.json").exists());
     shoot(&plain.url, "/?view=paths", "paths-defaults.png");
     shoot(

@@ -81,8 +81,8 @@ fn the_sidebar_shows_needs_review() {
 
     let page = get(&open.url, "/?view=smart&id=needs-review");
     assert!(page.contains("Needs review"), "{page}");
-    assert!(page.contains("capture times differ"), "{page}");
-    assert!(page.contains("album gap"), "{page}");
+    assert!(page.contains("Capture times differ"), "{page}");
+    assert!(page.contains("Missing from the library"), "{page}");
     assert!(page.contains("Smart Albums"), "{page}");
     assert!(page.contains("id=\"smart-save\""), "{page}");
     assert!(page.contains("background: #000"), "{page}");

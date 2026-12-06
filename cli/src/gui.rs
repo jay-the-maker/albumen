@@ -344,18 +344,18 @@ fn paths_page(library: &Library, path: &str) -> String {
     let state = if error.is_some() {
         "Refused"
     } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        "Plan"
+        "Not saved"
     } else if setting {
         "Saved"
     } else {
         "Paths"
     };
     let lead = if error.is_some() {
-        "That folder resolves inside a source. Albumen did not use it."
+        "That folder is inside the photo library. Albumen left it unused."
     } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        "This is a plan. Pass --apply or --execute to remember it."
+        "Nothing is saved yet."
     } else {
-        "The library, data folder, and staging directory Albumen is using."
+        "The photo library, the notes folder, and the folder where copies land."
     };
     format!(
         r#"<!doctype html>
@@ -379,7 +379,7 @@ h2 {{ font-size: 16px; margin: 0 0 8px; }}
 {error_block}
 <article id="library"><h2>Library</h2><p class="path">{library_path}</p><p class="from">{library_from}</p></article>
 <article id="data"><h2>Data folder</h2><p class="path">{data_path}</p><p class="from">{data_from}</p></article>
-<article id="staging"><h2>Staging</h2><p class="path">{staging_path}</p><p class="from">{staging_from}</p></article>
+<article id="staging"><h2>Copies</h2><p class="path">{staging_path}</p><p class="from">{staging_from}</p></article>
 <p id="library-note">The photo folder is unchanged.</p>
 </main></body></html>"#,
         lead = html_escape(lead),
@@ -451,25 +451,25 @@ fn import_page(library: &Library, path: &str) -> String {
     let state = if error.is_some() {
         "Refused"
     } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        "Plan"
+        "Not saved"
     } else if result.get("applied").and_then(Value::as_bool) == Some(true) {
         "Imported"
     } else if view == "provenance" {
-        "Provenance"
+        "History"
     } else {
         "Import"
     };
     let summary = if let Some(rows) = result.get("rows").and_then(Value::as_array) {
-        format!("{} provenance rows", rows.len())
+        format!("{} sources", rows.len())
     } else if result.get("dry_run").and_then(Value::as_bool) == Some(true) {
         format!(
-            "Plan: {} to copy, {} already stored",
+            "{} to copy. {} already stored.",
             result["would_copy"].as_u64().unwrap_or(0),
             result["verified_skip"].as_u64().unwrap_or(0)
         )
     } else if result.get("applied").and_then(Value::as_bool) == Some(true) {
         format!(
-            "Copied {}, verified skip {}",
+            "Copied {}. {} already stored.",
             result["copied"].as_u64().unwrap_or(0),
             result["verified_skip"].as_u64().unwrap_or(0)
         )
@@ -488,7 +488,7 @@ fn import_page(library: &Library, path: &str) -> String {
         .unwrap_or_default();
     page_shell(&Page {
         title: "Albumen import",
-        lead: "Sources are only read. Copies are checked with SHA-256.",
+        lead: "Albumen only reads the original folder. Each copy is checked.",
         state,
         summary: &summary,
         error,
@@ -519,15 +519,15 @@ fn duplicates_page(library: &Library, path: &str) -> String {
     let state = if error.is_some() {
         "Refused"
     } else if refresh.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        "Plan"
+        "Not saved"
     } else if refresh.get("applied").and_then(Value::as_bool) == Some(true) {
-        "Indexed"
+        "Saved"
     } else {
         "Duplicates"
     };
     let summary = if refresh.get("dry_run").and_then(Value::as_bool) == Some(true) {
         format!(
-            "Plan: {}. No file is removed.",
+            "{}. No file is removed.",
             group_count(refresh["groups"].as_u64().unwrap_or(0))
         )
     } else if refresh.get("applied").and_then(Value::as_bool) == Some(true) {
@@ -552,7 +552,7 @@ fn duplicates_page(library: &Library, path: &str) -> String {
     }
     page_shell(&Page {
         title: "Albumen duplicates",
-        lead: "Same bytes stay one item. Every copy stays where it is.",
+        lead: "Identical photos stay one picture. Every copy stays where it is.",
         state,
         summary: &summary,
         error: error.as_deref(),
@@ -602,7 +602,7 @@ pre {{ white-space: pre-wrap; word-break: break-all; background: #1c1f26; border
 <p id="summary">{summary}</p>
 {error_block}
 {rows}
-<details id="raw"><summary>Record</summary><pre>{raw}</pre></details>
+<details id="raw"><summary>Details</summary><pre>{raw}</pre></details>
 <p id="source-note">{note}</p>
 </main></body></html>"#,
         title = html_escape(page.title),
@@ -616,6 +616,25 @@ pre {{ white-space: pre-wrap; word-break: break-all; background: #1c1f26; border
     )
 }
 
+fn counted(n: u64, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn kind_label(kind: &str) -> &str {
+    match kind {
+        "folder" => "Folder",
+        "synced-folder" => "Synced folder",
+        "account-export" => "Takeout",
+        "shared-zip" => "Shared archive",
+        "photos-library" => "Photos library",
+        _ => kind,
+    }
+}
+
 fn group_count(count: u64) -> String {
     if count == 1 {
         "1 duplicate group".to_string()
@@ -627,7 +646,7 @@ fn group_count(count: u64) -> String {
 fn provenance_rows(rows: &[Value], staging: Option<&str>) -> String {
     let mut html = String::from("<div class=\"rows\">");
     for row in rows {
-        let kind = row["kind"].as_str().unwrap_or("");
+        let kind = kind_label(row["kind"].as_str().unwrap_or(""));
         let album = row["album"]
             .as_str()
             .filter(|text| !text.is_empty())
@@ -666,7 +685,7 @@ fn duplicate_rows(groups: &[Value], staging: Option<&str>) -> String {
         let mut sources = String::new();
         if let Some(list) = group["sources"].as_array() {
             for source in list {
-                let kind = source["kind"].as_str().unwrap_or("");
+                let kind = kind_label(source["kind"].as_str().unwrap_or(""));
                 let album = source["album"].as_str().unwrap_or("");
                 let contributor = source["contributor"].as_str().unwrap_or("");
                 let original = source["original_path"].as_str().unwrap_or("");
@@ -848,7 +867,7 @@ fn ratings_page(library: &Library) -> String {
         format!("<p class=\"error\">{}</p>", html_escape(&error))
     };
     let body = format!(
-        r#"<p class="lead" id="keys">Keys 0–5 rate the selected picture. P picks, X rejects, U clears the flag, F toggles favorite. A key here is you, so it stores the note. An agent note_set stays a plan until --apply.</p>
+        r#"<p class="lead" id="keys">Select a picture. Keys 0–5 set the stars. P marks a pick, X marks a reject, U clears that mark, and F marks a favorite.</p>
 <p class="state" id="state">Ratings</p>
 {error_html}
 {grid}
@@ -944,7 +963,7 @@ fn albums_page(library: &Library, path: &str) -> String {
                     detail.push_str("<ul class=\"gaps\">");
                     for gap in gaps {
                         let path = gap["original_path"].as_str().unwrap_or("");
-                        let reason = gap["reason"].as_str().unwrap_or("");
+                        let reason = gap_reason(gap["reason"].as_str().unwrap_or(""));
                         detail.push_str(&format!(
                             "<li>{} — {}</li>",
                             html_escape(path),
@@ -982,6 +1001,14 @@ fn albums_page(library: &Library, path: &str) -> String {
     )
 }
 
+fn gap_reason(reason: &str) -> &str {
+    match reason {
+        "no provenance row" => "Not copied into the library yet",
+        "missing file" => "Missing from the library",
+        other => other,
+    }
+}
+
 fn album_source(album: &Value) -> String {
     let origin = album["origin"].as_str().unwrap_or("");
     let from = album["from"].as_str().unwrap_or("");
@@ -990,17 +1017,17 @@ fn album_source(album: &Value) -> String {
     } else if from.to_ascii_lowercase().contains(".photoslibrary") {
         "Photos library".to_string()
     } else if origin == "imported" {
-        "Account export".to_string()
+        "Imported".to_string()
     } else {
         origin.to_string()
     }
 }
 
 const ALBUM_IMPORT: &str = r#"<form id="album-import">
-<p class="meta">Read albums from a folder. The folder stays where it is. A Photos library database is copied out, checked, and only that copy is opened.</p>
+<p class="meta">Choose a Takeout folder or a Photos library. Albumen only reads it. A Photos library is copied aside and checked before its albums are read.</p>
 <label>Folder <input id="album-from" name="from" type="text" spellcheck="false" autocomplete="off"></label>
-<label>Kind <select id="album-kind" name="kind">
-<option value="account-export">Takeout or account export</option>
+<label>Type <select id="album-kind" name="kind">
+<option value="account-export">Takeout folder</option>
 <option value="photos-library">Photos library</option>
 </select></label>
 <button type="submit">Read albums</button>
@@ -1047,19 +1074,22 @@ fn smart_page(library: &Library, path: &str) -> String {
     if let Some(matches) = listed.get("matches").and_then(Value::as_array) {
         for item in matches {
             let path = item["path"].as_str().unwrap_or("");
-            let sha = item["sha256"].as_str().unwrap_or("");
             let reason = if item["album_gap"].as_bool() == Some(true) {
-                "album gap"
+                "Missing from the library"
             } else if item["capture_conflict"].as_bool() == Some(true) {
-                "capture times differ"
+                "Capture times differ"
             } else {
                 ""
             };
+            let note = if reason.is_empty() {
+                String::new()
+            } else {
+                format!("<p class=\"meta\">{}</p>", html_escape(reason))
+            };
             rows.push_str(&format!(
-                "<article class=\"match\"><p>{}</p><p class=\"meta\">{}</p><p class=\"meta\">{}</p></article>",
+                "<article class=\"match\"><p>{}</p>{note}</article>",
                 html_escape(path),
-                html_escape(sha),
-                html_escape(reason)
+                note = note,
             ));
         }
     }
@@ -1088,22 +1118,22 @@ fn smart_page(library: &Library, path: &str) -> String {
 }
 
 const SMART_FORM: &str = r#"<form id="smart-save">
-<p class="meta">Save a rule in the data folder. Needs review stays built in.</p>
+<p class="meta">Save which pictures belong here. Needs review is always listed.</p>
 <label>Name <input id="smart-name" name="name" type="text" autocomplete="off"></label>
-<label>Field <select id="smart-field">
-<option value="rating">rating</option>
-<option value="flag">flag</option>
+<label>Pictures where <select id="smart-field">
+<option value="rating">the stars</option>
+<option value="flag">the mark</option>
 <option value="favorite">favorite</option>
-<option value="captured">captured</option>
-<option value="album">album</option>
-<option value="event">event</option>
+<option value="captured">the date</option>
+<option value="album">the album</option>
+<option value="event">the event</option>
 </select></label>
-<label>Compare <select id="smart-cmp">
-<option value="eq">eq</option>
-<option value="gte">gte</option>
-<option value="lte">lte</option>
+<label>Match <select id="smart-cmp">
+<option value="eq">is</option>
+<option value="gte">is at least</option>
+<option value="lte">is at most</option>
 </select></label>
-<label>Value <input id="smart-value" type="text" autocomplete="off"></label>
+<label>Looking for <input id="smart-value" type="text" autocomplete="off"></label>
 <button type="submit">Save smart album</button>
 <p class="state" id="smart-save-state"></p>
 </form>"#;
@@ -1137,7 +1167,7 @@ if (smartForm) {
         return;
       }
       const state = document.getElementById("smart-save-state");
-      if (state) state.textContent = body.error || "Saved rules stay a plan until the window accepts them.";
+      if (state) state.textContent = body.error || "That album was not saved.";
     });
   });
 }
@@ -1321,10 +1351,11 @@ fn agents_page(library: &Library) -> String {
 }}"#
     );
     let body = format!(
-        r#"<p>An agent uses the same library and the same data folder over stdio. There is no network listener.</p>
-<p>This window does not call person_confirm, person_set_birthdate, or person_propagate.</p>
+        r#"<p>An agent on this computer uses this same library and these same notes. Nothing here is sent over the network.</p>
+<p>This window does not confirm a name, set a birthdate, or suggest other faces.</p>
+<p>Paste this into the agent's settings.</p>
 <pre class="match">{snippet}</pre>
-<p class="meta">Add <code>--apply</code> only for a session that should write. The apply gate is unchanged.</p>"#,
+<p class="meta">The sample only reads. Give the session permission to save when it should keep changes.</p>"#,
         snippet = html_escape(&snippet)
     );
     layout(
@@ -1364,11 +1395,11 @@ fn diagnostics_page(library: &Library) -> String {
         recent = "<li>No log lines yet.</li>".to_string();
     }
     let body = format!(
-        r#"<p>This page is drawn on this computer. Activity stays in the data folder.</p>
-<article class="match"><p>Job: {job} ({state})</p><p>Files scanned: {scanned}</p><p>Files read per second: {rate:.1}</p><p>Preview cache: {cache} bytes</p><p>Data folder: {disk} bytes</p></article>
+        r#"<p>This page is drawn on this computer. Activity stays with Albumen's notes.</p>
+<article class="match"><p>Activity: {job} ({state})</p><p>Files scanned: {scanned}</p><p>Files read per second: {rate:.1}</p><p>Preview cache: {cache} bytes</p><p>Notes folder: {disk} bytes</p></article>
 <h2>Recent</h2>
 <ul class="gaps">{recent}</ul>
-<p><a href="/diagnostics-report">Save report</a> · <a href="/diagnostics-report?redact=1">Save report with paths redacted</a></p>"#
+<p><a href="/diagnostics-report">Save report</a> · <a href="/diagnostics-report?redact=1">Save report without file paths</a></p>"#
     );
     layout(
         library,
@@ -1411,7 +1442,7 @@ fn export_page(library: &Library, path: &str) -> String {
     let listed = albumen_mcp::selection::describe(library.root(), &args)
         .unwrap_or_else(|err| json!({"error": err}));
     let mut body = String::from(
-        "<p>Captions use confirmed names. export_pdf writes this list. This page does not copy a file.</p>",
+        "<p>Captions use names you have confirmed. This list does not copy a photo.</p>",
     );
     if let Some(error) = listed.get("error").and_then(Value::as_str) {
         body.push_str(&format!("<p class=\"error\">{}</p>", html_escape(error)));
@@ -1452,8 +1483,13 @@ fn export_page(library: &Library, path: &str) -> String {
     } else {
         html_escape(&missing)
     };
+    let unnamed_label = if unnamed == 1 {
+        "1 file has no confirmed name.".to_string()
+    } else {
+        format!("{unnamed} files have no confirmed name.")
+    };
     body.push_str(&format!(
-        "<p>{unnamed} files have no confirmed name. Missing a birthdate: {missing}</p>"
+        "<p>{unnamed_label} Missing a birthdate: {missing}</p>"
     ));
     layout(
         library,
@@ -1491,7 +1527,7 @@ fn places_page(library: &Library, path: &str) -> String {
         }
     }
     let notice = if tiles {
-        "<p id=\"tiles-notice\">Online tiles send these locations off this computer. None are loaded.</p>"
+        "<p id=\"tiles-notice\">A map from the internet would send these locations off this computer. None is loaded.</p>"
     } else {
         ""
     };
@@ -1521,7 +1557,7 @@ fn places_page(library: &Library, path: &str) -> String {
 <line x1="320" y1="0" x2="320" y2="320" stroke="#333"></line>
 {dots}
 </svg>
-<p class="meta">This map is drawn here. It does not fetch tiles.</p>"##,
+<p class="meta">This map is drawn on this computer. It does not load a map from the internet.</p>"##,
             missing = html_escape(&missing),
             notice = notice,
             error_html = error_html,
@@ -1577,15 +1613,14 @@ fn people_page(library: &Library) -> String {
         .call("faces_status", &json!({}))
         .unwrap_or_else(|err| json!({"error": err}));
     let mut body = String::from(
-        "<p>This page lists ranked candidates. It does not write a name. person_confirm with confirm true writes the data folder only.</p>",
+        "<p>These are suggestions for names you have already confirmed. This page does not save a name.</p>",
     );
     if !status["cutoff"].is_number() {
-        body.push_str("<p class=\"empty\">This library has no cutoff for this model. faces_calibrate writes one.</p>");
+        body.push_str("<p class=\"empty\">This library has no match threshold yet.</p>");
     } else {
         body.push_str(&format!(
-            "<p>Cutoff {} for {}.</p>",
-            status["cutoff"],
-            html_escape(status["model_id"].as_str().unwrap_or(""))
+            "<p>Suggestions at or above {}.</p>",
+            status["cutoff"]
         ));
         let sheet = library
             .call("contact_sheet", &json!({"limit": 500}))
@@ -1617,11 +1652,11 @@ fn people_page(library: &Library) -> String {
                     .call("person_age", &json!({"name": name, "sha256": sha}))
                     .unwrap_or_else(|err| json!({"error": err}));
                 let years = if age["age_years"].is_number() {
-                    age["age_years"].to_string()
+                    format!("Age {}", age["age_years"])
                 } else {
-                    "blank".to_string()
+                    "Age unknown".to_string()
                 };
-                body.push_str(&format!("<p>age {years}</p>"));
+                body.push_str(&format!("<p>{years}</p>"));
             }
             let listed = library
                 .call("person_propagate", &json!({"name": name}))
@@ -1632,7 +1667,7 @@ fn people_page(library: &Library) -> String {
                 .cloned()
                 .unwrap_or_default();
             if candidates.is_empty() {
-                body.push_str("<p class=\"empty\">No candidates at or above the cutoff.</p>");
+                body.push_str("<p class=\"empty\">No further suggestions.</p>");
             }
             for candidate in candidates {
                 let review = if candidate["uncertain"].as_bool() == Some(true) {
@@ -1665,8 +1700,12 @@ fn faces_page(library: &Library) -> String {
         Err(err) => json!({"error": err}),
     };
     let error = status.get("error").and_then(Value::as_str).unwrap_or("");
-    let faces = status["faces"].as_u64().unwrap_or(0);
-    let clusters = status["clusters"].as_u64().unwrap_or(0);
+    let faces_label = counted(status["faces"].as_u64().unwrap_or(0), "face", "faces");
+    let clusters_label = counted(
+        status["clusters"].as_u64().unwrap_or(0),
+        "cluster",
+        "clusters",
+    );
     let model = status["model_id"].as_str().unwrap_or("");
     let error_html = if error.is_empty() {
         String::new()
@@ -1679,7 +1718,7 @@ fn faces_page(library: &Library) -> String {
         "faces",
         &json!({}),
         &format!(
-            "<h2>Faces</h2>{error_html}<p id=\"faces\">{faces} faces in {clusters} clusters</p><p class=\"meta\">Model {model}. The synthetic backend does not download weights. YuNet and SFace download only after consent.</p>"
+            "<h2>Faces</h2>{error_html}<p id=\"faces\">{faces_label} in {clusters_label}</p><p class=\"meta\">Grouping stays on this computer.</p><p class=\"meta\">{model}</p>"
         ),
     )
 }
@@ -1697,8 +1736,8 @@ fn events_page(library: &Library) -> String {
             let name = event["name"].as_str().unwrap_or("");
             let start = event["start"].as_str().unwrap_or("");
             let end = event["end"].as_str().unwrap_or("");
-            let span = if start.is_empty() {
-                "Undated".to_string()
+            let dates = if start.is_empty() {
+                String::new()
             } else if start == end {
                 start.to_string()
             } else {
@@ -1709,6 +1748,11 @@ fn events_page(library: &Library) -> String {
                 "1 photo".to_string()
             } else {
                 format!("{count} photos")
+            };
+            let subtitle = if dates.is_empty() || dates == name {
+                count_label.clone()
+            } else {
+                format!("{dates} · {count_label}")
             };
             let path = event["path"].as_str().unwrap_or("");
             let thumb = if path.is_empty() {
@@ -1741,13 +1785,12 @@ fn events_page(library: &Library) -> String {
             }
             let order = event["order"].as_u64().unwrap_or(0);
             cards.push_str(&format!(
-                r#"<article class="event" draggable="true" data-id="{id}" data-name="{name}" data-order="{order}"><div class="gap" data-before="{id}"></div>{thumb}<h2>{name}</h2><p class="span">{span}</p><p class="count">{count_label}</p>{split}</article>"#,
+                r#"<article class="event" draggable="true" data-id="{id}" data-name="{name}" data-order="{order}"><div class="gap" data-before="{id}"></div>{thumb}<h2>{name}</h2><p class="span">{subtitle}</p>{split}</article>"#,
                 id = attr_escape(id),
                 name = attr_escape(name),
                 order = order,
                 thumb = thumb,
-                span = html_escape(&span),
-                count_label = count_label,
+                subtitle = html_escape(&subtitle),
                 split = split,
             ));
         }
@@ -1763,7 +1806,7 @@ fn events_page(library: &Library) -> String {
         format!("<p class=\"error\">{}</p>", html_escape(error))
     };
     let body = format!(
-        r#"<p class="lead">Drag one event onto another to merge. Drop it on the line above an event to reorder. Split puts the later photos in a new event. The folders stay where they are.</p>
+        r#"<p class="lead">Drag one event onto another to combine them. Drop it on the line above an event to change the order. Split keeps the later photos as their own event. The photo folders stay where they are.</p>
 <p class="state" id="state">Events</p>
 {error_html}
 {grid}
@@ -1911,10 +1954,16 @@ pre {{ white-space: pre-wrap; color: #c5cad3; font: 13px/1.4 ui-monospace, monos
 <article id="note"><h2>Save a note</h2><p class="state">{note_state}</p><p id="note-detail">{note_detail}</p></article>
 <article id="name"><h2>Confirm a name</h2><p class="state">{name_state}</p><p id="name-detail">{name_detail}</p></article>
 <p id="library">The library is unchanged.</p>
-<pre id="raw">{raw}</pre>
 </main>
 <script>
 const confirm = {confirm_js};
+function plain(value) {{
+  if (!value) return "";
+  if (value.needs_confirm) return "A name is saved only after you confirm it.";
+  if (value.dry_run) return "";
+  if (value.applied) return "Ready. This check does not change the photo library.";
+  return value.error || "";
+}}
 async function call(action, confirm) {{
   const token = document.querySelector('meta[name="albumen-csrf"]');
   const r = await fetch('/api/apply-check', {{
@@ -1928,38 +1977,47 @@ async function call(action, confirm) {{
   }});
   return r.json();
 }}
-call('note', false).then(v => {{ document.getElementById('note-detail').textContent = v.detail || v.error; }});
-call('confirm_name', confirm).then(v => {{ document.getElementById('name-detail').textContent = v.detail || v.error; document.documentElement.dataset.ready = '1'; }});
+call('note', false).then(v => {{ document.getElementById('note-detail').textContent = plain(v); }});
+call('confirm_name', confirm).then(v => {{ document.getElementById('name-detail').textContent = plain(v); document.documentElement.dataset.ready = '1'; }});
 </script>
 </body></html>"#,
-        lead = if apply {
-            "This process was started with --apply. A name still waits until you confirm it."
+        lead = if !apply {
+            "Nothing is saved yet. The library is unchanged."
+        } else if name.get("needs_confirm").and_then(Value::as_bool) == Some(true) {
+            "A name waits until you confirm it. The library is unchanged."
         } else {
-            "This process was started without --apply. Writes stay a plan."
+            "Ready. The library is unchanged."
         },
         note_state = state_label(note),
-        note_detail = json_str(note, "detail"),
+        note_detail = gate_detail(note),
         name_state = state_label(name),
-        name_detail = json_str(name, "detail"),
-        raw = html_escape(&format!("{note}\n{name}")),
+        name_detail = gate_detail(name),
         confirm_js = if confirm { "true" } else { "false" },
     )
+}
+
+fn gate_detail(value: &Value) -> String {
+    if value.get("needs_confirm").and_then(Value::as_bool) == Some(true) {
+        "A name is saved only after you confirm it.".to_string()
+    } else if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
+        String::new()
+    } else if value.get("applied").and_then(Value::as_bool) == Some(true) {
+        "Ready. This check does not change the photo library.".to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn state_label(value: &Value) -> &'static str {
     if value.get("needs_confirm").and_then(Value::as_bool) == Some(true) {
         "Waiting for you"
     } else if value.get("dry_run").and_then(Value::as_bool) == Some(true) {
-        "Plan"
+        "Not saved"
     } else if value.get("applied").and_then(Value::as_bool) == Some(true) {
-        "Gate open"
+        "Ready"
     } else {
-        "Plan"
+        "Not saved"
     }
-}
-
-fn json_str(value: &Value, key: &str) -> String {
-    html_escape(value.get(key).and_then(Value::as_str).unwrap_or(""))
 }
 
 fn html_escape(text: &str) -> String {

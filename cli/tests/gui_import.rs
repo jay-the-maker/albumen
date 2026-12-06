@@ -50,8 +50,8 @@ fn the_page_imports_and_shows_provenance() {
         encode(staging.to_str().unwrap())
     );
     let plan = get(&plain.url, &plan_path);
-    assert!(plan.contains(">Plan</p>"), "{plan}");
-    assert!(plan.contains("Plan: 1 to copy"), "{plan}");
+    assert!(plan.contains(">Not saved</p>"), "{plan}");
+    assert!(plan.contains("1 to copy"), "{plan}");
     assert!(!staging.join("Album/photo.jpg").exists());
 
     let open = start(&library, &home, true);
@@ -68,7 +68,7 @@ fn the_page_imports_and_shows_provenance() {
         encode(staging.to_str().unwrap())
     );
     let prov = get(&open.url, &prov_path);
-    assert!(prov.contains(">Provenance</p>"), "{prov}");
+    assert!(prov.contains(">History</p>"), "{prov}");
     assert!(prov.contains("contributor-a"), "{prov}");
     assert!(prov.contains("folder"), "{prov}");
     assert!(prov.contains("Album"), "{prov}");

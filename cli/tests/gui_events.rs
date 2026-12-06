@@ -43,6 +43,14 @@ fn the_window_merges_and_splits_events() {
     assert!(page.contains(">Events</p>"), "{page}");
     assert!(page.contains("2018-05-06"), "{page}");
     assert!(page.contains("2020-09-13"), "{page}");
+    assert!(
+        page.contains("<h2>2018-05-06</h2><p class=\"span\">1 photo</p>"),
+        "{page}"
+    );
+    assert!(
+        page.contains("<h2>2020-09-13</h2><p class=\"span\">1 photo</p>"),
+        "{page}"
+    );
     assert!(page.contains("albumen-csrf"), "{page}");
     assert!(page.contains(">Library</h2>"), "{page}");
     assert!(page.contains("background: #000"), "{page}");
@@ -81,7 +89,11 @@ fn the_window_merges_and_splits_events() {
     assert!(merged.contains("\"applied\":true"), "{merged}");
     assert!(merged.contains("\"gate\":\"window\""), "{merged}");
     let after = get(&open.url, "/?view=events");
-    assert!(after.contains("Reunion"), "{after}");
+    assert!(after.contains("<h2>Reunion</h2>"), "{after}");
+    assert!(
+        after.contains("2018-05-06 – 2020-09-13 · 2 photos"),
+        "{after}"
+    );
     assert!(after.contains(">Split</button>"), "{after}");
     shoot(&open.url, "/?view=events", "events-merged.png");
 

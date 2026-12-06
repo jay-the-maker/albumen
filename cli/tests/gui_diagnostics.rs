@@ -42,10 +42,10 @@ fn agents_and_diagnostics_are_local() {
     assert!(agents.contains("mcpServers"), "{agents}");
     assert!(agents.contains("albumen-mcp"), "{agents}");
     assert!(agents.contains("ALBUMEN_HOME"), "{agents}");
-    assert!(agents.contains("does not call person_confirm"), "{agents}");
+    assert!(agents.contains("does not confirm a name"), "{agents}");
     assert!(!agents.contains("action=\"person_confirm\""));
     let page = get(&open.url, "/?view=diagnostics");
-    assert!(page.contains("Job: browse"), "{page}");
+    assert!(page.contains("Activity: browse"), "{page}");
     assert!(page.contains("Save report"), "{page}");
     assert!(
         page.contains("Nothing") || page.contains("this computer") || page.contains("data folder"),

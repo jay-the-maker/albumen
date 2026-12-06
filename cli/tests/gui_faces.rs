@@ -74,7 +74,7 @@ fn the_faces_page_shows_the_synthetic_run() {
     .1;
     assert!(ran.contains("\"applied\":true"), "{ran}");
     let shown = get(&open.url, "/?view=faces");
-    assert!(shown.contains("1 faces in 1 clusters"), "{shown}");
+    assert!(shown.contains("1 face in 1 cluster"), "{shown}");
     assert!(shown.contains("synthetic-1"), "{shown}");
     shoot(&open.url, "/?view=faces", "faces-status.png");
     let sheet = get(&open.url, "/?view=contact&cluster=c0");

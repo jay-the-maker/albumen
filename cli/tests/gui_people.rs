@@ -84,11 +84,11 @@ fn the_people_page_lists_candidates_and_writes_nothing() {
 
     let open = start(&library, &home);
     let page = get(&open.url, "/?view=people");
-    assert!(page.contains("does not write a name"), "{page}");
+    assert!(page.contains("does not save a name"), "{page}");
     assert!(page.contains("table-one"), "{page}");
     assert!(page.contains("ready"), "{page}");
-    assert!(page.contains("age 10"), "{page}");
-    assert!(page.contains("age blank"), "{page}");
+    assert!(page.contains("Age 10"), "{page}");
+    assert!(page.contains("Age unknown"), "{page}");
     let host = open.url.trim_start_matches("http://").trim_end_matches('/');
     let (headers, token_page) = exchange(&open.url, "GET", "/?view=people", "", "");
     let cookie = headers

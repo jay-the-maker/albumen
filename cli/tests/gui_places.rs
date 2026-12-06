@@ -38,7 +38,10 @@ fn the_map_is_local_and_counts_photos_without_a_location() {
     assert!(page.contains("Places"), "{page}");
     assert!(page.contains("1 photo has no location"), "{page}");
     assert!(page.contains("class=\"dot\""), "{page}");
-    assert!(page.contains("does not fetch tiles"), "{page}");
+    assert!(
+        page.contains("does not load a map from the internet"),
+        "{page}"
+    );
     assert!(
         !page.contains("http://") && !page.contains("https://"),
         "{page}"
@@ -48,10 +51,10 @@ fn the_map_is_local_and_counts_photos_without_a_location() {
 
     let opted = get(&open.url, "/?view=places&tiles=1");
     assert!(
-        opted.contains("Online tiles send these locations off this computer"),
+        opted.contains("A map from the internet would send these locations off this computer"),
         "{opted}"
     );
-    assert!(opted.contains("None are loaded"), "{opted}");
+    assert!(opted.contains("None is loaded"), "{opted}");
     assert!(
         !opted.contains("http://") && !opted.contains("https://"),
         "{opted}"

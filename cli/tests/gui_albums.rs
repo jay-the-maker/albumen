@@ -116,7 +116,7 @@ fn the_sidebar_lists_imported_and_user_albums() {
         .unwrap_or("");
     let detail = get(&open.url, &format!("/?view=albums&id={id}"));
     assert!(
-        detail.contains("no provenance row") || detail.contains("Trip/later.jpg"),
+        detail.contains("Not copied into the library yet") || detail.contains("Trip/later.jpg"),
         "{detail}"
     );
     shoot(
@@ -171,7 +171,7 @@ fn the_window_reads_a_takeout_tree() {
     assert!(imported.contains("\"Coast\""), "{imported}");
     let page = get(&open.url, "/?view=albums");
     assert!(page.contains("Coast"), "{page}");
-    assert!(page.contains("Account export"), "{page}");
+    assert!(page.contains("Imported"), "{page}");
     shoot(&open.url, "/?view=albums", "albums-takeout.png");
     assert_eq!(sha256_hex(&album.join("kept.jpg")).unwrap(), before);
     assert!(home.join("albums.json").is_file());

@@ -33,19 +33,28 @@ fn the_page_calls_apply_check_and_the_library_stays() {
 
     let plan = start(&library, false);
     let plan_html = get(&plan.url, "/?confirm=1");
-    assert!(plan_html.contains("Writes stay a plan."), "{plan_html}");
-    assert!(plan_html
-        .contains("This stays a plan until albumen-mcp is started with --apply or --execute."));
-    assert!(plan_html.contains(">Plan</p>"));
-    assert!(plan_html.contains("The library is unchanged."));
+    assert!(plan_html.contains("Nothing is saved yet."), "{plan_html}");
+    assert!(plan_html.contains(">Not saved</p>"), "{plan_html}");
+    assert!(
+        plan_html.contains("The library is unchanged."),
+        "{plan_html}"
+    );
+    assert!(!plan_html.contains("--apply"), "{plan_html}");
+    assert!(!plan_html.contains("albumen-mcp"), "{plan_html}");
 
     let open = start(&library, true);
     let waiting = get(&open.url, "/");
     assert!(waiting.contains("Waiting for you"), "{waiting}");
-    assert!(waiting.contains("A name stays a plan until you pass confirm true."));
-    assert!(waiting.contains("Gate open"));
+    assert!(
+        waiting.contains("A name is saved only after you confirm it."),
+        "{waiting}"
+    );
+    assert!(waiting.contains(">Ready</p>"), "{waiting}");
     let confirmed = get(&open.url, "/?confirm=1");
-    assert!(confirmed.contains("The gate is open. This check writes nothing in the library."));
+    assert!(
+        confirmed.contains("Ready. This check does not change the photo library."),
+        "{confirmed}"
+    );
     assert!(!confirmed.contains("Waiting for you"), "{confirmed}");
 
     let posted = post(&open.url, r#"{"action":"confirm_name","confirm":true}"#);

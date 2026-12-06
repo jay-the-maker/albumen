@@ -45,10 +45,9 @@ fn the_window_rates_a_picture_without_the_process_flag() {
     let page = get(&open.url, "/?view=ratings");
     assert!(page.contains(">Ratings</p>"), "{page}");
     assert!(page.contains("Keys 0–5"), "{page}");
-    assert!(
-        page.contains("An agent note_set stays a plan until --apply."),
-        "{page}"
-    );
+    assert!(page.contains("P marks a pick"), "{page}");
+    assert!(!page.contains("note_set"), "{page}");
+    assert!(!page.contains("--apply"), "{page}");
     assert!(page.contains("class=\"star\""), "{page}");
     assert!(!page.contains("class=\"star on\""), "{page}");
     assert!(page.contains("data-grid=\"dark\""), "{page}");

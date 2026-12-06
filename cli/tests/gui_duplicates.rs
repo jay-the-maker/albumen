@@ -60,13 +60,13 @@ fn the_page_groups_duplicates_without_removing_files() {
         &open.url,
         &import(&synced, "synced-folder", "contributor-b"),
     );
-    assert!(second.contains("verified skip 1"), "{second}");
+    assert!(second.contains("1 already stored."), "{second}");
     let stored = fs::read(staging.join("Album/note.txt")).unwrap();
 
     let plain = start(&library, &home, false);
     let plan_path = format!("/?view=duplicates&refresh=1&to={staging_q}");
     let plan = get(&plain.url, &plan_path);
-    assert!(plan.contains(">Plan</p>"), "{plan}");
+    assert!(plan.contains(">Not saved</p>"), "{plan}");
     assert!(plan.contains("No file is removed."), "{plan}");
     assert!(plan.contains("contributor-a"), "{plan}");
     assert!(plan.contains("contributor-b"), "{plan}");
@@ -74,7 +74,7 @@ fn the_page_groups_duplicates_without_removing_files() {
     shoot(&plain.url, &plan_path, "duplicates-plan.png");
 
     let indexed = get(&open.url, &plan_path);
-    assert!(indexed.contains(">Indexed</p>"), "{indexed}");
+    assert!(indexed.contains(">Saved</p>"), "{indexed}");
     assert!(indexed.contains("No file is removed."), "{indexed}");
     assert!(indexed.contains("<article class=\"row\""), "{indexed}");
     assert!(indexed.contains("<details id=\"raw\">"), "{indexed}");
