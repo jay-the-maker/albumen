@@ -233,7 +233,7 @@ fun EventPictures(
 ) {
     Column(Modifier.fillMaxSize().background(Black)) {
         Text(
-            "Events",
+            "Back",
             color = White,
             modifier = Modifier.clickable(onClick = onBack).padding(horizontal = 16.dp, vertical = 12.dp),
         )
@@ -245,7 +245,7 @@ fun EventPictures(
             modifier = Modifier.padding(horizontal = 16.dp),
         )
         Text(
-            "${event.span}  ${event.countLabel}",
+            event.countLabel,
             color = Grey,
             fontSize = 13.sp,
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
