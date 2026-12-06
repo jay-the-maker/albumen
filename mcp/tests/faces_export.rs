@@ -14,8 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use albumen_ingest::sha256_hex;
 use albumen_mcp::faces::export::{
-    export_with, prepare_pinned_models, verify_model_file, FaceEncoder, FaceHit, Request,
-    CSV_HEADER,
+    export_with, prepare_pinned_models, verify_model_file, write_missing_crops, FaceEncoder,
+    FaceHit, Request, CSV_HEADER,
 };
 use albumen_mcp::faces::YUNET_SHA256;
 use image::codecs::jpeg::JpegEncoder;
@@ -438,6 +438,203 @@ fn two_roots_keep_their_bytes_and_prefix_shared_names() {
     let by_path = rows_by_path(&rows[1..]);
     assert_eq!(by_path["one/a.jpg"][7], "2020-c001");
     assert_eq!(by_path["two/a.png"][7], "2020-c002");
+}
+
+#[test]
+fn crops_only_fills_gaps_and_leaves_existing_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("photos");
+    let out = tmp.path().join("out");
+    let data = tmp.path().join("data");
+    fs::create_dir_all(&root).unwrap();
+    write_png(
+        &root.join("red.png"),
+        paint(16, 16, [255, 0, 0], [40, 0, 0]),
+        Some("2022:03:04 05:06:07"),
+        MTIME_1999,
+    );
+    write_png(
+        &root.join("blue,name.png"),
+        paint(16, 16, [0, 0, 255], [0, 0, 40]),
+        Some("2022:03:04 05:06:07"),
+        MTIME_1999,
+    );
+    set_mtime(&root, MTIME_1999);
+    let before_root = signature(&root);
+    let mut paint = Paint {
+        calls: 0,
+        seen: Vec::new(),
+    };
+    let report = export_with(
+        &Request {
+            roots: std::slice::from_ref(&root),
+            out: &out,
+            data_dir: &data,
+            model_id: "mock",
+        },
+        &mut paint,
+        &mut |_| {},
+    )
+    .unwrap();
+    let csv_bytes = fs::read(&report.csv).unwrap();
+    let mut crops = crop_jpegs(&out.join("crops"));
+    assert_eq!(crops.len(), 2, "{crops:?}");
+    let missing = crops.remove(0);
+    let kept = crops.remove(0);
+    let missing_bytes = fs::read(&missing).unwrap();
+    fs::remove_file(&missing).unwrap();
+    fs::write(&kept, b"KEEP").unwrap();
+    let outside = tmp.path().join("outside.txt");
+    fs::write(&outside, b"stay").unwrap();
+
+    let filled =
+        write_missing_crops(std::slice::from_ref(&root), &out, &report.csv, &mut |_| {}).unwrap();
+    assert_eq!(filled.written, 1);
+    assert_eq!(filled.kept, 1);
+    assert_eq!(filled.skipped, 0);
+    assert_eq!(fs::read(&missing).unwrap(), missing_bytes);
+    assert_eq!(fs::read(&kept).unwrap(), b"KEEP");
+    assert_eq!(fs::read(&report.csv).unwrap(), csv_bytes);
+    assert_eq!(signature(&root), before_root);
+    assert_eq!(fs::read(&outside).unwrap(), b"stay");
+    assert!(
+        missing.starts_with(&out),
+        "crop {} is outside {}",
+        missing.display(),
+        out.display()
+    );
+
+    let again = write_missing_crops(&[root], &out, &report.csv, &mut |_| {}).unwrap();
+    assert_eq!(again.written, 0);
+    assert_eq!(again.kept, 2);
+    assert_eq!(again.skipped, 0);
+    assert_eq!(fs::read(&missing).unwrap(), missing_bytes);
+    assert_eq!(fs::read(&kept).unwrap(), b"KEEP");
+    assert_eq!(fs::read(&report.csv).unwrap(), csv_bytes);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_heic_crop_uses_the_oriented_imageio_frame() {
+    use albumen_mcp::faces::export::encode_heic_fixture;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("photos");
+    let out = tmp.path().join("out");
+    fs::create_dir_all(&root).unwrap();
+    let stored = quadrants(64, 48);
+    let bytes = encode_heic_fixture(&stored, 6, Some("2022:07:04 01:02:03")).unwrap();
+    let heic = root.join("frame.heic");
+    fs::write(&heic, &bytes).unwrap();
+    let before = sha256_hex(&heic).unwrap();
+    let mut encoder = TopLeftHalf { seen: None };
+    let report = export_with(
+        &Request {
+            roots: &[root],
+            out: &out,
+            data_dir: &tmp.path().join("data"),
+            model_id: "mock",
+        },
+        &mut encoder,
+        &mut |_| {},
+    )
+    .unwrap();
+    let (width, height) = encoder.seen.expect("HEIC was decoded for detection");
+    assert!(
+        height > width,
+        "orientation 6 should be portrait at detection, got {width}x{height}"
+    );
+    let crops = crop_jpegs(&report.crops);
+    assert_eq!(crops.len(), 1, "{crops:?}");
+    assert!(crops[0].starts_with(&out));
+    let crop = image::load_from_memory(&fs::read(&crops[0]).unwrap())
+        .unwrap()
+        .to_rgb8();
+    let mean = mean_rgb(&crop);
+    assert!(
+        mean[2] > 140
+            && mean[2] > mean[0].saturating_add(40)
+            && mean[2] > mean[1].saturating_add(40),
+        "the upright top-left crop should be blue, saw {mean:?}"
+    );
+    assert_eq!(sha256_hex(&heic).unwrap(), before);
+}
+
+#[cfg(target_os = "macos")]
+struct TopLeftHalf {
+    seen: Option<(u32, u32)>,
+}
+
+#[cfg(target_os = "macos")]
+impl FaceEncoder for TopLeftHalf {
+    fn encode(&mut self, image: &RgbImage) -> Result<Vec<FaceHit>, String> {
+        let (width, height) = image.dimensions();
+        self.seen = Some((width, height));
+        Ok(vec![FaceHit {
+            x: 0.0,
+            y: 0.0,
+            w: (width / 2) as f32,
+            h: (height / 2) as f32,
+            confidence: 0.9,
+            embedding: vec![1.0, 0.0, 0.0],
+        }])
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn quadrants(width: u32, height: u32) -> RgbImage {
+    let mut image = RgbImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let color = match (x < width / 2, y < height / 2) {
+                (true, true) => Rgb([220, 10, 10]),
+                (false, true) => Rgb([10, 220, 10]),
+                (true, false) => Rgb([10, 10, 220]),
+                (false, false) => Rgb([240, 240, 240]),
+            };
+            image.put_pixel(x, y, color);
+        }
+    }
+    image
+}
+
+#[cfg(target_os = "macos")]
+fn mean_rgb(image: &RgbImage) -> [u8; 3] {
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for pixel in image.pixels() {
+        sum[0] += u64::from(pixel.0[0]);
+        sum[1] += u64::from(pixel.0[1]);
+        sum[2] += u64::from(pixel.0[2]);
+        count += 1;
+    }
+    [
+        (sum[0] / count) as u8,
+        (sum[1] / count) as u8,
+        (sum[2] / count) as u8,
+    ]
+}
+
+fn crop_jpegs(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    collect_jpegs(dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_jpegs(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_jpegs(&path, out);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("jpg") {
+            out.push(path);
+        }
+    }
 }
 
 fn paint(width: u32, height: u32, corner: [u8; 3], marker: [u8; 3]) -> RgbImage {

@@ -21,7 +21,8 @@
 //!
 //! JPEG and PNG are decoded on every platform. On macOS, HEIC, CR3, and DNG
 //! stills are decoded with ImageIO. Elsewhere each of those formats is
-//! counted and skipped. Video is not decoded.
+//! counted and skipped. Video is not decoded. A crop is cut from that same
+//! oriented decode and written as JPEG under `--out/crops`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
@@ -285,7 +286,7 @@ pub fn export_with(
     let embeddings = embeddings_path(request.data_dir);
     write_csv(&csv, &faces)?;
     write_embeddings(&embeddings, request.model_id, &faces)?;
-    write_crops(&opened, &crops, &faces, log)?;
+    write_crops(&opened, &crops, &faces, CropMode::Replace, log)?;
     let clusters = faces
         .iter()
         .map(|face| face.cluster.as_str())
@@ -721,24 +722,105 @@ fn representative_indexes(faces: &[FaceRecord], year: &str, cluster: &str) -> Ve
     picked
 }
 
+/// Crops written or left in place by [`write_missing_crops`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingCrops {
+    pub written: u64,
+    pub kept: u64,
+    pub skipped: u64,
+    pub crops: PathBuf,
+}
+
+/// Write representative crops that are absent, from an existing `faces.csv`.
+///
+/// Detection and clustering are not run. The CSV boxes are already in the
+/// oriented frame. Each still is opened read-only and decoded with
+/// [`decode_still`], the same path detection uses. An existing crop file is
+/// left byte-for-byte. New JPEG crops are written only under `out/crops`.
+pub fn write_missing_crops(
+    roots: &[PathBuf],
+    out: &Path,
+    csv: &Path,
+    log: &mut dyn FnMut(&str),
+) -> Result<MissingCrops, String> {
+    refuse_outputs(roots, out, out)?;
+    let text =
+        std::fs::read_to_string(csv).map_err(|err| format!("reading {}: {err}", csv.display()))?;
+    let mut faces = faces_from_csv(&text)?;
+    let mut opened = Vec::new();
+    let mut seen_roots = BTreeSet::new();
+    for path in roots {
+        let root = SourceRoot::open(path).map_err(|err| err.to_string())?;
+        if !seen_roots.insert(root.canonical().to_path_buf()) {
+            log(&format!(
+                "skipping repeated root {}",
+                root.canonical().display()
+            ));
+            continue;
+        }
+        opened.push(root);
+    }
+    let labels = root_labels(&opened);
+    bind_sources(&mut faces, &opened, &labels);
+    let crops = out.join("crops");
+    let stats = write_crops(&opened, &crops, &faces, CropMode::MissingOnly, log)?;
+    Ok(MissingCrops {
+        written: stats.written,
+        kept: stats.kept,
+        skipped: stats.skipped,
+        crops,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CropMode {
+    /// Write every representative crop.
+    Replace,
+    /// Write a crop only when that file is absent.
+    MissingOnly,
+}
+
+struct CropStats {
+    written: u64,
+    kept: u64,
+    skipped: u64,
+}
+
 fn write_crops(
     roots: &[SourceRoot],
     crops: &Path,
     faces: &[FaceRecord],
+    mode: CropMode,
     log: &mut dyn FnMut(&str),
-) -> Result<(), String> {
+) -> Result<CropStats, String> {
     let mut clusters: BTreeMap<(String, usize, String), ()> = BTreeMap::new();
     for face in faces {
+        if face.cluster.is_empty() {
+            continue;
+        }
         clusters.insert(
             (face.year.clone(), face.cluster_ord, face.cluster.clone()),
             (),
         );
     }
     let mut jobs = Vec::new();
+    let mut stats = CropStats {
+        written: 0,
+        kept: 0,
+        skipped: 0,
+    };
     for (year, _, cluster) in clusters.keys() {
         let mut used = BTreeSet::new();
         for index in representative_indexes(faces, year, cluster) {
             let face = &faces[index];
+            if face.relative.is_empty() {
+                log(&format!(
+                    "crop skipped for {}: the still was not found under --root",
+                    face.path
+                ));
+                stats.skipped += 1;
+                continue;
+            }
             let name = crop_filename(&face.sha256, face.index, &mut used);
             jobs.push((index, name));
         }
@@ -750,6 +832,9 @@ fn write_crops(
             faces[*index].index,
         )
     });
+    if !jobs.is_empty() {
+        dest::create_dir_all(crops).map_err(|err| err.to_string())?;
+    }
     let mut cursor = 0;
     while cursor < jobs.len() {
         let root_index = faces[jobs[cursor].0].root_index;
@@ -761,10 +846,18 @@ fn write_crops(
         {
             end += 1;
         }
-        write_crop_group(roots, crops, faces, &jobs[cursor..end], log)?;
+        write_crop_group(
+            roots,
+            crops,
+            faces,
+            &jobs[cursor..end],
+            mode,
+            &mut stats,
+            log,
+        )?;
         cursor = end;
     }
-    Ok(())
+    Ok(stats)
 }
 
 fn write_crop_group(
@@ -772,13 +865,36 @@ fn write_crop_group(
     crops: &Path,
     faces: &[FaceRecord],
     jobs: &[(usize, String)],
+    mode: CropMode,
+    stats: &mut CropStats,
     log: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
-    let face = &faces[jobs[0].0];
+    let mut pending = Vec::new();
+    for (index, name) in jobs {
+        let face = &faces[*index];
+        let path = match crop_destination(crops, &face.year, &face.cluster, name) {
+            Ok(path) => path,
+            Err(err) => {
+                log(&format!("crop skipped for {}: {err}", face.path));
+                stats.skipped += 1;
+                continue;
+            }
+        };
+        if mode == CropMode::MissingOnly && path.is_file() {
+            stats.kept += 1;
+            continue;
+        }
+        pending.push((*index, path));
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let face = &faces[pending[0].0];
     let bytes = match read_root_file(&roots[face.root_index], &face.relative) {
         Ok(bytes) => bytes,
         Err(err) => {
             log(&format!("crop skipped for {}: {err}", face.path));
+            stats.skipped += pending.len() as u64;
             return Ok(());
         }
     };
@@ -788,24 +904,29 @@ fn write_crop_group(
             "crop skipped for {}: the file changed during the export",
             face.path
         ));
+        stats.skipped += pending.len() as u64;
         return Ok(());
     }
-    let meta = still_meta(&bytes);
-    let image = match decode_oriented(&bytes, meta.orientation) {
-        Ok(image) => image,
+    // The box was measured on this decode. Holding every still until clustering
+    // finishes would grow with the library, so the crop decodes the same bytes
+    // again. One file is in memory at a time.
+    let image = match decode_still(&bytes, extension(&face.relative)) {
+        Ok(still) => still.image,
         Err(err) => {
             log(&format!("crop skipped for {}: {err}", face.path));
+            stats.skipped += pending.len() as u64;
             return Ok(());
         }
     };
-    for (index, name) in jobs {
-        let face = &faces[*index];
+    for (index, path) in pending {
+        let face = &faces[index];
         let (width, height) = image.dimensions();
         if face.x >= width || face.y >= height {
             log(&format!(
                 "crop skipped for {}: the box is outside the image",
                 face.path
             ));
+            stats.skipped += 1;
             continue;
         }
         let w = face.w.min(width - face.x);
@@ -815,13 +936,213 @@ fn write_crop_group(
             Ok(jpeg) => jpeg,
             Err(err) => {
                 log(&format!("crop skipped for {}: {err}", face.path));
+                stats.skipped += 1;
                 continue;
             }
         };
-        let path = crops.join(&face.year).join(&face.cluster).join(name);
         write_bytes(&path, &jpeg)?;
+        stats.written += 1;
     }
     Ok(())
+}
+
+fn crop_destination(
+    crops: &Path,
+    year: &str,
+    cluster: &str,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let year = one_component(year)?;
+    let cluster = one_component(cluster)?;
+    let name = one_component(name)?;
+    let path = crops.join(year).join(cluster).join(name);
+    if let Some(parent) = path.parent() {
+        if parent.exists() {
+            let canon_parent = parent.canonicalize().map_err(|err| err.to_string())?;
+            let canon_crops = crops.canonicalize().map_err(|err| err.to_string())?;
+            if canon_parent != canon_crops && !canon_parent.starts_with(&canon_crops) {
+                return Err("crop path resolves outside --out".to_string());
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn one_component(value: &str) -> Result<&str, String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+    {
+        return Err(format!("refusing crop path component {value}"));
+    }
+    Ok(value)
+}
+
+fn faces_from_csv(text: &str) -> Result<Vec<FaceRecord>, String> {
+    let mut lines = text.lines().filter(|line| !line.is_empty());
+    let header = lines.next().unwrap_or("");
+    if header != CSV_HEADER {
+        return Err("faces.csv header is not the faces export header".to_string());
+    }
+    let mut faces = Vec::new();
+    for (row_index, line) in lines.enumerate() {
+        let fields = parse_csv_line(line);
+        if fields.len() != 10 {
+            return Err(format!(
+                "faces.csv row {} does not have 10 columns",
+                row_index + 2
+            ));
+        }
+        let confidence: f32 = fields[8]
+            .parse()
+            .map_err(|_| format!("faces.csv row {} has a bad confidence", row_index + 2))?;
+        if !confidence.is_finite() {
+            return Err(format!(
+                "faces.csv row {} has a bad confidence",
+                row_index + 2
+            ));
+        }
+        faces.push(FaceRecord {
+            sha256: fields[0].clone(),
+            path: fields[1].clone(),
+            root_index: 0,
+            relative: String::new(),
+            year: fields[2].clone(),
+            index: 0,
+            x: parse_u32(&fields[3], row_index)?,
+            y: parse_u32(&fields[4], row_index)?,
+            w: parse_u32(&fields[5], row_index)?,
+            h: parse_u32(&fields[6], row_index)?,
+            confidence,
+            embedding: Vec::new(),
+            cluster: fields[7].clone(),
+            cluster_ord: cluster_ord_from_id(&fields[7]),
+        });
+    }
+    assign_face_indexes(&mut faces);
+    Ok(faces)
+}
+
+fn parse_u32(value: &str, row_index: usize) -> Result<u32, String> {
+    value
+        .parse()
+        .map_err(|_| format!("faces.csv row {} has a bad box", row_index + 2))
+}
+
+fn cluster_ord_from_id(cluster: &str) -> usize {
+    cluster
+        .rsplit_once("-c")
+        .and_then(|(_, tail)| tail.parse().ok())
+        .unwrap_or(0)
+}
+
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut chars = line.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            quoted = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+/// Face index is per still: higher confidence first, then the box origin.
+/// The CSV does not store the index, and the crop file name does.
+fn assign_face_indexes(faces: &mut [FaceRecord]) {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, face) in faces.iter().enumerate() {
+        groups.entry(face.path.clone()).or_default().push(index);
+    }
+    for indexes in groups.values() {
+        let mut order = indexes.clone();
+        order.sort_by(|&left, &right| {
+            faces[right]
+                .confidence
+                .total_cmp(&faces[left].confidence)
+                .then(faces[left].y.cmp(&faces[right].y))
+                .then(faces[left].x.cmp(&faces[right].x))
+                .then(left.cmp(&right))
+        });
+        for (index, slot) in order.into_iter().enumerate() {
+            faces[slot].index = index;
+        }
+    }
+}
+
+fn bind_sources(faces: &mut [FaceRecord], roots: &[SourceRoot], labels: &[String]) {
+    for face in faces.iter_mut() {
+        if let Some((index, relative)) = find_source(roots, labels, &face.path, &face.sha256) {
+            face.root_index = index;
+            face.relative = relative;
+        }
+    }
+}
+
+fn find_source(
+    roots: &[SourceRoot],
+    labels: &[String],
+    path: &str,
+    sha256: &str,
+) -> Option<(usize, String)> {
+    for (index, root) in roots.iter().enumerate() {
+        let label = labels.get(index).map(String::as_str).unwrap_or("");
+        for relative in relatives_for(label, path) {
+            let Ok(bytes) = read_root_file(root, &relative) else {
+                continue;
+            };
+            if sha256_hex_bytes(&bytes) == sha256 {
+                return Some((index, relative));
+            }
+        }
+    }
+    None
+}
+
+fn relatives_for(label: &str, path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if !label.is_empty() {
+        let prefix = format!("{label}/");
+        if let Some(rest) = path.strip_prefix(&prefix) {
+            if safe_relative_str(rest) {
+                out.push(rest.to_string());
+            }
+        }
+    }
+    if safe_relative_str(path) && !out.iter().any(|item| item == path) {
+        out.push(path.to_string());
+    }
+    out
+}
+
+fn safe_relative_str(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('/')
+        && !path.contains('\0')
+        && path
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 fn crop_filename(sha: &str, index: usize, used: &mut BTreeSet<String>) -> String {

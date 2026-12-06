@@ -35,8 +35,18 @@ pub enum Command {
         /// Folder for models and embeddings.
         ///
         /// Default: `ALBUMEN_HOME`, or the platform data directory.
+        /// Unused with `--crops-only`.
         #[arg(long, value_name = "DIR")]
         data_dir: Option<PathBuf>,
+        /// Write missing crops from faces.csv. Does not detect or cluster.
+        ///
+        /// Reads `<out>/faces.csv` unless `--csv` is set. An existing crop
+        /// file is left unchanged. New crops go under `<out>/crops`.
+        #[arg(long)]
+        crops_only: bool,
+        /// CSV to read with `--crops-only`. Default: `<out>/faces.csv`.
+        #[arg(long, value_name = "FILE", requires = "crops_only")]
+        csv: Option<PathBuf>,
     },
     /// Print the decoded size and corner colors of stills. Writes nothing.
     ///
@@ -56,7 +66,9 @@ pub fn run(command: Command) -> Result<(), IngestError> {
             root,
             out,
             data_dir,
-        } => export(root, out, data_dir),
+            crops_only,
+            csv,
+        } => export(root, out, data_dir, crops_only, csv),
         Command::DecodeCheck { files } => decode_check(&files),
     }
 }
@@ -110,7 +122,16 @@ fn describe_still(path: &Path) -> Result<String, String> {
     ))
 }
 
-fn export(roots: Vec<PathBuf>, out: PathBuf, data_dir: Option<PathBuf>) -> Result<(), IngestError> {
+fn export(
+    roots: Vec<PathBuf>,
+    out: PathBuf,
+    data_dir: Option<PathBuf>,
+    crops_only: bool,
+    csv: Option<PathBuf>,
+) -> Result<(), IngestError> {
+    if crops_only {
+        return export_crops_only(roots, out, csv);
+    }
     let data_dir = match data_dir {
         Some(path) => path,
         None => default_data_dir()?,
@@ -143,6 +164,31 @@ fn export(roots: Vec<PathBuf>, out: PathBuf, data_dir: Option<PathBuf>) -> Resul
     println!("  crops: {}", report.crops.display());
     println!("  embeddings: {}", report.embeddings.display());
     println!("  data: {}", data_dir.display());
+    println!("  photo roots: unchanged");
+    Ok(())
+}
+
+fn export_crops_only(
+    roots: Vec<PathBuf>,
+    out: PathBuf,
+    csv: Option<PathBuf>,
+) -> Result<(), IngestError> {
+    let csv = csv.unwrap_or_else(|| out.join("faces.csv"));
+    let report = albumen_mcp::faces::export::write_missing_crops(&roots, &out, &csv, &mut |line| {
+        eprintln!("albumen: {line}");
+    })
+    .map_err(|message| IngestError::Store {
+        operation: "faces-crops",
+        filename: out.display().to_string(),
+        message,
+    })?;
+    println!("faces crops");
+    println!("  roots: {}", roots.len());
+    println!("  written: {}", report.written);
+    println!("  kept: {}", report.kept);
+    println!("  skipped: {}", report.skipped);
+    println!("  csv: {}", csv.display());
+    println!("  crops: {}", report.crops.display());
     println!("  photo roots: unchanged");
     Ok(())
 }

@@ -62,11 +62,14 @@ ONNX Runtime itself is MIT licensed: https://github.com/microsoft/onnxruntime/bl
 
 JPEG and PNG are decoded on every platform. EXIF orientation is applied before detection, and the CSV box is in that oriented image. On macOS, HEIC, CR3, and DNG stills are decoded with ImageIO, and that same orientation is applied. Elsewhere each of those formats is counted in the log and skipped. Video is not decoded. The capture year is EXIF `DateTimeOriginal`. A file without that tag is `undated`. File mtime is not used.
 
-Clustering is average linkage within one year. The cosine threshold is **0.363**, the pairwise match score in `models/face_recognition_sface/sface.py` at the pinned commit. Two groups merge only when the mean similarity of every face in one group with every face in the other meets that score, so one bridging face does not chain them. Cluster ids look like `2022-c001`. They are unnamed candidates. The CSV `name` column is blank, and the CSV does not contain embeddings. Each cluster keeps at most five representative crops, and a shorter cluster keeps every face it has.
+Clustering is average linkage within one year. The cosine threshold is **0.363**, the pairwise match score in `models/face_recognition_sface/sface.py` at the pinned commit. Two groups merge only when the mean similarity of every face in one group with every face in the other meets that score, so one bridging face does not chain them. Cluster ids look like `2022-c001`. They are unnamed candidates. The CSV `name` column is blank, and the CSV does not contain embeddings. Each cluster keeps at most five representative crops, and a shorter cluster keeps every face it has. Crops are JPEG files under `--out` and are cut from the same oriented decode as the CSV box.
+
+`--crops-only` reads the existing `faces.csv` and writes crops that are not already there. It does not detect, cluster, or load the models. A crop file that is already present is left unchanged.
 
 ```bash
 cargo build --release --locked -p albumen --features onnx
 albumen faces export --root <dir> --out <dir>
+albumen faces export --root <dir> --out <dir> --crops-only
 ```
 
 Repeat `--root` for another photo directory. `--data-dir` selects the folder for the models and embeddings.
