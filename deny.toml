@@ -45,3 +45,14 @@ exceptions = [
     { crate = "zerovec", allow = ["Unicode-3.0"] },
     { crate = "zerovec-derive", allow = ["Unicode-3.0"] },
 ]
+
+# Advisory policy for `cargo deny check advisories`.
+# cargo-deny 0.22 removed `vulnerability`, `severity-threshold`, and any
+# severity floor: every vulnerability advisory fails the check. Yanked
+# crates fail the check. An ignore must name the advisory, give a reason,
+# and set an expiry. None are ignored.
+[advisories]
+yanked = "deny"
+# ignore = [
+#   { id = "RUSTSEC-YYYY-NNNN", reason = "...", expiry = "YYYY-MM-DD" },
+# ]
