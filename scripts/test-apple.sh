@@ -90,7 +90,7 @@ fingerprint_real() {
   local out="$1"
   local name file
   : > "$out"
-  for name in library-path.txt mcp.json; do
+  for name in library-path.txt mcp.json paths.json; do
     file="${real_dir}/${name}"
     if [[ -f "$file" ]]; then
       shasum -a 256 "$file" >> "$out"

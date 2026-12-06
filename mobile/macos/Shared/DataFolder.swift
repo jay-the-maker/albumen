@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Albumen's own files. `ALBUMEN_HOME` wins when it is set. Otherwise on a
 /// Mac this is Application Support, and on iPhone it is the app's sandbox.
@@ -260,18 +265,31 @@ enum LibraryPaths {
                 "paths.json.partial-\(ProcessInfo.processInfo.processIdentifier)"
             )
             try bytes.write(to: partial, options: .atomic)
-            if FileManager.default.fileExists(atPath: dest.path) {
-                _ = try FileManager.default.replaceItemAt(dest, withItemAt: partial)
-            } else {
-                try FileManager.default.moveItem(at: partial, to: dest)
-            }
-            if FileManager.default.fileExists(atPath: partial.path) {
-                try? FileManager.default.removeItem(at: partial)
-            }
+            try replaceAtomically(partial: partial, dest: dest)
         } catch let error as AlbumenDataFolder.Failure {
             throw error
         } catch {
             throw AlbumenDataFolder.Failure.save(error.localizedDescription)
+        }
+    }
+
+    /// `rename` replaces an existing record in the same directory.
+    private static func replaceAtomically(partial: URL, dest: URL) throws {
+        var errorText: String?
+        partial.withUnsafeFileSystemRepresentation { source in
+            dest.withUnsafeFileSystemRepresentation { target in
+                guard let source, let target else {
+                    errorText = "Could not replace paths.json."
+                    return
+                }
+                if rename(source, target) != 0 {
+                    errorText = String(cString: strerror(errno))
+                }
+            }
+        }
+        if let errorText {
+            try? FileManager.default.removeItem(at: partial)
+            throw AlbumenDataFolder.Failure.save(errorText)
         }
     }
 }

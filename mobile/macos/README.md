@@ -17,8 +17,8 @@ This is separate from the camera-roll backup in `mobile/ios`.
 3. In the repository:
 
 ```bash
-git fetch origin cursor/apple-library-shell-159d
-git switch cursor/apple-library-shell-159d
+git fetch origin cursor/mac-app-shell-ff9d
+git switch cursor/mac-app-shell-ff9d
 DEVELOPMENT_TEAM=YOURTEAMID scripts/build-apple.sh
 ```
 
@@ -36,7 +36,7 @@ The Mac id is `<prefix>.mac`. The iPhone id is `<prefix>.ios`. The default prefi
 
 ## Try it
 
-On the Mac, choose a folder once. Albumen remembers it in the data folder and does not ask again after a relaunch or an update. `AlbumenMac --library /path/to/photos` sets that folder with no dialog, and so does an agent that starts `albumen-mcp` with the same `--library` and `ALBUMEN_HOME`. The grid fills while the walk is in progress. A later launch continues from the checkpoint in the data folder.
+The first launch asks for a photo folder once. Albumen stores that choice in `paths.json` in its data folder, the same record the library core reads, and opens it on the next launch and after an update. Settings, Library, Choose folder, picks a different folder. A data folder inside the photo folder is refused, and nothing is written there. `AlbumenMac --library /path/to/photos` sets that folder with no dialog, and so does an agent that starts `albumen-mcp` with the same `--library` and `ALBUMEN_HOME`. The window is a black photo grid with the days listed in the Events sidebar. The grid fills while the walk is in progress. A later launch continues from the checkpoint in the data folder.
 
 ```bash
 scripts/test-apple.sh
@@ -46,4 +46,4 @@ On the iPhone, Library, Photos on this iPhone. The prompt says Albumen shows the
 
 ## What this machine cannot check
 
-A Linux checkout has no Xcode. `scripts/build-apple.sh` exits there before it compiles. Confirm on the Mac: the Mac app opens, a fixture folder stays unchanged, previews appear under Application Support, and the iPhone app installs with the personal team.
+A Linux checkout has no Xcode. `scripts/build-apple.sh` exits there before it compiles. `swift test --package-path mobile/macos` checks the remembered-folder record. Confirm on the Mac: the Mac app opens, the first launch asks once, a relaunch opens the same folder, a fixture folder stays unchanged, previews appear under Application Support, and the iPhone app installs with the personal team.
