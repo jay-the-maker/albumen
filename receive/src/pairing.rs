@@ -377,10 +377,17 @@ fn generate_token() -> String {
     hex_encode(&bytes)
 }
 
+/// ring is this receiver's TLS provider. rustls 0.23.48 marks the helper
+/// deprecated because ring has no post-quantum key exchange.
+#[expect(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn server_config(cert_der: &[u8], key_der: &[u8]) -> io::Result<Arc<ServerConfig>> {
     let cert = CertificateDer::from(cert_der.to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(io_other)?

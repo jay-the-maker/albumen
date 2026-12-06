@@ -50,9 +50,18 @@ exceptions = [
 # cargo-deny 0.22 removed `vulnerability`, `severity-threshold`, and any
 # severity floor: every vulnerability advisory fails the check. Yanked
 # crates fail the check. An ignore must name the advisory, give a reason,
-# and set an expiry. None are ignored.
+# and set an expiry.
 [advisories]
 yanked = "deny"
-# ignore = [
-#   { id = "RUSTSEC-YYYY-NNNN", reason = "...", expiry = "YYYY-MM-DD" },
-# ]
+# Transitive unmaintained crates fail the check too. The ignores below are
+# the ones with no unaffected release.
+unmaintained = "all"
+ignore = [
+    # keyring 3 stores the Linux receiver password through zbus. These three
+    # crates are marked unmaintained for every published version, and keyring 4's
+    # default Linux store is still zbus. Revisit when a Secret Service backend
+    # ships that does not use them.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is unmaintained in every version and is only reached through the Linux Secret Service keyring", expiry = "2027-06-06" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is unmaintained in every version and is only reached through the Linux Secret Service keyring", expiry = "2027-06-06" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is unmaintained in every version and is only reached through the Linux Secret Service keyring", expiry = "2027-06-06" },
+]

@@ -13,8 +13,8 @@ use russh::server::{Auth, Handler, Msg, Server as _, Session};
 use russh::Channel;
 use russh::ChannelId;
 use russh_sftp::protocol::{
-    Attrs, Data, File as SftpFile, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
-    Version,
+    Attrs, Data, File as SftpFile, FileAttributes, Handle, Name, OpenFlags, SftpHandle, SftpString,
+    Status, StatusCode, Version,
 };
 use tokio::net::TcpListener;
 
@@ -126,9 +126,9 @@ impl Handler for SshSession {
 
 struct SftpSession {
     library: Arc<Library>,
-    handles: HashMap<String, OpenHandle>,
+    handles: HashMap<SftpHandle, OpenHandle>,
     next_handle: u64,
-    dirs: HashMap<String, bool>,
+    dirs: HashMap<SftpHandle, bool>,
 }
 
 enum OpenHandle {
@@ -154,7 +154,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn open(
         &mut self,
         id: u32,
-        filename: String,
+        filename: SftpString,
         pflags: OpenFlags,
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
@@ -163,7 +163,7 @@ impl russh_sftp::server::Handler for SftpSession {
             || pflags.contains(OpenFlags::CREATE)
             || pflags.contains(OpenFlags::APPEND)
             || pflags.contains(OpenFlags::TRUNCATE);
-        let handle = self.next_handle.to_string();
+        let handle = SftpHandle::from(self.next_handle.to_string());
         self.next_handle += 1;
         if writing {
             let mut spool =
@@ -189,7 +189,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn write(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         data: Vec<u8>,
     ) -> Result<Status, Self::Error> {
@@ -207,7 +207,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn read(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
@@ -225,7 +225,7 @@ impl russh_sftp::server::Handler for SftpSession {
         Ok(Data { id, data: buf })
     }
 
-    async fn close(&mut self, id: u32, handle: String) -> Result<Status, Self::Error> {
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         match self.handles.remove(&handle) {
             Some(OpenHandle::Writing { mut spool, arrival }) => {
                 match self
@@ -244,15 +244,15 @@ impl russh_sftp::server::Handler for SftpSession {
         }
     }
 
-    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+    async fn opendir(&mut self, id: u32, path: SftpString) -> Result<Handle, Self::Error> {
         let _ = path;
-        let handle = self.next_handle.to_string();
+        let handle = SftpHandle::from(self.next_handle.to_string());
         self.next_handle += 1;
         self.dirs.insert(handle.clone(), false);
         Ok(Handle { id, handle })
     }
 
-    async fn readdir(&mut self, id: u32, handle: String) -> Result<Name, Self::Error> {
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
         let Some(listed) = self.dirs.get_mut(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -269,7 +269,7 @@ impl russh_sftp::server::Handler for SftpSession {
         Ok(Name { id, files })
     }
 
-    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
         let shown = if path.is_empty() || path == "." || path == "/" {
             "/".to_string()
         } else {
@@ -286,15 +286,15 @@ impl russh_sftp::server::Handler for SftpSession {
         })
     }
 
-    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
         self.attrs(id, &path)
     }
 
-    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+    async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
         self.attrs(id, &path)
     }
 
-    async fn fstat(&mut self, id: u32, handle: String) -> Result<Attrs, Self::Error> {
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
         match self.handles.get(&handle) {
             Some(OpenHandle::Reading(file)) => {
                 let meta = file.metadata().map_err(|_| StatusCode::Failure)?;
@@ -310,7 +310,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn mkdir(
         &mut self,
         id: u32,
-        _path: String,
+        _path: SftpString,
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         Ok(status_ok(id))
@@ -319,7 +319,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn setstat(
         &mut self,
         id: u32,
-        path: String,
+        path: SftpString,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         if let Some(mtime) = attrs.mtime {
@@ -333,7 +333,7 @@ impl russh_sftp::server::Handler for SftpSession {
     async fn fsetstat(
         &mut self,
         id: u32,
-        handle: String,
+        handle: SftpHandle,
         attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
         if let (Some(OpenHandle::Writing { spool, .. }), Some(mtime)) =
@@ -344,20 +344,20 @@ impl russh_sftp::server::Handler for SftpSession {
         Ok(status_ok(id))
     }
 
-    async fn remove(&mut self, _id: u32, _filename: String) -> Result<Status, Self::Error> {
+    async fn remove(&mut self, _id: u32, _filename: SftpString) -> Result<Status, Self::Error> {
         Err(StatusCode::PermissionDenied)
     }
 
     async fn rename(
         &mut self,
         _id: u32,
-        _oldpath: String,
-        _newpath: String,
+        _oldpath: SftpString,
+        _newpath: SftpString,
     ) -> Result<Status, Self::Error> {
         Err(StatusCode::PermissionDenied)
     }
 
-    async fn rmdir(&mut self, _id: u32, _path: String) -> Result<Status, Self::Error> {
+    async fn rmdir(&mut self, _id: u32, _path: SftpString) -> Result<Status, Self::Error> {
         Err(StatusCode::PermissionDenied)
     }
 }

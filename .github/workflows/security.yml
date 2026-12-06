@@ -1,13 +1,12 @@
 name: security
 
 on:
-  # Every push, including this branch, so the scan runs before the file
-  # is on main. pull_request covers forks. The weekly run starts once
-  # this file is on the default branch.
   push:
+    branches: [main]
   pull_request:
   schedule:
     - cron: "17 13 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read

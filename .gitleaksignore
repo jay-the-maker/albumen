@@ -1,0 +1,11 @@
+# False positives from gitleaks 8.24.3 on this branch's history.
+# Each line is the tool's fingerprint (commit:file:rule:line).
+# zero-network.ps1 lists environment-variable names. It does not store values.
+f6850558f7bf5d612c7e041071f00b8d6742ff9f:scripts/zero-network.ps1:generic-api-key:97
+e5c92944af69e1e62d049734930824b24f4afa86:scripts/zero-network.ps1:generic-api-key:96
+# quickstart.ps1 passes the receiver password from the environment to curl -u.
+cd5ce005c2876616085e85f8b004e88dfcae5723:scripts/quickstart.ps1:curl-auth-user:91
+1f77e30cc354243f0a74351bdf1f2c6d8b4ce225:scripts/quickstart.ps1:curl-auth-user:91
+# docs/friction.md is a loopback example, not a stored credential.
+307df9a13187bb76c2d5f5e76671f8d734a5fb6b:docs/friction.md:curl-auth-user:17
+85471a1025cff4281c7fbd02942d2129167b390d:docs/friction.md:curl-auth-user:17

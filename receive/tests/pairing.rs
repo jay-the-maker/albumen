@@ -555,6 +555,13 @@ fn tls_exchange(
     Err(last)
 }
 
+/// ring is this receiver's TLS provider. rustls 0.23.48 marks the helper
+/// deprecated because ring has no post-quantum key exchange.
+#[expect(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn tls_once(
     addr: SocketAddr,
     fingerprint: &str,
@@ -564,7 +571,7 @@ fn tls_once(
     path: &str,
     body: &[u8],
 ) -> Result<String, String> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|err| err.to_string())?
@@ -640,7 +647,7 @@ impl ServerCertVerifier for PinVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
@@ -654,12 +661,12 @@ impl ServerCertVerifier for PinVerifier {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &ring_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

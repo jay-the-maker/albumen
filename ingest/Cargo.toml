@@ -12,12 +12,19 @@ repository.workspace = true
 albumen-win = { path = "../win" }
 aws-credential-types = "1"
 directories = "6"
-aws-sdk-s3 = "1"
-ed25519-dalek = "2.1.1"
+# `rustls` on this crate is the legacy hyper 0.14 client (rustls 0.21).
+# The current client is `default-https-client`.
+aws-sdk-s3 = { version = "1", default-features = false, features = [
+    "sigv4a",
+    "http-1x",
+    "default-https-client",
+    "rt-tokio",
+] }
+ed25519-dalek = "3"
 flate2 = "1"
 getrandom = "0.2"
 serde = { version = "1", features = ["derive"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"

@@ -1,0 +1,17 @@
+# OSV-Scanner reads this file from the repository root.
+# The same three advisories are named in deny.toml.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+ignoreUntil = 2027-06-06
+reason = "zvariant is unmaintained in every version and is only reached through the Linux Secret Service keyring."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+ignoreUntil = 2027-06-06
+reason = "zbus_names is unmaintained in every version and is only reached through the Linux Secret Service keyring."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+ignoreUntil = 2027-06-06
+reason = "zvariant_derive is unmaintained in every version and is only reached through the Linux Secret Service keyring."
