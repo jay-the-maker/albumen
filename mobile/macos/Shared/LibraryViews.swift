@@ -8,12 +8,28 @@ import UIKit
 #endif
 
 enum AlbumenTheme {
-    static let canvas = Color(red: 0.08, green: 0.09, blue: 0.11)
-    static let sidebar = Color(red: 0.12, green: 0.13, blue: 0.15)
-    static let ink = Color(red: 0.91, green: 0.92, blue: 0.94)
-    static let mute = Color(red: 0.62, green: 0.65, blue: 0.70)
-    static let line = Color(red: 0.22, green: 0.24, blue: 0.28)
-    static let select = Color(red: 0.28, green: 0.40, blue: 0.62)
+    static let canvas = Color(red: 0, green: 0, blue: 0)
+    static let sidebar = Color(red: 0, green: 0, blue: 0)
+    static let ink = Color(red: 1, green: 1, blue: 1)
+    static let secondary = Color(red: 0.8, green: 0.8, blue: 0.8)
+    static let mute = Color(red: 0.533, green: 0.533, blue: 0.533)
+    static let line = Color(red: 0.133, green: 0.133, blue: 0.133)
+    static let select = Color(red: 0.086, green: 0.086, blue: 0.086)
+    static let card = Color(red: 0.047, green: 0.047, blue: 0.047)
+    static let cardLine = Color(red: 0.165, green: 0.165, blue: 0.165)
+    static let rule = Color(red: 0.267, green: 0.267, blue: 0.267)
+}
+
+struct FlatButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.body)
+            .foregroundStyle(AlbumenTheme.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(configuration.isPressed ? AlbumenTheme.select : AlbumenTheme.canvas)
+            .overlay(Rectangle().stroke(AlbumenTheme.rule, lineWidth: 1))
+    }
 }
 
 enum PlatformImage {
@@ -79,16 +95,12 @@ struct LibraryScreen: View {
     private var compactBody: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Show", selection: $model.section) {
-                    Text("Events").tag(LibraryModel.Section.events)
-                    Text("Photos").tag(LibraryModel.Section.photos)
+                HStack(spacing: 0) {
+                    compactTab("Events", .events)
+                    compactTab("Photos", .photos)
                 }
-                .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .onChange(of: model.section) { _, _ in
-                    model.openDay = nil
-                }
                 grid
             }
             .background(AlbumenTheme.canvas)
@@ -121,25 +133,48 @@ struct LibraryScreen: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             Text("LIBRARY")
-                .font(.caption.weight(.semibold))
+                .font(.caption.weight(.medium))
+                .tracking(1.4)
                 .foregroundStyle(AlbumenTheme.mute)
                 .padding(.horizontal, 16)
-                .padding(.top, 16)
-            sectionButton("Events", system: "rectangle.stack", section: .events)
-            sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
+                .padding(.top, 20)
+                .padding(.bottom, 8)
+            sectionButton("Events", section: .events)
             #if os(macOS)
-            macButton("Agents", system: "terminal", page: .agents)
-            macButton("Diagnostics", system: "waveform.path.ecg", page: .diagnostics)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if model.events.isEmpty {
+                        Text("No events yet.")
+                            .font(.body)
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .padding(.vertical, 5)
+                            .padding(.leading, 28)
+                            .padding(.trailing, 16)
+                    } else {
+                        ForEach(model.events) { event in
+                            eventRow(event)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: .infinity)
             #endif
+            sectionButton("Photos", section: .photos)
+            #if os(macOS)
+            macButton("Agents", page: .agents)
+            macButton("Diagnostics", page: .diagnostics)
+            #endif
+            #if !os(macOS)
             Spacer()
+            #endif
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
-                    .buttonStyle(.bordered)
+                    .buttonStyle(FlatButtonStyle())
                 if let chooseLibrary {
                     Button("Photos on this iPhone", action: chooseLibrary)
-                        .buttonStyle(.bordered)
+                        .buttonStyle(FlatButtonStyle())
                 }
                 Text(model.status)
                     .font(.caption)
@@ -161,43 +196,81 @@ struct LibraryScreen: View {
         .background(AlbumenTheme.sidebar)
     }
 
-    private func sectionButton(_ title: String, system: String, section: LibraryModel.Section) -> some View {
-        Button {
+    private func sectionButton(_ title: String, section: LibraryModel.Section) -> some View {
+        let selected = model.section == section && model.openDay == nil
+        return Button {
             model.section = section
             model.openDay = nil
             #if os(macOS)
             macPage = .library
             #endif
         } label: {
-            Label(title, systemImage: system)
+            Text(title)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-                .padding(.horizontal, 12)
-                .foregroundStyle(model.section == section && model.openDay == nil ? Color.white : AlbumenTheme.ink)
-                .background(model.section == section && model.openDay == nil ? AlbumenTheme.select : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(.vertical, 5)
+                .padding(.horizontal, 16)
+                .foregroundStyle(selected ? AlbumenTheme.ink : AlbumenTheme.secondary)
+                .background(selected ? AlbumenTheme.select : Color.clear)
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 8)
     }
 
     #if os(macOS)
-    private func macButton(_ title: String, system: String, page: MacPage) -> some View {
+    private func eventRow(_ event: LibraryEvent) -> some View {
+        let selected = model.openDay == event.day
+        return Button {
+            model.section = .events
+            model.openDay = event.day
+            macPage = .library
+        } label: {
+            HStack(spacing: 8) {
+                Text(event.title)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(event.countLabel)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .font(.body)
+            .padding(.vertical, 5)
+            .padding(.leading, 28)
+            .padding(.trailing, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .foregroundStyle(selected ? AlbumenTheme.ink : AlbumenTheme.secondary)
+            .background(selected ? AlbumenTheme.select : Color.clear)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func macButton(_ title: String, page: MacPage) -> some View {
         Button {
             macPage = page
         } label: {
-            Label(title, systemImage: system)
+            Text(title)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-                .padding(.horizontal, 12)
-                .foregroundStyle(AlbumenTheme.ink)
+                .padding(.vertical, 5)
+                .padding(.horizontal, 16)
+                .foregroundStyle(macPage == page ? AlbumenTheme.ink : AlbumenTheme.secondary)
                 .background(macPage == page ? AlbumenTheme.select : Color.clear)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 8)
     }
     #endif
+
+    private func compactTab(_ title: String, _ section: LibraryModel.Section) -> some View {
+        let selected = model.section == section && model.openDay == nil
+        return Button {
+            model.section = section
+            model.openDay = nil
+        } label: {
+            Text(title)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .foregroundStyle(selected ? AlbumenTheme.ink : AlbumenTheme.secondary)
+                .background(selected ? AlbumenTheme.select : AlbumenTheme.canvas)
+                .overlay(Rectangle().stroke(AlbumenTheme.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
 
     private var detail: some View {
         #if os(macOS)
@@ -226,6 +299,11 @@ struct LibraryScreen: View {
 
     @ViewBuilder
     private var grid: some View {
+        #if os(macOS)
+        PhotoGrid(photos: gridPhotos, thumbs: model.thumbs) { photo in
+            model.viewer = photo
+        }
+        #else
         if model.section == .events && model.openDay == nil {
             EventGrid(events: model.events, thumbs: model.thumbs) { event in
                 model.openDay = event.day
@@ -235,13 +313,14 @@ struct LibraryScreen: View {
                 model.viewer = photo
             }
         }
+        #endif
     }
 
     private var titleBar: some View {
         HStack(spacing: 12) {
             if model.openDay != nil {
                 Button("Events") { model.openDay = nil }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(FlatButtonStyle())
             }
             Text(title)
                 .font(.headline)
@@ -279,7 +358,7 @@ struct EventGrid: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
             } else {
-                LazyVGrid(columns: columns, spacing: 22) {
+                LazyVGrid(columns: columns, spacing: 12) {
                     ForEach(events) { event in
                         Button { open(event) } label: {
                             EventTile(event: event, thumbs: thumbs)
@@ -299,22 +378,23 @@ struct EventTile: View {
     @ObservedObject var thumbs: ThumbnailStore
 
     var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
-                tileImage
-                    .offset(x: 8, y: -8)
-                    .opacity(0.55)
-                tileImage
-            }
-            .frame(height: 140)
+        VStack(alignment: .leading, spacing: 6) {
+            tileImage
+                .frame(maxWidth: .infinity)
+                .frame(height: 148)
+                .clipped()
             Text(event.title)
-                .font(.subheadline.weight(.semibold))
+                .font(.body)
                 .foregroundStyle(AlbumenTheme.ink)
                 .lineLimit(1)
             Text(event.countLabel)
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
         }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AlbumenTheme.card)
+        .overlay(Rectangle().stroke(AlbumenTheme.cardLine, lineWidth: 1))
         .task(id: event.photos.first?.id) {
             if let photo = event.photos.first {
                 await thumbs.loadThumb(photo)
@@ -332,8 +412,10 @@ struct EventTile: View {
                 AlbumenTheme.line
             }
         }
-        .frame(width: 168, height: 126)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .frame(maxWidth: .infinity)
+        .frame(height: 148)
+        .clipped()
+        .background(Color(red: 0.067, green: 0.067, blue: 0.067))
     }
 }
 
@@ -342,7 +424,7 @@ struct PhotoGrid: View {
     @ObservedObject var thumbs: ThumbnailStore
     let open: (LibraryPhoto) -> Void
 
-    private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
+    private let columns = [GridItem(.adaptive(minimum: 160, maximum: 220), spacing: 12)]
 
     var body: some View {
         ScrollView {
@@ -372,24 +454,28 @@ struct PhotoTile: View {
     @ObservedObject var thumbs: ThumbnailStore
 
     var body: some View {
-        VStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             Group {
                 if let image = thumbs.image(for: photo.id) {
                     PlatformImage.view(image)
                         .resizable()
                         .scaledToFill()
                 } else {
-                    AlbumenTheme.line
+                    Color(red: 0.067, green: 0.067, blue: 0.067)
                 }
             }
-            .frame(height: 120)
             .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .frame(height: 148)
+            .clipped()
             Text(photo.stamp)
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
                 .lineLimit(1)
         }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AlbumenTheme.card)
+        .overlay(Rectangle().stroke(AlbumenTheme.cardLine, lineWidth: 1))
         .task(id: photo.id) {
             await thumbs.loadThumb(photo)
         }
@@ -415,7 +501,7 @@ struct PhotoViewer: View {
                     Spacer()
                     Button("Close") { model.viewer = nil }
                         .keyboardShortcut(.escape, modifiers: [])
-                        .buttonStyle(.bordered)
+                        .buttonStyle(FlatButtonStyle())
                 }
                 Spacer()
                 if let full {
@@ -494,12 +580,14 @@ struct AgentsPanel: View {
                         .foregroundStyle(AlbumenTheme.ink)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(12)
-                        .background(AlbumenTheme.sidebar)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .background(AlbumenTheme.card)
+                        .overlay(Rectangle().stroke(AlbumenTheme.cardLine, lineWidth: 1))
                 }
             }
             .padding(20)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AlbumenTheme.canvas)
     }
 }
 
@@ -523,12 +611,14 @@ struct DiagnosticsPanel: View {
                     .foregroundStyle(AlbumenTheme.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button("Save report…") { save(redact: false) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(FlatButtonStyle())
                 Button("Save report with paths redacted…") { save(redact: true) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(FlatButtonStyle())
             }
             .padding(20)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AlbumenTheme.canvas)
         .task { report = load(redact: false) }
     }
 

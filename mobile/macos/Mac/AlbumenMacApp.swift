@@ -250,7 +250,7 @@ struct LibrarySettings: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
             Button("Choose folder", action: chooseFolder)
-                .buttonStyle(.bordered)
+                .buttonStyle(FlatButtonStyle())
             Text("Read only. Albumen keeps its own files in its data folder.")
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
