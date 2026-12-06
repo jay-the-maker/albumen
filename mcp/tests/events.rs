@@ -42,6 +42,17 @@ fn merge_and_split_restore_the_capture_days() {
         .map(|event| event["name"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(names, ["2018-05-06", "2020-09-13", "Undated"], "{listed}");
+    let early_event = listed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["name"] == "2018-05-06")
+        .unwrap();
+    assert_eq!(early_event["photos"][0]["path"], "early.jpg");
+    assert_eq!(
+        early_event["photos"][0]["sha256"].as_str().unwrap(),
+        sha256_hex(&early).unwrap()
+    );
     assert!(!names.iter().any(|name| name.contains("2020-09-13T")));
     let plan = open
         .call(

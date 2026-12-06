@@ -194,6 +194,7 @@ enum Command {
     ///
     /// Listens on 127.0.0.1. Without `--apply` or `--execute`, the page shows
     /// a plan. A name also stays a plan until the page is opened with `confirm=1`.
+    /// `GET /api/events` and `GET /preview` read the library and write nothing.
     Gui {
         /// Library root. Opened for reading. This command does not change it.
         #[arg(long)]

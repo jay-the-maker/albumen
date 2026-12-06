@@ -16,6 +16,7 @@ import photos.albumen.backup.BackupSchedule
 import photos.albumen.backup.BackupStatusStore
 import photos.albumen.backup.CameraRoll
 import photos.albumen.backup.CameraRollBackupWorker
+import photos.albumen.backup.HostSession
 import photos.albumen.backup.Pairing
 import photos.albumen.backup.PairingCode
 import photos.albumen.backup.PairingException

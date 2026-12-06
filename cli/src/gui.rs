@@ -4,6 +4,8 @@
 //!
 //! The page listens on 127.0.0.1. It reads the library and writes nothing
 //! there. `--apply` or `--execute` is the same flag `albumen-mcp` uses.
+//! `GET /api/events` is that same events read as JSON, one page at a time.
+//! `GET /preview` reads one library picture. Neither request writes.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -119,6 +121,9 @@ fn handle(stream: &mut TcpStream, server: &GuiServer) -> std::io::Result<()> {
     }
     if method == "GET" && path.starts_with("/diagnostics-report") {
         return diagnostics_report(stream, library, path);
+    }
+    if method == "GET" && (path == "/api/events" || path.starts_with("/api/events?")) {
+        return events_json(stream, library, path);
     }
     if method == "GET" && (path == "/" || path.starts_with("/?")) {
         if query_value(path, "view").as_deref() == Some("paths") {
@@ -1552,6 +1557,32 @@ fn faces_page(library: &Library) -> String {
             "<h2>Faces</h2>{error_html}<p id=\"faces\">{faces} faces in {clusters} clusters</p><p class=\"meta\">Model {model}. The synthetic backend does not download weights. YuNet and SFace download only after consent.</p>"
         ),
     )
+}
+
+fn events_json(stream: &mut TcpStream, library: &Library, path: &str) -> std::io::Result<()> {
+    let mut args = json!({});
+    if let Some(cursor) = query_value(path, "cursor") {
+        args["cursor"] = json!(cursor);
+    }
+    if let Some(limit) = query_value(path, "limit") {
+        match limit.parse::<u64>() {
+            Ok(limit) => args["limit"] = json!(limit),
+            Err(_) => {
+                return write_response(
+                    stream,
+                    400,
+                    "application/json",
+                    br#"{"error":"limit must be a non-negative integer"}"#,
+                );
+            }
+        }
+    }
+    let result = match library.call("events", &args) {
+        Ok(value) => value,
+        Err(err) => json!({ "error": err }),
+    };
+    let bytes = serde_json::to_vec(&result).unwrap_or_else(|_| b"{}".to_vec());
+    write_response(stream, 200, "application/json", &bytes)
 }
 
 fn events_page(library: &Library) -> String {

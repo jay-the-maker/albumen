@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-package photos.albumen.host
+package photos.albumen.backup
 
 import android.Manifest
-import photos.albumen.backup.CameraRoll
 
 /**
  * What the host does after the system permission dialog returns.

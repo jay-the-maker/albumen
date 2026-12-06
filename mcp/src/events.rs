@@ -345,6 +345,14 @@ fn event_value(
         .iter()
         .find(|sha| paths.contains_key(sha.as_str()))
         .or_else(|| event.members.first());
+    let photos: Vec<Value> = event
+        .members
+        .iter()
+        .filter_map(|sha| {
+            let path = paths.get(sha)?;
+            Some(json!({ "sha256": sha, "path": path }))
+        })
+        .collect();
     json!({
         "id": event.id,
         "name": event.name,
@@ -355,6 +363,7 @@ fn event_value(
         "key": key,
         "path": key.and_then(|sha| paths.get(sha)),
         "members": event.members,
+        "photos": photos,
     })
 }
 

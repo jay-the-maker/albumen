@@ -2,6 +2,8 @@
 
 The Android host copies camera-roll originals to an `albumen-receive` WebDAV endpoint. A copy counts when the client's SHA-256 matches `X-Albumen-Sha256` from the receiver. The camera-roll item stays on the phone. The host is not published to an app store. CI builds the debug APK and does not upload it.
 
+`:app` reads the library from `albumen gui` at the address saved on the phone. Backup on that app calls `CameraRollBackupWorker.enqueue` through the same permission gate. The emulator job still opens `HostActivity`.
+
 ## What is copied
 
 `CameraRoll` lists images and videos from MediaStore, one page at a time, newest first. Each file is opened with `MediaStore.setRequireOriginal` and `ContentResolver.openFileDescriptor` in mode `"r"`. That is the original, including a motion photo's embedded video. The bytes are spooled into the app cache, hashed, and sent. The cache file is removed after the attempt. The MediaStore row is not deleted, updated, or rewritten.
@@ -53,7 +55,7 @@ On Android 14 and newer, **Select photos** grants `READ_MEDIA_VISUAL_USER_SELECT
 
 ## Tests
 
-`scripts/android-ci.sh` runs the host and backup unit tests, including Robolectric, and assembles the debug APK. The tests use a generated one-pixel JPEG with synthetic GPS EXIF (`1°2'3" N`, `4°5'6" E`). They are not photographs.
+`scripts/android-ci.sh` runs the backup, host, and library-app unit tests, including Robolectric, and assembles the debug APKs. The tests use a generated one-pixel JPEG with synthetic GPS EXIF (`1°2'3" N`, `4°5'6" E`). They are not photographs.
 
 A source test reads the main Kotlin and the manifests and fails if a MediaStore delete or update, a write-mode `openFileDescriptor`, or a storage-write permission appears. `spool.file.delete()` is the cache file.
 

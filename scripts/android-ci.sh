@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Compile the Android camera-roll library and host app, and run their unit tests.
-# Robolectric runs inside :backup:testDebugUnitTest. The emulator job is separate.
+# Compile the Android camera-roll library, the backup host, and the library app,
+# and run their unit tests. Robolectric runs inside the unit-test tasks.
+# The emulator job is separate.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,4 +12,4 @@ export ANDROID_SDK_ROOT="$sdk"
 printf 'sdk.dir=%s\n' "$sdk" >"$root/mobile/android/local.properties"
 
 cd "$root/mobile/android"
-"$gradle" :backup:testDebugUnitTest :host:testDebugUnitTest :host:assembleDebug --no-daemon --stacktrace
+"$gradle" :backup:testDebugUnitTest :host:testDebugUnitTest :host:assembleDebug :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace

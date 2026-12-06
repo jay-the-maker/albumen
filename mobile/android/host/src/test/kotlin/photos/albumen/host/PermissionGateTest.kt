@@ -7,6 +7,8 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import photos.albumen.backup.HostSession
+import photos.albumen.backup.PermissionGate
 import java.io.File
 
 class PermissionGateTest {
@@ -188,7 +190,7 @@ class PermissionGateTest {
         assertTrue(activity.contains("BackupSchedule.FIRST_RUN_MESSAGE"))
         assertFalse(activity.contains("workDataOf"))
         assertFalse(activity.contains("RequestMultiplePermissions(password"))
-        val gate = File("src/main/kotlin/photos/albumen/host/PermissionGate.kt").readText()
+        val gate = File("../backup/src/main/kotlin/photos/albumen/backup/PermissionGate.kt").readText()
         assertFalse(gate.contains("workDataOf"))
         assertFalse(gate.contains("KEY_PASSWORD"))
     }

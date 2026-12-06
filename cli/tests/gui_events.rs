@@ -41,6 +41,11 @@ fn the_window_merges_and_splits_events() {
     let open = start(&library, &home);
     let page = get(&open.url, "/?view=events");
     assert!(page.contains(">Events</p>"), "{page}");
+    let api = get(&open.url, "/api/events");
+    assert!(api.contains("\"photos\""), "{api}");
+    assert!(api.contains("early.jpg"), "{api}");
+    assert!(api.contains("later.jpg"), "{api}");
+    assert!(!api.contains("\"error\""), "{api}");
     assert!(page.contains("2018-05-06"), "{page}");
     assert!(page.contains("2020-09-13"), "{page}");
     assert!(page.contains("albumen-csrf"), "{page}");

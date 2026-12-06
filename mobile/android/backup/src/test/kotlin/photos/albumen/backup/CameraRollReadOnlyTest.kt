@@ -17,6 +17,7 @@ class CameraRollReadOnlyTest {
         val roots = listOf(
             File("src/main/kotlin"),
             File("../host/src/main/kotlin"),
+            File("../app/src/main/kotlin"),
         )
         val kotlin = roots.flatMap { root ->
             assertTrue(root.isDirectory)
@@ -89,6 +90,7 @@ class CameraRollReadOnlyTest {
         val manifests = listOf(
             File("src/main/AndroidManifest.xml"),
             File("../host/src/main/AndroidManifest.xml"),
+            File("../app/src/main/AndroidManifest.xml"),
         )
         for (manifest in manifests) {
             val text = manifest.readText()
