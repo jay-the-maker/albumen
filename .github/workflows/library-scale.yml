@@ -1,11 +1,12 @@
 name: library scale
 
-# Times albumen-mcp on a synthetic 380,000-item library on each desktop OS:
-# the first index build, cold start, time to first answer, search p50/p95
-# over 200 fixed queries, and peak memory. The library
-# is generated in the job by scripts/library-scale.py. Nothing is committed
-# and no real photo is read. Report only: a number that misses its target is
-# written to the job summary and does not fail the job.
+# Times albumen-mcp on a synthetic 380,000-item library on ubuntu-24.04,
+# macos-15, and windows-2025. macos-14 is not used: a job with that label is
+# cancelled before any step because no runner is assigned. The library is
+# generated in the job by scripts/library-scale.py. Nothing is committed and
+# no real photo is read. Cold start (spawn until the first query can be sent)
+# and search p95 over 200 fixed queries fail the job when they miss 1.5 s and
+# 200 ms. Peak memory is printed and does not fail the job.
 
 on:
   pull_request:
