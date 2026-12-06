@@ -133,8 +133,6 @@ unsafe extern "C" {
         space: CGColorSpaceRef,
         bitmap_info: u32,
     ) -> CGContextRef;
-    fn CGContextTranslateCTM(context: CGContextRef, tx: f64, ty: f64);
-    fn CGContextScaleCTM(context: CGContextRef, sx: f64, sy: f64);
     fn CGContextSetBlendMode(context: CGContextRef, mode: i32);
     fn CGContextDrawImage(context: CGContextRef, rect: CGRect, image: CGImageRef);
     static kCGColorSpaceSRGB: CFStringRef;
@@ -241,17 +239,18 @@ unsafe fn decode_bytes(bytes: &[u8], length: isize) -> Result<ImageioStill, Stri
     let max_pixel = thumbnail_edge(properties.0);
     let options = thumbnail_options(max_pixel)?;
     let thumbnail = unsafe { CGImageSourceCreateThumbnailAtIndex(source_ref, 0, options.0) };
-    // The thumbnail request asks ImageIO to apply EXIF orientation. The
-    // full-image fallback does not, so the caller rotates only that path.
-    let (image, orientation) = if !thumbnail.is_null() {
-        (Released(thumbnail), 1u16)
+    // CreateThumbnailWithTransform is the only EXIF orientation step.
+    // The caller must not rotate this bitmap again.
+    let image = if !thumbnail.is_null() {
+        Released(thumbnail)
     } else {
         let full = unsafe { CGImageSourceCreateImageAtIndex(source_ref, 0, std::ptr::null()) };
         if full.is_null() {
             return Err("ImageIO did not decode a still image".to_string());
         }
-        (Released(full), orientation_of(properties.0))
+        Released(full)
     };
+    let orientation = 1u16;
     let rgb = copy_pixels(image.0 as CGImageRef)?;
     Ok(ImageioStill {
         image: rgb,
@@ -303,9 +302,9 @@ unsafe fn copy_pixels(image: CGImageRef) -> Result<RgbImage, String> {
     let context_ref = context.0 as CGContextRef;
     unsafe {
         CGContextSetBlendMode(context_ref, BLEND_COPY);
-        // CoreGraphics puts the origin at the bottom left. Flip so row 0 is the top.
-        CGContextTranslateCTM(context_ref, 0.0, height as f64);
-        CGContextScaleCTM(context_ref, 1.0, -1.0);
+        // A bitmap context already stores row 0 at the top of the buffer when
+        // the image is drawn into the full rect. A CTM flip turns that into a
+        // 180° rotation once the thumbnail has applied EXIF orientation.
         CGContextDrawImage(
             context_ref,
             CGRect {
@@ -390,21 +389,6 @@ unsafe fn thumbnail_options(max_pixel: i32) -> Result<Released, String> {
         return Err("ImageIO could not build thumbnail options".to_string());
     }
     Ok(dict)
-}
-
-unsafe fn orientation_of(properties: CFDictionaryRef) -> u16 {
-    if properties.is_null() {
-        return 1;
-    }
-    let value = unsafe { CFDictionaryGetValue(properties, kCGImagePropertyOrientation) };
-    let Some(number) = number_i32(value) else {
-        return 1;
-    };
-    if (1..=8).contains(&number) {
-        number as u16
-    } else {
-        1
-    }
 }
 
 unsafe fn datetime_of(properties: CFDictionaryRef) -> Option<String> {

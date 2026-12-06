@@ -1109,6 +1109,53 @@ struct DecodedStill {
     year: String,
 }
 
+/// Mean color of the top-left and bottom-right 10% of a decoded still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CornerMeans {
+    pub width: u32,
+    pub height: u32,
+    pub top_left: [u8; 3],
+    pub bottom_right: [u8; 3],
+}
+
+/// Mean RGB of the top-left and bottom-right 10% regions.
+///
+/// Each side is at least one pixel. The regions do not overlap when the
+/// image is larger than a few pixels on a side.
+pub fn corner_means(image: &RgbImage) -> CornerMeans {
+    let (width, height) = image.dimensions();
+    let region_w = (width / 10).max(1);
+    let region_h = (height / 10).max(1);
+    CornerMeans {
+        width,
+        height,
+        top_left: mean_region(image, 0, 0, region_w, region_h),
+        bottom_right: mean_region(
+            image,
+            width - region_w,
+            height - region_h,
+            region_w,
+            region_h,
+        ),
+    }
+}
+
+fn mean_region(image: &RgbImage, x0: u32, y0: u32, width: u32, height: u32) -> [u8; 3] {
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for y in y0..y0 + height {
+        for x in x0..x0 + width {
+            let pixel = image.get_pixel(x, y).0;
+            sum[0] += u64::from(pixel[0]);
+            sum[1] += u64::from(pixel[1]);
+            sum[2] += u64::from(pixel[2]);
+            count += 1;
+        }
+    }
+    let mean = |total: u64| (total / count) as u8;
+    [mean(sum[0]), mean(sum[1]), mean(sum[2])]
+}
+
 /// One oriented still. `year` is EXIF `DateTimeOriginal`, when that tag is present.
 pub struct OrientedStill {
     pub image: RgbImage,
@@ -1523,6 +1570,22 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corner_means_reads_the_outer_tenth() {
+        let mut image = RgbImage::from_pixel(20, 10, image::Rgb([0, 0, 0]));
+        for x in 0..2 {
+            image.put_pixel(x, 0, image::Rgb([10, 20, 30]));
+        }
+        for x in 18..20 {
+            image.put_pixel(x, 9, image::Rgb([40, 50, 60]));
+        }
+        let means = corner_means(&image);
+        assert_eq!(means.width, 20);
+        assert_eq!(means.height, 10);
+        assert_eq!(means.top_left, [10, 20, 30]);
+        assert_eq!(means.bottom_right, [40, 50, 60]);
+    }
 
     #[test]
     fn the_sface_threshold_is_the_pinned_cosine() {

@@ -69,6 +69,168 @@ fn imageio_decodes_a_synthetic_dng() {
     assert_eq!(decoded.image.dimensions(), (2, 2));
 }
 
+/// Four solid quadrants, large enough that a 180° turn or a mirror moves a
+/// different colour into each corner. The 2×4 fixture could not show that.
+#[cfg(target_os = "macos")]
+#[test]
+fn imageio_quadrants_stay_upright_for_heic_and_tiff() {
+    let stored = four_quadrants(64, 48);
+    for orientation in [1u16, 3, 6, 8] {
+        let heic = encode_heic_fixture(&stored, orientation, None)
+            .unwrap_or_else(|err| panic!("HEIC orientation {orientation}: {err}"));
+        assert_quadrants("heic", &heic, orientation, 60);
+        let tiff = encode_tiff_fixture(&stored, orientation, None)
+            .unwrap_or_else(|err| panic!("TIFF orientation {orientation}: {err}"));
+        assert_quadrants("tiff", &tiff, orientation, 12);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn assert_quadrants(kind: &str, bytes: &[u8], orientation: u16, tolerance: u8) {
+    let decoded = decode_still(bytes, kind)
+        .unwrap_or_else(|err| panic!("{kind} orientation {orientation}: {err}"));
+    let expected = expected_frame(orientation);
+    let (width, height) = decoded.image.dimensions();
+    assert_eq!(
+        (width, height),
+        (expected.width, expected.height),
+        "{kind} orientation {orientation} size"
+    );
+    let got = [
+        (
+            "top-left",
+            mean_region(&decoded.image, false, false),
+            expected.tl,
+        ),
+        (
+            "top-right",
+            mean_region(&decoded.image, true, false),
+            expected.tr,
+        ),
+        (
+            "bottom-left",
+            mean_region(&decoded.image, false, true),
+            expected.bl,
+        ),
+        (
+            "bottom-right",
+            mean_region(&decoded.image, true, true),
+            expected.br,
+        ),
+    ];
+    for (name, actual, want) in got {
+        assert!(
+            near(&actual, &want, tolerance),
+            "{kind} orientation {orientation} {name}: got {actual:?}, want {want:?} ±{tolerance}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct Frame {
+    width: u32,
+    height: u32,
+    tl: [u8; 3],
+    tr: [u8; 3],
+    bl: [u8; 3],
+    br: [u8; 3],
+}
+
+#[cfg(target_os = "macos")]
+fn expected_frame(orientation: u16) -> Frame {
+    let red = [220, 10, 10];
+    let green = [10, 220, 10];
+    let blue = [10, 10, 220];
+    let white = [240, 240, 240];
+    // Stored 64×48: top-left red, top-right green, bottom-left blue, bottom-right white.
+    // Orientation 6 is 90° clockwise. Orientation 8 is 270° clockwise.
+    match orientation {
+        1 => Frame {
+            width: 64,
+            height: 48,
+            tl: red,
+            tr: green,
+            bl: blue,
+            br: white,
+        },
+        3 => Frame {
+            width: 64,
+            height: 48,
+            tl: white,
+            tr: blue,
+            bl: green,
+            br: red,
+        },
+        6 => Frame {
+            width: 48,
+            height: 64,
+            tl: blue,
+            tr: red,
+            bl: white,
+            br: green,
+        },
+        8 => Frame {
+            width: 48,
+            height: 64,
+            tl: green,
+            tr: white,
+            bl: red,
+            br: blue,
+        },
+        _ => panic!("orientation {orientation} is not in this fixture"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn four_quadrants(width: u32, height: u32) -> RgbImage {
+    let mut image = RgbImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            let color = match (x < width / 2, y < height / 2) {
+                (true, true) => Rgb([220, 10, 10]),
+                (false, true) => Rgb([10, 220, 10]),
+                (true, false) => Rgb([10, 10, 220]),
+                (false, false) => Rgb([240, 240, 240]),
+            };
+            image.put_pixel(x, y, color);
+        }
+    }
+    image
+}
+
+#[cfg(target_os = "macos")]
+fn mean_region(image: &RgbImage, right: bool, bottom: bool) -> [u8; 3] {
+    let (width, height) = image.dimensions();
+    let region_w = (width / 5).max(1);
+    let region_h = (height / 5).max(1);
+    let x0 = if right { width - region_w } else { 0 };
+    let y0 = if bottom { height - region_h } else { 0 };
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    for y in y0..y0 + region_h {
+        for x in x0..x0 + region_w {
+            let pixel = image.get_pixel(x, y).0;
+            sum[0] += u64::from(pixel[0]);
+            sum[1] += u64::from(pixel[1]);
+            sum[2] += u64::from(pixel[2]);
+            count += 1;
+        }
+    }
+    [
+        (sum[0] / count) as u8,
+        (sum[1] / count) as u8,
+        (sum[2] / count) as u8,
+    ]
+}
+
+#[cfg(target_os = "macos")]
+fn near(actual: &[u8; 3], expected: &[u8; 3], tolerance: u8) -> bool {
+    actual
+        .iter()
+        .zip(expected)
+        .all(|(got, want)| got.abs_diff(*want) <= tolerance)
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "CR3 is not synthesized. The previous fixture reused DNG bytes, which ImageIO refused."]

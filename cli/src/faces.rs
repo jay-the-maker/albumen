@@ -6,9 +6,12 @@
 //! Model files and embeddings go to the data folder. This module is compiled
 //! with `--features onnx`.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 use albumen_ingest::{platform_dirs, IngestError};
+use albumen_mcp::faces::export::{corner_means, decode_still};
 use clap::Subcommand;
 
 #[derive(Debug, Subcommand)]
@@ -35,6 +38,16 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         data_dir: Option<PathBuf>,
     },
+    /// Print the decoded size and corner colors of stills. Writes nothing.
+    ///
+    /// Does not load YuNet or SFace and does not use the network. Each file
+    /// is opened read-only. The two colors are the mean RGB of the top-left
+    /// and bottom-right 10% of the oriented image.
+    DecodeCheck {
+        /// Still files.
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<PathBuf>,
+    },
 }
 
 pub fn run(command: Command) -> Result<(), IngestError> {
@@ -44,7 +57,57 @@ pub fn run(command: Command) -> Result<(), IngestError> {
             out,
             data_dir,
         } => export(root, out, data_dir),
+        Command::DecodeCheck { files } => decode_check(&files),
     }
+}
+
+fn decode_check(files: &[PathBuf]) -> Result<(), IngestError> {
+    let mut failed = 0u32;
+    for path in files {
+        match describe_still(path) {
+            Ok(line) => println!("{line}"),
+            Err(err) => {
+                eprintln!("albumen: {}: {err}", path.display());
+                failed += 1;
+            }
+        }
+    }
+    if failed == 0 {
+        Ok(())
+    } else {
+        Err(IngestError::Store {
+            operation: "faces-decode-check",
+            filename: files
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            message: format!("{failed} stills were not decoded"),
+        })
+    }
+}
+
+fn describe_still(path: &Path) -> Result<String, String> {
+    let mut file = File::open(path).map_err(|err| err.to_string())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|err| err.to_string())?;
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    let still = decode_still(&bytes, ext)?;
+    let means = corner_means(&still.image);
+    let tl = means.top_left;
+    let br = means.bottom_right;
+    Ok(format!(
+        "{}\t{}x{}\ttl {},{},{}\tbr {},{},{}",
+        path.display(),
+        means.width,
+        means.height,
+        tl[0],
+        tl[1],
+        tl[2],
+        br[0],
+        br[1],
+        br[2]
+    ))
 }
 
 fn export(roots: Vec<PathBuf>, out: PathBuf, data_dir: Option<PathBuf>) -> Result<(), IngestError> {
