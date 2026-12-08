@@ -65,7 +65,6 @@ self_test() {
     fi
   }
   local support="/Users/example/Library/Application Support/albumen"
-  # 40af7f8: the quit check set a temp home and the app still wrote Application Support.
   assert_refuses "empty home" /tmp/albumen-home.abc "" "" "$support"
   assert_refuses "home outside the temp directory" /tmp/albumen-home.abc /tmp/other "" "$support"
   assert_refuses "home beside the temp directory" /tmp/albumen-home.abc /tmp/albumen-home.abc-evil "" "$support"

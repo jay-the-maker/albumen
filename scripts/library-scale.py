@@ -585,8 +585,6 @@ def self_test():
     if parse_scale_targets("before\n" + block + "after\n") != targets:
         raise SystemExit("self-test: the target block was not read")
 
-    # Pull request 209 copied the runner list and both thresholds into the
-    # workflow comment, docs/ci.md, and the budget sentence.
     cold = _joined("1.5", " s")
     search = _joined("200", " ms")
     runners = ", ".join(RUNNERS)
