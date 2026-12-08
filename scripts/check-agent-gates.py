@@ -414,36 +414,55 @@ def check_repeated_cargo_tests(workflows: list[tuple[str, str]]) -> list[str]:
     return errors
 
 
-def check_revisit_trackers(text: str, root: Path) -> list[str]:
-    errors: list[str] = []
-    lines = text.splitlines()
-    for number, line in enumerate(lines, start=1):
-        if not re.search(r"\bRevisit\b", line):
+def exception_crates(deny_text: str) -> set[str]:
+    return set(re.findall(r'crate\s*=\s*"([^"]+)"', deny_text))
+
+
+def lock_direct_deps(lock_text: str, packages: tuple[str, ...]) -> set[str]:
+    wanted = set(packages)
+    deps: set[str] = set()
+    for part in re.split(r"(?m)^\[\[package\]\]\n", lock_text):
+        name = re.match(r'name = "([^"]+)"', part)
+        if name is None or name.group(1) not in wanted:
             continue
-        tracker = re.search(r"tracker:\s*(\S+)", line)
-        crate = None
-        for follow in lines[number : number + 4]:
-            match = re.search(r'crate\s*=\s*"([^"]+)"', follow)
-            if match:
-                crate = match.group(1)
-                break
-        if tracker is None or crate is None:
-            errors.append(
-                f"deny.toml:{number}: a Revisit note has no tracker. "
-                "Fix: add `tracker: docs/THIRD_PARTY_MODELS.md` on this line, "
-                "next to the exception crate, and name that crate in the tracker file."
-            )
+        block = re.search(r"dependencies = \[(.*?)\]", part, re.DOTALL)
+        if block is None:
             continue
-        rel = tracker.group(1)
-        path = root / rel
-        tracker_text = path.read_text(encoding="utf-8") if path.is_file() else ""
-        if crate not in tracker_text:
-            errors.append(
-                f"deny.toml:{number}: Revisit for {crate} points at {rel}, "
-                f"which does not mention {crate}. "
-                f"Fix: name {crate} in {rel}, or point tracker at the file that does."
-            )
-    return errors
+        deps.update(re.findall(r'"([^" ]+)', block.group(1)))
+    return deps
+
+
+def onnx_exception_crates(deny_text: str, lock_text: str) -> list[str]:
+    parents = ("ort", "ort-sys", "ureq")
+    return sorted(exception_crates(deny_text) & lock_direct_deps(lock_text, parents))
+
+
+def license_exception_block(models_text: str) -> list[str] | None:
+    match = re.search(r"```license-exceptions\n(.*?)```", models_text, re.DOTALL)
+    if match is None:
+        return None
+    return [line.strip() for line in match.group(1).splitlines() if line.strip()]
+
+
+def check_onnx_license_exceptions(deny_text: str, lock_text: str, models_text: str) -> list[str]:
+    required = onnx_exception_crates(deny_text, lock_text)
+    block = license_exception_block(models_text)
+    if block is None:
+        listed = ", ".join(required) if required else "none"
+        return [
+            "docs/THIRD_PARTY_MODELS.md: deny.toml license exceptions that Cargo.lock "
+            f"shows under ort, ort-sys, or ureq ({listed}) have no license-exceptions block. "
+            "Fix: add a license-exceptions block that lists those crates, one per line. "
+            "deny.toml stays the cargo-deny list."
+        ]
+    if sorted(block) != required:
+        return [
+            "docs/THIRD_PARTY_MODELS.md: the license-exceptions block lists "
+            f"{block or ['nothing']}, and the deny.toml exceptions under ort, ort-sys, "
+            f"or ureq are {required}. "
+            "Fix: list exactly those crates in the block, one per line."
+        ]
+    return []
 
 
 def check_macos_library_claim(text: str, app_exists: bool) -> list[str]:
@@ -512,8 +531,16 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_rule_paths(root))
     errors.extend(check_repeated_cargo_tests(workflows))
     deny = root / "deny.toml"
-    if deny.is_file():
-        errors.extend(check_revisit_trackers(deny.read_text(encoding="utf-8"), root))
+    lock = root / "Cargo.lock"
+    models = root / "docs" / "THIRD_PARTY_MODELS.md"
+    if deny.is_file() and lock.is_file() and models.is_file():
+        errors.extend(
+            check_onnx_license_exceptions(
+                deny.read_text(encoding="utf-8"),
+                lock.read_text(encoding="utf-8"),
+                models.read_text(encoding="utf-8"),
+            )
+        )
     arch = root / "docs" / "architecture.md"
     if arch.is_file():
         app = root / "mobile" / "macos" / "Mac" / "AlbumenMacApp.swift"
@@ -675,22 +702,35 @@ def self_test() -> None:
     ):
         raise SystemExit("self-test: a single named test was treated as a repeat")
 
-    bare_revisit = (
-        '    # Revisit this with the ORT pin and vendoring work.\n'
-        '    { crate = "hmac-sha256", allow = ["ISC"] },\n'
+    past_deny = (
+        '{ crate = "ring", allow = ["ISC"] },\n'
+        '{ crate = "hmac-sha256", allow = ["ISC"] },\n'
+        '{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },\n'
     )
-    require(check_revisit_trackers(bare_revisit, ROOT), "revisit without a tracker")
-    omitted = (
-        "    # Revisit when the runtime is vendored. tracker: AGENTS.md\n"
-        '    { crate = "hmac-sha256", allow = ["ISC"] },\n'
+    past_lock = (
+        '[[package]]\nname = "ort-sys"\nversion = "2.0.0-rc.15"\n'
+        'dependencies = [\n "hmac-sha256",\n "ureq",\n]\n\n'
+        '[[package]]\nname = "ureq"\nversion = "3.5.2"\n'
+        'dependencies = [\n "webpki-roots",\n]\n'
     )
-    require(check_revisit_trackers(omitted, ROOT), "tracker omits the crate")
-    tracked = (
-        "    # Revisit when the runtime is vendored. tracker: docs/THIRD_PARTY_MODELS.md\n"
-        '    { crate = "hmac-sha256", allow = ["ISC"] },\n'
+    past_models = "ONNX Runtime itself is MIT licensed: https://example.invalid/LICENSE\n"
+    require(
+        check_onnx_license_exceptions(past_deny, past_lock, past_models),
+        "onnx exceptions with no block",
     )
-    if check_revisit_trackers(tracked, ROOT):
-        raise SystemExit("self-test: a Revisit note with a tracker was rejected")
+    partial = past_models + "```license-exceptions\nhmac-sha256\n```\n"
+    require(
+        check_onnx_license_exceptions(past_deny, past_lock, partial),
+        "webpki-roots omitted from the block",
+    )
+    tracked = past_models + "```license-exceptions\nhmac-sha256\nwebpki-roots\n```\n"
+    if check_onnx_license_exceptions(past_deny, past_lock, tracked):
+        raise SystemExit("self-test: the ort exception block was rejected")
+    extra = past_models + "```license-exceptions\nhmac-sha256\nring\nwebpki-roots\n```\n"
+    require(
+        check_onnx_license_exceptions(past_deny, past_lock, extra),
+        "grandfather exception listed in the block",
+    )
 
     stale_mac = (
         "| macOS, iOS, and Android apps | The macOS library UI is not started |\n"

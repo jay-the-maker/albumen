@@ -24,6 +24,6 @@ Path-scoped notes are in `.cursor/rules/`. Build, test, and the round-trip compa
 | A backtick path in `.cursor/rules` | `scripts/check-agent-gates.py` |
 | A job that names `--test` and also runs `cargo test --all-targets` | `scripts/check-agent-gates.py` |
 | The Apple quit check using Application Support | `scripts/test-apple.sh --self-test`, run from the gate |
-| A `Revisit` license line with no tracker file | `scripts/check-agent-gates.py` |
+| An `ort`, `ort-sys`, or `ureq` license exception missing from the `license-exceptions` block | `scripts/check-agent-gates.py` |
 | Mac library described as absent in `docs/architecture.md` | `scripts/check-agent-gates.py` |
 | A doc that fetches or switches to a `cursor/` branch | `scripts/check-agent-gates.py` |

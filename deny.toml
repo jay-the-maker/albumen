@@ -25,16 +25,12 @@ exceptions = [
     { crate = "option-ext", allow = ["MPL-2.0"] },
     { crate = "potential_utf", allow = ["Unicode-3.0"] },
     { crate = "ring", allow = ["ISC"] },
-    # hmac-sha256 is ISC. ort-sys pulls it in for the onnx feature.
-    # Revisit when ONNX Runtime is vendored. tracker: docs/THIRD_PARTY_MODELS.md
     { crate = "hmac-sha256", allow = ["ISC"] },
     { crate = "rustls-webpki", allow = ["ISC"] },
     { crate = "subtle", allow = ["BSD-3-Clause"] },
     { crate = "tinystr", allow = ["Unicode-3.0"] },
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
     { crate = "untrusted", allow = ["ISC"] },
-    # webpki-roots is CDLA-Permissive-2.0. ureq pulls it in for the onnx feature.
-    # Revisit when ONNX Runtime is vendored. tracker: docs/THIRD_PARTY_MODELS.md
     { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
     { crate = "writeable", allow = ["Unicode-3.0"] },
     { crate = "yoke", allow = ["Unicode-3.0"] },
