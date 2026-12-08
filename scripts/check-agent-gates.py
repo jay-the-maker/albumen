@@ -460,6 +460,29 @@ def check_macos_library_claim(text: str, app_exists: bool) -> list[str]:
     return errors
 
 
+def check_feature_branch_checkout(files: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    for name, text in files:
+        for number, line in enumerate(text.splitlines(), start=1):
+            if re.search(r"\bgit (?:switch|checkout|fetch)\b.*\bcursor/", line):
+                errors.append(
+                    f"{name}:{number}: this checks out a feature branch. "
+                    "Fix: delete the git fetch and git switch lines. "
+                    "The commands below run on main."
+                )
+    return errors
+
+
+def markdown_texts(root: Path) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*.md")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("target/") or rel.startswith(".git/"):
+            continue
+        found.append((rel, path.read_text(encoding="utf-8")))
+    return found
+
+
 def library_scale():
     path = ROOT / "scripts" / "library-scale.py"
     spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
@@ -498,6 +521,7 @@ def collect(root: Path) -> list[str]:
         errors.extend(
             check_macos_library_claim(arch.read_text(encoding="utf-8"), app.is_file())
         )
+    errors.extend(check_feature_branch_checkout(markdown_texts(root)))
     return errors
 
 
@@ -680,6 +704,16 @@ def self_test() -> None:
         raise SystemExit("self-test: the Mac library window was rejected")
     if check_macos_library_claim(stale_mac, False):
         raise SystemExit("self-test: a missing Mac app was still required")
+
+    branch_doc = "git fetch origin cursor/apple-library-shell-159d\ngit switch cursor/apple-library-shell-159d\n"
+    require(
+        check_feature_branch_checkout([("mobile/macos/README.md", branch_doc)]),
+        "feature branch checkout",
+    )
+    if check_feature_branch_checkout(
+        [("docs/plans/note.md", "There is no cursor/mac-app-shell-ff9d branch.\n")]
+    ):
+        raise SystemExit("self-test: a historical branch name was treated as a checkout")
 
     library_scale().self_test()
     subprocess.run(

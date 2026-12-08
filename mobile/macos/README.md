@@ -17,8 +17,6 @@ This is separate from the camera-roll backup in `mobile/ios`.
 3. In the repository:
 
 ```bash
-git fetch origin cursor/apple-library-shell-159d
-git switch cursor/apple-library-shell-159d
 DEVELOPMENT_TEAM=YOURTEAMID scripts/build-apple.sh
 ```
 
