@@ -324,6 +324,39 @@ def tracked_files(root: Path) -> list[str]:
     return [item for item in result.stdout.decode().split("\0") if item]
 
 
+def rule_path_tokens(text: str) -> list[str]:
+    found: list[str] = []
+    for token in re.findall(r"`([^`\n]+)`", text):
+        token = token.strip().strip(".,")
+        if " " in token or "/" not in token or token.startswith("http"):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", token):
+            continue
+        found.append(token)
+    return found
+
+
+def check_rule_paths(root: Path, files: list[tuple[str, str]] | None = None) -> list[str]:
+    if files is None:
+        directory = root / ".cursor" / "rules"
+        files = []
+        if directory.is_dir():
+            files = [
+                (path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
+                for path in sorted(directory.glob("*.mdc"))
+            ]
+    errors: list[str] = []
+    for name, text in files:
+        for token in rule_path_tokens(text):
+            if (root / token).exists():
+                continue
+            errors.append(
+                f"{name}: `{token}` does not exist. "
+                "Fix: point this rule at a path that exists, or delete the path."
+            )
+    return errors
+
+
 def library_scale():
     path = ROOT / "scripts" / "library-scale.py"
     spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
@@ -351,6 +384,7 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_vendored(vendor_dirs(root)))
     errors.extend(check_media(tracked_files(root), sums_text))
     errors.extend(library_scale().scale_tree_errors(root))
+    errors.extend(check_rule_paths(root))
     return errors
 
 
@@ -471,6 +505,20 @@ def self_test() -> None:
         check_media(["fixtures/secret/real-photo.jpg"], sums),
         "fixture missing from SHA256SUMS",
     )
+    require(
+        check_rule_paths(
+            ROOT,
+            [(".cursor/rules/cli.mdc", "The comparison is `cli/tests/gui_lessons.rs`.")],
+        ),
+        "missing rule path",
+    )
+    if check_rule_paths(
+        ROOT, [(".cursor/rules/mcp.mdc", "Refused names are `mcp/src/gate.rs`.")]
+    ):
+        raise SystemExit("self-test: an existing rule path was rejected")
+    if check_rule_paths(ROOT, [(".cursor/rules/cli.mdc", "Run `albumen export` from this crate.")]):
+        raise SystemExit("self-test: a command in backticks was treated as a path")
+
     library_scale().self_test()
     print("check-agent-gates self-test ok")
 
