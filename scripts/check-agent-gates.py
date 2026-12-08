@@ -415,6 +415,38 @@ def check_repeated_cargo_tests(workflows: list[tuple[str, str]]) -> list[str]:
     return errors
 
 
+def check_revisit_trackers(text: str, root: Path) -> list[str]:
+    errors: list[str] = []
+    lines = text.splitlines()
+    for number, line in enumerate(lines, start=1):
+        if not re.search(r"\bRevisit\b", line):
+            continue
+        tracker = re.search(r"tracker:\s*(\S+)", line)
+        crate = None
+        for follow in lines[number : number + 4]:
+            match = re.search(r'crate\s*=\s*"([^"]+)"', follow)
+            if match:
+                crate = match.group(1)
+                break
+        if tracker is None or crate is None:
+            errors.append(
+                f"deny.toml:{number}: a Revisit note has no tracker. "
+                "Fix: add `tracker: docs/THIRD_PARTY_MODELS.md` on this line, "
+                "next to the exception crate, and name that crate in the tracker file."
+            )
+            continue
+        rel = tracker.group(1)
+        path = root / rel
+        tracker_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        if crate not in tracker_text:
+            errors.append(
+                f"deny.toml:{number}: Revisit for {crate} points at {rel}, "
+                f"which does not mention {crate}. "
+                f"Fix: name {crate} in {rel}, or point tracker at the file that does."
+            )
+    return errors
+
+
 def library_scale():
     path = ROOT / "scripts" / "library-scale.py"
     spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
@@ -444,6 +476,9 @@ def collect(root: Path) -> list[str]:
     errors.extend(library_scale().scale_tree_errors(root))
     errors.extend(check_rule_paths(root))
     errors.extend(check_repeated_cargo_tests(workflows))
+    deny = root / "deny.toml"
+    if deny.is_file():
+        errors.extend(check_revisit_trackers(deny.read_text(encoding="utf-8"), root))
     return errors
 
 
@@ -597,6 +632,23 @@ def self_test() -> None:
         ]
     ):
         raise SystemExit("self-test: a single named test was treated as a repeat")
+
+    bare_revisit = (
+        '    # Revisit this with the ORT pin and vendoring work.\n'
+        '    { crate = "hmac-sha256", allow = ["ISC"] },\n'
+    )
+    require(check_revisit_trackers(bare_revisit, ROOT), "revisit without a tracker")
+    omitted = (
+        "    # Revisit when the runtime is vendored. tracker: AGENTS.md\n"
+        '    { crate = "hmac-sha256", allow = ["ISC"] },\n'
+    )
+    require(check_revisit_trackers(omitted, ROOT), "tracker omits the crate")
+    tracked = (
+        "    # Revisit when the runtime is vendored. tracker: docs/THIRD_PARTY_MODELS.md\n"
+        '    { crate = "hmac-sha256", allow = ["ISC"] },\n'
+    )
+    if check_revisit_trackers(tracked, ROOT):
+        raise SystemExit("self-test: a Revisit note with a tracker was rejected")
 
     library_scale().self_test()
     subprocess.run(
