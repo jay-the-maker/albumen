@@ -357,6 +357,64 @@ def check_rule_paths(root: Path, files: list[tuple[str, str]] | None = None) -> 
     return errors
 
 
+def cargo_test_runs(chunk: str) -> list[str]:
+    """Return each `run:` script in a job that invokes cargo test."""
+    runs: list[str] = []
+    lines = chunk.splitlines()
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if not stripped.startswith("run:"):
+            index += 1
+            continue
+        rest = stripped[4:].strip()
+        if rest in {"|", ">", "|-", ">-"}:
+            block: list[str] = []
+            index += 1
+            while index < len(lines) and (lines[index].startswith(" ") or lines[index] == ""):
+                if lines[index] and not lines[index].startswith(" " * 8):
+                    break
+                block.append(lines[index])
+                index += 1
+            rest = "\n".join(block)
+        else:
+            index += 1
+        if "cargo test" in rest:
+            runs.append(rest)
+    return runs
+
+
+def check_repeated_cargo_tests(workflows: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    for name, text in workflows:
+        if text.startswith("jobs:\n"):
+            job_body = text[len("jobs:\n") :]
+        elif "\njobs:\n" in text:
+            job_body = text.split("\njobs:\n", 1)[1]
+        else:
+            continue
+        parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", job_body)
+        pairs = zip(parts[1::2], parts[2::2])
+        for job, chunk in pairs:
+            named: list[str] = []
+            broad = False
+            for run in cargo_test_runs(chunk):
+                tests = re.findall(r"--test\s+(\S+)", run)
+                if "--all-targets" in run and not tests:
+                    broad = True
+                elif tests and "--all-targets" not in run:
+                    named.extend(tests)
+            if broad and named:
+                listed = ", ".join(named)
+                errors.append(
+                    f"{name}: job {job} runs --test {listed} and also "
+                    "cargo test --all-targets. "
+                    "Fix: delete the step that names those tests. "
+                    "--all-targets already runs them on that runner."
+                )
+    return errors
+
+
 def library_scale():
     path = ROOT / "scripts" / "library-scale.py"
     spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
@@ -385,6 +443,7 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_media(tracked_files(root), sums_text))
     errors.extend(library_scale().scale_tree_errors(root))
     errors.extend(check_rule_paths(root))
+    errors.extend(check_repeated_cargo_tests(workflows))
     return errors
 
 
@@ -518,6 +577,26 @@ def self_test() -> None:
         raise SystemExit("self-test: an existing rule path was rejected")
     if check_rule_paths(ROOT, [(".cursor/rules/cli.mdc", "Run `albumen export` from this crate.")]):
         raise SystemExit("self-test: a command in backticks was treated as a path")
+
+    repeated = (
+        "jobs:\n"
+        "  ingest:\n"
+        "    steps:\n"
+        "      - name: Scanner lock and parent death\n"
+        "        run: cargo test -p albumen-mcp --locked --test scan_lock --test scan_resume\n"
+        "      - name: Round-trip\n"
+        "        run: scripts/with-minio.sh cargo test --locked --all-targets\n"
+    )
+    require(check_repeated_cargo_tests([("ci.yml", repeated)]), "repeated scan tests")
+    if check_repeated_cargo_tests(
+        [
+            (
+                "ci.yml",
+                "jobs:\n  corpus:\n    steps:\n      - run: cargo test --locked -p albumen-ingest --test commons_corpus\n",
+            )
+        ]
+    ):
+        raise SystemExit("self-test: a single named test was treated as a repeat")
 
     library_scale().self_test()
     print("check-agent-gates self-test ok")

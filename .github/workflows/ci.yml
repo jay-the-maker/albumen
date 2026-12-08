@@ -84,14 +84,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2.9.2
 
-      # Named on the macOS leg so a discarded stdin or a resume that
-      # lists finished directories cannot pass on Linux only. The
-      # round-trip suite below runs these again.
-      - name: Scanner lock and parent death
-        if: runner.os == 'macOS'
-        shell: bash
-        run: cargo test -p albumen-mcp --locked --test scan_lock --test scan_resume
-
       - name: Install Perl for ExifTool
         if: runner.os == 'Windows'
         shell: bash
