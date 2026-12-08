@@ -14,7 +14,7 @@ This is the outline of the system. The ingest crate, the export command, and the
 | `albumen-ingest` copy/verify for local files, S3, and rclone (SFTP, WebDAV, B2) | Here |
 | Fixture corpus and MinIO round-trip CI | Here |
 | Catalog / search index | No on-disk catalog. MCP search reads files and sidecars into a process-local cache |
-| macOS, iOS, and Android apps | iOS is a PhotoKit library. Android `mobile/android/host` backs up the camera roll to `albumen-receive`. It is not published to a store. The macOS library UI is not started |
+| macOS, iOS, and Android apps | The Mac library is `mobile/macos`, a read-only SwiftUI window on a folder. iOS is a PhotoKit library. Android `mobile/android/host` backs up the camera roll to `albumen-receive`. The phone apps are not published to a store. |
 | MCP server (`albumen-mcp`, stdio) | Here |
 | Camera-to-cloud (FTP/SFTP/WebDAV/S3 and USB) | `albumen-receive` speaks WebDAV, SFTP, and FTP into `copy_verify`. `--pair` serves WebDAV over TLS and shows a pairing QR pinned by certificate fingerprint. S3 upload and USB are not started |
 | Export-everything command (`albumen export`) | Here |
@@ -84,7 +84,7 @@ There is no vendor account. The library is plain files on storage the user alrea
 
 `cli/tests/offline_restore.rs` is the offline, no-account restore. It exports a synthetic library and runs `verify-manifest` with a cleared environment. On Linux the process runs with `connect()` blocked. The exported bytes match the library.
 
-Current gaps. Signing keys for a shared library are described in the family design and are not built. In that design the private key stays in a local file, and reading a stored file does not require it. An `s3://` export uses the user's own endpoint and keys. The offline test covers a directory. The macOS library UI is not started, so the way to open the library today is the directory itself.
+Current gaps. Signing keys for a shared library are described in the family design and are not built. In that design the private key stays in a local file, and reading a stored file does not require it. An `s3://` export uses the user's own endpoint and keys. The offline test covers a directory. The files are a directory you can open without the app. `mobile/macos` is a read-only window on that same directory.
 
 ## Companions discovered today
 
@@ -122,7 +122,7 @@ A future catalog may store ids, paths, filenames, mtimes, SHA-256, and extracted
 
 ## Apps
 
-- macOS: SwiftUI for the library UI, and AppKit for import panels, drag and drop, and menus. It links or shells out to the ingest core. That UI is not started.
+- macOS: `mobile/macos` is a SwiftUI library window. It uses AppKit for the folder panel and menus, and it starts the bundled `albumen-mcp`. The window reads the folder. Albumen's own files stay in the data folder.
 - iOS and Android: `mobile/ios` is the PhotoKit package plus the Xcode host and background upload extension. It writes `PHAssetResource` originals, including a Live Photo's paired video, with `isNetworkAccessAllowed` set so an iCloud original is downloaded. It does not call `PHImageManager.requestImage`, and it does not upload a derivative when the full original is missing. The background upload is [mobile-ios-backup.md](mobile-ios-backup.md). `mobile/android/host` is the Android backup app. It requests media and location permission and enqueues only when both are granted. CI does not click that dialog. Android opens MediaStore with `setRequireOriginal` and `ACCESS_MEDIA_LOCATION`. The first WorkManager job runs on a network and is aimed at a verified copy within 5 minutes of setup. Later jobs run while the device is idle, charging, and on a network. The receiver password is in Keystore-backed storage on Android and in the Keychain on iOS. WorkManager input carries the endpoint and the user only. Both PUT the bytes to `albumen-receive` and accept the copy only when `X-Albumen-Sha256` matches the client's SHA-256. A mismatch is retried and shown. The camera-roll original stays. The Android path is [mobile-android-backup.md](mobile-android-backup.md). The apps do not transcode to "save space" on the way in. The Android debug APK is not published to a store.
 
 An iCloud Photos download, export, or Photos library copy imports into the library. Originals stay bit-exact in the directory you choose.

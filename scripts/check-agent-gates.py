@@ -447,6 +447,19 @@ def check_revisit_trackers(text: str, root: Path) -> list[str]:
     return errors
 
 
+def check_macos_library_claim(text: str, app_exists: bool) -> list[str]:
+    if not app_exists:
+        return []
+    errors: list[str] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if "macOS library UI is not started" in line or "That UI is not started" in line:
+            errors.append(
+                f"docs/architecture.md:{number}: mobile/macos/Mac/AlbumenMacApp.swift is the Mac library. "
+                "Fix: describe that read-only window. Delete the claim that the macOS library UI is not started."
+            )
+    return errors
+
+
 def library_scale():
     path = ROOT / "scripts" / "library-scale.py"
     spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
@@ -479,6 +492,12 @@ def collect(root: Path) -> list[str]:
     deny = root / "deny.toml"
     if deny.is_file():
         errors.extend(check_revisit_trackers(deny.read_text(encoding="utf-8"), root))
+    arch = root / "docs" / "architecture.md"
+    if arch.is_file():
+        app = root / "mobile" / "macos" / "Mac" / "AlbumenMacApp.swift"
+        errors.extend(
+            check_macos_library_claim(arch.read_text(encoding="utf-8"), app.is_file())
+        )
     return errors
 
 
@@ -649,6 +668,18 @@ def self_test() -> None:
     )
     if check_revisit_trackers(tracked, ROOT):
         raise SystemExit("self-test: a Revisit note with a tracker was rejected")
+
+    stale_mac = (
+        "| macOS, iOS, and Android apps | The macOS library UI is not started |\n"
+        "- macOS: SwiftUI for the library UI. That UI is not started.\n"
+    )
+    require(check_macos_library_claim(stale_mac, True), "macOS library called unstarted")
+    if check_macos_library_claim(
+        "The Mac library is `mobile/macos`, a read-only SwiftUI window.\n", True
+    ):
+        raise SystemExit("self-test: the Mac library window was rejected")
+    if check_macos_library_claim(stale_mac, False):
+        raise SystemExit("self-test: a missing Mac app was still required")
 
     library_scale().self_test()
     subprocess.run(
