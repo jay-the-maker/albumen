@@ -4,9 +4,6 @@
 # temporary library and a temporary ALBUMEN_HOME. It does not open a photo folder.
 set -euo pipefail
 
-# Prints a refusal and returns 1 when the quit check must not launch.
-# state_phys and resolved_phys are physical paths. real_phys is the physical
-# Application Support path, or empty when that folder is absent.
 data_folder_refusal() {
   local state_phys="$1"
   local resolved_phys="$2"

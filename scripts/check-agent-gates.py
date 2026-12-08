@@ -358,7 +358,6 @@ def check_rule_paths(root: Path, files: list[tuple[str, str]] | None = None) -> 
 
 
 def cargo_test_runs(chunk: str) -> list[str]:
-    """Return each `run:` script in a job that invokes cargo test."""
     runs: list[str] = []
     lines = chunk.splitlines()
     index = 0

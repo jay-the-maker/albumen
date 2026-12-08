@@ -27,10 +27,6 @@ Measured through the real stdio MCP server (`albumen-mcp --library`):
   placed at fixed item positions; every other item is the 4-byte stub.
 - peak memory: peak RSS (Linux, macOS) or peak working set (Windows) of the
   albumen-mcp process.
-
-Targets are the library-scale-targets block in docs/performance-budgets.md.
-This script reads that block. The exit code is non-zero only when the harness
-itself fails, not when a number misses a target.
 """
 
 import argparse
@@ -50,14 +46,13 @@ TARGET_KEYS = (
     "first_thumbnail_ms",
 )
 THUMBNAIL_SAMPLES = 32
-RUNNERS = ("ubuntu-" + "24.04", "macos-" + "15", "windows-" + "2025")
+RUNNERS = ("ubuntu-24.04", "macos-15", "windows-2025")
 DEFAULT_SAMPLE_JPEG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "jpeg-gps", "IMG_0001.jpg")
 BUDGETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "performance-budgets.md")
 JPEG = b"\xff\xd8\xff\xd9"
 
 
 def parse_scale_targets(text):
-    """Read the one library-scale-targets block. Other copies are rejected."""
     match = re.search(r"```library-scale-targets\n(.*?)```", text, re.DOTALL)
     if not match:
         raise SystemExit(
@@ -87,7 +82,6 @@ def load_scale_targets():
 
 
 def metric_met(measured_ms, target_ms):
-    """True when a sample is inside the target, including the target itself."""
     return measured_ms <= target_ms
 
 
@@ -169,6 +163,8 @@ def scale_tree_errors(root):
         path = os.path.join(root, rel)
         with open(path, encoding="utf-8") as handle:
             text = handle.read()
+        if rel == "scripts/library-scale.py":
+            text = text.split("\ndef self_test(", 1)[0]
         if rel == "docs/performance-budgets.md":
             budgets = text
         errors.extend(scale_text_errors(rel, text))
@@ -554,18 +550,14 @@ def main():
             handle.write("Report only. A miss is a measurement, not a failed build.\n\n")
 
 
-def _joined(*parts):
-    return "".join(parts)
-
-
 def self_test():
-    block = _joined(
-        "```library-scale-targets\n",
-        "cold_start_ms: 1500\n",
-        "first_answer_ms: 1500\n",
-        "search_p95_ms: 200\n",
-        "first_thumbnail_ms: 300\n",
-        "```\n",
+    block = (
+        "```library-scale-targets\n"
+        "cold_start_ms: 1500\n"
+        "first_answer_ms: 1500\n"
+        "search_p95_ms: 200\n"
+        "first_thumbnail_ms: 300\n"
+        "```\n"
     )
     targets = parse_scale_targets(block)
     if not metric_met(targets["cold_start_ms"], targets["cold_start_ms"]):
@@ -585,8 +577,8 @@ def self_test():
     if parse_scale_targets("before\n" + block + "after\n") != targets:
         raise SystemExit("self-test: the target block was not read")
 
-    cold = _joined("1.5", " s")
-    search = _joined("200", " ms")
+    cold = "1.5 s"
+    search = "200 ms"
     runners = ", ".join(RUNNERS)
     workflow = (
         "# Times albumen-mcp on a synthetic 380,000-item library on "
@@ -616,13 +608,7 @@ def self_test():
         raise SystemExit(f"self-test: pull request 209 ci.md paragraph was accepted: {ci_errors}")
     print(f"self-test violation (pr 209 ci.md): {ci_errors[0]}")
 
-    sentence = _joined(
-        "Targets: time to first answer ≤ ",
-        cold,
-        ", search p95 ≤ ",
-        search,
-        ".",
-    )
+    sentence = "Targets: time to first answer ≤ " + cold + ", search p95 ≤ " + search + "."
     sentence_errors = scale_text_errors("docs/performance-budgets.md", "The library scale workflow. " + sentence)
     if not sentence_errors:
         raise SystemExit("self-test: the copied budget sentence was accepted")
