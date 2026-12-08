@@ -8,6 +8,7 @@ violation fixtures and exits non-zero if a fixture is accepted.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import subprocess
 import sys
@@ -323,6 +324,16 @@ def tracked_files(root: Path) -> list[str]:
     return [item for item in result.stdout.decode().split("\0") if item]
 
 
+def library_scale():
+    path = ROOT / "scripts" / "library-scale.py"
+    spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"Fix: keep {path} so the library-scale target check can load it.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def collect(root: Path) -> list[str]:
     workflows = workflow_texts(root)
     channel = None
@@ -339,6 +350,7 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_face_sources(rust_texts(root)))
     errors.extend(check_vendored(vendor_dirs(root)))
     errors.extend(check_media(tracked_files(root), sums_text))
+    errors.extend(library_scale().scale_tree_errors(root))
     return errors
 
 
@@ -459,6 +471,7 @@ def self_test() -> None:
         check_media(["fixtures/secret/real-photo.jpg"], sums),
         "fixture missing from SHA256SUMS",
     )
+    library_scale().self_test()
     print("check-agent-gates self-test ok")
 
 

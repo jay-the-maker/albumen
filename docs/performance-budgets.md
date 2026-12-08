@@ -259,7 +259,16 @@ A local run of the default command, on this machine's ext4 filesystem, imported 
 
 The index is saved outside the library: `--index-dir`, else `ALBUMEN_INDEX_DIR`, else `index` in the platform data directory. A directory inside the library is refused, and nothing is written inside the library. If the index directory cannot be written, search answers from the in-memory index. `albumen-mcp --build-index` builds or refreshes it and prints the time.
 
-The `library scale` workflow (`scripts/library-scale.py`) reports the first index build as its own number, then times cold start, time to first answer, search p50 and p95 over 200 fixed queries, and peak memory against the saved index. Targets: time to first answer ≤ 1.5 s, search p95 ≤ 200 ms. `mcp/tests/search_index.rs` checks that index results equal a full walk, including files added, renamed, and removed between runs and while the server runs.
+The `library scale` workflow (`scripts/library-scale.py`) reports the first index build as its own number, then times cold start, time to first answer, search p50 and p95 over 200 fixed queries, and peak memory against the saved index. The targets are this block. The script reads it. A miss is written to the job summary and the process still exits 0.
+
+```library-scale-targets
+cold_start_ms: 1500
+first_answer_ms: 1500
+search_p95_ms: 200
+first_thumbnail_ms: 300
+```
+
+`mcp/tests/search_index.rs` checks that index results equal a full walk, including files added, renamed, and removed between runs and while the server runs.
 
 ### Before the index
 
@@ -279,9 +288,9 @@ The 2,000-item smoke pass on `windows-2025` measured a search p95 of 192.2 ms wi
 
 `albumen-mcp` has a `thumbnail` tool. It reads one library JPEG through the read-only source root, decodes it in memory, scales it to fit 256 px (or `size`), and returns a new JPEG as base64. The original is not changed. Thumbnails are cached outside the library: `--thumbnail-dir`, else `ALBUMEN_THUMBNAIL_DIR`, else `thumbnails` in the platform data directory. A directory inside the library is refused. The cache key includes the original's size and modification time.
 
-The `library scale` workflow places 32 copies of the CC0 fixture `fixtures/jpeg-gps/IMG_0001.jpg` (640 × 480) at fixed positions among the 380,000 stub items. A fresh `albumen-mcp` with the saved index and an empty thumbnail cache asks for one of them. The job reports the time from that request to the decoded thumbnail bytes and the time from process spawn to those bytes, both against the 300 ms library-scale budget, then the other 31 cold and all 32 from the cache. Report only.
+The `library scale` workflow places 32 copies of the CC0 fixture `fixtures/jpeg-gps/IMG_0001.jpg` (640 × 480) at fixed positions among the 380,000 stub items. A fresh `albumen-mcp` with the saved index and an empty thumbnail cache asks for one of them. The job reports the time from that request to the decoded thumbnail bytes and the time from process spawn to those bytes, both against the `first_thumbnail_ms` target, then the other 31 cold and all 32 from the cache. Report only.
 
-Two thumbnail numbers are budgets, and both are team targets. The 1.0 s ceiling is for the full app's first painted thumbnail, from launch, and is measured once an app exists. The 300 ms budget is for the library-scale first thumbnail at 380,000 items: the `thumbnail` tool's bytes, measured in CI now. The 300 ms budget sits inside the 1.0 s ceiling and leaves room for the app's own startup and paint.
+Two thumbnail numbers are budgets, and both are team targets. The 1.0 s ceiling is for the full app's first painted thumbnail, from launch, and is measured once an app exists. The `first_thumbnail_ms` target is the library-scale first thumbnail at 380,000 items: the `thumbnail` tool's bytes, measured in CI now. That target sits inside the 1.0 s ceiling and leaves room for the app's own startup and paint.
 
 ## Import CPU
 

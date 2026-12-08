@@ -28,10 +28,9 @@ Measured through the real stdio MCP server (`albumen-mcp --library`):
 - peak memory: peak RSS (Linux, macOS) or peak working set (Windows) of the
   albumen-mcp process.
 
-Targets: cold start <= 1.5 s, time to first answer <= 1.5 s, search p95
-<= 200 ms. This is report-only:
-the exit code is non-zero only when the harness itself fails, not when a
-number misses a target.
+Targets are the library-scale-targets block in docs/performance-budgets.md.
+This script reads that block. The exit code is non-zero only when the harness
+itself fails, not when a number misses a target.
 """
 
 import argparse
@@ -39,17 +38,150 @@ import hashlib
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import time
 
-COLD_START_TARGET_MS = 1500.0
-FIRST_ANSWER_TARGET_MS = 1500.0
-SEARCH_P95_TARGET_MS = 200.0
-FIRST_THUMBNAIL_TARGET_MS = 300.0
+TARGET_KEYS = (
+    "cold_start_ms",
+    "first_answer_ms",
+    "search_p95_ms",
+    "first_thumbnail_ms",
+)
 THUMBNAIL_SAMPLES = 32
+RUNNERS = ("ubuntu-" + "24.04", "macos-" + "15", "windows-" + "2025")
 DEFAULT_SAMPLE_JPEG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "fixtures", "jpeg-gps", "IMG_0001.jpg")
+BUDGETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "performance-budgets.md")
 JPEG = b"\xff\xd8\xff\xd9"
+
+
+def parse_scale_targets(text):
+    """Read the one library-scale-targets block. Other copies are rejected."""
+    match = re.search(r"```library-scale-targets\n(.*?)```", text, re.DOTALL)
+    if not match:
+        raise SystemExit(
+            "docs/performance-budgets.md: Fix: add a library-scale-targets block "
+            "with cold_start_ms, first_answer_ms, search_p95_ms, and "
+            "first_thumbnail_ms. scripts/library-scale.py reads that block."
+        )
+    found = {}
+    for line in match.group(1).splitlines():
+        if not line.strip() or ":" not in line:
+            continue
+        key, raw = line.split(":", 1)
+        found[key.strip()] = float(raw.strip())
+    missing = [key for key in TARGET_KEYS if key not in found]
+    if missing:
+        raise SystemExit(
+            "docs/performance-budgets.md: library-scale-targets is missing "
+            f"{missing}. Fix: set cold_start_ms, first_answer_ms, "
+            "search_p95_ms, and first_thumbnail_ms in that block."
+        )
+    return {key: found[key] for key in TARGET_KEYS}
+
+
+def load_scale_targets():
+    with open(BUDGETS, encoding="utf-8") as handle:
+        return parse_scale_targets(handle.read())
+
+
+def metric_met(measured_ms, target_ms):
+    """True when a sample is inside the target, including the target itself."""
+    return measured_ms <= target_ms
+
+
+def target_label(target_ms):
+    return f"≤ {target_ms:.0f} ms"
+
+
+def _without_target_block(text):
+    return re.sub(r"```library-scale-targets\n.*?```", "", text, flags=re.DOTALL)
+
+
+def restates_threshold_pair(text):
+    body = _without_target_block(text)
+    return (
+        re.search(r"1\.5\s*s.{0,160}200\s*ms|200\s*ms.{0,160}1\.5\s*s", body, re.DOTALL)
+        is not None
+    )
+
+
+def restates_runner_list(name, text):
+    if name.endswith("library-scale.yml"):
+        comment = text.split("\non:", 1)[0]
+        return all(runner in comment for runner in RUNNERS)
+    for para in re.split(r"\n\s*\n", text):
+        if "library-scale" not in para and "library scale" not in para:
+            continue
+        if all(runner in para for runner in RUNNERS):
+            return True
+    return False
+
+
+def scale_text_errors(name, text):
+    errors = []
+    if restates_threshold_pair(text):
+        errors.append(
+            f"{name}: library-scale cold start and search p95 are copied here. "
+            "Fix: delete that copy. The numbers live in the library-scale-targets "
+            "block in docs/performance-budgets.md. scripts/library-scale.py reads that block."
+        )
+    if restates_runner_list(name, text):
+        errors.append(
+            f"{name}: the library-scale runner list is copied here. "
+            "Fix: delete the copied runner list. The matrix in "
+            ".github/workflows/library-scale.yml is the list."
+        )
+    return errors
+
+
+def thumbnail_row_error(text, targets):
+    expected = f"{targets['first_thumbnail_ms']:.0f} ms"
+    for number, line in enumerate(text.splitlines(), start=1):
+        if "First thumbnail (library scale)" not in line:
+            continue
+        if expected in line:
+            return None
+        return (
+            f"docs/performance-budgets.md:{number}: the library-scale thumbnail row "
+            f"does not say {expected}. Fix: set that cell from first_thumbnail_ms "
+            "in the library-scale-targets block."
+        )
+    return (
+        "docs/performance-budgets.md: Fix: keep the First thumbnail (library scale) "
+        "row, and set its milliseconds from first_thumbnail_ms in the "
+        "library-scale-targets block."
+    )
+
+
+def scale_tree_errors(root):
+    root = os.path.abspath(root)
+    paths = [
+        "docs/performance-budgets.md",
+        "docs/ci.md",
+        "scripts/library-scale.py",
+        ".github/workflows/library-scale.yml",
+    ]
+    errors = []
+    budgets = ""
+    for rel in paths:
+        path = os.path.join(root, rel)
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        if rel == "docs/performance-budgets.md":
+            budgets = text
+        errors.extend(scale_text_errors(rel, text))
+    if budgets:
+        try:
+            targets = parse_scale_targets(budgets)
+        except SystemExit as exc:
+            errors.append(str(exc))
+        else:
+            row = thumbnail_row_error(budgets, targets)
+            if row:
+                errors.append(row)
+    return errors
 PREFIXES = ("IMG_", "DSC_", "PXL_", "DJI_")
 
 
@@ -244,6 +376,7 @@ def main():
     parser.add_argument("--thumbnail-dir", help="where albumen-mcp caches thumbnails (default: a sibling of --library); must start empty")
     parser.add_argument("--sample-jpeg", default=DEFAULT_SAMPLE_JPEG, help="real JPEG copied to the thumbnail sample positions")
     args = parser.parse_args()
+    targets = load_scale_targets()
     if args.queries < 200 and args.items >= 380000:
         raise SystemExit("the 380,000-item run uses at least 200 queries")
 
@@ -383,15 +516,15 @@ def main():
         "thumbnail_cold_p95_ms": round(nearest_rank(cold, 95), 1) if cold else None,
         "thumbnail_cached_p50_ms": round(nearest_rank(warm, 50), 1),
         "thumbnail_cached_p95_ms": round(nearest_rank(warm, 95), 1),
-        "first_thumbnail_target_ms": FIRST_THUMBNAIL_TARGET_MS,
-        "first_thumbnail_met": first_thumbnail_ms <= FIRST_THUMBNAIL_TARGET_MS,
-        "spawn_to_first_thumbnail_met": spawn_to_thumbnail_ms <= FIRST_THUMBNAIL_TARGET_MS,
-        "cold_start_target_ms": COLD_START_TARGET_MS,
-        "search_p95_target_ms": SEARCH_P95_TARGET_MS,
-        "first_answer_target_ms": FIRST_ANSWER_TARGET_MS,
-        "first_answer_met": first_answer_ms <= FIRST_ANSWER_TARGET_MS,
-        "cold_start_met": ready_ms <= COLD_START_TARGET_MS,
-        "search_p95_met": nearest_rank(latencies, 95) <= SEARCH_P95_TARGET_MS,
+        "first_thumbnail_target_ms": targets["first_thumbnail_ms"],
+        "first_thumbnail_met": metric_met(first_thumbnail_ms, targets["first_thumbnail_ms"]),
+        "spawn_to_first_thumbnail_met": metric_met(spawn_to_thumbnail_ms, targets["first_thumbnail_ms"]),
+        "cold_start_target_ms": targets["cold_start_ms"],
+        "search_p95_target_ms": targets["search_p95_ms"],
+        "first_answer_target_ms": targets["first_answer_ms"],
+        "first_answer_met": metric_met(first_answer_ms, targets["first_answer_ms"]),
+        "cold_start_met": metric_met(ready_ms, targets["cold_start_ms"]),
+        "search_p95_met": metric_met(nearest_rank(latencies, 95), targets["search_p95_ms"]),
         "first_result_count": len(first.get("files", [])),
     }
     text = json.dumps(report, indent=2)
@@ -406,20 +539,114 @@ def main():
         with open(summary, "a", encoding="utf-8") as handle:
             handle.write(f"### library scale ({args.leg}, {args.items:,} items)\n\n")
             handle.write("| Metric | Measured | Target | Status |\n| --- | --- | --- | --- |\n")
-            handle.write(f"| Cold start (spawn to first query ready) | {report['cold_start_ms']} ms | ≤ 1500 ms | {mark(report['cold_start_met'])} |\n")
-            handle.write(f"| Search p95 over {len(queries)} fixed queries | {report['search_p95_ms']} ms | ≤ 200 ms | {mark(report['search_p95_met'])} |\n")
+            handle.write(f"| Cold start (spawn to first query ready) | {report['cold_start_ms']} ms | {target_label(targets['cold_start_ms'])} | {mark(report['cold_start_met'])} |\n")
+            handle.write(f"| Search p95 over {len(queries)} fixed queries | {report['search_p95_ms']} ms | {target_label(targets['search_p95_ms'])} | {mark(report['search_p95_met'])} |\n")
             handle.write(f"| Search p50 | {report['search_p50_ms']} ms | | |\n")
             handle.write(f"| First query after ready | {report['first_query_ms']} ms | | |\n")
-            handle.write(f"| Time to first answer (spawn to first search result, saved index) | {report['spawn_to_first_answer_ms']} ms | ≤ 1500 ms | {mark(report['first_answer_met'])} |\n")
+            handle.write(f"| Time to first answer (spawn to first search result, saved index) | {report['spawn_to_first_answer_ms']} ms | {target_label(targets['first_answer_ms'])} | {mark(report['first_answer_met'])} |\n")
             handle.write(f"| First index build (one time, reported separately) | {report['first_index_build_ms']} ms | | |\n")
             handle.write(f"| Peak memory | {report['peak_memory_mib']} MiB | | |\n")
-            handle.write(f"| First thumbnail (request to bytes, empty cache) | {report['first_thumbnail_ms']} ms | ≤ 300 ms | {mark(report['first_thumbnail_met'])} |\n")
-            handle.write(f"| First thumbnail (spawn to bytes, empty cache) | {report['spawn_to_first_thumbnail_ms']} ms | ≤ 300 ms | {mark(report['spawn_to_first_thumbnail_met'])} |\n")
+            handle.write(f"| First thumbnail (request to bytes, empty cache) | {report['first_thumbnail_ms']} ms | {target_label(targets['first_thumbnail_ms'])} | {mark(report['first_thumbnail_met'])} |\n")
+            handle.write(f"| First thumbnail (spawn to bytes, empty cache) | {report['spawn_to_first_thumbnail_ms']} ms | {target_label(targets['first_thumbnail_ms'])} | {mark(report['spawn_to_first_thumbnail_met'])} |\n")
             handle.write(f"| Thumbnail p95, {len(samples) - 1} more cold | {report['thumbnail_cold_p95_ms']} ms | | |\n")
             handle.write(f"| Thumbnail p95, cached | {report['thumbnail_cached_p95_ms']} ms | | |\n")
             handle.write(f"| Generate library (not timed against a target) | {report['generate_seconds']} s | | |\n\n")
             handle.write("Report only. A miss is a measurement, not a failed build.\n\n")
 
 
+def _joined(*parts):
+    return "".join(parts)
+
+
+def self_test():
+    block = _joined(
+        "```library-scale-targets\n",
+        "cold_start_ms: 1500\n",
+        "first_answer_ms: 1500\n",
+        "search_p95_ms: 200\n",
+        "first_thumbnail_ms: 300\n",
+        "```\n",
+    )
+    targets = parse_scale_targets(block)
+    if not metric_met(targets["cold_start_ms"], targets["cold_start_ms"]):
+        raise SystemExit("self-test: a sample at the cold-start target was a miss")
+    if metric_met(targets["cold_start_ms"] + 0.1, targets["cold_start_ms"]):
+        raise SystemExit("self-test: cold start over the target was marked met")
+    if not metric_met(targets["search_p95_ms"], targets["search_p95_ms"]):
+        raise SystemExit("self-test: a sample at the search target was a miss")
+    if metric_met(targets["search_p95_ms"] + 0.1, targets["search_p95_ms"]):
+        raise SystemExit("self-test: search p95 over the target was marked met")
+    if not metric_met(targets["first_thumbnail_ms"], targets["first_thumbnail_ms"]):
+        raise SystemExit("self-test: a sample at the thumbnail target was a miss")
+    if metric_met(targets["first_thumbnail_ms"] + 0.1, targets["first_thumbnail_ms"]):
+        raise SystemExit("self-test: a thumbnail over the target was marked met")
+    if target_label(targets["search_p95_ms"]) != "≤ 200 ms":
+        raise SystemExit("self-test: the summary label did not use the target")
+    if parse_scale_targets("before\n" + block + "after\n") != targets:
+        raise SystemExit("self-test: the target block was not read")
+
+    # Pull request 209 copied the runner list and both thresholds into the
+    # workflow comment, docs/ci.md, and the budget sentence.
+    cold = _joined("1.5", " s")
+    search = _joined("200", " ms")
+    runners = ", ".join(RUNNERS)
+    workflow = (
+        "# Times albumen-mcp on a synthetic 380,000-item library on "
+        + runners
+        + ". Cold start and search p95 fail the job when they miss "
+        + cold
+        + " and "
+        + search
+        + ".\n\non:\n  pull_request:\n"
+    )
+    workflow_errors = scale_text_errors(".github/workflows/library-scale.yml", workflow)
+    if len(workflow_errors) < 2 or not any("Fix:" in error for error in workflow_errors):
+        raise SystemExit(f"self-test: pull request 209 workflow comment was accepted: {workflow_errors}")
+    print(f"self-test violation (pr 209 workflow): {workflow_errors[0]}")
+
+    ci = (
+        "The library-scale job runs on "
+        + runners
+        + ". Cold start above "
+        + cold
+        + " or search p95 above "
+        + search
+        + " fails the job.\n"
+    )
+    ci_errors = scale_text_errors("docs/ci.md", ci)
+    if not ci_errors or not any("Fix:" in error for error in ci_errors):
+        raise SystemExit(f"self-test: pull request 209 ci.md paragraph was accepted: {ci_errors}")
+    print(f"self-test violation (pr 209 ci.md): {ci_errors[0]}")
+
+    sentence = _joined(
+        "Targets: time to first answer ≤ ",
+        cold,
+        ", search p95 ≤ ",
+        search,
+        ".",
+    )
+    sentence_errors = scale_text_errors("docs/performance-budgets.md", "The library scale workflow. " + sentence)
+    if not sentence_errors:
+        raise SystemExit("self-test: the copied budget sentence was accepted")
+    print(f"self-test violation (copied budget sentence): {sentence_errors[0]}")
+
+    if scale_text_errors("docs/performance-budgets.md", "Search, warm is p95 ≤ " + cold + ".\n"):
+        raise SystemExit("self-test: the warm-search budget was treated as a library-scale copy")
+    if scale_text_errors(
+        ".github/workflows/library-scale.yml",
+        "# each desktop OS\n\non:\n  pull_request:\n    runs-on: " + runners + "\n",
+    ):
+        raise SystemExit("self-test: runners in the job body were treated as a copied comment")
+
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+    tree = scale_tree_errors(root)
+    if tree:
+        raise SystemExit("self-test: this tree still copies a library-scale target:\n" + "\n".join(tree))
+    print("library-scale self-test ok")
+
+
 if __name__ == "__main__":
-    main()
+    if "--self-test" in sys.argv:
+        self_test()
+    else:
+        main()
