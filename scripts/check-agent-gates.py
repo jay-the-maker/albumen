@@ -599,6 +599,10 @@ def self_test() -> None:
         raise SystemExit("self-test: a single named test was treated as a repeat")
 
     library_scale().self_test()
+    subprocess.run(
+        ["bash", str(ROOT / "scripts" / "test-apple.sh"), "--self-test"],
+        check=True,
+    )
     print("check-agent-gates self-test ok")
 
 

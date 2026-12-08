@@ -4,6 +4,108 @@
 # temporary library and a temporary ALBUMEN_HOME. It does not open a photo folder.
 set -euo pipefail
 
+# Prints a refusal and returns 1 when the quit check must not launch.
+# state_phys and resolved_phys are physical paths. real_phys is the physical
+# Application Support path, or empty when that folder is absent.
+data_folder_refusal() {
+  local state_phys="$1"
+  local resolved_phys="$2"
+  local real_phys="${3:-}"
+  local real_display="${4:-${real_dir:-$HOME/Library/Application Support/albumen}}"
+  if [[ -z "$resolved_phys" ]]; then
+    printf 'refusing to launch: ALBUMEN_HOME is empty, so the app would use %s\n' "$real_display"
+    return 1
+  fi
+  case "${resolved_phys}/" in
+    "${state_phys}/"*) ;;
+    *)
+      printf 'refusing to launch: data folder %s is not under %s\n' "$resolved_phys" "$state_phys"
+      return 1
+      ;;
+  esac
+  if [[ -n "$real_phys" && "$resolved_phys" == "$real_phys" ]]; then
+    printf 'refusing to launch: data folder is %s\n' "$real_display"
+    return 1
+  fi
+  return 0
+}
+
+fingerprint_real() {
+  local out="$1"
+  local name file
+  : > "$out"
+  for name in library-path.txt mcp.json; do
+    file="${real_dir}/${name}"
+    if [[ -f "$file" ]]; then
+      shasum -a 256 "$file" >> "$out"
+    else
+      printf 'absent %s\n' "$name" >> "$out"
+    fi
+  done
+}
+
+self_test() {
+  local fail=0
+  assert_refuses() {
+    local label="$1"
+    shift
+    if data_folder_refusal "$@" >/dev/null; then
+      echo "self-test: ${label} was accepted" >&2
+      fail=1
+    else
+      echo "self-test violation (${label}): refused"
+    fi
+  }
+  assert_allows() {
+    local label="$1"
+    shift
+    if ! data_folder_refusal "$@" >/dev/null; then
+      echo "self-test: ${label} was refused" >&2
+      fail=1
+    fi
+  }
+  local support="/Users/example/Library/Application Support/albumen"
+  # 40af7f8: the quit check set a temp home and the app still wrote Application Support.
+  assert_refuses "empty home" /tmp/albumen-home.abc "" "" "$support"
+  assert_refuses "home outside the temp directory" /tmp/albumen-home.abc /tmp/other "" "$support"
+  assert_refuses "home beside the temp directory" /tmp/albumen-home.abc /tmp/albumen-home.abc-evil "" "$support"
+  assert_refuses "real Application Support" "$support" "$support" "$support" "$support"
+  assert_allows "temp home" /tmp/albumen-home.abc /tmp/albumen-home.abc "$support" "$support"
+  assert_allows "nested temp home" /tmp/albumen-home.abc /tmp/albumen-home.abc/data "$support" "$support"
+
+  local scratch before after
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/albumen-fingerprint.XXXXXX")"
+  real_dir="$scratch"
+  before="${scratch}/before.sha256"
+  after="${scratch}/after.sha256"
+  printf 'one\n' > "${scratch}/library-path.txt"
+  printf 'two\n' > "${scratch}/mcp.json"
+  fingerprint_real "$before"
+  fingerprint_real "$after"
+  if ! cmp -s "$before" "$after"; then
+    echo "self-test: an unchanged data folder compared different" >&2
+    fail=1
+  fi
+  printf 'changed\n' > "${scratch}/library-path.txt"
+  fingerprint_real "$after"
+  if cmp -s "$before" "$after"; then
+    echo "self-test: a changed library-path.txt was accepted" >&2
+    fail=1
+  else
+    echo "self-test violation (changed library-path.txt): fingerprint differs"
+  fi
+  rm -rf "$scratch"
+  if [[ "$fail" != 0 ]]; then
+    exit 1
+  fi
+  echo "test-apple self-test ok"
+}
+
+if [[ "${1:-}" == "--self-test" ]]; then
+  self_test
+  exit 0
+fi
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 cargo test --locked -p albumen-mcp --test scan_resume --test scan_lock
@@ -64,41 +166,20 @@ trap cleanup EXIT
 # ALBUMEN_HOME wins over Application Support. The launch below exports it.
 export ALBUMEN_HOME="$state"
 resolved="$ALBUMEN_HOME"
-if [[ -z "$resolved" ]]; then
-  echo "refusing to launch: ALBUMEN_HOME is empty, so the app would use ${real_dir}" >&2
-  exit 1
-fi
 state_phys="$(cd "$state" && pwd -P)"
-mkdir -p "$resolved"
-resolved_phys="$(cd "$resolved" && pwd -P)"
-case "${resolved_phys}/" in
-  "${state_phys}/"*) ;;
-  *)
-    echo "refusing to launch: data folder ${resolved_phys} is not under ${state_phys}" >&2
-    exit 1
-    ;;
-esac
+if [[ -n "$resolved" ]]; then
+  mkdir -p "$resolved"
+  resolved_phys="$(cd "$resolved" && pwd -P)"
+else
+  resolved_phys=""
+fi
+real_phys=""
 if [[ -d "$real_dir" ]]; then
   real_phys="$(cd "$real_dir" && pwd -P)"
-  if [[ "$resolved_phys" == "$real_phys" ]]; then
-    echo "refusing to launch: data folder is ${real_dir}" >&2
-    exit 1
-  fi
 fi
-
-fingerprint_real() {
-  local out="$1"
-  local name file
-  : > "$out"
-  for name in library-path.txt mcp.json; do
-    file="${real_dir}/${name}"
-    if [[ -f "$file" ]]; then
-      shasum -a 256 "$file" >> "$out"
-    else
-      printf 'absent %s\n' "$name" >> "$out"
-    fi
-  done
-}
+if ! data_folder_refusal "$state_phys" "$resolved_phys" "$real_phys" "$real_dir" >&2; then
+  exit 1
+fi
 fingerprint_real "$before_sum"
 
 if ! command -v xcrun >/dev/null 2>&1; then
