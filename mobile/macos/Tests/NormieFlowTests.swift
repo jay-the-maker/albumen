@@ -238,6 +238,47 @@ final class NormieFlowTests: XCTestCase {
         XCTAssertEqual(object["rating"] as? Int, 4)
     }
 
+    func testCachedCatalogPublishesOneSnapshot() {
+        let root = URL(fileURLWithPath: "/library", isDirectory: true)
+        var assembler = LibraryScanAssembler(root: root, cachedMode: true)
+        let started = Date()
+        var partials = 0
+        for index in 0..<50_000 {
+            let name = String(format: "p%05d.jpg", index)
+            let day = String(format: "%04d-%02d-%02d", 2010 + (index % 20), (index % 12) + 1, (index % 27) + 1)
+            let line = "{\"event\":\"photo\",\"path\":\"\(day)/\(name)\",\"name\":\"\(name)\",\"day\":\"\(day)\"}"
+            if let update = assembler.ingest(line: line, now: Double(index)) {
+                if case .photos = update {
+                    partials += 1
+                }
+            }
+        }
+        let done = assembler.ingest(
+            line: "{\"event\":\"done\",\"cached\":true,\"count\":50000}",
+            now: 50_000
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertEqual(partials, 0, "cached load published \(partials) partial snapshots")
+        guard case .finished(let snapshot, let cached) = done else {
+            return XCTFail("expected one finished snapshot")
+        }
+        XCTAssertTrue(cached)
+        XCTAssertEqual(snapshot.photos.count, 50_000)
+        XCTAssertEqual(snapshot.events.reduce(0) { $0 + $1.photos.count }, 50_000)
+        var previous: LibraryPhoto?
+        for photo in snapshot.photos {
+            if let previous {
+                XCTAssertFalse(LibraryCatalogOrder.isBefore(photo, previous))
+            }
+            previous = photo
+        }
+        let sample = snapshot.photos.first { $0.name == "p00000.jpg" }
+        XCTAssertEqual(sample?.fileURL?.lastPathComponent, "p00000.jpg")
+        XCTAssertTrue(sample?.fileURL?.path.contains("/library/") == true)
+        print(String(format: "cached catalog of 50,000 lines took %.3fs", elapsed))
+        XCTAssertLessThan(elapsed, 8, String(format: "cached catalog of 50,000 lines took %.3fs", elapsed))
+    }
+
     private func directorySnapshot(_ root: URL) throws -> [String: Data] {
         guard let enumerator = FileManager.default.enumerator(
             at: root,

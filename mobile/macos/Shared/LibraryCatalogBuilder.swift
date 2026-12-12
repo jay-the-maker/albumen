@@ -13,7 +13,7 @@ enum LibraryCatalogOrder {
         case (nil, _?):
             return false
         default:
-            return left.name.localizedStandardCompare(right.name) == .orderedAscending
+            return left.name < right.name
         }
     }
 
@@ -82,9 +82,33 @@ struct LibraryCatalogBuilder {
     }
 
     static func snapshot(of photos: [LibraryPhoto]) -> LibraryCatalogSnapshot {
-        var builder = LibraryCatalogBuilder()
-        builder.add(photos)
-        return builder.snapshot()
+        grouped(photos)
+    }
+
+    /// One pass over a finished catalog: group by day, sort each day once.
+    static func grouped(_ photos: [LibraryPhoto]) -> LibraryCatalogSnapshot {
+        guard !photos.isEmpty else { return .empty }
+        var groups: [String: [LibraryPhoto]] = [:]
+        groups.reserveCapacity(min(photos.count, 4_096))
+        for photo in photos {
+            groups[photo.day, default: []].append(photo)
+        }
+        var dayList = Array(groups.keys)
+        dayList.sort { dayComesBefore($0, $1) }
+        var flat: [LibraryPhoto] = []
+        var events: [LibraryEvent] = []
+        var lookup: [String: [LibraryPhoto]] = [:]
+        flat.reserveCapacity(photos.count)
+        events.reserveCapacity(dayList.count)
+        lookup.reserveCapacity(dayList.count)
+        for day in dayList {
+            var dayPhotos = groups[day] ?? []
+            dayPhotos.sort(by: LibraryCatalogOrder.isBefore)
+            flat.append(contentsOf: dayPhotos)
+            events.append(LibraryEvent(day: day, photos: dayPhotos))
+            lookup[day] = dayPhotos
+        }
+        return LibraryCatalogSnapshot(photos: flat, events: events, byDay: lookup)
     }
 
     private mutating func remember(_ day: String) {
@@ -148,37 +172,54 @@ enum LibraryScanUpdate: Sendable {
 }
 
 /// Turns scan JSON into snapshots. Parsing stays with the caller’s task.
-/// A snapshot is produced on a time interval or after a large batch, and when
-/// the walk finishes.
+///
+/// A live walk publishes a partial list on a time interval or after a large
+/// batch. A saved catalog (`cachedMode`) keeps every photo until the closing
+/// line, then publishes one finished snapshot.
 struct LibraryScanAssembler {
-    /// How often a partial list is published while lines are still arriving.
+    /// How often a partial list is published while a walk is still running.
     static let publishInterval: TimeInterval = 0.75
     /// A partial list is also published after this many new photos.
     static let publishBatch = 4_000
 
     private let root: URL
+    private let cachedMode: Bool
     private var builder = LibraryCatalogBuilder()
     private var pending: [LibraryPhoto] = []
+    private var dates = CatalogDates()
     private var lastPublish: TimeInterval = 0
 
-    init(root: URL) {
-        self.root = root
+    init(root: URL, cachedMode: Bool = false) {
+        if root.hasDirectoryPath {
+            self.root = root
+        } else {
+            self.root = URL(fileURLWithPath: root.path, isDirectory: true)
+        }
+        self.cachedMode = cachedMode
+        if cachedMode {
+            pending.reserveCapacity(8_192)
+        }
     }
 
     mutating func ingest(line: String, now: TimeInterval) -> LibraryScanUpdate? {
-        guard let object = Self.object(line), let event = object["event"] as? String else {
-            return nil
-        }
-        switch event {
+        guard let fields = CatalogFields.parse(line) else { return nil }
+        switch fields.event {
         case "absent":
             return .absent
         case "photo":
-            pending.append(Self.photo(object, root: root))
+            pending.append(photo(fields))
+            if cachedMode { return nil }
             return publishIfDue(now: now)
         case "progress":
-            return .progress(Self.progressText(object))
+            if cachedMode { return nil }
+            return .progress(Self.progressText(fields))
         case "done":
-            let cached = object["cached"] as? Bool ?? false
+            let cached = fields.cached || cachedMode
+            if cachedMode {
+                let snapshot = LibraryCatalogBuilder.grouped(pending)
+                pending.removeAll()
+                return .finished(snapshot, cached: true)
+            }
             return .finished(flush(), cached: cached)
         default:
             return nil
@@ -186,6 +227,9 @@ struct LibraryScanAssembler {
     }
 
     func incomplete() -> LibraryScanUpdate {
+        if cachedMode {
+            return .incomplete(LibraryCatalogBuilder.grouped(pending))
+        }
         var copy = self
         return .incomplete(copy.flush())
     }
@@ -205,70 +249,235 @@ struct LibraryScanAssembler {
         return builder.snapshot()
     }
 
-    private static func object(_ line: String) -> [String: Any]? {
-        guard let data = line.data(using: .utf8) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
-
-    private static func photo(_ object: [String: Any], root: URL) -> LibraryPhoto {
-        let path = object["path"] as? String ?? ""
-        let name = object["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
-        let day = object["day"] as? String ?? ""
+    private mutating func photo(_ fields: CatalogFields) -> LibraryPhoto {
+        let path = fields.path
+        let name = fields.name.isEmpty ? Self.lastComponent(path) : fields.name
         return LibraryPhoto(
             id: path,
             name: name,
-            date: dayDate(day),
-            day: day,
-            fileURL: root.appendingPathComponent(path),
+            date: dates.date(for: fields.day),
+            day: fields.day,
+            fileURL: URL(fileURLWithPath: path, isDirectory: false, relativeTo: root),
             assetLocalID: nil
         )
     }
 
-    private static func progressText(_ object: [String: Any]) -> String {
-        let dir = object["dir"] as? String ?? ""
-        let seen = intValue(object["seen"])
-        let rate = doubleValue(object["per_second"])
-        let whereText = dir.isEmpty ? "the library" : dir
-        return "Scanning \(whereText) · \(seen) files · \(Int(rate))/s"
+    private static func lastComponent(_ path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return path }
+        return String(path[path.index(after: slash)...])
     }
 
-    private static func intValue(_ value: Any?) -> Int {
-        if let number = value as? Int { return number }
-        if let number = value as? Double { return Int(number) }
-        if let number = value as? NSNumber { return number.intValue }
-        return 0
+    private static func progressText(_ fields: CatalogFields) -> String {
+        let whereText = fields.dir.isEmpty ? "the library" : fields.dir
+        return "Scanning \(whereText) · \(fields.seen) files · \(Int(fields.perSecond))/s"
+    }
+}
+
+/// One catalog or scan line. The fields we keep are flat, so this walks the
+/// JSON text instead of building a dictionary for every photo.
+struct CatalogFields {
+    var event = ""
+    var path = ""
+    var name = ""
+    var day = ""
+    var dir = ""
+    var seen = 0
+    var perSecond = 0.0
+    var cached = false
+    var scanning = false
+    var complete: Bool?
+    var count = 0
+
+    static func parse(_ line: String) -> CatalogFields? {
+        let utf8 = line.utf8
+        var index = utf8.startIndex
+        let end = utf8.endIndex
+        while index < end, utf8[index] == 0x20 || utf8[index] == 0x09 {
+            index = utf8.index(after: index)
+        }
+        guard index < end, utf8[index] == UInt8(ascii: "{") else { return nil }
+        var fields = CatalogFields()
+        while index < end {
+            guard let keyQuote = utf8[index...].firstIndex(of: UInt8(ascii: "\"")) else { break }
+            let keyStart = utf8.index(after: keyQuote)
+            guard let keyEnd = utf8[keyStart...].firstIndex(of: UInt8(ascii: "\"")) else { return nil }
+            let key = String(line[keyStart..<keyEnd])
+            index = utf8.index(after: keyEnd)
+            while index < end, utf8[index] != UInt8(ascii: ":") {
+                index = utf8.index(after: index)
+            }
+            guard index < end else { return nil }
+            index = utf8.index(after: index)
+            while index < end, utf8[index] == 0x20 || utf8[index] == 0x09 {
+                index = utf8.index(after: index)
+            }
+            guard index < end else { return nil }
+            let byte = utf8[index]
+            if byte == UInt8(ascii: "\"") {
+                guard let (value, next) = readString(line, utf8: utf8, from: utf8.index(after: index)) else {
+                    return nil
+                }
+                switch key {
+                case "event": fields.event = value
+                case "path": fields.path = value
+                case "name": fields.name = value
+                case "day": fields.day = value
+                case "dir": fields.dir = value
+                default: break
+                }
+                index = next
+            } else if byte == UInt8(ascii: "t") || byte == UInt8(ascii: "f") {
+                let flag = byte == UInt8(ascii: "t")
+                index = utf8.index(index, offsetBy: flag ? 4 : 5, limitedBy: end) ?? end
+                switch key {
+                case "cached": fields.cached = flag
+                case "scanning": fields.scanning = flag
+                case "complete": fields.complete = flag
+                default: break
+                }
+            } else if byte == UInt8(ascii: "n") {
+                index = utf8.index(index, offsetBy: 4, limitedBy: end) ?? end
+            } else {
+                let numberStart = index
+                while index < end {
+                    let mark = utf8[index]
+                    if mark == UInt8(ascii: ",") || mark == UInt8(ascii: "}") || mark == 0x20 || mark == 0x09 {
+                        break
+                    }
+                    index = utf8.index(after: index)
+                }
+                let token = String(line[numberStart..<index])
+                let whole = Int(token) ?? Int(Double(token) ?? 0)
+                let real = Double(token) ?? 0
+                switch key {
+                case "seen": fields.seen = whole
+                case "count": fields.count = whole
+                case "per_second": fields.perSecond = real
+                default: break
+                }
+            }
+        }
+        return fields
     }
 
-    private static func doubleValue(_ value: Any?) -> Double {
-        if let number = value as? Double { return number }
-        if let number = value as? Int { return Double(number) }
-        if let number = value as? NSNumber { return number.doubleValue }
-        return 0
+    private static func readString(
+        _ line: String,
+        utf8: String.UTF8View,
+        from start: String.Index
+    ) -> (String, String.Index)? {
+        var index = start
+        let end = utf8.endIndex
+        var plain = true
+        while index < end {
+            let byte = utf8[index]
+            if byte == UInt8(ascii: "\\") {
+                plain = false
+                let next = utf8.index(after: index)
+                guard next < end else { return nil }
+                index = utf8.index(after: next)
+                continue
+            }
+            if byte == UInt8(ascii: "\"") {
+                if plain {
+                    return (String(line[start..<index]), utf8.index(after: index))
+                }
+                return (unescape(String(line[start..<index])), utf8.index(after: index))
+            }
+            index = utf8.index(after: index)
+        }
+        return nil
     }
 
-    private static func dayDate(_ day: String) -> Date? {
+    private static func unescape(_ text: String) -> String {
+        var out = ""
+        out.reserveCapacity(text.count)
+        var escaping = false
+        var hex = ""
+        var unicode = false
+        for character in text {
+            if unicode {
+                hex.append(character)
+                if hex.count == 4 {
+                    if let value = UInt32(hex, radix: 16), let scalar = UnicodeScalar(value) {
+                        out.append(Character(scalar))
+                    }
+                    unicode = false
+                    hex = ""
+                }
+                continue
+            }
+            if escaping {
+                switch character {
+                case "\"": out.append("\"")
+                case "\\": out.append("\\")
+                case "/": out.append("/")
+                case "n": out.append("\n")
+                case "r": out.append("\r")
+                case "t": out.append("\t")
+                case "u": unicode = true
+                default: out.append(character)
+                }
+                escaping = false
+                continue
+            }
+            if character == "\\" {
+                escaping = true
+                continue
+            }
+            out.append(character)
+        }
+        return out
+    }
+}
+
+/// Capture days already seen. A large library repeats a few thousand days.
+struct CatalogDates {
+    private var cache: [String: Date] = [:]
+    private var missing: Set<String> = []
+    private var calendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "UTC") ?? calendar.timeZone
+        return calendar
+    }()
+
+    mutating func date(for day: String) -> Date? {
+        if day.isEmpty || missing.contains(day) { return nil }
+        if let found = cache[day] { return found }
         let parts = day.split(separator: "-")
         guard parts.count == 3,
               let year = Int(parts[0]),
               let month = Int(parts[1]),
-              let day = Int(parts[2])
-        else { return nil }
+              let dayNumber = Int(parts[2])
+        else {
+            missing.insert(day)
+            return nil
+        }
         var components = DateComponents()
-        components.calendar = Calendar(identifier: .gregorian)
-        components.timeZone = TimeZone(identifier: "UTC")
         components.year = year
         components.month = month
-        components.day = day
-        return components.date
+        components.day = dayNumber
+        guard let date = calendar.date(from: components) else {
+            missing.insert(day)
+            return nil
+        }
+        cache[day] = date
+        return date
     }
 }
 
 /// Reads scan JSON off the drawing actor and yields a snapshot at a steady pace.
 enum LibraryScanPump {
-    static func updates(from handle: FileHandle, library: URL) -> AsyncStream<LibraryScanUpdate> {
+    /// Bytes read from the pipe before the buffer is split on newlines.
+    static let chunkBytes = 256 * 1024
+
+    static func updates(
+        from handle: FileHandle,
+        library: URL,
+        cachedMode: Bool = false
+    ) -> AsyncStream<LibraryScanUpdate> {
         AsyncStream { continuation in
             let task = Task.detached(priority: .userInitiated) {
-                var assembler = LibraryScanAssembler(root: library)
+                var assembler = LibraryScanAssembler(root: library, cachedMode: cachedMode)
                 let started = Date()
                 var terminal = false
                 func consume(_ line: String) {
@@ -280,25 +489,42 @@ enum LibraryScanPump {
                         terminal = true
                     }
                 }
-                #if os(macOS) || os(iOS)
-                do {
-                    for try await line in handle.bytes.lines {
-                        if Task.isCancelled || terminal { break }
-                        consume(line)
+                var buffer = Data()
+                buffer.reserveCapacity(chunkBytes)
+                while !Task.isCancelled && !terminal {
+                    let piece: Data
+                    do {
+                        piece = try LibraryScanPump.readChunk(handle)
+                    } catch {
+                        if !terminal {
+                            continuation.yield(assembler.incomplete())
+                            terminal = true
+                        }
+                        break
                     }
-                } catch {
-                    if !terminal {
-                        continuation.yield(assembler.incomplete())
-                        terminal = true
+                    if piece.isEmpty {
+                        if !buffer.isEmpty {
+                            consume(String(decoding: buffer, as: UTF8.self))
+                        }
+                        break
+                    }
+                    buffer.append(piece)
+                    var start = buffer.startIndex
+                    while let newline = buffer[start...].firstIndex(of: 0x0A) {
+                        var end = newline
+                        if end > start, buffer[buffer.index(before: end)] == 0x0D {
+                            end = buffer.index(before: end)
+                        }
+                        if end > start {
+                            consume(String(decoding: buffer[start..<end], as: UTF8.self))
+                            if terminal || Task.isCancelled { break }
+                        }
+                        start = buffer.index(after: newline)
+                    }
+                    if start > buffer.startIndex {
+                        buffer.removeSubrange(..<start)
                     }
                 }
-                #else
-                let text = String(data: handle.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                for line in text.split(whereSeparator: \.isNewline) {
-                    if Task.isCancelled || terminal { break }
-                    consume(String(line))
-                }
-                #endif
                 if !terminal, !Task.isCancelled {
                     continuation.yield(assembler.incomplete())
                 }
@@ -308,5 +534,13 @@ enum LibraryScanPump {
                 task.cancel()
             }
         }
+    }
+
+    private static func readChunk(_ handle: FileHandle) throws -> Data {
+        #if os(macOS) || os(iOS)
+        return try handle.read(upToCount: chunkBytes) ?? Data()
+        #else
+        return handle.readData(ofLength: chunkBytes)
+        #endif
     }
 }

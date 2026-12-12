@@ -359,7 +359,11 @@ final class LibraryModel: ObservableObject {
             status = "Reading photos…"
         }
         var end: ImportEnd = .failed
-        let stream = LibraryScanPump.updates(from: launch.handle, library: url)
+        let stream = LibraryScanPump.updates(
+            from: launch.handle,
+            library: url,
+            cachedMode: arguments.contains("--catalog")
+        )
         for await update in stream {
             if generation != scanGeneration || Task.isCancelled {
                 end = .cancelled

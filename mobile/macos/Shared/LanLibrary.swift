@@ -518,22 +518,33 @@ enum PairingFailureNote {
 /// are read from the Mac, and the photo folder is not a path on this phone.
 enum RemoteCatalog {
     static func photos(from jsonl: String) -> [LibraryPhoto] {
+        var dates = CatalogDates()
         var photos: [LibraryPhoto] = []
-        for line in jsonl.split(whereSeparator: \.isNewline) {
-            let text = String(line).trimmingCharacters(in: .whitespaces)
-            guard !text.isEmpty, let data = text.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
-            guard let path = object["path"] as? String, !path.isEmpty else { continue }
-            let name = (object["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-                ?? URL(fileURLWithPath: path).lastPathComponent
-            let day = object["day"] as? String ?? ""
+        var reserved = false
+        var start = jsonl.startIndex
+        while start < jsonl.endIndex {
+            let end = jsonl[start...].firstIndex(of: "\n") ?? jsonl.endIndex
+            let line = jsonl[start..<end]
+            if end < jsonl.endIndex {
+                start = jsonl.index(after: end)
+            } else {
+                start = end
+            }
+            guard let fields = CatalogFields.parse(String(line)) else { continue }
+            if fields.path.isEmpty {
+                if !reserved, fields.count > 0 {
+                    photos.reserveCapacity(fields.count)
+                    reserved = true
+                }
+                continue
+            }
+            let name = fields.name.isEmpty ? lastComponent(fields.path) : fields.name
             photos.append(
                 LibraryPhoto(
-                    id: path,
+                    id: fields.path,
                     name: name,
-                    date: dayDate(day),
-                    day: day,
+                    date: dates.date(for: fields.day),
+                    day: fields.day,
                     fileURL: nil,
                     assetLocalID: nil
                 )
@@ -545,28 +556,18 @@ enum RemoteCatalog {
     /// The first line of a catalog snapshot. `complete: false` means the Mac
     /// is still walking the library.
     static func isScanning(_ jsonl: String) -> Bool {
-        guard let line = jsonl.split(whereSeparator: \.isNewline).first,
-              let data = String(line).data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return false }
-        if object["scanning"] as? Bool == true { return true }
-        if object["complete"] as? Bool == false { return true }
+        guard let newline = jsonl.firstIndex(of: "\n") ?? (jsonl.isEmpty ? nil : jsonl.endIndex) else {
+            return false
+        }
+        let line = jsonl[..<newline]
+        guard let fields = CatalogFields.parse(String(line)) else { return false }
+        if fields.scanning { return true }
+        if fields.complete == false { return true }
         return false
     }
 
-    private static func dayDate(_ day: String) -> Date? {
-        let parts = day.split(separator: "-")
-        guard parts.count == 3,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let day = Int(parts[2])
-        else { return nil }
-        var components = DateComponents()
-        components.calendar = Calendar(identifier: .gregorian)
-        components.timeZone = TimeZone(identifier: "UTC")
-        components.year = year
-        components.month = month
-        components.day = day
-        return components.date
+    private static func lastComponent(_ path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return path }
+        return String(path[path.index(after: slash)...])
     }
 }

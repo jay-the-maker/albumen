@@ -6,6 +6,60 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// At most four thumbnail decodes run at once. A second request for the same
+/// photo waits for the one already in flight.
+private actor ThumbGate {
+    enum Claim {
+        case owner
+        case duplicate
+    }
+
+    private var active = 0
+    private let limit = 4
+    private var slots: [CheckedContinuation<Void, Never>] = []
+    private var owners: Set<String> = []
+    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func claim(_ id: String) -> Claim {
+        if owners.contains(id) {
+            return .duplicate
+        }
+        owners.insert(id)
+        return .owner
+    }
+
+    func wait(_ id: String) async {
+        if !owners.contains(id) { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !owners.contains(id) {
+                continuation.resume()
+                return
+            }
+            waiting[id, default: []].append(continuation)
+        }
+    }
+
+    func enter() async {
+        if active >= limit {
+            await withCheckedContinuation { slots.append($0) }
+        }
+        active += 1
+    }
+
+    func leave(_ id: String) {
+        active = max(active - 1, 0)
+        owners.remove(id)
+        if let next = slots.first {
+            slots.removeFirst()
+            next.resume()
+        }
+        let parked = waiting.removeValue(forKey: id) ?? []
+        for continuation in parked {
+            continuation.resume()
+        }
+    }
+}
+
 /// A decoded preview handed back from a background read.
 private final class ThumbImage: @unchecked Sendable {
     let image: CGImage
@@ -22,6 +76,7 @@ final class ThumbnailStore: ObservableObject {
 
     private var order: [String] = []
     private let memoryCap = 300
+    private let gate = ThumbGate()
     private var remoteBase: String?
     private var remoteToken: String?
 
@@ -59,26 +114,31 @@ final class ThumbnailStore: ObservableObject {
 
     func loadThumb(_ photo: LibraryPhoto) async {
         if images[photo.id] != nil { return }
+        let id = photo.id
+        let claim = await gate.claim(id)
+        if claim == .duplicate {
+            await gate.wait(id)
+            return
+        }
+        await gate.enter()
+        defer { Task { await gate.leave(id) } }
+        let box: ThumbImage?
         if let url = photo.fileURL {
-            let id = photo.id
-            let box = await Task.detached(priority: .utility) {
+            box = await Task.detached(priority: .utility) {
                 Self.loadFileThumb(id: id, url: url)
             }.value
-            guard let box else { return }
-            remember(id, box.image)
-            return
-        }
-        if let base = remoteBase, let token = remoteToken, photo.assetLocalID == nil {
-            let path = photo.id
-            let box = await Task.detached(priority: .utility) {
-                await Self.fetchRemoteThumb(base: base, token: token, path: path)
+        } else if let base = remoteBase, let token = remoteToken, photo.assetLocalID == nil {
+            box = await Task.detached(priority: .utility) {
+                await Self.fetchRemoteThumb(base: base, token: token, path: id)
             }.value
-            guard let box else { return }
-            remember(photo.id, box.image)
-            return
+        } else if let rendered = await assetThumbnail?(photo) {
+            box = ThumbImage(rendered)
+        } else {
+            box = nil
         }
-        guard let rendered = await assetThumbnail?(photo) else { return }
-        remember(photo.id, rendered)
+        if let box {
+            remember(id, box.image)
+        }
     }
 
     func fullImage(_ photo: LibraryPhoto) async -> CGImage? {
