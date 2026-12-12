@@ -289,7 +289,9 @@ struct LibraryScreen: View {
 
 struct EventGrid: View {
     let events: [LibraryEvent]
-    @ObservedObject var thumbs: ThumbnailStore
+    /// Passed through to each tile. The grid itself does not watch thumbnail
+    /// updates, so a new preview does not diff the whole library.
+    let thumbs: ThumbnailStore
     let open: (LibraryEvent) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 16)]
@@ -362,7 +364,9 @@ struct EventTile: View {
 
 struct PhotoGrid: View {
     let photos: [LibraryPhoto]
-    @ObservedObject var thumbs: ThumbnailStore
+    /// Passed through to each tile. The grid itself does not watch thumbnail
+    /// updates, so a new preview does not diff the whole library.
+    let thumbs: ThumbnailStore
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]

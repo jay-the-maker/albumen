@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import XCTest
+
+@testable import AlbumenFolder
+
+final class LibraryCatalogTests: XCTestCase {
+    func testMergedBatchesMatchAFullSort() {
+        let photos = (0..<2_000).map { index in
+            Self.sample(index)
+        }.reversed()
+        let ordered = Array(photos)
+        var builder = LibraryCatalogBuilder()
+        builder.add(Array(photos.prefix(500)))
+        builder.add(Array(photos.dropFirst(500).prefix(700)))
+        builder.add(Array(photos.dropFirst(1_200)))
+        let snapshot = builder.snapshot()
+        XCTAssertEqual(snapshot.photos, LibraryCatalogOrder.sort(ordered))
+        let day = snapshot.events[0].day
+        XCTAssertEqual(snapshot.photos(on: day), snapshot.events[0].photos)
+        XCTAssertFalse(day.isEmpty)
+        var previous = snapshot.events[0].day
+        for event in snapshot.events.dropFirst() where !event.day.isEmpty {
+            XCTAssertGreaterThan(previous, event.day)
+            previous = event.day
+        }
+    }
+
+    func testScanLinesPublishInBatchesInsteadOfPerPhoto() {
+        var assembler = LibraryScanAssembler(root: URL(fileURLWithPath: "/library", isDirectory: true))
+        var published = 0
+        var latest = 0
+        for index in 0..<10_000 {
+            let now = Double(index) * 0.0001
+            guard let update = assembler.ingest(line: photoLine(index), now: now) else { continue }
+            if case .photos(let snapshot) = update {
+                published += 1
+                latest = snapshot.photos.count
+            }
+        }
+        XCTAssertGreaterThan(published, 0)
+        XCTAssertLessThan(published, 5, "published \(published) times for 10,000 lines")
+        XCTAssertGreaterThan(latest, 4_000)
+        let done = assembler.ingest(line: "{\"event\":\"done\",\"count\":10000}", now: 2)
+        guard case .finished(let snapshot, let cached) = done else {
+            return XCTFail("expected the walk to finish")
+        }
+        XCTAssertFalse(cached)
+        XCTAssertEqual(snapshot.photos.count, 10_000)
+        XCTAssertEqual(snapshot.events.reduce(0) { $0 + $1.photos.count }, 10_000)
+    }
+
+    func testAMissingCatalogStaysAbsentUntilAWalkFinishes() {
+        var assembler = LibraryScanAssembler(root: URL(fileURLWithPath: "/library", isDirectory: true))
+        guard case .absent = assembler.ingest(line: "{\"event\":\"absent\"}", now: 0) else {
+            return XCTFail("expected an absent catalog")
+        }
+        _ = assembler.ingest(line: photoLine(1), now: 0)
+        let progress = assembler.ingest(
+            line: "{\"event\":\"progress\",\"dir\":\"roll\",\"seen\":12,\"per_second\":200.5}",
+            now: 0.1
+        )
+        guard case .progress(let text) = progress else {
+            return XCTFail("expected progress")
+        }
+        XCTAssertTrue(text.contains("roll"))
+        XCTAssertTrue(text.contains("12"))
+        let done = assembler.ingest(line: "{\"event\":\"done\",\"cached\":true}", now: 0.2)
+        guard case .finished(let snapshot, let cached) = done else {
+            return XCTFail("expected a cached finish")
+        }
+        XCTAssertTrue(cached)
+        XCTAssertEqual(snapshot.photos.count, 1)
+    }
+
+    func testFiftyThousandPhotosAreGroupedOffTheMainThread() async {
+        let started = Date()
+        let snapshot = await Task.detached(priority: .userInitiated) { () -> (LibraryCatalogSnapshot, Bool) in
+            let offMain = !Thread.isMainThread
+            var builder = LibraryCatalogBuilder()
+            var batch: [LibraryPhoto] = []
+            batch.reserveCapacity(2_000)
+            for index in 0..<50_000 {
+                batch.append(LibraryCatalogTests.sample(index))
+                if batch.count == 2_000 {
+                    builder.add(batch)
+                    batch.removeAll(keepingCapacity: true)
+                }
+            }
+            builder.add(batch)
+            return (builder.snapshot(), offMain)
+        }.value
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertTrue(snapshot.1)
+        XCTAssertEqual(snapshot.0.photos.count, 50_000)
+        XCTAssertEqual(snapshot.0.events.reduce(0) { $0 + $1.photos.count }, 50_000)
+        XCTAssertLessThan(elapsed, 5, "grouping 50,000 photos took \(elapsed)s")
+        let day = "2012-06-15"
+        let listed = snapshot.0.photos(on: day)
+        XCTAssertFalse(listed.isEmpty)
+        XCTAssertTrue(listed.allSatisfy { $0.day == day })
+        XCTAssertEqual(listed, snapshot.0.events.first { $0.day == day }?.photos)
+    }
+
+    private static func sample(_ index: Int) -> LibraryPhoto {
+        let year = 2010 + (index % 5)
+        let month = (index % 12) + 1
+        let dayNumber = (index % 27) + 1
+        let day = String(format: "%04d-%02d-%02d", year, month, dayNumber)
+        let name = String(format: "p%05d.jpg", index % 1_000)
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(identifier: "UTC")
+        components.year = year
+        components.month = month
+        components.day = dayNumber
+        components.hour = index % 24
+        components.minute = index % 60
+        return LibraryPhoto(
+            id: "\(day)/\(name)/\(index)",
+            name: name,
+            date: components.date,
+            day: day,
+            fileURL: nil,
+            assetLocalID: nil
+        )
+    }
+
+    private func photoLine(_ index: Int) -> String {
+        let photo = Self.sample(index)
+        let path = photo.id
+        let name = photo.name
+        let day = photo.day
+        return "{\"event\":\"photo\",\"path\":\"\(path)\",\"name\":\"\(name)\",\"day\":\"\(day)\"}"
+    }
+}

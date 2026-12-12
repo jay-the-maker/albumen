@@ -6,6 +6,12 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// A decoded preview handed back from a background read.
+private final class ThumbImage: @unchecked Sendable {
+    let image: CGImage
+    init(_ image: CGImage) { self.image = image }
+}
+
 /// Small previews. The memory cache is disposable. The files it keeps live
 /// under the data folder, never beside a photo.
 @MainActor
@@ -23,24 +29,25 @@ final class ThumbnailStore: ObservableObject {
 
     func loadThumb(_ photo: LibraryPhoto) async {
         if images[photo.id] != nil { return }
-        if let cached = readCache(id: photo.id) {
-            remember(photo.id, cached)
+        if let url = photo.fileURL {
+            let id = photo.id
+            let box = await Task.detached(priority: .utility) {
+                Self.loadFileThumb(id: id, url: url)
+            }.value
+            guard let box else { return }
+            remember(id, box.image)
             return
         }
-        let rendered: CGImage?
-        if let url = photo.fileURL {
-            rendered = Self.fileThumbnail(url: url)
-        } else {
-            rendered = await assetThumbnail?(photo)
-        }
-        guard let rendered else { return }
+        guard let rendered = await assetThumbnail?(photo) else { return }
         remember(photo.id, rendered)
-        writeCache(id: photo.id, image: rendered)
     }
 
     func fullImage(_ photo: LibraryPhoto) async -> CGImage? {
         if let url = photo.fileURL {
-            return Self.fileFull(url: url)
+            let box = await Task.detached(priority: .utility) {
+                Self.fileFull(url: url).map(ThumbImage.init)
+            }.value
+            return box?.image
         }
         return await assetFull?(photo)
     }
@@ -55,7 +62,16 @@ final class ThumbnailStore: ObservableObject {
         }
     }
 
-    private static func fileThumbnail(url: URL) -> CGImage? {
+    nonisolated private static func loadFileThumb(id: String, url: URL) -> ThumbImage? {
+        if let cached = readCache(id: id) {
+            return ThumbImage(cached)
+        }
+        guard let made = fileThumbnail(url: url) else { return nil }
+        writeCache(id: id, image: made)
+        return ThumbImage(made)
+    }
+
+    nonisolated private static func fileThumbnail(url: URL) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -66,24 +82,24 @@ final class ThumbnailStore: ObservableObject {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private static func fileFull(url: URL) -> CGImage? {
+    nonisolated private static func fileFull(url: URL) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
-    private func cacheURL(id: String) -> URL? {
+    nonisolated private static func cacheURL(id: String) -> URL? {
         guard let dir = try? AlbumenDataFolder.thumbs() else { return nil }
-        return dir.appendingPathComponent(Self.key(id) + ".jpg")
+        return dir.appendingPathComponent(key(id) + ".jpg")
     }
 
-    private func readCache(id: String) -> CGImage? {
+    nonisolated private static func readCache(id: String) -> CGImage? {
         guard let url = cacheURL(id: id),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil)
         else { return nil }
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
-    private func writeCache(id: String, image: CGImage) {
+    nonisolated private static func writeCache(id: String, image: CGImage) {
         guard let url = cacheURL(id: id),
               let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { return }
@@ -92,7 +108,7 @@ final class ThumbnailStore: ObservableObject {
         CGImageDestinationFinalize(dest)
     }
 
-    private static func key(_ id: String) -> String {
+    nonisolated private static func key(_ id: String) -> String {
         SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 }

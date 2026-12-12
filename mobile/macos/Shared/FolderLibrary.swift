@@ -53,22 +53,11 @@ enum FolderLibrary {
                 )
             )
         }
-        return sortNewestFirst(items)
+        return items
     }
 
     static func sortNewestFirst(_ items: [LibraryPhoto]) -> [LibraryPhoto] {
-        items.sorted { left, right in
-            switch (left.date, right.date) {
-            case let (l?, r?) where l != r:
-                return l > r
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            default:
-                return left.name.localizedStandardCompare(right.name) == .orderedAscending
-            }
-        }
+        LibraryCatalogOrder.sort(items)
     }
 
     /// DateTimeOriginal, then the TIFF date. The file is only read.

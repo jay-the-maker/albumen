@@ -10,15 +10,19 @@ let package = Package(
             name: "AlbumenFolder",
             path: "Shared",
             exclude: [
-                "CaptureDate.swift",
                 "FolderLibrary.swift",
                 "LibraryModel.swift",
-                "LibraryPhoto.swift",
                 "LibraryViews.swift",
                 "PrivacyInfo.xcprivacy",
                 "ThumbnailStore.swift",
             ],
-            sources: ["BrowserState.swift", "DataFolder.swift"]
+            sources: [
+                "BrowserState.swift",
+                "CaptureDate.swift",
+                "DataFolder.swift",
+                "LibraryCatalogBuilder.swift",
+                "LibraryPhoto.swift",
+            ]
         ),
         .testTarget(
             name: "AlbumenDataFolderTests",
