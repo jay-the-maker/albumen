@@ -117,7 +117,9 @@ A camera-roll import can land in a folder the person chose. That folder is add-o
 
 The capture day is the civil date in EXIF `DateTimeOriginal`, then `CreateDate`. The folder date is that civil date. File modification time is not a capture day. The default layout is `{YYYY}/{YYYY-MM-DD}`. A day Albumen cannot trust is placed in the destination's undated folder (`unsorted` unless another folder was chosen).
 
-The destination list, import receipts, and session records stay in the data folder (`ALBUMEN_HOME`). The destination folder holds photographs and their sidecars.
+The destination list, import receipts, session records, and the per-destination fingerprint index stay in the data folder (`ALBUMEN_HOME`). The index records path, size, modification time, and SHA-256 for files already in the folder, including copies placed by another program. Modification time only decides whether a stored digest can be reused. The destination folder holds photographs and their sidecars.
+
+`albumen-receive` answers `GET /albumen/destinations` with that list and a live status. A PUT that names a destination with `X-Albumen-Destination` is placed through the same add-only path. A PUT without that header is still the camera library. DELETE and MOVE stay refused.
 
 ## Edits
 

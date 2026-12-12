@@ -90,11 +90,24 @@ impl VolumeProbe for LiveVolumeProbe {
         Ok(VolumeFacts {
             exists: true,
             is_dir,
-            read_only: space.read_only || mount_ro,
+            read_only: space.read_only || mount_ro || directory_mode_read_only(&meta),
             free_bytes: space.free_bytes,
             total_bytes: space.total_bytes,
             identity,
         })
+    }
+}
+
+fn directory_mode_read_only(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_dir() && meta.permissions().mode() & 0o222 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
     }
 }
 

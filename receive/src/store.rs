@@ -109,6 +109,15 @@ impl Library {
         &self.root
     }
 
+    /// Run `body` while holding the same lock as [`Library::commit`].
+    pub fn with_commit_lock<T>(&self, body: impl FnOnce() -> T) -> Result<T, String> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .map_err(|_| "receive commit lock was poisoned".to_string())?;
+        Ok(body())
+    }
+
     pub fn has(&self, filename: &str) -> bool {
         self.root.join(filename).is_file()
     }

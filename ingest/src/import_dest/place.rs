@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 
 use super::capture::{CaptureClocksSource, CaptureResolution, CivilDay, DateSource};
+use super::index::{self, FingerprintIndex};
 use super::layout::render_layout;
 use super::receipt::{
     self, abort_session, append_receipt, exact_retry, file_matches, is_strict_partial,
@@ -142,7 +143,8 @@ pub fn place(
     if status != DestinationStatus::Online {
         return fail_status(data_dir, request, status, incoming);
     }
-    let mut plans = hash_plans(&roles, &root, data_dir, &dest)?;
+    let index = index::update_index(data_dir, &dest)?;
+    let mut plans = hash_plans(&roles, &root, data_dir, &dest, &index)?;
     let primary = plans
         .iter()
         .position(|plan| plan.source == roles[0].0.path)
@@ -344,6 +346,7 @@ fn publish_group(
                 capture_source.clone(),
             ),
         )?;
+        index::note_stored(data_dir, &dest.id, root, &relative)?;
     }
     if request.stage_only {
         return Ok(report(
@@ -515,14 +518,27 @@ fn assign_roles(
         .position(|(_, kind)| *kind == Kind::Still)
         .or_else(|| indexed.iter().position(|(_, kind)| *kind == Kind::Video))
         .or_else(|| indexed.iter().position(|(_, kind)| *kind == Kind::Other))
+        .or_else(|| {
+            indexed
+                .iter()
+                .position(|(_, kind)| *kind == Kind::Adjustment)
+        })
         .ok_or_else(|| rule("an import item needs a primary file"))?;
-    let (stem, _) = split_name(&indexed[primary].0.filename);
+    let stem = if indexed[primary].1 == Kind::Adjustment {
+        split_name(&aae_publish_name(&indexed[primary].0.filename)).0
+    } else {
+        split_name(&indexed[primary].0.filename).0
+    };
     let mut out = Vec::new();
     for (index, (file, kind)) in indexed.into_iter().enumerate() {
-        let base = if index == primary {
+        let base = if kind == Kind::Adjustment {
+            if index == primary {
+                aae_publish_name(&file.filename)
+            } else {
+                format!("{stem}.AAE")
+            }
+        } else if index == primary {
             file.filename.clone()
-        } else if kind == Kind::Adjustment {
-            format!("{stem}.AAE")
         } else {
             let (_, ext) = split_name(&file.filename);
             let Some(ext) = ext else {
@@ -553,6 +569,7 @@ fn hash_plans(
     root: &Path,
     data_dir: &Path,
     dest: &ImportDestination,
+    index: &FingerprintIndex,
 ) -> Result<Vec<Plan>, ImportDestError> {
     let mut plans = Vec::new();
     for (file, _, base) in roles {
@@ -568,6 +585,7 @@ fn hash_plans(
             &file.filename,
             &sha_hex,
             dest.dedup_across_names,
+            index,
         )?;
         plans.push(Plan {
             source: file.path.clone(),
@@ -589,6 +607,7 @@ fn kept_copy(
     source_filename: &str,
     sha_hex: &str,
     dedup: bool,
+    index: &FingerprintIndex,
 ) -> Result<Option<String>, ImportDestError> {
     if let Some(relative) = exact_retry(data_dir, destination_id, source_filename, sha_hex)? {
         if still_there(root, &relative, sha_hex) {
@@ -596,6 +615,11 @@ fn kept_copy(
         }
     }
     if dedup {
+        if let Some(entry) = index::find_sha(index, sha_hex) {
+            if still_there(root, &entry.relative_path, sha_hex) {
+                return Ok(Some(entry.relative_path.clone()));
+            }
+        }
         if let Some(relative) = stored_sha(data_dir, destination_id, sha_hex)? {
             if still_there(root, &relative, sha_hex) {
                 return Ok(Some(relative));
@@ -743,12 +767,28 @@ fn kind_of(filename: &str) -> Kind {
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("aae") => Kind::Adjustment,
+        Some("aae" | "adjustment") => Kind::Adjustment,
         Some("mov" | "mp4" | "m4v") => Kind::Video,
         Some(
             "jpg" | "jpeg" | "heic" | "heif" | "hif" | "png" | "tif" | "tiff" | "avif" | "webp",
         ) => Kind::Still,
         _ => Kind::Other,
+    }
+}
+
+fn aae_publish_name(filename: &str) -> String {
+    let stripped = strip_ascii_suffix(filename, ".adjustment").unwrap_or(filename);
+    let (stem, _) = split_name(stripped);
+    format!("{stem}.AAE")
+}
+
+fn strip_ascii_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let head = name.get(..name.len().saturating_sub(suffix.len()))?;
+    let tail = name.get(name.len().saturating_sub(suffix.len())..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        Some(head)
+    } else {
+        None
     }
 }
 
@@ -1412,5 +1452,95 @@ mod tests {
             report.relative_paths,
             vec!["2020/2020-05-20/IMG_0003.JPG".to_string()]
         );
+    }
+
+    #[test]
+    fn another_tools_copy_is_deduped_only_when_asked() {
+        let closed = world(true, None);
+        fs::create_dir_all(closed.dest.join("2024/20240102")).unwrap();
+        fs::write(
+            closed.dest.join("2024/20240102/from-card.JPG"),
+            b"same-bytes",
+        )
+        .unwrap();
+        let incoming = spool(&closed.home, "IMG_0099.JPG", b"same-bytes");
+        let skipped = place(
+            &closed.home,
+            &request(&closed, vec![incoming], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap();
+        assert_eq!(skipped.result, PlaceResult::AlreadyPresent);
+        assert!(!closed.dest.join("2020/2020-05-20/IMG_0099.JPG").exists());
+        assert_eq!(
+            fs::read(closed.dest.join("2024/20240102/from-card.JPG")).unwrap(),
+            b"same-bytes"
+        );
+        let retry = spool(&closed.home, "IMG_0099.JPG", b"same-bytes");
+        let again = place(
+            &closed.home,
+            &request(&closed, vec![retry], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap();
+        assert_eq!(again.result, PlaceResult::AlreadyPresent);
+
+        let open = world(false, None);
+        fs::create_dir_all(open.dest.join("2024/20240102")).unwrap();
+        fs::write(open.dest.join("2024/20240102/from-card.JPG"), b"same-bytes").unwrap();
+        let incoming = spool(&open.home, "IMG_0099.JPG", b"same-bytes");
+        let stored = place(
+            &open.home,
+            &request(&open, vec![incoming], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap();
+        assert_eq!(stored.result, PlaceResult::Stored);
+        assert_eq!(
+            fs::read(open.dest.join("2020/2020-05-20/IMG_0099.JPG")).unwrap(),
+            b"same-bytes"
+        );
+        assert_eq!(
+            fs::read(open.dest.join("2024/20240102/from-card.JPG")).unwrap(),
+            b"same-bytes"
+        );
+        let retry = spool(&open.home, "IMG_0099.JPG", b"same-bytes");
+        let again = place(
+            &open.home,
+            &request(&open, vec![retry], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap();
+        assert_eq!(again.result, PlaceResult::AlreadyPresent);
+        assert!(!open.dest.join("2020/2020-05-20/IMG_0099__2.JPG").exists());
+    }
+
+    #[test]
+    fn an_adjustment_upload_is_stored_as_aae() {
+        let world = world(false, None);
+        let file = spool(&world.home, "IMG_0001.adjustment", b"edits");
+        let report = place(
+            &world.home,
+            &request(&world, vec![file], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap();
+        assert_eq!(
+            report.relative_paths,
+            vec!["2020/2020-05-20/IMG_0001.AAE".to_string()]
+        );
+        assert_eq!(
+            fs::read(world.dest.join("2020/2020-05-20/IMG_0001.AAE")).unwrap(),
+            b"edits"
+        );
+        assert!(!world
+            .dest
+            .join("2020/2020-05-20/IMG_0001.adjustment")
+            .exists());
     }
 }
