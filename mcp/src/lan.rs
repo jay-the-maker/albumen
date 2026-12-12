@@ -1,0 +1,1543 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Read-only local-network library server for a paired iPhone.
+//!
+//! The process listens on `0.0.0.0` and serves the saved catalog, JPEG
+//! thumbnails, and original bytes. It does not scan the photo folder. Pairing
+//! records, the one-time code, and thumbnails are written under the data
+//! folder (`ALBUMEN_HOME`, otherwise the platform data directory).
+//!
+//! Bounds that protect this process from unauthenticated input:
+//!
+//! - `ALBUMEN_PAIR_TTL_SECS` — one-time pairing code lifetime, default 600,
+//!   capped at 3600. `0` expires the code immediately.
+//! - `ALBUMEN_LAN_MAX_DEVICES` — paired device records, default 32.
+//! - `ALBUMEN_LAN_MAX_PAIRING_CODES` — outstanding one-time codes, default 8.
+//! - `ALBUMEN_LAN_MAX_CONNECTIONS` — simultaneous connections, default 64.
+//! - Request headers are limited to 16 KiB and request bodies to 64 KiB.
+//! - A thumbnail served here is at most 480 pixels on the long edge.
+//!
+//! `ALBUMEN_LAN_PORT` pins the port. Otherwise the port in `lan-port.txt` is
+//! tried, then an ephemeral port. `ALBUMEN_LAN_ADVERTISE` is a comma-separated
+//! list of IPv4 addresses to publish instead of the machine's own interfaces.
+
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use albumen_ingest::SourceRoot;
+use base64::Engine;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const HEADER_LIMIT: usize = 16 * 1024;
+const BODY_LIMIT: usize = 64 * 1024;
+const TOKEN_LIMIT: usize = 512;
+const THUMB_EDGE: u64 = 480;
+const DEFAULT_TTL: u64 = 600;
+const MAX_TTL: u64 = 3600;
+const DEFAULT_DEVICES: usize = 32;
+const DEFAULT_CODES: usize = 8;
+const DEFAULT_CONNECTIONS: usize = 64;
+
+const STATUS_FILE: &str = "lan-server.json";
+const PORT_FILE: &str = "lan-port.txt";
+const DEVICES_FILE: &str = "paired-devices.json";
+const CODES_FILE: &str = "pairing-codes.json";
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Where the pairing QR says the iPhone can connect.
+#[derive(Clone, Debug)]
+pub enum Advertise {
+    /// Non-loopback IPv4 addresses on this machine.
+    Interfaces,
+    /// This list, still filtered to usable LAN addresses.
+    Only(Vec<Ipv4Addr>),
+}
+
+/// Knobs for one server. The CLI fills these from the environment.
+#[derive(Clone, Debug)]
+pub struct LanOptions {
+    pub advertise: Advertise,
+    pub pair_ttl_secs: u64,
+    pub port: Option<u16>,
+    pub max_devices: usize,
+    pub max_pairing_codes: usize,
+    pub max_connections: usize,
+}
+
+impl LanOptions {
+    pub fn from_env(home: &Path) -> Self {
+        let advertise = match std::env::var("ALBUMEN_LAN_ADVERTISE") {
+            Ok(text) if !text.trim().is_empty() => {
+                let ips = text
+                    .split(',')
+                    .filter_map(|part| part.trim().parse().ok())
+                    .collect();
+                Advertise::Only(ips)
+            }
+            _ => Advertise::Interfaces,
+        };
+        let port = std::env::var("ALBUMEN_LAN_PORT")
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|port: &u16| *port != 0)
+            .or_else(|| saved_port(home));
+        Self {
+            advertise,
+            pair_ttl_secs: env_u64("ALBUMEN_PAIR_TTL_SECS", DEFAULT_TTL).min(MAX_TTL),
+            port,
+            max_devices: env_usize("ALBUMEN_LAN_MAX_DEVICES", DEFAULT_DEVICES).max(1),
+            max_pairing_codes: env_usize("ALBUMEN_LAN_MAX_PAIRING_CODES", DEFAULT_CODES).max(1),
+            max_connections: env_usize("ALBUMEN_LAN_MAX_CONNECTIONS", DEFAULT_CONNECTIONS).max(1),
+        }
+    }
+
+    /// A server for tests. Addresses are published only from `ips`.
+    pub fn testing(ips: Vec<Ipv4Addr>) -> Self {
+        Self {
+            advertise: Advertise::Only(ips),
+            pair_ttl_secs: DEFAULT_TTL,
+            port: None,
+            max_devices: DEFAULT_DEVICES,
+            max_pairing_codes: DEFAULT_CODES,
+            max_connections: DEFAULT_CONNECTIONS,
+        }
+    }
+}
+
+/// A running server. Dropping it stops the listener and removes `lan-server.json`.
+pub struct RunningLan {
+    pub port: u16,
+    pub urls: Vec<String>,
+    pub admin_token: String,
+    home: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl RunningLan {
+    pub fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_file(self.home.join(STATUS_FILE));
+    }
+}
+
+impl Drop for RunningLan {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Listen until stdin closes, then stop. Used by `albumen-mcp --serve-lan`.
+pub fn serve(library: &Path) -> Result<(), String> {
+    let home = crate::paths::default_data_dir().0;
+    let options = LanOptions::from_env(&home);
+    let mut running = start(library, &home, options)?;
+    crate::library_scan::watch_parent_process();
+    wait_stdin();
+    running.shutdown();
+    Ok(())
+}
+
+/// Bind the listener and serve until [`RunningLan::shutdown`].
+pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<RunningLan, String> {
+    if !library.is_dir() {
+        return Err(format!("library is not a directory: {}", library.display()));
+    }
+    ensure_outside(library, home)?;
+    fs::create_dir_all(home).map_err(|err| err.to_string())?;
+    let state = build_state(library, home, &options)?;
+    let listener = bind_listener(options.port)?;
+    let port = listener.local_addr().map_err(|err| err.to_string())?.port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| err.to_string())?;
+    let urls = lan_urls(port, &options.advertise);
+    let admin_token = state.admin_token.clone();
+    write_status(home, port, &urls, &admin_token, &state.library_name)?;
+    let _ = fs::write(home.join(PORT_FILE), format!("{port}\n"));
+    eprintln!("albumen-mcp: library server on port {port}");
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&shutdown);
+    let thread = thread::spawn(move || accept_loop(listener, state, flag));
+    Ok(RunningLan {
+        port,
+        urls,
+        admin_token,
+        home: home.to_path_buf(),
+        shutdown,
+        thread: Some(thread),
+    })
+}
+
+/// `albumen://pair?v=1&n=...&t=...&u=...` with one `u` per base URL.
+pub fn pairing_link(name: &str, token: &str, urls: &[String]) -> String {
+    let mut link = format!(
+        "albumen://pair?v=1&n={}&t={}",
+        percent_encode(name),
+        percent_encode(token)
+    );
+    for url in urls {
+        link.push_str("&u=");
+        link.push_str(&percent_encode(url));
+    }
+    link
+}
+
+fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<State>, String> {
+    let admin_token = base64url(&random_bytes(32)?);
+    let records = Records {
+        codes: load_codes(&home.join(CODES_FILE))?,
+        devices: load_devices(&home.join(DEVICES_FILE))?,
+    };
+    Ok(Arc::new(State {
+        library: library.to_path_buf(),
+        home: home.to_path_buf(),
+        library_name: library_name(library),
+        admin_token,
+        pair_ttl_secs: options.pair_ttl_secs.min(MAX_TTL),
+        max_devices: options.max_devices.max(1),
+        max_pairing_codes: options.max_pairing_codes.max(1),
+        max_connections: options.max_connections.max(1),
+        records: Mutex::new(records),
+        connections: AtomicUsize::new(0),
+    }))
+}
+
+struct State {
+    library: PathBuf,
+    home: PathBuf,
+    library_name: String,
+    admin_token: String,
+    pair_ttl_secs: u64,
+    max_devices: usize,
+    max_pairing_codes: usize,
+    max_connections: usize,
+    records: Mutex<Records>,
+    connections: AtomicUsize,
+}
+
+struct Records {
+    codes: Vec<PairCode>,
+    devices: Vec<Device>,
+}
+
+struct PairCode {
+    hash: String,
+    expires: u64,
+    used: bool,
+}
+
+struct Device {
+    id: String,
+    name: String,
+    created: String,
+    token_hash: String,
+}
+
+fn accept_loop(listener: TcpListener, state: Arc<State>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, peer)) => {
+                let state = Arc::clone(&state);
+                thread::spawn(move || handle_connection(stream, peer, state));
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::TimedOut =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+struct ConnectionGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ConnectionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<State>) {
+    let current = state.connections.fetch_add(1, Ordering::Relaxed);
+    let _guard = ConnectionGuard(&state.connections);
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    if current >= state.max_connections {
+        let _ = write_out(
+            &mut stream,
+            &fail(503, "this Mac is busy with other library requests"),
+        );
+        return;
+    }
+    let request = match read_request(&mut stream) {
+        Ok(request) => request,
+        Err(status) => {
+            let _ = write_out(&mut stream, &fail(status, "the request could not be read"));
+            return;
+        }
+    };
+    let out = dispatch(
+        peer,
+        &request.method,
+        &request.target,
+        &request.headers,
+        &request.body,
+        &state,
+    );
+    let _ = write_out(&mut stream, &out);
+}
+
+struct Request {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    let header_end = loop {
+        if buf.len() > HEADER_LIMIT {
+            return Err(413);
+        }
+        let n = stream.read(&mut tmp).map_err(|_| 400u16)?;
+        if n == 0 {
+            return Err(400);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = find_header_end(&buf) {
+            break end;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| 400u16)?;
+    let mut lines = head.split('\n');
+    let request_line = lines.next().unwrap_or("").trim_end_matches('\r');
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let target = parts.next().unwrap_or("").to_string();
+    if method.is_empty() || target.is_empty() {
+        return Err(400);
+    }
+    let mut headers = Vec::new();
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    let mut body = buf[header_end + 4..].to_vec();
+    let length = match header_value(&headers, "content-length") {
+        Some(text) => text.parse::<usize>().map_err(|_| 400u16)?,
+        None => 0,
+    };
+    if length > BODY_LIMIT {
+        return Err(413);
+    }
+    if body.len() > length {
+        body.truncate(length);
+    }
+    while body.len() < length {
+        let n = stream.read(&mut tmp).map_err(|_| 400u16)?;
+        if n == 0 {
+            return Err(400);
+        }
+        let need = length - body.len();
+        body.extend_from_slice(&tmp[..n.min(need)]);
+    }
+    Ok(Request {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
+
+fn dispatch(
+    peer: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    state: &State,
+) -> Out {
+    let (path, query) = split_target(target);
+    if path.contains("..") {
+        return fail(400, "that path is not in the library");
+    }
+    let route = path.trim_end_matches('/');
+    let route = if route.is_empty() { "/" } else { route };
+    match route {
+        "/v1/admin/pairing" | "/v1/admin/devices" | "/v1/admin/revoke" => {
+            if !is_loopback(peer) {
+                return fail(404, "not found");
+            }
+            if require_admin(headers, state).is_err() {
+                return unauthorized();
+            }
+            dispatch_admin(route, method, body, state)
+        }
+        "/v1/pair" => {
+            if method != "POST" {
+                return fail(405, "pairing uses POST");
+            }
+            pair(body, state)
+        }
+        "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" => {
+            if require_device(headers, state).is_err() {
+                return unauthorized();
+            }
+            if method != "GET" {
+                return fail(405, "this library route uses GET");
+            }
+            dispatch_library(route, query, state)
+        }
+        _ => fail(404, "not found"),
+    }
+}
+
+fn dispatch_admin(route: &str, method: &str, body: &[u8], state: &State) -> Out {
+    match (route, method) {
+        ("/v1/admin/pairing", "POST") => mint_code(state),
+        ("/v1/admin/devices", "GET") => list_devices(state),
+        ("/v1/admin/revoke", "POST") => revoke(body, state),
+        _ => fail(405, "that pairing action is not available"),
+    }
+}
+
+fn dispatch_library(route: &str, query: &str, state: &State) -> Out {
+    match route {
+        "/v1/library" => library_info(state),
+        "/v1/catalog" => catalog(state),
+        "/v1/thumb" => thumb(query, state),
+        "/v1/media" => media(query, state),
+        _ => fail(404, "not found"),
+    }
+}
+
+fn mint_code(state: &State) -> Out {
+    let token = match random_bytes(32) {
+        Ok(bytes) => base64url(&bytes),
+        Err(err) => return fail(500, &err),
+    };
+    let now = now_secs();
+    let expires = now.saturating_add(state.pair_ttl_secs);
+    let code = PairCode {
+        hash: sha256_hex(&token),
+        expires,
+        used: false,
+    };
+    let mut records = lock(&state.records);
+    prune_codes(
+        &mut records.codes,
+        now,
+        state.max_pairing_codes.saturating_sub(1),
+    );
+    records.codes.push(code);
+    if let Err(err) = save_codes(&state.home.join(CODES_FILE), &records.codes) {
+        records.codes.pop();
+        return fail(500, &err);
+    }
+    let urls = read_urls(&state.home);
+    let link = pairing_link(&state.library_name, &token, &urls);
+    json_out(
+        200,
+        json!({
+            "token": token,
+            "expires_in": state.pair_ttl_secs,
+            "library_name": state.library_name,
+            "urls": urls,
+            "link": link,
+        }),
+    )
+}
+
+fn list_devices(state: &State) -> Out {
+    let records = lock(&state.records);
+    let devices: Vec<Value> = records
+        .devices
+        .iter()
+        .map(|device| {
+            json!({
+                "device_id": device.id,
+                "name": device.name,
+                "created": device.created,
+            })
+        })
+        .collect();
+    json_out(200, json!({"devices": devices}))
+}
+
+fn revoke(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "the revoke request needs JSON"),
+    };
+    let id = value.get("device_id").and_then(Value::as_str).unwrap_or("");
+    if id.is_empty() {
+        return fail(400, "a device id is required");
+    }
+    let mut records = lock(&state.records);
+    let Some(index) = records.devices.iter().position(|device| device.id == id) else {
+        return fail(404, "that device is not paired");
+    };
+    let removed = records.devices.remove(index);
+    if let Err(err) = save_devices(&state.home.join(DEVICES_FILE), &records.devices) {
+        records.devices.insert(index, removed);
+        return fail(500, &err);
+    }
+    json_out(200, json!({"revoked": true}))
+}
+
+fn pair(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "pairing needs JSON"),
+    };
+    let token = value.get("token").and_then(Value::as_str).unwrap_or("");
+    if token.is_empty() || token.len() > TOKEN_LIMIT {
+        return fail(401, "pairing code not valid");
+    }
+    let name = device_name(&value);
+    let now = now_secs();
+    let mut records = lock(&state.records);
+    let Some(index) = records
+        .codes
+        .iter()
+        .position(|code| const_eq(&code.hash, &sha256_hex(token)))
+    else {
+        return fail(401, "pairing code not valid");
+    };
+    if records.codes[index].used {
+        return fail(401, "pairing code already used");
+    }
+    if now >= records.codes[index].expires {
+        return fail(401, "pairing code expired");
+    }
+    if records.devices.len() >= state.max_devices {
+        return fail(403, "remove a paired device on your Mac first");
+    }
+    let device_token = match random_bytes(32) {
+        Ok(bytes) => base64url(&bytes),
+        Err(err) => return fail(500, &err),
+    };
+    let device = Device {
+        id: hex(&random_bytes(16).unwrap_or_else(|_| uuid_fallback())),
+        name,
+        created: rfc3339(now),
+        token_hash: sha256_hex(&device_token),
+    };
+    // A failed random id still has to be unique. `uuid_fallback` is process-local
+    // and only used when the system random source is unavailable.
+    let device_id = device.id.clone();
+    records.codes[index].used = true;
+    records.devices.push(device);
+    if let Err(err) = save_codes(&state.home.join(CODES_FILE), &records.codes)
+        .and_then(|_| save_devices(&state.home.join(DEVICES_FILE), &records.devices))
+    {
+        records.devices.pop();
+        records.codes[index].used = false;
+        return fail(500, &err);
+    }
+    json_out(
+        200,
+        json!({
+            "device_id": device_id,
+            "token": device_token,
+            "library_name": state.library_name,
+        }),
+    )
+}
+
+fn library_info(state: &State) -> Out {
+    let path = catalog_path(&state.home, &state.library);
+    let (count, updated) = summarize_catalog(&path);
+    let status = if path.is_file() { "ready" } else { "absent" };
+    json_out(
+        200,
+        json!({
+            "name": state.library_name,
+            "photo_count": count,
+            "catalog_status": status,
+            "catalog_updated": updated,
+        }),
+    )
+}
+
+fn catalog(state: &State) -> Out {
+    let path = catalog_path(&state.home, &state.library);
+    if path.is_file() {
+        return Out {
+            status: 200,
+            content_type: "application/x-ndjson",
+            body: OutBody::File(path),
+        };
+    }
+    let header = json!({
+        "v": 1,
+        "library": crate::library_scan::library_identity(&state.library),
+        "count": 0,
+    });
+    let mut text = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
+    text.push('\n');
+    Out {
+        status: 200,
+        content_type: "application/x-ndjson",
+        body: OutBody::Bytes(text.into_bytes()),
+    }
+}
+
+fn thumb(query: &str, state: &State) -> Out {
+    let relative = match query_path(query) {
+        Ok(relative) => relative,
+        Err(status) => return fail(status, "that path is not in the library"),
+    };
+    if let Err(status) = open_library_file(&state.library, &relative) {
+        return fail(status, "that path is not in the library");
+    }
+    let cache = state.home.join("thumbs");
+    let rendered = match crate::thumbnail::thumbnail(
+        &state.library,
+        Some(&cache),
+        &relative,
+        Some(THUMB_EDGE),
+    ) {
+        Ok(value) => value,
+        Err(err) => {
+            return fail(
+                thumb_status(&err),
+                "a thumbnail is not available for that photo",
+            )
+        }
+    };
+    let Some(encoded) = rendered.get("data_base64").and_then(Value::as_str) else {
+        return fail(500, "a thumbnail is not available for that photo");
+    };
+    match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(bytes) => Out {
+            status: 200,
+            content_type: "image/jpeg",
+            body: OutBody::Bytes(bytes),
+        },
+        Err(_) => fail(500, "a thumbnail is not available for that photo"),
+    }
+}
+
+fn media(query: &str, state: &State) -> Out {
+    let relative = match query_path(query) {
+        Ok(relative) => relative,
+        Err(status) => return fail(status, "that path is not in the library"),
+    };
+    match open_library_file(&state.library, &relative) {
+        Ok(path) => Out {
+            status: 200,
+            content_type: media_type(&relative),
+            body: OutBody::File(path),
+        },
+        Err(status) => fail(status, "that path is not in the library"),
+    }
+}
+
+fn query_path(query: &str) -> Result<String, u16> {
+    let pairs = parse_query(query).map_err(|_| 400u16)?;
+    let value = pairs
+        .iter()
+        .find(|(key, _)| key == "path")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    if value.is_empty() {
+        return Err(400);
+    }
+    Ok(value)
+}
+
+fn require_admin(headers: &[(String, String)], state: &State) -> Result<(), ()> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(());
+    };
+    if const_eq(&state.admin_token, &token) {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn require_device(headers: &[(String, String)], state: &State) -> Result<(), ()> {
+    let Some(token) = bearer_token(headers) else {
+        return Err(());
+    };
+    let hash = sha256_hex(&token);
+    let records = lock(&state.records);
+    let mut ok = false;
+    for device in &records.devices {
+        if const_eq(&device.token_hash, &hash) {
+            ok = true;
+        }
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+fn open_library_file(library: &Path, relative: &str) -> Result<PathBuf, u16> {
+    if relative_rejected(relative) {
+        return Err(400);
+    }
+    let root = SourceRoot::open(library).map_err(|_| 404u16)?;
+    let canonical = root.canonical().to_path_buf();
+    let mut current = canonical.clone();
+    for part in relative.split(['/', '\\']) {
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(404),
+            Err(_) => return Err(403),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(403);
+        }
+        if !current.starts_with(&canonical) {
+            return Err(403);
+        }
+        if !meta.is_dir() && !meta.is_file() {
+            return Err(403);
+        }
+    }
+    let meta = fs::symlink_metadata(&current).map_err(|_| 404u16)?;
+    if !meta.is_file() {
+        return Err(404);
+    }
+    Ok(current)
+}
+
+fn relative_rejected(relative: &str) -> bool {
+    if relative.is_empty() || relative.len() > 4096 {
+        return true;
+    }
+    if relative.starts_with('/') || relative.starts_with('\\') || relative.contains('\0') {
+        return true;
+    }
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        return true;
+    }
+    let mut parts = 0usize;
+    for part in relative.split(['/', '\\']) {
+        if part.is_empty() || part == "." || part == ".." {
+            return true;
+        }
+        parts += 1;
+    }
+    parts == 0
+}
+
+fn thumb_status(err: &str) -> u16 {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("symlink") {
+        403
+    } else if lower.contains("not a file") || lower.contains("no such") {
+        404
+    } else if lower.contains("only jpeg") || lower.contains("not a jpeg") {
+        415
+    } else {
+        400
+    }
+}
+
+fn media_type(relative: &str) -> &'static str {
+    let ext = relative
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "tif" | "tiff" => "image/tiff",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "webp" => "image/webp",
+        _ => "application/octet-stream",
+    }
+}
+
+fn summarize_catalog(path: &Path) -> (u64, Option<String>) {
+    if !path.is_file() {
+        return (0, None);
+    }
+    let updated = file_mtime(path).map(rfc3339);
+    let Ok(file) = File::open(path) else {
+        return (0, updated);
+    };
+    let mut count = 0u64;
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if index == 0 && line.contains("\"v\"") && !line.contains("\"path\"") {
+            continue;
+        }
+        if line.contains("\"path\"") {
+            count += 1;
+        }
+    }
+    (count, updated)
+}
+
+fn catalog_path(home: &Path, library: &Path) -> PathBuf {
+    home.join("catalog")
+        .join(crate::library_scan::library_key(library))
+        .join("photos.jsonl")
+}
+
+fn read_urls(home: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(home.join(STATUS_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("urls")
+        .and_then(Value::as_array)
+        .map(|urls| {
+            urls.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn prune_codes(codes: &mut Vec<PairCode>, now: u64, max_kept: usize) {
+    codes.retain(|code| code.expires > now);
+    while codes.len() > max_kept {
+        if let Some(index) = codes.iter().position(|code| code.used) {
+            codes.remove(index);
+        } else {
+            codes.remove(0);
+        }
+    }
+}
+
+fn device_name(value: &Value) -> String {
+    let raw = value
+        .get("device_name")
+        .and_then(Value::as_str)
+        .unwrap_or("iPhone");
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).take(80).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "iPhone".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn library_name(library: &Path) -> String {
+    let name: String = library
+        .file_name()
+        .map(|text| {
+            text.to_string_lossy()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(120)
+                .collect()
+        })
+        .unwrap_or_default();
+    if name.is_empty() {
+        "Library".to_string()
+    } else {
+        name
+    }
+}
+
+fn load_codes(path: &Path) -> Result<Vec<PairCode>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let Some(rows) = value.get("codes").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut codes = Vec::new();
+    for row in rows {
+        let Some(hash) = row.get("hash").and_then(Value::as_str) else {
+            continue;
+        };
+        codes.push(PairCode {
+            hash: hash.to_string(),
+            expires: row.get("expires").and_then(Value::as_u64).unwrap_or(0),
+            used: row.get("used").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    Ok(codes)
+}
+
+fn load_devices(path: &Path) -> Result<Vec<Device>, String> {
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let text = fs::read_to_string(path).map_err(|err| err.to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|err| err.to_string())?;
+    let Some(rows) = value.get("devices").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut devices = Vec::new();
+    for row in rows {
+        let Some(id) = row.get("device_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(token_hash) = row.get("token_hash").and_then(Value::as_str) else {
+            continue;
+        };
+        devices.push(Device {
+            id: id.to_string(),
+            name: row
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("iPhone")
+                .to_string(),
+            created: row
+                .get("created")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            token_hash: token_hash.to_string(),
+        });
+    }
+    Ok(devices)
+}
+
+fn save_codes(path: &Path, codes: &[PairCode]) -> Result<(), String> {
+    let rows: Vec<Value> = codes
+        .iter()
+        .map(|code| {
+            json!({
+                "hash": code.hash,
+                "expires": code.expires,
+                "used": code.used,
+            })
+        })
+        .collect();
+    let bytes =
+        serde_json::to_vec_pretty(&json!({"codes": rows})).map_err(|err| err.to_string())?;
+    write_private(path, &bytes)
+}
+
+fn save_devices(path: &Path, devices: &[Device]) -> Result<(), String> {
+    let rows: Vec<Value> = devices
+        .iter()
+        .map(|device| {
+            json!({
+                "device_id": device.id,
+                "name": device.name,
+                "created": device.created,
+                "token_hash": device.token_hash,
+            })
+        })
+        .collect();
+    let bytes =
+        serde_json::to_vec_pretty(&json!({"devices": rows})).map_err(|err| err.to_string())?;
+    write_private(path, &bytes)
+}
+
+fn write_status(
+    home: &Path,
+    port: u16,
+    urls: &[String],
+    admin_token: &str,
+    library_name: &str,
+) -> Result<(), String> {
+    let body = json!({
+        "status": "running",
+        "pid": std::process::id(),
+        "port": port,
+        "bind": "0.0.0.0",
+        "urls": urls,
+        "library_name": library_name,
+        "admin_token": admin_token,
+        "started_at": rfc3339(now_secs()),
+    });
+    let bytes = serde_json::to_vec_pretty(&body).map_err(|err| err.to_string())?;
+    write_private(&home.join(STATUS_FILE), &bytes)
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+    }
+    let name = path
+        .file_name()
+        .map(|text| text.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "albumen.tmp".to_string());
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    {
+        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = file
+                .metadata()
+                .map_err(|err| err.to_string())?
+                .permissions();
+            permissions.set_mode(0o600);
+            file.set_permissions(permissions)
+                .map_err(|err| err.to_string())?;
+        }
+        file.write_all(bytes).map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+    }
+    #[cfg(windows)]
+    {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path).map_err(|err| err.to_string())
+}
+
+fn bind_listener(port: Option<u16>) -> Result<TcpListener, String> {
+    if let Some(port) = port {
+        if let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
+            return Ok(listener);
+        }
+    }
+    TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).map_err(|err| err.to_string())
+}
+
+fn saved_port(home: &Path) -> Option<u16> {
+    let text = fs::read_to_string(home.join(PORT_FILE)).ok()?;
+    let port = text.trim().parse().ok()?;
+    if port == 0 {
+        None
+    } else {
+        Some(port)
+    }
+}
+
+fn lan_urls(port: u16, advertise: &Advertise) -> Vec<String> {
+    let ips = match advertise {
+        Advertise::Interfaces => interface_ipv4(),
+        Advertise::Only(ips) => ips.clone(),
+    };
+    let mut urls: Vec<String> = ips
+        .into_iter()
+        .filter(usable_lan)
+        .map(|ip| format!("http://{ip}:{port}"))
+        .collect();
+    urls.sort();
+    urls.dedup();
+    urls
+}
+
+fn usable_lan(ip: &Ipv4Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+}
+
+#[cfg(unix)]
+fn interface_ipv4() -> Vec<Ipv4Addr> {
+    // SAFETY: getifaddrs returns a list this function frees on every path.
+    // Each node is read only while the list is alive, and ifa_addr is checked
+    // before it is dereferenced.
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return Vec::new();
+        }
+        let _free = IfaddrList(head);
+        let mut ips = Vec::new();
+        let mut cursor = head;
+        while !cursor.is_null() {
+            let node = &*cursor;
+            if !node.ifa_addr.is_null() && i32::from((*node.ifa_addr).sa_family) == libc::AF_INET {
+                let addr = &*(node.ifa_addr.cast::<libc::sockaddr_in>());
+                let raw = addr.sin_addr.s_addr.to_ne_bytes();
+                ips.push(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]));
+            }
+            cursor = node.ifa_next;
+        }
+        ips
+    }
+}
+
+#[cfg(unix)]
+struct IfaddrList(*mut libc::ifaddrs);
+
+#[cfg(unix)]
+impl Drop for IfaddrList {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from getifaddrs in the same call.
+        unsafe { libc::freeifaddrs(self.0) }
+    }
+}
+
+#[cfg(not(unix))]
+fn interface_ipv4() -> Vec<Ipv4Addr> {
+    Vec::new()
+}
+
+fn is_loopback(peer: SocketAddr) -> bool {
+    match peer.ip() {
+        IpAddr::V4(ip) => ip.is_loopback(),
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+    }
+}
+
+fn ensure_outside(library: &Path, home: &Path) -> Result<(), String> {
+    let lib = crate::library_scan::library_identity(library);
+    let data = crate::library_scan::library_identity(home);
+    if path_is_inside(&lib, &data) {
+        return Err(
+            "Albumen keeps pairing and thumbnails in its data folder, outside the photo folder"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn path_is_inside(parent: &str, child: &str) -> bool {
+    if child == parent {
+        return true;
+    }
+    for sep in ['/', '\\'] {
+        let prefix = if parent.ends_with(sep) {
+            parent.to_string()
+        } else {
+            format!("{parent}{sep}")
+        };
+        if child.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn wait_stdin() {
+    let stdin = io::stdin();
+    let mut lock = stdin.lock();
+    let mut buf = [0u8; 256];
+    loop {
+        match lock.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+struct Out {
+    status: u16,
+    content_type: &'static str,
+    body: OutBody,
+}
+
+enum OutBody {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+}
+
+fn json_out(status: u16, value: Value) -> Out {
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    Out {
+        status,
+        content_type: "application/json",
+        body: OutBody::Bytes(bytes),
+    }
+}
+
+fn fail(status: u16, error: &str) -> Out {
+    json_out(status, json!({"error": error}))
+}
+
+fn unauthorized() -> Out {
+    fail(401, "unauthorized")
+}
+
+fn write_out(stream: &mut TcpStream, out: &Out) -> io::Result<()> {
+    match &out.body {
+        OutBody::Bytes(bytes) => write_bytes(stream, out.status, out.content_type, bytes),
+        OutBody::File(path) => {
+            let mut file = match File::open(path) {
+                Ok(file) => file,
+                Err(_) => {
+                    return write_bytes(
+                        stream,
+                        404,
+                        "application/json",
+                        br#"{"error":"not found"}"#,
+                    );
+                }
+            };
+            let len = file.metadata()?.len();
+            write_head(stream, out.status, out.content_type, len)?;
+            io::copy(&mut file, stream)?;
+            Ok(())
+        }
+    }
+}
+
+fn write_bytes(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    write_head(stream, status, content_type, bytes.len() as u64)?;
+    stream.write_all(bytes)
+}
+
+fn write_head(stream: &mut TcpStream, status: u16, content_type: &str, len: u64) -> io::Result<()> {
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\nCache-Control: private\r\n\r\n",
+        reason(status)
+    );
+    stream.write_all(head.as_bytes())
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn const_eq(left: &str, right: &str) -> bool {
+    let a = left.as_bytes();
+    let b = right.as_bytes();
+    if a.len() > TOKEN_LIMIT || b.len() > TOKEN_LIMIT {
+        return false;
+    }
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for index in 0..n {
+        let left_byte = a.get(index).copied().unwrap_or(0);
+        let right_byte = b.get(index).copied().unwrap_or(0);
+        diff |= usize::from(left_byte ^ right_byte);
+    }
+    diff == 0
+}
+
+fn bearer_token(headers: &[(String, String)]) -> Option<String> {
+    let value = header_value(headers, "authorization")?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if parts.next().is_some() || !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if token.is_empty() || token.len() > TOKEN_LIMIT {
+        return None;
+    }
+    Some(token.to_string())
+}
+
+fn split_target(target: &str) -> (&str, &str) {
+    let path = if let Some(rest) = target.strip_prefix("http://") {
+        rest.find('/').map(|index| &rest[index..]).unwrap_or("/")
+    } else if let Some(rest) = target.strip_prefix("https://") {
+        rest.find('/').map(|index| &rest[index..]).unwrap_or("/")
+    } else {
+        target
+    };
+    match path.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (path, ""),
+    }
+}
+
+fn parse_query(query: &str) -> Result<Vec<(String, String)>, ()> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pairs = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        pairs.push((percent_decode(key)?, percent_decode(value)?));
+    }
+    Ok(pairs)
+}
+
+fn percent_decode(input: &str) -> Result<String, ()> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err(());
+            }
+            let high = hex_val(bytes[index + 1]).ok_or(())?;
+            let low = hex_val(bytes[index + 2]).ok_or(())?;
+            let byte = (high << 4) | low;
+            if byte == 0 {
+                return Err(());
+            }
+            out.push(byte);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ())
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for &byte in text.as_bytes() {
+        if is_unreserved(byte) {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn is_unreserved(byte: u8) -> bool {
+    matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn base64url(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+fn random_bytes(n: usize) -> Result<Vec<u8>, String> {
+    let mut buf = vec![0u8; n];
+    getrandom::getrandom(&mut buf).map_err(|err| err.to_string())?;
+    Ok(buf)
+}
+
+fn uuid_fallback() -> Vec<u8> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = vec![0u8; 16];
+    bytes[..8].copy_from_slice(&seq.to_le_bytes());
+    bytes
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn file_mtime(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    modified
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+fn rfc3339(secs: u64) -> String {
+    let days = secs / 86_400;
+    let tod = secs % 86_400;
+    let hour = tod / 3_600;
+    let minute = (tod % 3_600) / 60;
+    let second = tod % 60;
+    let (year, month, day) = civil_from_days(days as i64);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Howard Hinnant's civil_from_days, days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year_of_era = yoe as i64;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn lock(records: &Mutex<Records>) -> std::sync::MutexGuard<'_, Records> {
+    records.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_link_is_the_compact_form() {
+        let link = pairing_link(
+            "Family Photos",
+            "abc_DEF-123",
+            &[
+                "http://192.168.1.5:9".to_string(),
+                "http://10.0.0.4:9".to_string(),
+            ],
+        );
+        assert_eq!(
+            link,
+            "albumen://pair?v=1&n=Family%20Photos&t=abc_DEF-123&u=http%3A%2F%2F192.168.1.5%3A9&u=http%3A%2F%2F10.0.0.4%3A9"
+        );
+    }
+
+    #[test]
+    fn lan_urls_skip_loopback_and_link_local() {
+        let ips = vec![
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(169, 254, 1, 1),
+            Ipv4Addr::new(198, 51, 100, 8),
+            Ipv4Addr::new(255, 255, 255, 255),
+        ];
+        let urls = lan_urls(9, &Advertise::Only(ips));
+        assert_eq!(urls, vec!["http://198.51.100.8:9".to_string()]);
+    }
+
+    #[test]
+    fn epoch_formats_as_utc() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn parent_and_absolute_paths_are_rejected_before_the_disk() {
+        assert!(relative_rejected("../secret"));
+        assert!(relative_rejected("/etc/passwd"));
+        assert!(relative_rejected("foo/../../secret"));
+        assert!(relative_rejected(""));
+        assert!(!relative_rejected("2020/01/a.jpg"));
+    }
+
+    #[test]
+    fn admin_routes_are_loopback_only() {
+        let home = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let state = build_state(library.path(), home.path(), &LanOptions::testing(vec![])).unwrap();
+        let remote = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 8), 9));
+        let out = dispatch(
+            remote,
+            "GET",
+            "/v1/admin/devices",
+            &[(
+                "authorization".to_string(),
+                format!("Bearer {}", state.admin_token),
+            )],
+            b"",
+            &state,
+        );
+        assert_eq!(out.status, 404);
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let missing = dispatch(local, "GET", "/v1/admin/devices", &[], b"", &state);
+        assert_eq!(missing.status, 401);
+        let listed = dispatch(
+            local,
+            "GET",
+            "/v1/admin/devices",
+            &[(
+                "authorization".to_string(),
+                format!("Bearer {}", state.admin_token),
+            )],
+            b"",
+            &state,
+        );
+        assert_eq!(listed.status, 200);
+    }
+}

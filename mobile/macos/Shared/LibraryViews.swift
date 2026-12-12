@@ -3,6 +3,8 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+import CoreImage
+import Darwin
 #else
 import UIKit
 #endif
@@ -32,6 +34,9 @@ struct LibraryScreen: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     let chooseFolder: () -> Void
     var chooseLibrary: (() -> Void)?
+    var openMac: (() -> Void)? = nil
+    var reconnectMac: (() -> Void)? = nil
+    var unpairMac: (() -> Void)? = nil
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
     #endif
@@ -97,6 +102,20 @@ struct LibraryScreen: View {
                         if let chooseLibrary {
                             Button("Photos on this iPhone", action: chooseLibrary)
                         }
+                        if let openMac {
+                            Button("Photos on your Mac", action: openMac)
+                        }
+                        if let reconnectMac {
+                            Button("Retry", action: reconnectMac)
+                        }
+                        if let unpairMac {
+                            Button("Unpair", action: unpairMac)
+                        }
+                    }
+                }
+                ToolbarItem(placement: .automatic) {
+                    if model.busy {
+                        ProgressView()
                     }
                 }
             }
@@ -122,10 +141,18 @@ struct LibraryScreen: View {
             sectionButton("Events", system: "rectangle.stack", section: .events)
             sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
             #if os(macOS)
+            macButton("Pair iPhone", system: "qrcode", item: .pair)
+            #endif
+            Spacer()
+            #if os(macOS)
+            Text("ADVANCED")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 4)
             macButton("Agents", system: "terminal", item: .agents)
             macButton("Diagnostics", system: "waveform.path.ecg", item: .diagnostics)
             #endif
-            Spacer()
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
                     .buttonStyle(.bordered)
@@ -136,6 +163,18 @@ struct LibraryScreen: View {
                 #endif
                 if let chooseLibrary {
                     Button("Photos on this iPhone", action: chooseLibrary)
+                        .buttonStyle(.bordered)
+                }
+                if let openMac {
+                    Button("Photos on your Mac", action: openMac)
+                        .buttonStyle(.bordered)
+                }
+                if let reconnectMac {
+                    Button("Retry", action: reconnectMac)
+                        .buttonStyle(.bordered)
+                }
+                if let unpairMac {
+                    Button("Unpair", action: unpairMac)
                         .buttonStyle(.bordered)
                 }
                 Text(model.status)
@@ -219,6 +258,8 @@ struct LibraryScreen: View {
                     titleBar
                     grid
                 }
+            case .pair:
+                PairingPanel()
             case .agents:
                 AgentsPanel()
             case .diagnostics:
@@ -609,6 +650,213 @@ struct DiagnosticsPanel: View {
             dataPath: redact ? data.path : ""
         )
         try? report.data(using: .utf8)?.write(to: url)
+    }
+}
+
+/// A crisp QR code for the pairing link, with a white quiet zone.
+enum QrCode {
+    static func image(_ text: String, pixelsPerModule: Int = 8) -> CGImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let extent = output.extent.integral
+        guard !extent.isInfinite, extent.width >= 1, extent.height >= 1 else { return nil }
+        let context = CIContext(options: nil)
+        guard let modules = context.createCGImage(output, from: extent) else { return nil }
+        let scale = max(pixelsPerModule, 1)
+        let quiet = 4 * scale
+        let width = modules.width * scale + quiet * 2
+        let height = modules.height * scale + quiet * 2
+        guard let canvas = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        canvas.interpolationQuality = .none
+        canvas.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.draw(
+            modules,
+            in: CGRect(x: quiet, y: quiet, width: modules.width * scale, height: modules.height * scale)
+        )
+        return canvas.makeImage()
+    }
+}
+
+struct PairingPanel: View {
+    @State private var link = ""
+    @State private var urls: [String] = []
+    @State private var devices: [KnownDevice] = []
+    @State private var note = "Preparing a pairing code…"
+    @State private var copied = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Pair iPhone")
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text("Open Albumen on your iPhone and scan this code. You stay on the same Wi-Fi.")
+                    .foregroundStyle(AlbumenTheme.mute)
+                Text(note)
+                    .foregroundStyle(AlbumenTheme.mute)
+                if !link.isEmpty, !urls.isEmpty, let image = QrCode.image(link) {
+                    Image(nsImage: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
+                        .interpolation(.none)
+                        .fixedSize()
+                        .padding(8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                if !link.isEmpty {
+                    Text(link)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(copied ? "Copied" : "Copy pairing link") { copy() }
+                        .buttonStyle(.bordered)
+                }
+                Button("New code") { Task { await reload() } }
+                    .buttonStyle(.bordered)
+                if urls.isEmpty {
+                    Text("Albumen is waiting for a local network address. Your iPhone can pair when this Mac is on Wi-Fi.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                } else {
+                    Text("Your iPhone reaches this Mac on your Wi-Fi.")
+                        .foregroundStyle(AlbumenTheme.ink)
+                    ForEach(urls, id: \.self) { url in
+                        Text(url)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .textSelection(.enabled)
+                    }
+                }
+                Text("Paired devices")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                if devices.isEmpty {
+                    Text("No iPhone is paired yet.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                } else {
+                    ForEach(devices, id: \.id) { device in
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name)
+                                    .foregroundStyle(AlbumenTheme.ink)
+                                Text(device.created)
+                                    .font(.caption)
+                                    .foregroundStyle(AlbumenTheme.mute)
+                            }
+                            Spacer()
+                            Button("Remove") { Task { await revoke(device.id) } }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                Text("Pairing stays on this Mac. Albumen reads your photos and does not change them.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(AlbumenTheme.canvas)
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        copied = false
+        var found: LanServerStatus?
+        for _ in 0..<20 {
+            if let status = loadStatus() {
+                found = status
+                break
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard let status = found else {
+            note = "Albumen is opening your library on the local network. Choose your photo folder, then pair."
+            link = ""
+            urls = []
+            devices = []
+            return
+        }
+        urls = status.urls
+        await mint(status)
+        await loadDevices(status)
+    }
+
+    private func mint(_ status: LanServerStatus) async {
+        for _ in 0..<10 {
+            if await mintOnce(status) { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        note = "Albumen could not prepare a pairing code yet."
+    }
+
+    private func mintOnce(_ status: LanServerStatus) async -> Bool {
+        guard let request = RemoteLibraryRequest.adminMint(base: status.loopbackBase, adminToken: status.adminToken),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let text = String(data: data, encoding: .utf8),
+              let minted = LanAdminDecoder.minted(from: text)
+        else { return false }
+        link = minted.link
+        if minted.payload.urls.isEmpty {
+            note = "This code is ready once your Mac has a Wi-Fi address."
+        } else {
+            let minutes = max(minted.expiresIn / 60, 1)
+            note = "This code works for \(minutes) minutes and is used once."
+        }
+        return true
+    }
+
+    private func loadDevices(_ status: LanServerStatus) async {
+        guard let request = RemoteLibraryRequest.adminDevices(base: status.loopbackBase, adminToken: status.adminToken),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        devices = LanAdminDecoder.devices(from: text)
+    }
+
+    private func revoke(_ id: String) async {
+        guard let status = loadStatus(),
+              let request = RemoteLibraryRequest.adminRevoke(
+                base: status.loopbackBase,
+                adminToken: status.adminToken,
+                deviceID: id
+              ),
+              let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return }
+        await loadDevices(status)
+    }
+
+    private func copy() {
+        guard !link.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        copied = true
+    }
+
+    private func loadStatus() -> LanServerStatus? {
+        guard let root = try? AlbumenDataFolder.root(),
+              let text = try? String(contentsOf: root.appendingPathComponent("lan-server.json"), encoding: .utf8),
+              let status = LanServerStatus.parse(text)
+        else { return nil }
+        if status.pid > 1 {
+            if kill(pid_t(status.pid), 0) != 0 && errno != EPERM {
+                return nil
+            }
+        }
+        return status
     }
 }
 #endif

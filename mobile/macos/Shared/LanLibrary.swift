@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// One-time pairing payload from the Mac. The link is `albumen://pair?v=1&n=...&t=...&u=...`.
+struct PairingPayload: Equatable {
+    var libraryName: String
+    var token: String
+    var urls: [String]
+
+    func link() -> String {
+        var text = "albumen://pair?v=1&n=\(Self.percentEncode(libraryName))&t=\(Self.percentEncode(token))"
+        for url in urls {
+            text += "&u=\(Self.percentEncode(url))"
+        }
+        return text
+    }
+
+    static func parse(_ raw: String) -> PairingPayload? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("{") {
+            return parseJSON(text)
+        }
+        guard let query = queryString(text) else { return nil }
+        var name = ""
+        var token = ""
+        var urls: [String] = []
+        for part in query.split(separator: "&") {
+            let piece = String(part)
+            let halves = piece.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = percentDecode(String(halves.first ?? ""))
+            let value = halves.count > 1 ? percentDecode(String(halves[1])) : ""
+            switch key {
+            case "n", "name":
+                name = value
+            case "t", "token":
+                token = value
+            case "u", "url":
+                if !value.isEmpty {
+                    urls.append(value)
+                }
+            default:
+                break
+            }
+        }
+        guard !token.isEmpty, !urls.isEmpty else { return nil }
+        if name.isEmpty {
+            name = "Library"
+        }
+        return PairingPayload(libraryName: name, token: token, urls: urls)
+    }
+
+    static func percentEncode(_ text: String) -> String {
+        var out = ""
+        for byte in text.utf8 {
+            if isUnreserved(byte), let scalar = UnicodeScalar(UInt32(byte)) {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out += String(format: "%%%02X", Int(byte))
+            }
+        }
+        return out
+    }
+
+    private static func parseJSON(_ text: String) -> PairingPayload? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let token = stringField(object, "token")
+        guard !token.isEmpty else { return nil }
+        var name = stringField(object, "name")
+        if name.isEmpty {
+            name = stringField(object, "library_name")
+        }
+        if name.isEmpty {
+            name = "Library"
+        }
+        var urls: [String] = []
+        if let list = object["urls"] as? [String] {
+            urls.append(contentsOf: list.filter { !$0.isEmpty })
+        } else if let list = object["urls"] as? [Any] {
+            for item in list {
+                if let url = item as? String, !url.isEmpty {
+                    urls.append(url)
+                }
+            }
+        }
+        if let one = object["url"] as? String, !one.isEmpty {
+            urls.append(one)
+        }
+        guard !urls.isEmpty else { return nil }
+        return PairingPayload(libraryName: name, token: token, urls: urls)
+    }
+
+    private static func queryString(_ text: String) -> String? {
+        let marker = "albumen://pair?"
+        if text.hasPrefix(marker) {
+            return String(text.dropFirst(marker.count))
+        }
+        if text.contains("t=") && (text.contains("u=") || text.contains("url=")) {
+            if let index = text.firstIndex(of: "?") {
+                return String(text[text.index(after: index)...])
+            }
+            return text
+        }
+        return nil
+    }
+
+    private static func percentDecode(_ text: String) -> String {
+        var bytes: [UInt8] = []
+        let raw = Array(text.utf8)
+        var index = 0
+        while index < raw.count {
+            if raw[index] == UInt8(ascii: "%"), index + 2 < raw.count,
+               let high = hex(raw[index + 1]), let low = hex(raw[index + 2])
+            {
+                bytes.append((high << 4) | low)
+                index += 3
+            } else {
+                bytes.append(raw[index])
+                index += 1
+            }
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func isUnreserved(_ byte: UInt8) -> Bool {
+        (byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z"))
+            || (byte >= UInt8(ascii: "a") && byte <= UInt8(ascii: "z"))
+            || (byte >= UInt8(ascii: "0") && byte <= UInt8(ascii: "9"))
+            || byte == UInt8(ascii: "-")
+            || byte == UInt8(ascii: ".")
+            || byte == UInt8(ascii: "_")
+            || byte == UInt8(ascii: "~")
+    }
+
+    private static func hex(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case UInt8(ascii: "0")...UInt8(ascii: "9"):
+            return byte - UInt8(ascii: "0")
+        case UInt8(ascii: "a")...UInt8(ascii: "f"):
+            return byte - UInt8(ascii: "a") + 10
+        case UInt8(ascii: "A")...UInt8(ascii: "F"):
+            return byte - UInt8(ascii: "A") + 10
+        default:
+            return nil
+        }
+    }
+
+    private static func stringField(_ object: [String: Any], _ key: String) -> String {
+        object[key] as? String ?? ""
+    }
+}
+
+/// The Mac this iPhone is paired with. The record lives in Albumen's data folder.
+struct PairedMac: Equatable {
+    var baseURL: String
+    var libraryName: String
+    var token: String
+    var deviceID: String
+}
+
+enum PairingStore {
+    static let fileName = "paired-mac.json"
+
+    static func save(_ paired: PairedMac, directory: URL) throws {
+        let object: [String: String] = [
+            "base_url": paired.baseURL,
+            "library_name": paired.libraryName,
+            "token": paired.token,
+            "device_id": paired.deviceID,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        let file = directory.appendingPathComponent(fileName)
+        #if os(iOS)
+        try data.write(to: file, options: [.atomic, .completeFileProtection])
+        #else
+        try data.write(to: file, options: [.atomic])
+        #endif
+    }
+
+    static func load(directory: URL) -> PairedMac? {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let base = object["base_url"] as? String ?? ""
+        let token = object["token"] as? String ?? ""
+        let device = object["device_id"] as? String ?? ""
+        guard !base.isEmpty, !token.isEmpty, !device.isEmpty else { return nil }
+        let name = (object["library_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Library"
+        return PairedMac(baseURL: base, libraryName: name, token: token, deviceID: device)
+    }
+
+    static func unpair(directory: URL) {
+        let file = directory.appendingPathComponent(fileName)
+        if FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+}
+
+/// What the Mac wrote in `lan-server.json`. The admin token stays on this Mac.
+struct LanServerStatus: Equatable {
+    var port: Int
+    var urls: [String]
+    var adminToken: String
+    var libraryName: String
+    var status: String
+    var pid: Int
+
+    var loopbackBase: String { "http://127.0.0.1:\(port)" }
+
+    static func parse(_ text: String) -> LanServerStatus? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let port = intField(object, "port"), port > 0,
+              let admin = object["admin_token"] as? String, !admin.isEmpty
+        else { return nil }
+        var urls: [String] = []
+        if let list = object["urls"] as? [Any] {
+            for item in list {
+                if let url = item as? String {
+                    urls.append(url)
+                }
+            }
+        }
+        let name = (object["library_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Library"
+        return LanServerStatus(
+            port: port,
+            urls: urls,
+            adminToken: admin,
+            libraryName: name,
+            status: object["status"] as? String ?? "",
+            pid: intField(object, "pid") ?? 0
+        )
+    }
+
+    private static func intField(_ object: [String: Any], _ key: String) -> Int? {
+        if let number = object[key] as? Int { return number }
+        if let number = object[key] as? NSNumber { return number.intValue }
+        if let text = object[key] as? String { return Int(text) }
+        return nil
+    }
+}
+
+/// A phone the Mac has paired. The bearer token itself is not in this record.
+struct KnownDevice: Equatable {
+    var id: String
+    var name: String
+    var created: String
+}
+
+/// JSON from the Mac's local admin routes.
+enum LanAdminDecoder {
+    static func devices(from text: String) -> [KnownDevice] {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["devices"] as? [Any]
+        else { return [] }
+        var devices: [KnownDevice] = []
+        for row in rows {
+            guard let object = row as? [String: Any] else { continue }
+            let id = object["device_id"] as? String ?? ""
+            guard !id.isEmpty else { continue }
+            let created: String
+            if let text = object["created"] as? String {
+                created = text
+            } else if let number = object["created"] as? NSNumber {
+                created = number.stringValue
+            } else {
+                created = ""
+            }
+            devices.append(
+                KnownDevice(
+                    id: id,
+                    name: (object["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "iPhone",
+                    created: created
+                )
+            )
+        }
+        return devices
+    }
+
+    static func minted(from text: String) -> (link: String, payload: PairingPayload, expiresIn: Int)? {
+        guard let data = text.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let token = object["token"] as? String ?? ""
+        guard !token.isEmpty else { return nil }
+        var urls: [String] = []
+        if let list = object["urls"] as? [Any] {
+            for item in list {
+                if let url = item as? String, !url.isEmpty {
+                    urls.append(url)
+                }
+            }
+        }
+        let name = (object["library_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Library"
+        let payload = PairingPayload(libraryName: name, token: token, urls: urls)
+        let link = (object["link"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? payload.link()
+        let expires: Int
+        if let number = object["expires_in"] as? Int {
+            expires = number
+        } else if let number = object["expires_in"] as? NSNumber {
+            expires = number.intValue
+        } else {
+            expires = 600
+        }
+        return (link, payload, expires)
+    }
+}
+
+/// Requests the iPhone sends to the Mac, and the Mac sends to itself.
+enum RemoteLibraryRequest {
+    static func catalog(base: String, token: String, timeout: TimeInterval = 8) -> URLRequest? {
+        authorized(base: base, path: "/v1/catalog", token: token, timeout: timeout)
+    }
+
+    static func library(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/library", token: token, timeout: 8)
+    }
+
+    static func thumb(base: String, token: String, path: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/thumb", token: token, query: [("path", path)], timeout: 20)
+    }
+
+    static func media(base: String, token: String, path: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/media", token: token, query: [("path", path)], timeout: 60)
+    }
+
+    static func pair(base: String, pairingToken: String, deviceName: String) -> URLRequest? {
+        guard let url = endpoint(base: base, path: "/v1/pair") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: String] = ["token": pairingToken, "device_name": deviceName]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    static func adminMint(base: String, adminToken: String) -> URLRequest? {
+        admin(base: base, method: "POST", path: "/v1/admin/pairing", adminToken: adminToken, body: [:])
+    }
+
+    static func adminDevices(base: String, adminToken: String) -> URLRequest? {
+        admin(base: base, method: "GET", path: "/v1/admin/devices", adminToken: adminToken, body: nil)
+    }
+
+    static func adminRevoke(base: String, adminToken: String, deviceID: String) -> URLRequest? {
+        admin(
+            base: base,
+            method: "POST",
+            path: "/v1/admin/revoke",
+            adminToken: adminToken,
+            body: ["device_id": deviceID]
+        )
+    }
+
+    static func pairedMac(json data: Data, baseURL: String) -> PairedMac? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let device = object["device_id"] as? String ?? ""
+        let token = object["token"] as? String ?? ""
+        guard !device.isEmpty, !token.isEmpty else { return nil }
+        let name = (object["library_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Library"
+        return PairedMac(baseURL: baseURL, libraryName: name, token: token, deviceID: device)
+    }
+
+    static func endpoint(base: String, path: String, query: [(String, String)] = []) -> URL? {
+        var root = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        while root.hasSuffix("/") {
+            root.removeLast()
+        }
+        guard !root.isEmpty, path.hasPrefix("/") else { return nil }
+        var text = root + path
+        if !query.isEmpty {
+            let encoded = query.map { key, value in
+                "\(PairingPayload.percentEncode(key))=\(PairingPayload.percentEncode(value))"
+            }.joined(separator: "&")
+            text += "?" + encoded
+        }
+        return URL(string: text)
+    }
+
+    private static func authorized(
+        base: String,
+        path: String,
+        token: String,
+        query: [(String, String)] = [],
+        timeout: TimeInterval
+    ) -> URLRequest? {
+        guard let url = endpoint(base: base, path: path, query: query) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    private static func admin(
+        base: String,
+        method: String,
+        path: String,
+        adminToken: String,
+        body: [String: String]?
+    ) -> URLRequest? {
+        guard let url = endpoint(base: base, path: path) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.timeoutInterval = 5
+        request.setValue("Bearer \(adminToken)", forHTTPHeaderField: "Authorization")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return request
+    }
+}
+
+/// Photos from the saved catalog the Mac serves. `fileURL` stays nil: the bytes
+/// are read from the Mac, and the photo folder is not a path on this phone.
+enum RemoteCatalog {
+    static func photos(from jsonl: String) -> [LibraryPhoto] {
+        var photos: [LibraryPhoto] = []
+        for line in jsonl.split(whereSeparator: \.isNewline) {
+            let text = String(line).trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty, let data = text.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { continue }
+            guard let path = object["path"] as? String, !path.isEmpty else { continue }
+            let name = (object["name"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? URL(fileURLWithPath: path).lastPathComponent
+            let day = object["day"] as? String ?? ""
+            photos.append(
+                LibraryPhoto(
+                    id: path,
+                    name: name,
+                    date: dayDate(day),
+                    day: day,
+                    fileURL: nil,
+                    assetLocalID: nil
+                )
+            )
+        }
+        return photos
+    }
+
+    private static func dayDate(_ day: String) -> Date? {
+        let parts = day.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2])
+        else { return nil }
+        var components = DateComponents()
+        components.calendar = Calendar(identifier: .gregorian)
+        components.timeZone = TimeZone(identifier: "UTC")
+        components.year = year
+        components.month = month
+        components.day = day
+        return components.date
+    }
+}

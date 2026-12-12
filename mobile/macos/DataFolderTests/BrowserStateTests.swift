@@ -21,6 +21,13 @@ final class BrowserStateTests: XCTestCase {
         XCTAssertFalse(McpArguments.scan(library: "/photos/library").contains("--catalog"))
     }
 
+    func testServeLanDoesNotScan() {
+        let args = McpArguments.serveLan(library: "/photos/library")
+        XCTAssertEqual(args, ["--library", "/photos/library", "--serve-lan"])
+        XCTAssertFalse(args.contains("--scan-stream"))
+        XCTAssertFalse(args.contains("--catalog"))
+    }
+
     func testRescanWalksTheLibrary() {
         let plan = LibraryLaunchPlan.rescan()
         XCTAssertEqual(plan, .scan)
@@ -73,6 +80,21 @@ final class BrowserStateTests: XCTestCase {
         XCTAssertTrue(selection.isHighlighted(.agents))
         XCTAssertFalse(selection.isHighlighted(.events))
         XCTAssertFalse(selection.isHighlighted(.photos))
+        XCTAssertFalse(selection.isHighlighted(.diagnostics))
+    }
+
+    func testPairingSitsWithTheLibraryAndToolsSitInAdvanced() {
+        XCTAssertEqual(SidebarItem.librarySection, [.events, .photos, .pair])
+        XCTAssertEqual(SidebarItem.advancedSection, [.agents, .diagnostics])
+        var selection = SidebarSelection(item: .photos)
+        selection.select(.pair)
+        XCTAssertTrue(selection.isHighlighted(.pair))
+        XCTAssertFalse(selection.isHighlighted(.photos))
+        XCTAssertFalse(selection.isHighlighted(.events))
+        XCTAssertFalse(selection.isHighlighted(.agents))
+        selection.select(.agents)
+        XCTAssertTrue(selection.isHighlighted(.agents))
+        XCTAssertFalse(selection.isHighlighted(.pair))
         XCTAssertFalse(selection.isHighlighted(.diagnostics))
     }
 

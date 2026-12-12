@@ -60,10 +60,24 @@ struct Cli {
     /// catalog exists yet, prints one absent event.
     #[arg(long)]
     catalog: bool,
+    /// Serve the saved catalog on the local network for a paired iPhone.
+    /// Reads the library. Pairing records and thumbnails stay in the data folder.
+    /// This does not scan the library.
+    #[arg(long)]
+    serve_lan: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.serve_lan {
+        return match albumen_mcp::lan::serve(&cli.library) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     if cli.catalog {
         return match albumen_mcp::library_scan::stream_catalog(&cli.library) {
             Ok(()) => ExitCode::SUCCESS,

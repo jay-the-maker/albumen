@@ -39,6 +39,11 @@ enum McpArguments {
     static func scan(library: String) -> [String] {
         ["--library", library, "--scan-stream"]
     }
+
+    /// The local library server. It reads the saved catalog and does not scan.
+    static func serveLan(library: String) -> [String] {
+        ["--library", library, "--serve-lan"]
+    }
 }
 
 /// The folder currently on screen. Switching folders drops the previous list
@@ -76,8 +81,15 @@ struct LibrarySession: Equatable {
 enum SidebarItem: String, Equatable, CaseIterable {
     case events
     case photos
+    case pair
     case agents
     case diagnostics
+
+    /// Events, Photos, and pairing. These are the everyday library destinations.
+    static let librarySection: [SidebarItem] = [.events, .photos, .pair]
+
+    /// Agent and diagnostic tools, kept out of the primary library group.
+    static let advancedSection: [SidebarItem] = [.agents, .diagnostics]
 }
 
 struct SidebarSelection: Equatable {

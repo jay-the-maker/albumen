@@ -20,8 +20,11 @@ final class LibraryModel: ObservableObject {
     @Published var viewer: LibraryPhoto?
     @Published var sourceLabel = ""
     @Published var busy = false
+    @Published var macUnreachable = false
+    @Published var macNeedsPairing = false
     let thumbs = ThumbnailStore()
     private var session = LibrarySession(libraryPath: "")
+    private var remoteGeneration = 0
 
     var photos: [LibraryPhoto] { catalog.photos }
     var events: [LibraryEvent] { catalog.events }
@@ -67,8 +70,13 @@ final class LibraryModel: ObservableObject {
         }
         _ = remember(url)
         sourceLabel = url.path
+        remoteGeneration += 1
+        thumbs.clearRemote()
+        macUnreachable = false
+        macNeedsPairing = false
         #if os(macOS)
         libraryURL = url
+        LanHost.shared.start(library: url)
         if !switched {
             catalog = .empty
             openDay = nil
@@ -323,7 +331,97 @@ final class LibraryModel: ObservableObject {
 
     #endif
 
+    func connectMac(_ paired: PairedMac) async {
+        remoteGeneration += 1
+        let generation = remoteGeneration
+        thumbs.useRemote(base: paired.baseURL, token: paired.token)
+        sourceLabel = paired.libraryName
+        macUnreachable = false
+        macNeedsPairing = false
+        busy = true
+        status = "Opening \(paired.libraryName)…"
+        session.switchLibrary(to: paired.baseURL)
+        catalog = .empty
+        openDay = nil
+        viewer = nil
+        guard let request = RemoteLibraryRequest.catalog(base: paired.baseURL, token: paired.token) else {
+            markUnreachable()
+            return
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard generation == remoteGeneration else { return }
+            guard let http = response as? HTTPURLResponse else {
+                markUnreachable()
+                return
+            }
+            if http.statusCode == 401 {
+                busy = false
+                macNeedsPairing = true
+                macUnreachable = false
+                status = "This iPhone is no longer paired. Scan the code on your Mac to connect again."
+                return
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                markUnreachable()
+                return
+            }
+            let text = String(data: data, encoding: .utf8) ?? ""
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text))
+            }.value
+            guard generation == remoteGeneration else { return }
+            catalog = snapshot
+            session.showCached(snapshot.photos.map(\.id))
+            let count = snapshot.photos.count
+            let noun = count == 1 ? "photo" : "photos"
+            status = count == 0
+                ? "No photos in this library yet."
+                : "\(count) \(noun) on \(paired.libraryName). Read only."
+            busy = false
+        } catch {
+            guard generation == remoteGeneration else { return }
+            markUnreachable()
+        }
+    }
+
+    func exchangePairing(base: String, token: String) async -> PairedMac? {
+        guard let request = RemoteLibraryRequest.pair(base: base, pairingToken: token, deviceName: "iPhone") else {
+            return nil
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200
+        else { return nil }
+        return RemoteLibraryRequest.pairedMac(json: data, baseURL: base)
+    }
+
+    func disconnectMac() {
+        remoteGeneration += 1
+        thumbs.clearRemote()
+        catalog = .empty
+        sourceLabel = ""
+        macUnreachable = false
+        macNeedsPairing = false
+        openDay = nil
+        viewer = nil
+        busy = false
+        session = LibrarySession(libraryPath: "")
+        status = "Choose a folder of photos. Albumen only reads it."
+    }
+
+    private func markUnreachable() {
+        busy = false
+        macUnreachable = true
+        macNeedsPairing = false
+        status = "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac"
+    }
+
     func show(assets: [LibraryPhoto], label: String) {
+        remoteGeneration += 1
+        thumbs.clearRemote()
+        macUnreachable = false
+        macNeedsPairing = false
         catalog = LibraryCatalogBuilder.snapshot(of: assets)
         sourceLabel = label
         let count = catalog.photos.count
@@ -369,6 +467,7 @@ enum HeldProcesses {
     private static var serverPidFile: String?
     private static var attachedPid: Int32 = 0
     private static var scan: HeldProcess?
+    private static var lan: HeldProcess?
 
     static func trackServer(_ process: Process, input: Pipe, pidFile: String) {
         let previous = swapServer(HeldProcess(process: process, input: input), pidFile: pidFile)
@@ -412,6 +511,26 @@ enum HeldProcesses {
         }
     }
 
+    static func trackLan(_ process: Process, input: Pipe) {
+        let previous = swapLan(HeldProcess(process: process, input: input))
+        if let previous {
+            ProcessStop.stop(previous)
+        }
+    }
+
+    static func stopLan() {
+        if let held = swapLan(nil) {
+            ProcessStop.stop(held)
+        }
+    }
+
+    static func lanIsRunning() -> Bool {
+        gate.lock()
+        let running = lan?.process.isRunning ?? false
+        gate.unlock()
+        return running
+    }
+
     static func stopAll() {
         gate.lock()
         let heldServer = server
@@ -422,6 +541,8 @@ enum HeldProcesses {
         attachedPid = 0
         let heldScan = scan
         scan = nil
+        let heldLan = lan
+        lan = nil
         gate.unlock()
         if let heldServer {
             ProcessStop.stop(heldServer)
@@ -432,6 +553,9 @@ enum HeldProcesses {
         }
         if let heldScan {
             ProcessStop.stop(heldScan)
+        }
+        if let heldLan {
+            ProcessStop.stop(heldLan)
         }
     }
 
@@ -455,6 +579,14 @@ enum HeldProcesses {
         gate.lock()
         let previous = scan
         scan = next
+        gate.unlock()
+        return previous
+    }
+
+    private static func swapLan(_ next: HeldProcess?) -> HeldProcess? {
+        gate.lock()
+        let previous = lan
+        lan = next
         gate.unlock()
         return previous
     }

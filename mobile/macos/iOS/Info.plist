@@ -22,6 +22,15 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Albumen uses the camera to scan the pairing QR code on your Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Albumen connects to your Mac over your local network to show your photo library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Albumen shows the photos on this iPhone. It does not change them.</string>
 	<key>UILaunchScreen</key>

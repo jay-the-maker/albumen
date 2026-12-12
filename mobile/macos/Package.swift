@@ -20,6 +20,7 @@ let package = Package(
                 "BrowserState.swift",
                 "CaptureDate.swift",
                 "DataFolder.swift",
+                "LanLibrary.swift",
                 "LibraryCatalogBuilder.swift",
                 "LibraryPhoto.swift",
             ]

@@ -22,6 +22,22 @@ final class ThumbnailStore: ObservableObject {
 
     private var order: [String] = []
     private let memoryCap = 300
+    private var remoteBase: String?
+    private var remoteToken: String?
+
+    func useRemote(base: String, token: String) {
+        remoteBase = base
+        remoteToken = token
+        images = [:]
+        order = []
+    }
+
+    func clearRemote() {
+        remoteBase = nil
+        remoteToken = nil
+        images = [:]
+        order = []
+    }
 
     func image(for id: String) -> CGImage? {
         images[id]
@@ -38,6 +54,15 @@ final class ThumbnailStore: ObservableObject {
             remember(id, box.image)
             return
         }
+        if let base = remoteBase, let token = remoteToken, photo.assetLocalID == nil {
+            let path = photo.id
+            let box = await Task.detached(priority: .utility) {
+                await Self.fetchRemoteThumb(base: base, token: token, path: path)
+            }.value
+            guard let box else { return }
+            remember(photo.id, box.image)
+            return
+        }
         guard let rendered = await assetThumbnail?(photo) else { return }
         remember(photo.id, rendered)
     }
@@ -49,7 +74,37 @@ final class ThumbnailStore: ObservableObject {
             }.value
             return box?.image
         }
+        if let base = remoteBase, let token = remoteToken, photo.assetLocalID == nil {
+            let path = photo.id
+            return await Task.detached(priority: .utility) {
+                await Self.fetchRemoteFull(base: base, token: token, path: path)
+            }.value
+        }
         return await assetFull?(photo)
+    }
+
+    nonisolated private static func fetchRemoteThumb(base: String, token: String, path: String) async -> ThumbImage? {
+        let cacheID = "lan:\(base)\n\(path)"
+        if let cached = readCache(id: cacheID) {
+            return ThumbImage(cached)
+        }
+        guard let request = RemoteLibraryRequest.thumb(base: base, token: token, path: path),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        writeCache(id: cacheID, image: image)
+        return ThumbImage(image)
+    }
+
+    nonisolated private static func fetchRemoteFull(base: String, token: String, path: String) async -> CGImage? {
+        guard let request = RemoteLibraryRequest.media(base: base, token: token, path: path),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let source = CGImageSourceCreateWithData(data as CFData, nil)
+        else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
     private func remember(_ id: String, _ image: CGImage) {

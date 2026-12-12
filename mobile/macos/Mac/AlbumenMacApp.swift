@@ -71,8 +71,8 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-/// Starts the bundled `albumen-mcp` on stdio, or leaves an already-running
-/// server attached to this data folder. There is no TCP listener.
+/// Starts the bundled `albumen-mcp` on stdio for agents. The iPhone library
+/// server is a separate process and listens on the local network.
 @MainActor
 final class AgentHost {
     static let shared = AgentHost()
@@ -183,6 +183,54 @@ final class AgentHost {
             : "This app started albumen-mcp on stdio. It is not listening on a port."
     }
 
+}
+
+/// Serves the open folder to a paired iPhone. The process stops when the
+/// folder changes and when the app quits.
+@MainActor
+final class LanHost {
+    static let shared = LanHost()
+    private var current = ""
+
+    func start(library: URL) {
+        if library.path == current, HeldProcesses.lanIsRunning() {
+            return
+        }
+        guard let binary = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp"),
+              FileManager.default.isExecutableFile(atPath: binary.path),
+              let data = try? AlbumenDataFolder.root()
+        else {
+            ActivityLog.append(level: "error", message: "lan server did not start")
+            if library.path != current {
+                HeldProcesses.stopLan()
+                current = ""
+            }
+            return
+        }
+        let proc = Process()
+        proc.executableURL = binary
+        proc.arguments = McpArguments.serveLan(library: library.path)
+        var env = ProcessInfo.processInfo.environment
+        env["ALBUMEN_HOME"] = data.path
+        proc.environment = env
+        let input = Pipe()
+        proc.standardInput = input
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            ActivityLog.append(level: "error", message: "lan server did not start")
+            if library.path != current {
+                HeldProcesses.stopLan()
+                current = ""
+            }
+            return
+        }
+        current = library.path
+        HeldProcesses.trackLan(proc, input: input)
+        ActivityLog.append(level: "info", message: "lan server started")
+    }
 }
 
 @MainActor
