@@ -38,6 +38,19 @@ Test idea: an offline/no-account restore test. `cli/tests/offline_restore.rs` is
 
 Not built. A Live Photo would play as the still and its paired video. Both files stay the originals Albumen stored. Playback does not transcode them and does not write a new master.
 
+## Smart albums
+
+Not built. Smart albums ship in two phases so fast iPhoto-style filtering works without waiting on a local model download or background indexing.
+
+- **Phase A — Metadata Smart Albums (ships first, no model):** Combinable `and`/`or` rules over the scan manifest, sidecars, and data-folder notes: capture date range, camera, lens, GPS box/place, rating, flag, favorite, media type, album, event, contributor, and a built-in `Needs review` album. Queries stream and paginate, and are driven by `smart_album_put` and `smart_album_query` in `albumen-mcp` before the Mac sidebar and rule editor land.
+- **Phase B — Local visual/semantic rules (ships second, opt-in):** Extends the same rule schema with natural-language and visual predicates (query text plus a user-adjustable match threshold) backed by a local open-source vision/embedding model. Indexing is strictly opt-in with visible progress and pause, reads originals read-only via cached thumbnails/frames, and stores embeddings and vector indexes as a rebuildable cache keyed by SHA-256 inside Albumen's data folder—never inside photo folders and never as a second catalog. Runs locally across Apple Silicon, a local GPU, or CPU with swappable models, and is exposed through the same `albumen-mcp` tools.
+
+Guardrails:
+
+- Sources stay read-only forever, and vector caches are rebuildable from the files and sidecars ([DESIGN_PHILOSOPHY.md](DESIGN_PHILOSOPHY.md)).
+- No silent background indexing and no phoning home; the user starts indexing explicitly and can inspect or tune why a fuzzy visual match appeared.
+- Model downloads require explicit consent, a pinned SHA-256, a permissive open-source license (no non-commercial restriction), and a deterministic stand-in for CI ([docs/THIRD_PARTY_MODELS.md](docs/THIRD_PARTY_MODELS.md)).
+
 ## Windows and Linux, with macOS
 
 Linux, Windows, and macOS are first-class for the ingest tools. The round-trip suite, the read-only source snapshot, and the in-process scale tests run on `ubuntu-24.04`, `ubuntu-26.04`, `windows-2025`, `windows-latest`, and `macos-15`. `windows-2025` is the pinned image.
