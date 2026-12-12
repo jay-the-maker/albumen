@@ -93,7 +93,11 @@ enum LibraryBookmark {
         if url.path.isEmpty {
             throw AlbumenDataFolder.Failure.unreadable
         }
-        #if os(macOS)
+        #if os(iOS)
+        let root = try AlbumenDataFolder.browserRoot()
+        let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
+        try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
+        #else
         let root = try AlbumenDataFolder.root()
         let text = url.path + "\n"
         do {
@@ -105,27 +109,13 @@ enum LibraryBookmark {
         } catch {
             throw AlbumenDataFolder.Failure.save(error.localizedDescription)
         }
-        #else
-        let root = try AlbumenDataFolder.browserRoot()
-        let data = try url.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
-        try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
         #endif
     }
 
     /// The saved folder, or nil when there is none. On iPhone this starts
     /// security-scoped access and the caller keeps the URL for the session.
     static func restore() -> URL? {
-        #if os(macOS)
-        let root = (try? AlbumenDataFolder.root()) ?? (try? AlbumenDataFolder.browserRoot())
-        guard let root else { return nil }
-        let preferred = root.appendingPathComponent("library-path.txt")
-        let legacy = (try? AlbumenDataFolder.browserRoot())?.appendingPathComponent("library-path.txt")
-        let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-        let path = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: true)
-        #else
+        #if os(iOS)
         guard let root = try? AlbumenDataFolder.browserRoot() else { return nil }
         let file = root.appendingPathComponent("library.bookmark")
         guard let data = try? Data(contentsOf: file) else { return nil }
@@ -138,6 +128,16 @@ enum LibraryBookmark {
         ) else { return nil }
         _ = url.startAccessingSecurityScopedResource()
         return url
+        #else
+        let root = (try? AlbumenDataFolder.root()) ?? (try? AlbumenDataFolder.browserRoot())
+        guard let root else { return nil }
+        let preferred = root.appendingPathComponent("library-path.txt")
+        let legacy = (try? AlbumenDataFolder.browserRoot())?.appendingPathComponent("library-path.txt")
+        let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let path = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
         #endif
     }
 }

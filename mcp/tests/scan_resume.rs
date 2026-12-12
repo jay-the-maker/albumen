@@ -124,7 +124,10 @@ fn a_relaunch_appends_directories_after_the_checkpoint() {
     std::env::set_var("ALBUMEN_HOME", &home);
     let first = library_scan::scan(&library, None).unwrap();
     assert!(first.finished);
-    let checkpoint = home.join("scan/dirs.jsonl");
+    let checkpoint = home
+        .join("scan")
+        .join(library_scan::library_key(&library))
+        .join("dirs.jsonl");
     let before = fs::metadata(&checkpoint).unwrap().len();
     let finished: Vec<_> = first.completed_dirs.clone();
 
@@ -225,6 +228,187 @@ fn bump_dir_mtime(dir: &std::path::Path) {
         let handle = fs::File::open(dir).unwrap();
         handle.set_modified(when).unwrap();
     }
+}
+
+#[test]
+fn a_finished_catalog_loads_without_opening_the_library() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("roll")).unwrap();
+    fs::write(library.join("roll/one.jpg"), b"one").unwrap();
+    fs::write(library.join("two.jpg"), b"two").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+
+    let scanned = library_scan::scan(&library, None).unwrap();
+    assert!(scanned.finished);
+    let expected = names(&scanned.photos);
+    assert_eq!(expected.len(), 2);
+    let catalog = library_scan::catalog_file(&library);
+    assert!(
+        catalog.starts_with(&home),
+        "catalog {} is outside the data folder",
+        catalog.display()
+    );
+    assert!(
+        !catalog.starts_with(&library),
+        "catalog {} is inside the library",
+        catalog.display()
+    );
+
+    fs::remove_dir_all(&library).unwrap();
+    let loaded = library_scan::load_catalog(&library)
+        .unwrap()
+        .expect("catalog");
+    assert_eq!(names(&loaded), expected);
+    let log_before =
+        fs::read_to_string(home.join("diagnostics/activity.jsonl")).unwrap_or_default();
+    let again = library_scan::load_catalog(&library).unwrap().unwrap();
+    assert_eq!(names(&again), expected);
+    let log_after = fs::read_to_string(home.join("diagnostics/activity.jsonl")).unwrap_or_default();
+    assert_eq!(
+        log_before, log_after,
+        "loading the catalog wrote a scan log"
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
+        .arg("--library")
+        .arg(&library)
+        .arg("--catalog")
+        .env("ALBUMEN_HOME", &home)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"event\":\"photo\""), "{stdout}");
+    assert!(stdout.contains("roll/one.jpg"), "{stdout}");
+    assert!(stdout.contains("\"cached\":true"), "{stdout}");
+    assert!(!stdout.contains("\"event\":\"absent\""), "{stdout}");
+    assert!(!library.exists());
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn a_missing_catalog_reports_absent_without_creating_the_library() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    assert!(library_scan::load_catalog(&library).unwrap().is_none());
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
+        .arg("--library")
+        .arg(&library)
+        .arg("--catalog")
+        .env("ALBUMEN_HOME", &home)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{err}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("\"event\":\"absent\""), "{stdout}");
+    assert!(!library.exists(), "catalog load created the library");
+    assert!(!home.join("diagnostics").exists());
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn an_unfinished_scan_does_not_publish_a_catalog() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    fs::create_dir_all(library.join("b")).unwrap();
+    fs::write(library.join("a/one.jpg"), b"one").unwrap();
+    fs::write(library.join("b/two.jpg"), b"two").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    let partial = library_scan::scan(&library, Some(1)).unwrap();
+    assert!(!partial.finished);
+    assert!(library_scan::load_catalog(&library).unwrap().is_none());
+    let full = library_scan::scan(&library, None).unwrap();
+    assert!(full.finished);
+    let loaded = library_scan::load_catalog(&library).unwrap().unwrap();
+    assert_eq!(names(&loaded), names(&full.photos));
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn each_library_keeps_its_own_catalog() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(first.join("a.jpg"), b"a").unwrap();
+    fs::write(second.join("b.jpg"), b"b").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&first, None).unwrap();
+    library_scan::scan(&second, None).unwrap();
+    let loaded_first = library_scan::load_catalog(&first).unwrap().unwrap();
+    let loaded_second = library_scan::load_catalog(&second).unwrap().unwrap();
+    assert_eq!(names(&loaded_first), vec!["a.jpg".to_string()]);
+    assert_eq!(names(&loaded_second), vec!["b.jpg".to_string()]);
+    assert_ne!(
+        library_scan::catalog_file(&first),
+        library_scan::catalog_file(&second)
+    );
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn a_rescan_refreshes_one_library_catalog() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    let other = dir.path().join("other");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(library.join("one.jpg"), b"one").unwrap();
+    fs::write(other.join("keep.jpg"), b"keep").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    let first = library_scan::scan(&library, None).unwrap();
+    assert!(first.finished);
+    library_scan::scan(&other, None).unwrap();
+    let other_before = names(&library_scan::load_catalog(&other).unwrap().unwrap());
+
+    let added = library.join("added");
+    fs::create_dir(&added).unwrap();
+    fs::write(added.join("two.jpg"), b"two").unwrap();
+    bump_dir_mtime(&library);
+    let second = library_scan::scan(&library, None).unwrap();
+    assert!(second.finished);
+    assert!(
+        second.listed_dirs.iter().any(|dir| dir == "added"),
+        "{:?}",
+        second.listed_dirs
+    );
+    assert!(
+        second
+            .listed_dirs
+            .iter()
+            .all(|dir| dir == "added" || dir.is_empty()),
+        "rescan listed finished directories again: {:?}",
+        second.listed_dirs
+    );
+    let loaded = library_scan::load_catalog(&library).unwrap().unwrap();
+    assert_eq!(names(&loaded), names(&second.photos));
+    assert!(names(&loaded).iter().any(|name| name == "added/two.jpg"));
+    assert_eq!(
+        names(&library_scan::load_catalog(&other).unwrap().unwrap()),
+        other_before
+    );
+    std::env::remove_var("ALBUMEN_HOME");
 }
 
 fn activity_resumed_count(log: &str) -> u64 {

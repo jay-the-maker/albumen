@@ -20,6 +20,7 @@ final class LibraryModel: ObservableObject {
     @Published var sourceLabel = ""
     @Published var busy = false
     let thumbs = ThumbnailStore()
+    private var session = LibrarySession(libraryPath: "")
 
     var events: [LibraryEvent] {
         let groups = Dictionary(grouping: photos, by: \.day)
@@ -64,23 +65,68 @@ final class LibraryModel: ObservableObject {
             status = "Choose a folder first."
             return
         }
+        let switched = url.path != session.libraryPath
+        if switched {
+            session.switchLibrary(to: url.path)
+            photos = []
+            openDay = nil
+            viewer = nil
+        }
         _ = remember(url)
         sourceLabel = url.path
         #if os(macOS)
+        libraryURL = url
+        if !switched {
+            photos = []
+            openDay = nil
+            viewer = nil
+        }
+        scanGeneration += 1
+        let generation = scanGeneration
+        HeldProcesses.stopScan()
+        let hasCatalog = await catalogStream(url, generation: generation)
+        guard generation == scanGeneration else { return }
+        if !LibraryLaunchPlan.choose(hasCatalog: hasCatalog).walksLibrary {
+            return
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+            status = "The saved folder is not there. Choose it again."
+            ActivityLog.append(level: "error", message: "saved library folder is missing")
+            return
+        }
         AgentHost.shared.start(library: url)
-        await scanStream(url)
+        guard generation == scanGeneration else { return }
+        await scanStream(url, generation: generation, refreshing: false)
         #else
         await scanAll(url)
         #endif
     }
 
-    func restoreFolder() async {
-        guard let url = LibraryBookmark.restore() else { return }
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
-            status = "The saved folder is not there. Choose it again."
+    #if os(macOS)
+    /// Walk the current folder again and replace the saved catalog when the walk finishes.
+    func rescan() async {
+        guard let url = libraryURL else {
+            status = "Choose a folder first."
             return
         }
+        guard LibraryLaunchPlan.rescan().walksLibrary else { return }
+        scanGeneration += 1
+        let generation = scanGeneration
+        HeldProcesses.stopScan()
+        await scanStream(url, generation: generation, refreshing: !photos.isEmpty)
+    }
+
+    /// Start the local server for the folder on screen. A cached launch waits
+    /// until this runs, so opening the grid does not stat the library.
+    func attachAgents() {
+        guard let url = libraryURL else { return }
+        AgentHost.shared.start(library: url)
+    }
+    #endif
+
+    func restoreFolder() async {
+        guard let url = LibraryBookmark.restore() else { return }
         await openFolder(url)
     }
 
@@ -105,33 +151,159 @@ final class LibraryModel: ObservableObject {
     }
 
     #if os(macOS)
+    private var libraryURL: URL?
     private var scanGeneration = 0
     private var scanProcess: Process?
 
-    func scanStream(_ url: URL) async {
-        scanGeneration += 1
-        let generation = scanGeneration
-        HeldProcesses.stopScan()
+    /// Read the saved catalog. Returns true when this folder already has one.
+    /// The library folder is not walked.
+    private func catalogStream(_ url: URL, generation: Int) async -> Bool {
+        guard let launch = startMcp(McpArguments.catalog(library: url.path), failure: "catalog") else {
+            return false
+        }
+        busy = true
+        status = "Opening the saved catalog…"
+        var incoming: [LibraryPhoto] = []
+        var sawCached = false
+        var sawAbsent = false
+        do {
+            for try await line in launch.handle.bytes.lines {
+                if generation != scanGeneration { break }
+                guard let event = Self.event(line) else { continue }
+                if event.name == "absent" {
+                    sawAbsent = true
+                } else if event.name == "photo" {
+                    incoming.append(Self.photo(event.object, library: url))
+                    if incoming.count >= 40 {
+                        photos = FolderLibrary.sortNewestFirst(incoming)
+                    }
+                } else if event.name == "done", event.object["cached"] as? Bool == true {
+                    sawCached = true
+                    photos = FolderLibrary.sortNewestFirst(incoming)
+                    session.showCached(photos.map(\.id))
+                    busy = false
+                    let noun = photos.count == 1 ? "photo" : "photos"
+                    status = photos.isEmpty ? "No photos in this folder yet." : "\(photos.count) \(noun). Read only."
+                }
+            }
+        } catch {
+            sawCached = false
+        }
+        busy = false
+        finish(launch.process)
+        return sawCached && !sawAbsent
+    }
+
+    private func scanStream(_ url: URL, generation: Int, refreshing: Bool) async {
+        guard let launch = startMcp(McpArguments.scan(library: url.path), failure: "scan") else {
+            return
+        }
+        busy = true
+        if !refreshing {
+            photos = []
+            openDay = nil
+            viewer = nil
+        }
+        status = refreshing ? "Refreshing the library…" : "Reading photos…"
+        var pending: [LibraryPhoto] = []
+        var incoming: [LibraryPhoto] = []
+        var lastPublish = Date()
+        var finished = false
+        var failed = false
+        func publish() {
+            guard generation == self.scanGeneration else { return }
+            if pending.isEmpty { return }
+            if refreshing {
+                incoming.append(contentsOf: pending)
+            } else {
+                self.photos.append(contentsOf: pending)
+                self.photos = FolderLibrary.sortNewestFirst(self.photos)
+            }
+            pending.removeAll(keepingCapacity: true)
+        }
+        do {
+            for try await line in launch.handle.bytes.lines {
+                if generation != scanGeneration { break }
+                guard let event = Self.event(line) else { continue }
+                if event.name == "photo" {
+                    pending.append(Self.photo(event.object, library: url))
+                    if pending.count >= 40 || Date().timeIntervalSince(lastPublish) > 0.3 {
+                        publish()
+                        lastPublish = Date()
+                    }
+                } else if event.name == "progress" {
+                    let dir = event.object["dir"] as? String ?? ""
+                    let seen = event.object["seen"] as? Int ?? Int(event.object["seen"] as? Double ?? 0)
+                    let rate = event.object["per_second"] as? Double ?? 0
+                    let whereText = dir.isEmpty ? "the library" : dir
+                    status = "Scanning \(whereText) · \(seen) files · \(Int(rate))/s"
+                    publish()
+                } else if event.name == "done" {
+                    publish()
+                    finished = true
+                    if refreshing {
+                        let previousDay = openDay
+                        let previousViewer = viewer
+                        photos = FolderLibrary.sortNewestFirst(incoming)
+                        if let previousDay, photos.contains(where: { $0.day == previousDay }) {
+                            openDay = previousDay
+                        } else {
+                            openDay = nil
+                        }
+                        if let previousViewer, photos.contains(previousViewer) {
+                            viewer = previousViewer
+                        } else {
+                            viewer = nil
+                        }
+                    }
+                    session.showScanned(photos.map(\.id))
+                    busy = false
+                    let noun = photos.count == 1 ? "photo" : "photos"
+                    status = photos.isEmpty ? "No photos in this folder yet." : "\(photos.count) \(noun). Read only."
+                }
+            }
+        } catch {
+            failed = true
+            status = "The library scan stopped. \(error.localizedDescription)"
+            ActivityLog.append(level: "error", message: "scan stopped")
+        }
+        if !finished {
+            publish()
+            if !failed && generation == scanGeneration {
+                status = "The library scan stopped."
+                ActivityLog.append(level: "error", message: "scan stopped")
+            }
+        }
+        busy = false
+        finish(launch.process)
+    }
+
+    private struct McpLaunch {
+        let process: Process
+        let handle: FileHandle
+    }
+
+    private struct ScanEvent {
+        let name: String
+        let object: [String: Any]
+    }
+
+    private func startMcp(_ arguments: [String], failure: String) -> McpLaunch? {
         guard let binary = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp"),
               FileManager.default.isExecutableFile(atPath: binary.path)
         else {
             status = "albumen-mcp is not inside this app. Rebuild with scripts/build-apple.sh."
-            ActivityLog.append(level: "error", message: "scan failed, bundled albumen-mcp is missing")
+            ActivityLog.append(level: "error", message: "\(failure) failed, bundled albumen-mcp is missing")
             busy = false
-            return
+            return nil
         }
         guard let data = try? AlbumenDataFolder.root() else {
             status = "Albumen could not open its data folder."
-            return
+            return nil
         }
-        busy = true
-        photos = []
-        openDay = nil
-        viewer = nil
-        status = "Reading photos…"
         let proc = Process()
         proc.executableURL = binary
-        proc.arguments = ["--library", url.path, "--scan-stream"]
+        proc.arguments = arguments
         var env = ProcessInfo.processInfo.environment
         // The same folder the app resolved, including an `ALBUMEN_HOME` override.
         env["ALBUMEN_HOME"] = data.path
@@ -144,73 +316,43 @@ final class LibraryModel: ObservableObject {
         do {
             try proc.run()
         } catch {
-            status = "The library scan did not start. \(error.localizedDescription)"
-            ActivityLog.append(level: "error", message: "scan failed to start")
+            status = "The library \(failure) did not start. \(error.localizedDescription)"
+            ActivityLog.append(level: "error", message: "\(failure) failed to start")
             busy = false
-            return
+            return nil
         }
         scanProcess = proc
         HeldProcesses.trackScan(proc, input: input)
-        let handle = pipe.fileHandleForReading
-        var pending: [LibraryPhoto] = []
-        var lastPublish = Date()
-        func publish() {
-            guard generation == self.scanGeneration else { return }
-            if !pending.isEmpty {
-                self.photos.append(contentsOf: pending)
-                self.photos = FolderLibrary.sortNewestFirst(self.photos)
-                pending.removeAll(keepingCapacity: true)
-            }
-        }
-        do {
-            for try await line in handle.bytes.lines {
-                if generation != scanGeneration { break }
-                guard let row = line.data(using: .utf8),
-                      let object = try? JSONSerialization.jsonObject(with: row) as? [String: Any],
-                      let event = object["event"] as? String
-                else { continue }
-                if event == "photo" {
-                    let path = object["path"] as? String ?? ""
-                    let name = object["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
-                    let day = object["day"] as? String ?? ""
-                    pending.append(
-                        LibraryPhoto(
-                            id: path,
-                            name: name,
-                            date: Self.dayDate(day),
-                            day: day,
-                            fileURL: url.appendingPathComponent(path),
-                            assetLocalID: nil
-                        )
-                    )
-                    if pending.count >= 40 || Date().timeIntervalSince(lastPublish) > 0.3 {
-                        publish()
-                        lastPublish = Date()
-                    }
-                } else if event == "progress" {
-                    let dir = object["dir"] as? String ?? ""
-                    let seen = object["seen"] as? Int ?? Int(object["seen"] as? Double ?? 0)
-                    let rate = object["per_second"] as? Double ?? 0
-                    let whereText = dir.isEmpty ? "the library" : dir
-                    status = "Scanning \(whereText) · \(seen) files · \(Int(rate))/s"
-                    publish()
-                } else if event == "done" {
-                    publish()
-                    busy = false
-                    let noun = photos.count == 1 ? "photo" : "photos"
-                    status = photos.isEmpty ? "No photos in this folder yet." : "\(photos.count) \(noun). Read only."
-                }
-            }
-        } catch {
-            status = "The library scan stopped. \(error.localizedDescription)"
-            ActivityLog.append(level: "error", message: "scan stopped")
-        }
-        publish()
-        busy = false
+        return McpLaunch(process: proc, handle: pipe.fileHandleForReading)
+    }
+
+    private func finish(_ proc: Process) {
         if scanProcess === proc {
             scanProcess = nil
         }
         HeldProcesses.stopScanIfCurrent(proc)
+    }
+
+    private static func event(_ line: String) -> ScanEvent? {
+        guard let row = line.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: row) as? [String: Any],
+              let name = object["event"] as? String
+        else { return nil }
+        return ScanEvent(name: name, object: object)
+    }
+
+    private static func photo(_ object: [String: Any], library: URL) -> LibraryPhoto {
+        let path = object["path"] as? String ?? ""
+        let name = object["name"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
+        let day = object["day"] as? String ?? ""
+        return LibraryPhoto(
+            id: path,
+            name: name,
+            date: dayDate(day),
+            day: day,
+            fileURL: library.appendingPathComponent(path),
+            assetLocalID: nil
+        )
     }
 
     private static func dayDate(_ day: String) -> Date? {

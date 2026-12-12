@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// How a library folder is opened. A saved catalog fills the grid. A scan
+/// runs when that folder has no finished catalog yet, and when the person
+/// asks to rescan.
+enum LibraryLaunch: Equatable {
+    case loadCache
+    case scan
+
+    var walksLibrary: Bool {
+        switch self {
+        case .loadCache:
+            return false
+        case .scan:
+            return true
+        }
+    }
+}
+
+enum LibraryLaunchPlan {
+    static func choose(hasCatalog: Bool) -> LibraryLaunch {
+        hasCatalog ? .loadCache : .scan
+    }
+
+    static func rescan() -> LibraryLaunch {
+        .scan
+    }
+}
+
+/// Arguments for the bundled `albumen-mcp`. The catalog command reads the
+/// data folder. The scan command walks the library.
+enum McpArguments {
+    static func catalog(library: String) -> [String] {
+        ["--library", library, "--catalog"]
+    }
+
+    static func scan(library: String) -> [String] {
+        ["--library", library, "--scan-stream"]
+    }
+}
+
+/// The folder currently on screen. Switching folders drops the previous list
+/// so two libraries are not shown together.
+struct LibrarySession: Equatable {
+    private(set) var libraryPath: String
+    private(set) var photoIDs: [String]
+    private(set) var loadedFromCache: Bool
+
+    init(libraryPath: String) {
+        self.libraryPath = libraryPath
+        photoIDs = []
+        loadedFromCache = false
+    }
+
+    mutating func showCached(_ ids: [String]) {
+        photoIDs = ids
+        loadedFromCache = true
+    }
+
+    mutating func showScanned(_ ids: [String]) {
+        photoIDs = ids
+        loadedFromCache = false
+    }
+
+    mutating func switchLibrary(to path: String) {
+        guard path != libraryPath else { return }
+        libraryPath = path
+        photoIDs = []
+        loadedFromCache = false
+    }
+}
+
+/// One sidebar destination. Highlighting follows this value alone.
+enum SidebarItem: String, Equatable, CaseIterable {
+    case events
+    case photos
+    case agents
+    case diagnostics
+}
+
+struct SidebarSelection: Equatable {
+    var item: SidebarItem
+
+    init(item: SidebarItem = .events) {
+        self.item = item
+    }
+
+    mutating func select(_ item: SidebarItem) {
+        self.item = item
+    }
+
+    func isHighlighted(_ candidate: SidebarItem) -> Bool {
+        item == candidate
+    }
+}
+
+/// A diagnostics line from the data folder, shown as text rather than raw JSON.
+struct DiagnosticEntry: Equatable, Identifiable {
+    var id: Int
+    var at: String
+    var level: String
+    var job: String
+    var message: String
+}
+
+enum DiagnosticsText {
+    /// How many lines the Diagnostics page shows. The newest lines are kept.
+    static let screenLimit = 100
+
+    static func entries(jsonl: String) -> [DiagnosticEntry] {
+        var parsed: [DiagnosticEntry] = []
+        for line in jsonl.split(whereSeparator: \.isNewline) {
+            guard let object = jsonObject(String(line)) else { continue }
+            let level = stringField(object, "level")
+            guard level == "info" || level == "warning" || level == "error" else { continue }
+            parsed.append(
+                DiagnosticEntry(
+                    id: parsed.count,
+                    at: stringField(object, "at"),
+                    level: level,
+                    job: stringField(object, "job"),
+                    message: stringField(object, "message")
+                )
+            )
+        }
+        let newestFirst = parsed.reversed().enumerated().map { offset, entry in
+            DiagnosticEntry(
+                id: offset,
+                at: entry.at,
+                level: entry.level,
+                job: entry.job,
+                message: entry.message
+            )
+        }
+        return newestFirst
+    }
+
+    static func screenEntries(jsonl: String) -> [DiagnosticEntry] {
+        Array(entries(jsonl: jsonl).prefix(screenLimit))
+    }
+
+    static func summary(statusJSON: String) -> String {
+        guard let object = jsonObject(statusJSON), !object.isEmpty else {
+            return "No job yet."
+        }
+        let job = stringField(object, "job")
+        let state = stringField(object, "state")
+        let jobLabel = job.isEmpty ? "idle" : job
+        let stateLabel = state.isEmpty ? "idle" : state
+        return """
+        Job: \(jobLabel) (\(stateLabel))
+        Files scanned: \(numberField(object, "files_scanned"))
+        Files read: \(numberField(object, "files_read"))
+        Files per second: \(rateField(object))
+        """
+    }
+
+    static func page(statusJSON: String, activityJSONL: String) -> String {
+        var lines = [summary(statusJSON: statusJSON), "", "Recent activity, newest first"]
+        let rows = screenEntries(jsonl: activityJSONL)
+        if rows.isEmpty {
+            lines.append("No activity yet.")
+        } else {
+            if entries(jsonl: activityJSONL).count > rows.count {
+                lines.append("Showing the \(rows.count) newest entries.")
+            }
+            for entry in rows {
+                lines.append("\(entry.at)  \(entry.level)  \(entry.job)  \(entry.message)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// The saved report. Paths under `dataPath` become `<data>` when that
+    /// string is non-empty.
+    static func reportJSON(statusJSON: String, activityJSONL: String, dataPath: String) -> String {
+        let rows: [[String: String]] = entries(jsonl: activityJSONL).map { entry in
+            [
+                "at": redact(entry.at, dataPath: dataPath),
+                "level": entry.level,
+                "job": entry.job,
+                "message": redact(entry.message, dataPath: dataPath),
+            ]
+        }
+        let payload: [String: Any] = [
+            "summary": redact(summary(statusJSON: statusJSON), dataPath: dataPath),
+            "entries": rows,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]),
+              var text = String(data: data, encoding: .utf8)
+        else { return "{}\n" }
+        if !text.hasSuffix("\n") {
+            text += "\n"
+        }
+        return text
+    }
+
+    private static func redact(_ text: String, dataPath: String) -> String {
+        guard !dataPath.isEmpty else { return text }
+        return text.replacingOccurrences(of: dataPath, with: "<data>")
+    }
+
+    private static func jsonObject(_ text: String) -> [String: Any]? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func stringField(_ object: [String: Any], _ key: String) -> String {
+        if let text = object[key] as? String { return text }
+        if let number = object[key] as? NSNumber { return number.stringValue }
+        return ""
+    }
+
+    private static func numberField(_ object: [String: Any], _ key: String) -> String {
+        if let number = object[key] as? NSNumber { return number.stringValue }
+        if let number = object[key] as? Int { return String(number) }
+        return "0"
+    }
+
+    private static func rateField(_ object: [String: Any]) -> String {
+        let number: Double
+        if let value = object["files_per_second"] as? Double {
+            number = value
+        } else if let value = object["files_per_second"] as? Int {
+            number = Double(value)
+        } else if let value = object["files_per_second"] as? NSNumber {
+            number = value.doubleValue
+        } else {
+            number = 0
+        }
+        return String(format: "%.1f", number)
+    }
+}

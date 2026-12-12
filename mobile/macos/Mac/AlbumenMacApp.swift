@@ -17,13 +17,7 @@ struct AlbumenMacApp: App {
                     if let chosen = launchLibrary() {
                         await model.openFolder(chosen)
                     } else if let saved = LibraryBookmark.restore() {
-                        var isDir: ObjCBool = false
-                        if FileManager.default.fileExists(atPath: saved.path, isDirectory: &isDir), isDir.boolValue {
-                            await model.openFolder(saved)
-                        } else {
-                            model.status = "The saved folder is not there. Choose it again."
-                            ActivityLog.append(level: "error", message: "saved library folder is missing")
-                        }
+                        await model.openFolder(saved)
                     } else {
                         AgentHost.shared.start(library: nil)
                     }
@@ -33,6 +27,9 @@ struct AlbumenMacApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Choose Folder…") { chooseFolder() }
                     .keyboardShortcut("o", modifiers: [.command])
+                Button("Rescan") { Task { await model.rescan() } }
+                    .keyboardShortcut("r", modifiers: [.command])
+                    .disabled(model.sourceLabel.isEmpty || model.busy)
             }
         }
     }

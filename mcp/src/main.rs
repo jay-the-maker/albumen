@@ -51,13 +51,28 @@ struct Cli {
     #[arg(long)]
     build_index: bool,
     /// Walk the library, print one JSON event per photo, and exit. The walk
-    /// can continue from the checkpoint in the data folder.
+    /// can continue from the checkpoint in the data folder. A finished walk
+    /// saves the photo catalog in the data folder.
     #[arg(long)]
     scan_stream: bool,
+    /// Print the saved photo catalog for this library and exit. Reads the
+    /// data folder only. The library folder is not opened. When no finished
+    /// catalog exists yet, prints one absent event.
+    #[arg(long)]
+    catalog: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.catalog {
+        return match albumen_mcp::library_scan::stream_catalog(&cli.library) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let library = match Library::new(
         cli.library,
         cli.enable_export,

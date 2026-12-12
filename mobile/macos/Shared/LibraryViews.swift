@@ -27,21 +27,13 @@ enum PlatformImage {
     }
 }
 
-#if os(macOS)
-private enum MacPage {
-    case library
-    case agents
-    case diagnostics
-}
-#endif
-
 struct LibraryScreen: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     let chooseFolder: () -> Void
     var chooseLibrary: (() -> Void)?
     #if os(macOS)
-    @State private var macPage = MacPage.library
+    @State private var sidebar = SidebarSelection()
     #endif
 
     private var gridPhotos: [LibraryPhoto] {
@@ -130,13 +122,18 @@ struct LibraryScreen: View {
             sectionButton("Events", system: "rectangle.stack", section: .events)
             sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
             #if os(macOS)
-            macButton("Agents", system: "terminal", page: .agents)
-            macButton("Diagnostics", system: "waveform.path.ecg", page: .diagnostics)
+            macButton("Agents", system: "terminal", item: .agents)
+            macButton("Diagnostics", system: "waveform.path.ecg", item: .diagnostics)
             #endif
             Spacer()
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
                     .buttonStyle(.bordered)
+                #if os(macOS)
+                Button("Rescan") { Task { await model.rescan() } }
+                    .buttonStyle(.bordered)
+                    .disabled(model.sourceLabel.isEmpty || model.busy)
+                #endif
                 if let chooseLibrary {
                     Button("Photos on this iPhone", action: chooseLibrary)
                         .buttonStyle(.bordered)
@@ -161,20 +158,30 @@ struct LibraryScreen: View {
         .background(AlbumenTheme.sidebar)
     }
 
+    private func sectionIsOn(_ section: LibraryModel.Section) -> Bool {
+        #if os(macOS)
+        let item: SidebarItem = section == .events ? .events : .photos
+        return sidebar.isHighlighted(item)
+        #else
+        return model.section == section && model.openDay == nil
+        #endif
+    }
+
     private func sectionButton(_ title: String, system: String, section: LibraryModel.Section) -> some View {
-        Button {
+        let on = sectionIsOn(section)
+        return Button {
             model.section = section
             model.openDay = nil
             #if os(macOS)
-            macPage = .library
+            sidebar.select(section == .events ? .events : .photos)
             #endif
         } label: {
             Label(title, systemImage: system)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
-                .foregroundStyle(model.section == section && model.openDay == nil ? Color.white : AlbumenTheme.ink)
-                .background(model.section == section && model.openDay == nil ? AlbumenTheme.select : Color.clear)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -182,16 +189,20 @@ struct LibraryScreen: View {
     }
 
     #if os(macOS)
-    private func macButton(_ title: String, system: String, page: MacPage) -> some View {
-        Button {
-            macPage = page
+    private func macButton(_ title: String, system: String, item: SidebarItem) -> some View {
+        let on = sidebar.isHighlighted(item)
+        return Button {
+            sidebar.select(item)
+            if item == .agents {
+                model.attachAgents()
+            }
         } label: {
             Label(title, systemImage: system)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
-                .foregroundStyle(AlbumenTheme.ink)
-                .background(macPage == page ? AlbumenTheme.select : Color.clear)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -202,8 +213,8 @@ struct LibraryScreen: View {
     private var detail: some View {
         #if os(macOS)
         Group {
-            switch macPage {
-            case .library:
+            switch sidebar.item {
+            case .events, .photos:
                 VStack(alignment: .leading, spacing: 0) {
                     titleBar
                     grid
@@ -226,7 +237,7 @@ struct LibraryScreen: View {
 
     @ViewBuilder
     private var grid: some View {
-        if model.section == .events && model.openDay == nil {
+        if showsEvents {
             EventGrid(events: model.events, thumbs: model.thumbs) { event in
                 model.openDay = event.day
             }
@@ -256,11 +267,23 @@ struct LibraryScreen: View {
         .background(AlbumenTheme.sidebar)
     }
 
+    private var showsEvents: Bool {
+        #if os(macOS)
+        return sidebar.item == .events && model.openDay == nil
+        #else
+        return model.section == .events && model.openDay == nil
+        #endif
+    }
+
     private var title: String {
         if let day = model.openDay {
             return day.isEmpty ? "No date" : day
         }
+        #if os(macOS)
+        return sidebar.item == .photos ? "Photos" : "Events"
+        #else
         return model.section == .events ? "Events" : "Photos"
+        #endif
     }
 }
 
@@ -505,7 +528,8 @@ struct AgentsPanel: View {
 
 struct DiagnosticsPanel: View {
     @ObservedObject private var config = AgentConfig.shared
-    @State private var report = "Open this page to read the local log."
+    @State private var summary = "Open this page to read the local log."
+    @State private var entries: [DiagnosticEntry] = []
 
     var body: some View {
         ScrollView {
@@ -517,11 +541,33 @@ struct DiagnosticsPanel: View {
                     .foregroundStyle(AlbumenTheme.mute)
                 Text("Activity stays in the data folder. Nothing is sent off this Mac.")
                     .foregroundStyle(AlbumenTheme.mute)
-                Text(report)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
+                Text(summary)
+                    .font(.body)
                     .foregroundStyle(AlbumenTheme.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Recent activity, newest first")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                if entries.isEmpty {
+                    Text("No activity yet.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                } else {
+                    ForEach(entries) { entry in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(entry.at)
+                                .frame(width: 168, alignment: .leading)
+                            Text(entry.level)
+                                .frame(width: 64, alignment: .leading)
+                            Text(entry.job)
+                                .frame(width: 72, alignment: .leading)
+                            Text(entry.message)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(entry.level == "error" ? Color(red: 0.93, green: 0.55, blue: 0.52) : AlbumenTheme.ink)
+                        .textSelection(.enabled)
+                    }
+                }
                 Button("Save report…") { save(redact: false) }
                     .buttonStyle(.bordered)
                 Button("Save report with paths redacted…") { save(redact: true) }
@@ -529,21 +575,19 @@ struct DiagnosticsPanel: View {
             }
             .padding(20)
         }
-        .task { report = load(redact: false) }
+        .task { reload() }
     }
 
-    private func load(redact: Bool) -> String {
-        guard let data = try? AlbumenDataFolder.root() else { return "The data folder is unavailable." }
-        let status = data.appendingPathComponent("diagnostics/status.json")
-        let log = data.appendingPathComponent("diagnostics/activity.jsonl")
-        var text = (try? String(contentsOf: status, encoding: .utf8)) ?? "No job yet.\n"
-        if let lines = try? String(contentsOf: log, encoding: .utf8) {
-            text += "\n" + lines
+    private func reload() {
+        guard let data = try? AlbumenDataFolder.root() else {
+            summary = "The data folder is unavailable."
+            entries = []
+            return
         }
-        if redact {
-            text = text.replacingOccurrences(of: data.path, with: "<data>")
-        }
-        return text
+        let status = (try? String(contentsOf: data.appendingPathComponent("diagnostics/status.json"), encoding: .utf8)) ?? ""
+        let log = (try? String(contentsOf: data.appendingPathComponent("diagnostics/activity.jsonl"), encoding: .utf8)) ?? ""
+        summary = DiagnosticsText.summary(statusJSON: status)
+        entries = DiagnosticsText.screenEntries(jsonl: log)
     }
 
     private func save(redact: Bool) {
@@ -552,7 +596,15 @@ struct DiagnosticsPanel: View {
         panel.nameFieldStringValue = "albumen-diagnostics.json"
         panel.prompt = "Save"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        try? load(redact: redact).data(using: .utf8)?.write(to: url)
+        guard let data = try? AlbumenDataFolder.root() else { return }
+        let status = (try? String(contentsOf: data.appendingPathComponent("diagnostics/status.json"), encoding: .utf8)) ?? ""
+        let log = (try? String(contentsOf: data.appendingPathComponent("diagnostics/activity.jsonl"), encoding: .utf8)) ?? ""
+        let report = DiagnosticsText.reportJSON(
+            statusJSON: status,
+            activityJSONL: log,
+            dataPath: redact ? data.path : ""
+        )
+        try? report.data(using: .utf8)?.write(to: url)
     }
 }
 #endif

@@ -79,7 +79,7 @@ fn a_killed_holders_lock_can_be_taken_again() {
     assert!(output.status.success(), "{err}");
     assert!(!err.contains(BUSY_LOG), "{err}");
     assert!(
-        home.join("scan/dirs.jsonl").is_file(),
+        checkpoint_path(&home, &library).is_file(),
         "scan did not checkpoint: {err}"
     );
     let _ = dir;
@@ -106,7 +106,7 @@ fn a_discarded_stdin_still_scans() {
         !err.contains(STDIN_CLOSED),
         "null stdin was treated as parent death: {err}"
     );
-    assert!(home.join("scan/dirs.jsonl").is_file(), "{err}");
+    assert!(checkpoint_path(&home, &library).is_file(), "{err}");
     let _ = dir;
 }
 
@@ -187,7 +187,7 @@ fn scan_stream_exits_when_stdin_closes_during_the_walk() {
         !text.contains("\"event\":\"done\""),
         "scan finished after stdin closed: {text}"
     );
-    assert!(!home.join("scan/dirs.jsonl").is_file());
+    assert!(!any_checkpoint(&home));
     let _ = dir;
 }
 
@@ -257,8 +257,28 @@ fn fixture(photos: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
     (dir, home, library)
 }
 
+fn checkpoint_path(home: &Path, library: &Path) -> PathBuf {
+    home.join("scan")
+        .join(albumen_mcp::library_scan::library_key(library))
+        .join("dirs.jsonl")
+}
+
+fn any_checkpoint(home: &Path) -> bool {
+    let scan = home.join("scan");
+    if scan.join("dirs.jsonl").is_file() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(&scan) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().join("dirs.jsonl").is_file())
+}
+
 fn assert_quiet(home: &Path) {
-    assert!(!home.join("scan/dirs.jsonl").exists());
+    assert!(!any_checkpoint(home));
+    assert!(!home.join("catalog").exists());
     assert!(!home.join("diagnostics/activity.jsonl").exists());
     assert!(!home.join("diagnostics/status.json").exists());
     assert!(!home.join("library-path.txt").exists());

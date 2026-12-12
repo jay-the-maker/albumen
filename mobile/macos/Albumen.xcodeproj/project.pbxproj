@@ -14,6 +14,7 @@
 		B20000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
 		B20000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
 		B20000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
+		B2000000000000000000000D /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000D /* BrowserState.swift */; };
 		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
 		B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		B30000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
@@ -23,6 +24,7 @@
 		B30000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
 		B30000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
 		B30000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
+		B3000000000000000000000D /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000D /* BrowserState.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
 		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
@@ -37,6 +39,7 @@
 		F10000000000000000000005 /* ThumbnailStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailStore.swift; sourceTree = "<group>"; };
 		F10000000000000000000006 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
 		F10000000000000000000007 /* LibraryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryViews.swift; sourceTree = "<group>"; };
+		F1000000000000000000000D /* BrowserState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserState.swift; sourceTree = "<group>"; };
 		F10000000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
 		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -77,6 +80,7 @@
 			children = (
 				F10000000000000000000001 /* CaptureDate.swift */,
 				F10000000000000000000002 /* LibraryPhoto.swift */,
+				F1000000000000000000000D /* BrowserState.swift */,
 				F10000000000000000000003 /* DataFolder.swift */,
 				F10000000000000000000004 /* FolderLibrary.swift */,
 				F10000000000000000000005 /* ThumbnailStore.swift */,
@@ -214,6 +218,7 @@
 			files = (
 				B20000000000000000000001 /* CaptureDate.swift in Sources */,
 				B20000000000000000000002 /* LibraryPhoto.swift in Sources */,
+				B2000000000000000000000D /* BrowserState.swift in Sources */,
 				B20000000000000000000003 /* DataFolder.swift in Sources */,
 				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
@@ -229,6 +234,7 @@
 			files = (
 				B30000000000000000000001 /* CaptureDate.swift in Sources */,
 				B30000000000000000000002 /* LibraryPhoto.swift in Sources */,
+				B3000000000000000000000D /* BrowserState.swift in Sources */,
 				B30000000000000000000003 /* DataFolder.swift in Sources */,
 				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,

@@ -36,7 +36,7 @@ The Mac id is `<prefix>.mac`. The iPhone id is `<prefix>.ios`. The default prefi
 
 ## Try it
 
-On the Mac, choose a folder once. Albumen remembers it in the data folder and does not ask again after a relaunch or an update. `AlbumenMac --library /path/to/photos` sets that folder with no dialog, and so does an agent that starts `albumen-mcp` with the same `--library` and `ALBUMEN_HOME`. The grid fills while the walk is in progress. A later launch continues from the checkpoint in the data folder.
+On the Mac, choose a folder once. Albumen remembers it in the data folder and does not ask again after a relaunch or an update. The first time a folder has no saved catalog, the app walks it and writes that catalog in the data folder, keyed by the folder's path. A later launch reads the catalog and fills the grid without opening the folder. Rescan walks again, reuses a directory whose time still matches, and replaces the catalog when the walk finishes. The originals stay the source of truth. `AlbumenMac --library /path/to/photos` sets that folder with no dialog, and so does an agent that starts `albumen-mcp` with the same `--library` and `ALBUMEN_HOME`.
 
 ```bash
 scripts/test-apple.sh
