@@ -316,6 +316,36 @@ pub fn set_mtime_on(file: &File, path: &Path, mtime: SystemTime) -> Result<(), I
         .map_err(|err| IngestError::io(path, err))
 }
 
+/// Publish `from` as `to` without replacing an existing file.
+///
+/// `hard_link` fails when `to` is already there, so the existing bytes stay.
+/// After the link lands, `from` is removed. Both names are on one volume;
+/// import staging uses this for a partial in the destination folder.
+pub fn publish_noreplace(from: &Path, to: &Path) -> Result<(), IngestError> {
+    let from_opened = opened(from);
+    let to_opened = opened(to);
+    match fs::hard_link(&from_opened, &to_opened) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let filename = to
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("")
+                .to_string();
+            return Err(IngestError::AlreadyExists {
+                filename,
+                destination: to.display().to_string(),
+            });
+        }
+        Err(err) => return Err(IngestError::io(to, err)),
+    }
+    remove_file(from)?;
+    if let Some(parent) = to.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        sync_dir(parent)?;
+    }
+    Ok(())
+}
+
 /// Set the modification time and fsync that file once.
 ///
 /// The `sync_all` commits the time and any bytes still dirty for this inode.
@@ -367,6 +397,33 @@ mod tests {
         }
         let (flushed, _, _) = super::dir_sync_counts();
         assert!(flushed >= flushed_before + 3, "flushes were not counted");
+    }
+
+    #[test]
+    fn publish_noreplace_leaves_an_existing_file() {
+        let tmp = Tmp::new();
+        let from = tmp.path().join("from.jpg");
+        let to = tmp.path().join("to.jpg");
+        fs::write(&to, b"already-there").unwrap();
+        fs::write(&from, b"new-bytes").unwrap();
+        let err = super::publish_noreplace(&from, &to).unwrap_err();
+        assert!(
+            matches!(err, crate::IngestError::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(fs::read(&to).unwrap(), b"already-there");
+        assert_eq!(fs::read(&from).unwrap(), b"new-bytes");
+    }
+
+    #[test]
+    fn publish_noreplace_links_a_new_name() {
+        let tmp = Tmp::new();
+        let from = tmp.path().join(".photo.jpg.albumen-partial-0123abcd");
+        let to = tmp.path().join("photo.jpg");
+        fs::write(&from, b"verified-bytes").unwrap();
+        super::publish_noreplace(&from, &to).unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"verified-bytes");
+        assert!(!from.exists());
     }
 
     #[test]

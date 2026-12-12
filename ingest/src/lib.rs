@@ -21,6 +21,7 @@ mod family_export;
 mod family_source;
 mod family_sync;
 mod icloud;
+pub mod import_dest;
 pub mod index;
 pub mod ledger;
 mod local;

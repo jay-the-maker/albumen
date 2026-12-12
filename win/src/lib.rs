@@ -305,3 +305,58 @@ pub fn reserve_blocks(file: &std::fs::File, len: u64) -> std::io::Result<()> {
         Ok(())
     }
 }
+
+/// Free space and a read-only mount flag for the volume that holds `path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeSpace {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub read_only: bool,
+}
+
+/// Bytes still available to this process on the volume that holds `path`.
+#[cfg(unix)]
+pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
+    let stat = rustix::fs::statvfs(path)?;
+    let unit = if stat.f_frsize == 0 {
+        stat.f_bsize
+    } else {
+        stat.f_frsize
+    };
+    let read_only = stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY);
+    Ok(VolumeSpace {
+        free_bytes: stat.f_bavail.saturating_mul(unit),
+        total_bytes: stat.f_blocks.saturating_mul(unit),
+        read_only,
+    })
+}
+
+/// Bytes still available to this process on the volume that holds `path`.
+#[cfg(windows)]
+pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(VolumeSpace {
+        free_bytes: free,
+        total_bytes: total,
+        read_only: false,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "volume space is not available on this platform",
+    ))
+}
