@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// PUT an original at `albumen-receive`. The camera-roll asset is not this type's concern.
 public struct WebDavUploader: Sendable {
@@ -22,7 +25,26 @@ public struct WebDavUploader: Sendable {
         return WebDavUploader(endpoint: endpoint, user: user, password: password)
     }
 
-    public func putOriginal(filename: String, file: URL) async throws -> UploadVerdict {
+    public func putOriginal(
+        filename: String,
+        file: URL,
+        destination: DestinationRequestHeaders? = nil
+    ) async throws -> UploadVerdict {
+        let reply = try await putToDestination(filename: filename, file: file, destination: destination)
+        return UploadCheck.verdict(
+            clientSha256: reply.localSha256,
+            status: reply.httpStatus,
+            serverSha256: reply.serverSha256.isEmpty ? nil : reply.serverSha256
+        )
+    }
+
+    /// PUT one original. The file counts only when `X-Albumen-Sha256` matches the local digest.
+    public func putToDestination(
+        filename: String,
+        file: URL,
+        destination: DestinationRequestHeaders? = nil,
+        session: URLSession? = nil
+    ) async throws -> DestinationServerReply {
         let name = try StoredName.require(filename)
         let client = try Sha256File.hex(file)
         var request = URLRequest(url: endpoint.appendingPathComponent(name))
@@ -38,9 +60,14 @@ public struct WebDavUploader: Sendable {
                 forHTTPHeaderField: "X-Albumen-Mtime"
             )
         }
-        let delegate = IgnoreRedirects()
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        destination?.apply(to: &request)
+        let created = session == nil
+        let session = session ?? URLSession(configuration: .ephemeral, delegate: IgnoreRedirects(), delegateQueue: nil)
+        defer {
+            if created {
+                session.finishTasksAndInvalidate()
+            }
+        }
         let response: URLResponse
         do {
             (_, response) = try await session.upload(for: request, fromFile: file)
@@ -50,10 +77,12 @@ public struct WebDavUploader: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw UploadFailure.transport("response was not HTTP")
         }
-        return UploadCheck.verdict(
+        return DestinationReplyCheck.interpret(
             clientSha256: client,
             status: http.statusCode,
-            serverSha256: http.value(forHTTPHeaderField: "X-Albumen-Sha256")
+            result: http.value(forHTTPHeaderField: "X-Albumen-Result"),
+            serverSha256: http.value(forHTTPHeaderField: "X-Albumen-Sha256"),
+            storedPath: http.value(forHTTPHeaderField: "X-Albumen-Stored-Path")
         )
     }
 }

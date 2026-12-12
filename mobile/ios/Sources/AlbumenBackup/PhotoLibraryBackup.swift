@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(Photos)
 import Photos
 
 import AlbumenUpload
@@ -133,6 +134,10 @@ public enum PhotoLibraryBackup {
             if let blocked = authorizationFailure() {
                 return try record(directory, blocked)
             }
+            let destination = DestinationChoiceStore.headers(directory: directory)
+            if let refused = DestinationChoiceStore.refusal(directory: directory) {
+                return try record(directory, refused)
+            }
 
             var queue = try UploadQueueStore.load(directory: directory)
             let fresh = assets(createdAfter: includeExisting ? nil : queue.lastCreationTimestamp)
@@ -170,7 +175,8 @@ public enum PhotoLibraryBackup {
                             clientSha256: item.sha256,
                             localIdentifier: identifier,
                             mtimeSeconds: item.mtimeSeconds,
-                            endpoint: endpoint
+                            endpoint: endpoint,
+                            destination: destination
                         )
                     }
                     queue.derivativeMessages[identifier] = nil
@@ -212,3 +218,4 @@ public enum PhotoLibraryBackup {
         return report.text
     }
 }
+#endif

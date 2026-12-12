@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(Photos)
 import os
 @preconcurrency import Photos
 
@@ -79,7 +80,7 @@ public enum OriginalResources {
         if let adjustment = resources.first(where: { $0.type == .adjustmentData }) {
             items.append(
                 OriginalItem(
-                    uploadFilename: "\(still.originalFilename).adjustment",
+                    uploadFilename: AdjustmentName.published(beside: still.originalFilename),
                     resource: adjustment
                 )
             )
@@ -102,7 +103,7 @@ public enum OriginalResources {
         if let adjustment = resources.first(where: { $0.type == .adjustmentData }) {
             items.append(
                 OriginalItem(
-                    uploadFilename: "\(video.originalFilename).adjustment",
+                    uploadFilename: AdjustmentName.published(beside: video.originalFilename),
                     resource: adjustment
                 )
             )
@@ -180,3 +181,4 @@ public enum OriginalResources {
         }
     }
 }
+#endif

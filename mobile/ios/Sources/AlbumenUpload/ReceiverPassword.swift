@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(Security)
 import Security
 
 public struct KeychainError: Error, Equatable, Sendable {
@@ -63,3 +64,32 @@ public enum ReceiverPassword {
         return query
     }
 }
+#else
+public struct KeychainError: Error, Equatable, Sendable {
+    public let status: Int32
+
+    public init(status: Int32) {
+        self.status = status
+    }
+}
+
+public enum ReceiverPassword {
+    public static let service = "photos.albumen.receiver"
+    public static let account = "password"
+
+    public static func save(_ password: String, accessGroup: String? = nil) throws {
+        _ = (password, accessGroup)
+        throw UploadFailure.missingPassword
+    }
+
+    public static func read(accessGroup: String? = nil) throws -> String? {
+        _ = accessGroup
+        return nil
+    }
+
+    public static func lookupQuery(accessGroup: String? = nil) -> [String: Any] {
+        _ = accessGroup
+        return [:]
+    }
+}
+#endif

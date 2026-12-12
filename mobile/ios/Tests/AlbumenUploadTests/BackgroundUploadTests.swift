@@ -66,6 +66,7 @@ final class BackgroundUploadTests: XCTestCase {
         XCTAssertEqual(BackupReportStore.readStatus(directory: directory), status)
     }
 
+    #if canImport(Darwin)
     func testForegroundSessionIsNotTheBackgroundSession() {
         let configuration = ForegroundUpload.foregroundConfiguration()
         XCTAssertNil(configuration.identifier)
@@ -79,6 +80,7 @@ final class BackgroundUploadTests: XCTestCase {
         XCTAssertTrue(configuration.sessionSendsLaunchEvents)
         XCTAssertFalse(configuration.isDiscretionary)
     }
+    #endif
 
     func testMismatchNamesBothHashesAndAMatchCounts() {
         XCTAssertEqual(
@@ -193,6 +195,7 @@ final class BackgroundUploadTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    #if canImport(Security)
     func testKeychainGroupIsRecordedWithoutThePassword() {
         let secret = "receiver-password-not-in-the-lookup"
         let query = ReceiverPassword.lookupQuery(accessGroup: KeychainAccess.groupSuffix)
@@ -200,4 +203,5 @@ final class BackgroundUploadTests: XCTestCase {
         XCTAssertFalse(rendered.contains(secret))
         XCTAssertEqual(query[kSecAttrAccessGroup as String] as? String, KeychainAccess.groupSuffix)
     }
+    #endif
 }

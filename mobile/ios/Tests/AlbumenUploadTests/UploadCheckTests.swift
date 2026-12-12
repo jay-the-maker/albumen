@@ -40,6 +40,7 @@ final class UploadCheckTests: XCTestCase {
         XCTAssertThrowsError(try UploadCheck.requireVerified(.missingServerHash))
     }
 
+    #if canImport(Security)
     func testKeychainLookupOmitsThePassword() throws {
         let secret = "receiver-password-not-in-the-lookup"
         let query = ReceiverPassword.lookupQuery()
@@ -55,6 +56,7 @@ final class UploadCheckTests: XCTestCase {
         XCTAssertEqual(loaded.password, secret)
         XCTAssertEqual(loaded.user, "camera")
     }
+    #endif
 
     func testRemoteAssetDoesNotFallBackToADerivative() {
         XCTAssertEqual(
