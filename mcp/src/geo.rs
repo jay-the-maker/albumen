@@ -5,12 +5,19 @@
 //! The photo folder is only read. A backfill cache lives under the data
 //! folder at `geo/<library-key>.jsonl`. `(0, 0)` is not a location.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use albumen_ingest::dest;
 use serde_json::{json, Value};
+
+/// Soft batch for the background walk. A larger library continues; it is not a ceiling.
+const BACKGROUND_BATCH: usize = 16;
+const BACKGROUND_PAUSE_MS: u64 = 250;
+const SIDE_CAP: usize = 256 * 1024;
 
 use crate::library_file::{open_library_file, relative_rejected};
 use crate::library_scan::{library_identity, library_key};
@@ -29,6 +36,13 @@ pub struct Backfill {
     pub checked: usize,
     pub located: usize,
     pub remaining: usize,
+    /// Catalog lines read for this batch. A batch stops once it has `limit` new photos.
+    pub lines_read: usize,
+}
+
+fn fill_lock() -> std::sync::MutexGuard<'static, ()> {
+    static FILL: Mutex<()> = Mutex::new(());
+    FILL.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 /// GPS for one file already known to sit inside the library. Read-only.
@@ -42,10 +56,13 @@ pub fn cache_file(home: &Path, library: &Path) -> PathBuf {
 }
 
 pub fn load(home: &Path, library: &Path) -> Vec<GeoHit> {
-    let text = fs::read_to_string(cache_file(home, library)).unwrap_or_default();
+    let Ok(file) = File::open(cache_file(home, library)) else {
+        return Vec::new();
+    };
     let mut hits = Vec::new();
-    for line in text.lines() {
-        if let Some(hit) = parse_hit(line) {
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        if let Some(hit) = parse_hit(&line) {
             hits.push(hit);
         }
     }
@@ -53,58 +70,120 @@ pub fn load(home: &Path, library: &Path) -> Vec<GeoHit> {
 }
 
 /// Read catalog rows that do not yet have a cache line, up to `limit` files.
-/// Misses are recorded so the same file is not opened again. The library is
-/// not modified.
+/// The catalog is read from the saved offset, one line at a time. Misses are
+/// recorded so the same file is not opened again. The library is not modified.
 pub fn backfill(home: &Path, library: &Path, limit: usize) -> Result<Backfill, String> {
+    let _guard = fill_lock();
+    backfill_locked(home, library, limit)
+}
+
+fn backfill_locked(home: &Path, library: &Path, limit: usize) -> Result<Backfill, String> {
     refuse_inside(library, home)?;
     let limit = limit.max(1);
-    let known = known_paths(home, library);
-    let catalog = catalog_rows(home, library);
-    let mut pending = Vec::new();
-    for row in &catalog {
-        if known.contains(&row.path) {
+    let mut known = known_paths(home, library)?;
+    let path = catalog_path(home, library);
+    let Ok(mut file) = File::open(&path) else {
+        return Ok(Backfill {
+            checked: 0,
+            located: 0,
+            remaining: 0,
+            lines_read: 0,
+        });
+    };
+    let prefix = file_prefix(&mut file);
+    let file_len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let mut offset = cursor_offset(home, library, &prefix, file_len);
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|err| err.to_string())?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut lines_read = 0usize;
+    let mut batch = Vec::new();
+    let mut reached_end = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|err| err.to_string())?;
+        if n == 0 {
+            reached_end = true;
+            break;
+        }
+        offset += n as u64;
+        lines_read += 1;
+        let Some(path) = path_key(&line) else {
+            continue;
+        };
+        if known.contains(path) {
             continue;
         }
-        pending.push(row.clone());
+        let Some(row) = parse_catalog_line(&line) else {
+            continue;
+        };
+        batch.push(row);
+        if batch.len() >= limit {
+            break;
+        }
     }
-    let remaining_before = pending.len();
-    pending.truncate(limit);
-    let mut lines = Vec::new();
     let mut located = 0usize;
-    for row in &pending {
+    let cache = cache_file(home, library);
+    for row in &batch {
         let point = match open_library_file(library, &row.path) {
             Ok(path) => locate(&path),
             Err(_) => None,
         };
-        if let Some((latitude, longitude)) = point {
+        let line = if let Some((latitude, longitude)) = point {
             located += 1;
-            lines.push(json!({
+            serde_json::to_string(&json!({
                 "path": row.path,
                 "name": row.name,
                 "latitude": latitude,
                 "longitude": longitude,
-            }));
+            }))
+            .map_err(|err| err.to_string())?
         } else {
-            lines.push(json!({"path": row.path, "miss": true}));
-        }
+            serde_json::to_string(&json!({"path": row.path, "miss": true}))
+                .map_err(|err| err.to_string())?
+        };
+        dest::append_line(&cache, &line).map_err(|err| err.to_string())?;
+        known.insert(row.path.clone());
     }
-    if !lines.is_empty() {
-        append_lines(home, library, &lines)?;
-    }
+    save_cursor(home, library, offset, file_len, &prefix)?;
     Ok(Backfill {
-        checked: pending.len(),
+        checked: batch.len(),
         located,
-        remaining: remaining_before.saturating_sub(pending.len()),
+        remaining: if reached_end { 0 } else { 1 },
+        lines_read,
     })
 }
 
+/// One background batch. The pause between batches is a soft default.
+pub fn background_batch() -> usize {
+    std::env::var("ALBUMEN_GEO_BATCH")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|value: &usize| *value > 0)
+        .unwrap_or(BACKGROUND_BATCH)
+}
+
+pub fn background_pause() -> std::time::Duration {
+    let millis = std::env::var("ALBUMEN_GEO_PAUSE_MS")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(BACKGROUND_PAUSE_MS);
+    std::time::Duration::from_millis(millis)
+}
+
 /// Places for the paired phone: cache hits, then coordinates already stored
-/// on catalog rows.
+/// on catalog rows. The catalog is streamed one line at a time.
 pub fn places(home: &Path, library: &Path) -> Vec<GeoHit> {
     let mut hits = load(home, library);
-    let mut seen: std::collections::BTreeSet<String> =
-        hits.iter().map(|hit| hit.path.clone()).collect();
-    for row in catalog_rows(home, library) {
+    let mut seen: HashSet<String> = hits.iter().map(|hit| hit.path.clone()).collect();
+    let Ok(file) = File::open(catalog_path(home, library)) else {
+        return hits;
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let Some(row) = parse_catalog_line(&line) else {
+            continue;
+        };
         if seen.contains(&row.path) {
             continue;
         }
@@ -131,52 +210,124 @@ struct CatalogRow {
     longitude: Option<f64>,
 }
 
-fn catalog_rows(home: &Path, library: &Path) -> Vec<CatalogRow> {
-    let path = home
-        .join("catalog")
+fn catalog_path(home: &Path, library: &Path) -> PathBuf {
+    home.join("catalog")
         .join(library_key(library))
-        .join("photos.jsonl");
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let Some(path) = value.get("path").and_then(Value::as_str) else {
-            continue;
-        };
-        if relative_rejected(path) {
-            continue;
-        }
-        let name = value
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or(path)
-            .to_string();
-        rows.push(CatalogRow {
-            path: path.to_string(),
-            name,
-            latitude: value.get("latitude").and_then(Value::as_f64),
-            longitude: value.get("longitude").and_then(Value::as_f64),
-        });
-    }
-    rows
+        .join("photos.jsonl")
 }
 
-fn known_paths(home: &Path, library: &Path) -> std::collections::BTreeSet<String> {
-    let text = fs::read_to_string(cache_file(home, library)).unwrap_or_default();
-    let mut paths = std::collections::BTreeSet::new();
-    for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
+fn parse_catalog_line(line: &str) -> Option<CatalogRow> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    let value: Value = serde_json::from_str(line).ok()?;
+    let path = value.get("path").and_then(Value::as_str)?;
+    if path.is_empty() || relative_rejected(path) {
+        return None;
+    }
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(path)
+        .to_string();
+    Some(CatalogRow {
+        path: path.to_string(),
+        name,
+        latitude: value.get("latitude").and_then(Value::as_f64),
+        longitude: value.get("longitude").and_then(Value::as_f64),
+    })
+}
+
+fn known_paths(home: &Path, library: &Path) -> Result<HashSet<String>, String> {
+    let Ok(file) = File::open(cache_file(home, library)) else {
+        return Ok(HashSet::new());
+    };
+    let mut paths = HashSet::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|err| err.to_string())?;
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         if let Some(path) = value.get("path").and_then(Value::as_str) {
             paths.insert(path.to_string());
         }
     }
-    paths
+    Ok(paths)
+}
+
+fn cursor_file(home: &Path, library: &Path) -> PathBuf {
+    home.join("geo")
+        .join(format!("{}.cursor", library_key(library)))
+}
+
+fn file_prefix(file: &mut File) -> String {
+    let mut buf = [0u8; 48];
+    let n = file.read(&mut buf).unwrap_or(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    hex_prefix(&buf[..n])
+}
+
+fn hex_prefix(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn cursor_offset(home: &Path, library: &Path, prefix: &str, file_len: u64) -> u64 {
+    let Ok(text) = fs::read_to_string(cursor_file(home, library)) else {
+        return 0;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return 0;
+    };
+    if value.get("prefix").and_then(Value::as_str) != Some(prefix) {
+        return 0;
+    }
+    let offset = value.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let recorded = value.get("len").and_then(Value::as_u64).unwrap_or(0);
+    if offset > file_len {
+        return 0;
+    }
+    // A shorter catalog is a new file. A longer one is new only when this
+    // pass had not already reached the previous end, which is an append.
+    if recorded > 0 && file_len != recorded && !(offset == recorded && file_len > recorded) {
+        return 0;
+    }
+    offset
+}
+
+fn save_cursor(
+    home: &Path,
+    library: &Path,
+    offset: u64,
+    file_len: u64,
+    prefix: &str,
+) -> Result<(), String> {
+    let path = cursor_file(home, library);
+    let bytes = serde_json::to_vec(&json!({
+        "offset": offset,
+        "len": file_len,
+        "prefix": prefix,
+    }))
+    .map_err(|err| err.to_string())?;
+    write_cache(&path, &bytes)
+}
+
+fn path_key(line: &str) -> Option<&str> {
+    let marker = "\"path\":\"";
+    let start = line.find(marker)? + marker.len();
+    let path = line[start..].split('"').next()?;
+    if path.is_empty() || relative_rejected(path) {
+        None
+    } else {
+        Some(path)
+    }
 }
 
 fn parse_hit(line: &str) -> Option<GeoHit> {
@@ -201,20 +352,6 @@ fn parse_hit(line: &str) -> Option<GeoHit> {
         latitude,
         longitude,
     })
-}
-
-fn append_lines(home: &Path, library: &Path, lines: &[Value]) -> Result<(), String> {
-    refuse_inside(library, home)?;
-    let path = cache_file(home, library);
-    let mut text = fs::read_to_string(&path).unwrap_or_default();
-    for line in lines {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&serde_json::to_string(line).map_err(|err| err.to_string())?);
-        text.push('\n');
-    }
-    write_cache(&path, text.as_bytes())
 }
 
 fn write_cache(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -248,6 +385,48 @@ fn refuse_inside(library: &Path, home: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn read_capped(path: &Path, cap: usize) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; cap];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+/// The first JSON object in a bounded prefix. A large sidecar stays on disk.
+fn json_object(bytes: &[u8]) -> Option<&[u8]> {
+    let start = bytes.iter().position(|byte| *byte == b'{')?;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escape = false;
+    for (index, byte) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escape {
+                escape = false;
+                continue;
+            }
+            match byte {
+                b'\\' => escape = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&bytes[start..start + index + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn usable(latitude: f64, longitude: f64) -> bool {
     latitude.is_finite()
         && longitude.is_finite()
@@ -267,10 +446,13 @@ fn sidecar_point(path: &Path) -> Option<(f64, f64)> {
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let Ok(bytes) = fs::read(&file) else {
+        let Some(bytes) = read_capped(&file, SIDE_CAP) else {
             continue;
         };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(object) = json_object(&bytes) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(object) else {
             continue;
         };
         if let Some(point) = pair_of(&value) {
@@ -543,5 +725,84 @@ mod tests {
     fn zero_is_not_stored_from_a_sidecar_shape() {
         let value = json!({"latitude": 0.0, "longitude": 0.0});
         assert!(pair_of(&value).is_none());
+    }
+
+    #[test]
+    fn a_large_sidecar_is_read_from_its_prefix() {
+        let dir = std::env::temp_dir().join(format!("albumen-geo-side-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("note.jpg");
+        fs::write(&photo, b"not-a-jpeg").unwrap();
+        let mut sidecar = br#"{"latitude":12.5,"longitude":-4.25}"#.to_vec();
+        sidecar.resize(4 * 1024 * 1024, b' ');
+        fs::write(photo.with_extension("jpg.albumen.json"), &sidecar).unwrap();
+        // with_extension replaces the last extension. Write the real sidecar name.
+        let real = dir.join("note.jpg.albumen.json");
+        if !real.exists() {
+            fs::write(&real, &sidecar).unwrap();
+        }
+        let point = locate(&photo).unwrap();
+        assert!((point.0 - 12.5).abs() < 0.001);
+        assert!((point.1 + 4.25).abs() < 0.001);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfill_reads_a_few_catalog_lines_and_remembers_its_place() {
+        let root = std::env::temp_dir().join(format!(
+            "albumen-geo-stream-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let library = root.join("library");
+        let home = root.join("home");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let key = library_key(&library);
+        let catalog = home.join("catalog").join(&key);
+        fs::create_dir_all(&catalog).unwrap();
+        let mut file = File::create(catalog.join("photos.jsonl")).unwrap();
+        writeln!(file, "{}", json!({"v": 1, "count": 4000, "complete": true})).unwrap();
+        for index in 0..4_000 {
+            let pad = "x".repeat(480);
+            writeln!(
+                file,
+                "{}",
+                json!({
+                    "path": format!("roll/p{index}.jpg"),
+                    "name": format!("p{index}.jpg"),
+                    "day": "2020-01-02",
+                    "mtime": 1,
+                    "pad": pad,
+                })
+            )
+            .unwrap();
+        }
+        drop(file);
+        let catalog_len = fs::metadata(catalog.join("photos.jsonl")).unwrap().len();
+        assert!(catalog_len > 1_000_000);
+
+        let first = backfill(&home, &library, 2).unwrap();
+        assert_eq!(first.checked, 2);
+        assert!(first.lines_read < 8, "lines {}", first.lines_read);
+        let cache = cache_file(&home, &library);
+        let cache_len = fs::metadata(&cache).unwrap().len();
+        assert!(cache_len < 4_096, "cache grew to {cache_len}");
+
+        let warmed = backfill(&home, &library, 40).unwrap();
+        assert_eq!(warmed.checked, 40);
+        let second = backfill(&home, &library, 2).unwrap();
+        assert_eq!(second.checked, 2);
+        assert!(second.lines_read < 8, "resumed lines {}", second.lines_read);
+        let text = fs::read_to_string(&cache).unwrap();
+        assert!(text.contains("roll/p0.jpg"));
+        assert!(text.contains("roll/p43.jpg"));
+        assert!(!text.contains("roll/p44.jpg"));
+        let _ = fs::remove_dir_all(&root);
     }
 }

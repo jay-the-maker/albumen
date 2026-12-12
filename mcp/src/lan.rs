@@ -862,9 +862,10 @@ fn geo_backfill_enabled() -> bool {
 
 fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Relaxed) {
-        match crate::geo::backfill(&home, &library, 24) {
+        let batch = crate::geo::background_batch();
+        match crate::geo::backfill(&home, &library, batch) {
             Ok(report) if report.checked == 0 => break,
-            Ok(_) => thread::sleep(Duration::from_millis(40)),
+            Ok(_) => thread::sleep(crate::geo::background_pause()),
             Err(_) => break,
         }
     }

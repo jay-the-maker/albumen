@@ -76,7 +76,7 @@ final class LibraryCatalogTests: XCTestCase {
     func testFiftyThousandPhotosAreGroupedOffTheMainThread() async {
         let started = Date()
         let snapshot = await Task.detached(priority: .userInitiated) { () -> (LibraryCatalogSnapshot, Bool) in
-            let offMain = !Thread.isMainThread
+            let offMain = CatalogThreading.offMain()
             var builder = LibraryCatalogBuilder()
             var batch: [LibraryPhoto] = []
             batch.reserveCapacity(2_000)
@@ -100,6 +100,12 @@ final class LibraryCatalogTests: XCTestCase {
         XCTAssertFalse(listed.isEmpty)
         XCTAssertTrue(listed.allSatisfy { $0.day == day })
         XCTAssertEqual(listed, snapshot.0.events.first { $0.day == day }?.photos)
+    }
+
+    private enum CatalogThreading {
+        static func offMain() -> Bool {
+            !Thread.isMainThread
+        }
     }
 
     private static func sample(_ index: Int) -> LibraryPhoto {
