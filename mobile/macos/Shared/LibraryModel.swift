@@ -22,9 +22,147 @@ final class LibraryModel: ObservableObject {
     @Published var busy = false
     @Published var macUnreachable = false
     @Published var macNeedsPairing = false
+    @Published var searchText = ""
+    @Published var favoritesOnly = false
+    @Published private(set) var annotations: [String: PhotoMark] = [:]
+    @Published private(set) var catalogRevision = 0
+    @Published private(set) var marksRevision = 0
     let thumbs = ThumbnailStore()
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
+    private var pairedMac: PairedMac?
+
+    func isFavorite(_ photo: LibraryPhoto) -> Bool {
+        annotations[photo.id]?.favorite == true
+    }
+
+    func rating(of photo: LibraryPhoto) -> Int {
+        annotations[photo.id]?.rating ?? 0
+    }
+
+    func toggleFavorite(_ photo: LibraryPhoto) async {
+        await writeMark(photo, favorite: !isFavorite(photo), rating: nil)
+    }
+
+    func setRating(_ photo: LibraryPhoto, _ stars: Int) async {
+        let next = rating(of: photo) == stars ? 0 : stars
+        await writeMark(photo, favorite: nil, rating: next)
+    }
+
+    func reloadMarks() async {
+        #if os(macOS)
+        if let path = libraryURL?.path {
+            let loaded = await Task.detached { () -> [String: PhotoMark] in
+                guard let root = try? AlbumenDataFolder.root() else { return [:] }
+                return AnnotationStore.load(dataRoot: root, libraryPath: path)
+            }.value
+            replaceMarks(loaded)
+            return
+        }
+        #endif
+        guard let paired = pairedMac,
+              let request = RemoteLibraryRequest.annotations(base: paired.baseURL, token: paired.token)
+        else { return }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return }
+        replaceMarks(AnnotationDecoder.items(from: data))
+    }
+
+    func sidecarReport(for photo: LibraryPhoto) async -> SidecarReport? {
+        #if os(macOS)
+        if let root = libraryURL, photo.fileURL != nil {
+            let relative = photo.id
+            return await Task.detached {
+                SidecarInspect.read(libraryRoot: root, relativePath: relative)
+            }.value
+        }
+        #endif
+        if let file = photo.fileURL {
+            return await Task.detached {
+                SidecarInspect.readBeside(file)
+            }.value
+        }
+        guard let paired = pairedMac,
+              let request = RemoteLibraryRequest.sidecars(
+                base: paired.baseURL,
+                token: paired.token,
+                path: photo.id
+              ),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return nil }
+        return SidecarReport.decode(data)
+    }
+
+    private func replaceMarks(_ loaded: [String: PhotoMark]) {
+        guard loaded != annotations else { return }
+        annotations = loaded
+        marksRevision += 1
+    }
+
+    private func storeCatalog(_ snapshot: LibraryCatalogSnapshot) {
+        catalog = snapshot
+        catalogRevision += 1
+    }
+
+    private func writeMark(_ photo: LibraryPhoto, favorite: Bool?, rating: Int?) async {
+        if let paired = pairedMac, photo.fileURL == nil {
+            guard let request = RemoteLibraryRequest.updateAnnotation(
+                base: paired.baseURL,
+                token: paired.token,
+                path: photo.id,
+                favorite: favorite,
+                rating: rating
+            ) else { return }
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let record = AnnotationDecoder.record(from: data)
+            else {
+                status = "Albumen could not save that mark in its data folder."
+                return
+            }
+            annotations[record.path] = record.mark
+            marksRevision += 1
+            return
+        }
+        let libraryPath = markLibraryPath(for: photo)
+        let relative = photo.id
+        let saved: Result<PhotoMark, AnnotationError> = await Task.detached {
+            guard let root = try? AlbumenDataFolder.root() else { return .failure(.unreadable) }
+            do {
+                let mark = try AnnotationStore.update(
+                    dataRoot: root,
+                    libraryPath: libraryPath,
+                    relativePath: relative,
+                    favorite: favorite,
+                    rating: rating
+                )
+                return .success(mark)
+            } catch let error as AnnotationError {
+                return .failure(error)
+            } catch {
+                return .failure(.unreadable)
+            }
+        }.value
+        switch saved {
+        case let .success(mark):
+            annotations[photo.id] = mark
+            marksRevision += 1
+        case .failure:
+            status = "Albumen could not save that mark in its data folder."
+        }
+    }
+
+    private func markLibraryPath(for photo: LibraryPhoto) -> String {
+        #if os(macOS)
+        if let libraryURL { return libraryURL.path }
+        #endif
+        if let file = photo.fileURL {
+            return file.deletingLastPathComponent().path
+        }
+        return "camera-roll"
+    }
 
     var photos: [LibraryPhoto] { catalog.photos }
     var events: [LibraryEvent] { catalog.events }
@@ -64,10 +202,12 @@ final class LibraryModel: ObservableObject {
         let switched = url.path != session.libraryPath
         if switched {
             session.switchLibrary(to: url.path)
-            catalog = .empty
+            storeCatalog(.empty)
+            annotations = [:]
             openDay = nil
             viewer = nil
         }
+        pairedMac = nil
         _ = remember(url)
         sourceLabel = url.path
         remoteGeneration += 1
@@ -78,7 +218,7 @@ final class LibraryModel: ObservableObject {
         libraryURL = url
         LanHost.shared.start(library: url)
         if !switched {
-            catalog = .empty
+            storeCatalog(.empty)
             openDay = nil
             viewer = nil
         }
@@ -176,10 +316,10 @@ final class LibraryModel: ObservableObject {
         busy = false
         switch outcome {
         case let .failure(error):
-            catalog = .empty
+            storeCatalog(.empty)
             status = error.localizedDescription
         case let .success(snapshot):
-            catalog = snapshot
+            storeCatalog(snapshot)
             let count = snapshot.photos.count
             let noun = count == 1 ? "photo" : "photos"
             status = count == 0 ? "No photos in this folder yet." : "\(count) \(noun). Read only."
@@ -232,7 +372,7 @@ final class LibraryModel: ObservableObject {
                 status = text
             case .photos(let snapshot):
                 guard !refreshing else { continue }
-                catalog = snapshot
+                storeCatalog(snapshot)
                 if !status.hasPrefix("Scanning") {
                     status = "Reading photos… · \(snapshot.photos.count)"
                 }
@@ -241,7 +381,7 @@ final class LibraryModel: ObservableObject {
                 end = cached ? .cached : .scanned
             case .incomplete(let snapshot):
                 if !refreshing, !snapshot.photos.isEmpty {
-                    catalog = snapshot
+                    storeCatalog(snapshot)
                 }
                 status = "The library scan stopped."
                 ActivityLog.append(level: "error", message: "scan stopped")
@@ -255,7 +395,7 @@ final class LibraryModel: ObservableObject {
     private func showSnapshot(_ snapshot: LibraryCatalogSnapshot, refreshing: Bool, cached: Bool) {
         let previousDay = openDay
         let previousViewer = viewer
-        catalog = snapshot
+        storeCatalog(snapshot)
         if refreshing {
             if let previousDay, snapshot.byDay[previousDay] != nil {
                 openDay = previousDay
@@ -334,6 +474,7 @@ final class LibraryModel: ObservableObject {
     func connectMac(_ paired: PairedMac) async {
         remoteGeneration += 1
         let generation = remoteGeneration
+        pairedMac = paired
         thumbs.useRemote(base: paired.baseURL, token: paired.token)
         sourceLabel = paired.libraryName
         macUnreachable = false
@@ -341,7 +482,8 @@ final class LibraryModel: ObservableObject {
         busy = true
         status = "Opening \(paired.libraryName)…"
         session.switchLibrary(to: paired.baseURL)
-        catalog = .empty
+        storeCatalog(.empty)
+        annotations = [:]
         openDay = nil
         viewer = nil
         var lastSeen = -1
@@ -379,7 +521,7 @@ final class LibraryModel: ObservableObject {
                         guard generation == remoteGeneration else { return }
                         let previousDay = openDay
                         let previousViewer = viewer
-                        catalog = snapshot
+                        storeCatalog(snapshot)
                         if let previousDay, snapshot.byDay[previousDay] != nil {
                             openDay = previousDay
                         } else {
@@ -404,6 +546,7 @@ final class LibraryModel: ObservableObject {
                 busy = scanning
                 lastSeen = library.seen
                 if !scanning {
+                    await reloadMarks()
                     return
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -481,8 +624,10 @@ final class LibraryModel: ObservableObject {
 
     func disconnectMac() {
         remoteGeneration += 1
+        pairedMac = nil
         thumbs.clearRemote()
-        catalog = .empty
+        storeCatalog(.empty)
+        annotations = [:]
         sourceLabel = ""
         macUnreachable = false
         macNeedsPairing = false
@@ -502,10 +647,11 @@ final class LibraryModel: ObservableObject {
 
     func show(assets: [LibraryPhoto], label: String) {
         remoteGeneration += 1
+        pairedMac = nil
         thumbs.clearRemote()
         macUnreachable = false
         macNeedsPairing = false
-        catalog = LibraryCatalogBuilder.snapshot(of: assets)
+        storeCatalog(LibraryCatalogBuilder.snapshot(of: assets))
         sourceLabel = label
         let count = catalog.photos.count
         let noun = count == 1 ? "photo" : "photos"

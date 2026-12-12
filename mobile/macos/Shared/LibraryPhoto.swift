@@ -18,7 +18,7 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
     }
 }
 
-struct LibraryEvent: Identifiable, Hashable {
+struct LibraryEvent: Identifiable, Hashable, Sendable {
     var id: String { day }
     let day: String
     let photos: [LibraryPhoto]

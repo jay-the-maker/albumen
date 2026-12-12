@@ -731,7 +731,17 @@ pub(crate) fn capture_resolved(path: &Path) -> Option<String> {
 ///
 /// A conflict or a missing capture time returns nothing. File mtime is not read.
 pub(crate) fn capture_day(path: &Path) -> Option<String> {
-    let (exif, offset) = exif_from_file(path);
+    // A movie is not read into memory for a capture day. The sidecar beside
+    // it still is. Still pictures keep the EXIF read.
+    let video = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mov" | "mp4" | "m4v"));
+    let (exif, offset) = if video {
+        (None, None)
+    } else {
+        exif_from_file(path)
+    };
     let sidecar = sidecar_beside(path);
     let value = resolve_capture(exif.as_deref(), offset.as_deref(), sidecar.as_deref());
     if value.get("conflict").and_then(Value::as_bool) == Some(true) {

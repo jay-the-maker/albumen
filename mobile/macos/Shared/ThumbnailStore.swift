@@ -39,6 +39,20 @@ final class ThumbnailStore: ObservableObject {
         order = []
     }
 
+    func mediaSource(for photo: LibraryPhoto) -> MediaSource? {
+        if let url = photo.fileURL {
+            return .file(url)
+        }
+        guard let base = remoteBase, let token = remoteToken,
+              let url = RemoteLibraryRequest.endpoint(
+                base: base,
+                path: "/v1/media",
+                query: [("path", photo.id)]
+              )
+        else { return nil }
+        return .remote(url: url, token: token)
+    }
+
     func image(for id: String) -> CGImage? {
         images[id]
     }

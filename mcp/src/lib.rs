@@ -8,6 +8,7 @@
 //! delete tool.
 
 mod albums;
+pub mod annotations;
 mod dedup;
 mod diag;
 mod events;
@@ -16,6 +17,7 @@ pub mod gate;
 mod import;
 pub mod io;
 pub mod lan;
+pub mod library_file;
 pub mod library_scan;
 pub mod metadata;
 pub mod mount;
@@ -26,6 +28,7 @@ mod people;
 mod places;
 mod scan_lock;
 pub mod selection;
+pub mod sidecars;
 mod smart;
 pub mod thumbnail;
 pub mod tools;

@@ -17,18 +17,28 @@ let package = Package(
                 "ThumbnailStore.swift",
             ],
             sources: [
+                "Annotations.swift",
                 "BrowserState.swift",
                 "CaptureDate.swift",
                 "DataFolder.swift",
                 "LanLibrary.swift",
                 "LibraryCatalogBuilder.swift",
                 "LibraryPhoto.swift",
+                "LibrarySearch.swift",
+                "MediaPlayback.swift",
+                "Sha256.swift",
+                "SidecarInspect.swift",
             ]
         ),
         .testTarget(
             name: "AlbumenDataFolderTests",
             dependencies: ["AlbumenFolder"],
             path: "DataFolderTests"
+        ),
+        .testTarget(
+            name: "AlbumenNormieTests",
+            dependencies: ["AlbumenFolder"],
+            path: "Tests"
         ),
     ]
 )

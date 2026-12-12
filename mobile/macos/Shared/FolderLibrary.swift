@@ -7,7 +7,7 @@ import ImageIO
 /// in the folder, and symbolic links are left alone.
 enum FolderLibrary {
     static let extensions: Set<String> = [
-        "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp",
+        "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp", "mov", "mp4", "m4v",
     ]
 
     static func photos(in root: URL) throws -> [LibraryPhoto] {

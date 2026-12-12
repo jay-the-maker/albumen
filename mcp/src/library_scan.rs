@@ -52,7 +52,7 @@ pub const BUSY_LOG: &str = "albumen-mcp: another scan is already walking this li
 pub const STDIN_CLOSED: &str = "albumen-mcp: stdin closed";
 
 const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp",
+    "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp", "mov", "mp4", "m4v",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,12 +108,11 @@ pub fn library_identity(library: &Path) -> String {
     for component in absolute.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => match clean.components().next_back() {
-                Some(Component::Normal(_)) => {
+            Component::ParentDir => {
+                if let Some(Component::Normal(_)) = clean.components().next_back() {
                     clean.pop();
                 }
-                _ => {}
-            },
+            }
             other => clean.push(other.as_os_str()),
         }
     }

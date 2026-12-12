@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SwiftUI
+import AVKit
 #if os(macOS)
 import AppKit
 import CoreImage
@@ -40,12 +41,29 @@ struct LibraryScreen: View {
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
     #endif
+    @State private var shownPhotos: [LibraryPhoto] = []
+    @State private var shownEvents: [LibraryEvent] = []
+
+    private var filterQuery: LibrarySearch.Query {
+        LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
+    }
 
     private var gridPhotos: [LibraryPhoto] {
+        if filterQuery.isActive {
+            return shownPhotos
+        }
         if let day = model.openDay {
             return model.photos(on: day)
         }
         return model.photos
+    }
+
+    private var gridEvents: [LibraryEvent] {
+        filterQuery.isActive ? shownEvents : model.events
+    }
+
+    private var favoriteIDs: Set<String> {
+        Set(model.annotations.compactMap { path, mark in mark.favorite ? path : nil })
     }
 
     var body: some View {
@@ -61,6 +79,15 @@ struct LibraryScreen: View {
         .overlay {
             if model.viewer != nil {
                 PhotoViewer(model: model)
+            }
+        }
+        .task(id: filterToken) {
+            await applyFilter()
+        }
+        .task {
+            while !Task.isCancelled {
+                await model.reloadMarks()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
     }
@@ -85,7 +112,9 @@ struct LibraryScreen: View {
                 .padding(.vertical, 10)
                 .onChange(of: model.section) { _, _ in
                     model.openDay = nil
+                    model.favoritesOnly = false
                 }
+                searchRow
                 grid
             }
             .background(AlbumenTheme.canvas)
@@ -140,6 +169,7 @@ struct LibraryScreen: View {
                 .padding(.top, 16)
             sectionButton("Events", system: "rectangle.stack", section: .events)
             sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
+            favoritesButton()
             #if os(macOS)
             macButton("Pair iPhone", system: "qrcode", item: .pair)
             #endif
@@ -211,11 +241,40 @@ struct LibraryScreen: View {
         return Button {
             model.section = section
             model.openDay = nil
+            model.favoritesOnly = false
             #if os(macOS)
             sidebarSelection.select(section == .events ? .events : .photos)
             #endif
         } label: {
             Label(title, systemImage: system)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private func favoritesButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return sidebarSelection.isHighlighted(.favorites)
+            #else
+            return model.favoritesOnly && model.section == .photos && model.openDay == nil
+            #endif
+        }()
+        return Button {
+            model.section = .photos
+            model.openDay = nil
+            model.favoritesOnly = true
+            #if os(macOS)
+            sidebarSelection.select(.favorites)
+            #endif
+        } label: {
+            Label("Favorites", systemImage: on ? "heart.fill" : "heart")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
@@ -253,7 +312,7 @@ struct LibraryScreen: View {
         #if os(macOS)
         Group {
             switch sidebarSelection.item {
-            case .events, .photos:
+            case .events, .photos, .favorites:
                 VStack(alignment: .leading, spacing: 0) {
                     titleBar
                     grid
@@ -279,11 +338,11 @@ struct LibraryScreen: View {
     @ViewBuilder
     private var grid: some View {
         if showsEvents {
-            EventGrid(events: model.events, thumbs: model.thumbs) { event in
+            EventGrid(events: gridEvents, thumbs: model.thumbs) { event in
                 model.openDay = event.day
             }
         } else {
-            PhotoGrid(photos: gridPhotos, thumbs: model.thumbs) { photo in
+            PhotoGrid(photos: gridPhotos, thumbs: model.thumbs, favoriteIDs: favoriteIDs) { photo in
                 model.viewer = photo
             }
         }
@@ -298,6 +357,7 @@ struct LibraryScreen: View {
             Text(title)
                 .font(.headline)
                 .foregroundStyle(AlbumenTheme.ink)
+            searchRow
             Spacer()
             if model.busy {
                 ProgressView().controlSize(.small)
@@ -312,7 +372,7 @@ struct LibraryScreen: View {
         #if os(macOS)
         return sidebarSelection.item == .events && model.openDay == nil
         #else
-        return model.section == .events && model.openDay == nil
+        return model.section == .events && model.openDay == nil && !model.favoritesOnly
         #endif
     }
 
@@ -320,11 +380,62 @@ struct LibraryScreen: View {
         if let day = model.openDay {
             return day.isEmpty ? "No date" : day
         }
+        if model.favoritesOnly {
+            return "Favorites"
+        }
         #if os(macOS)
         return sidebarSelection.item == .photos ? "Photos" : "Events"
         #else
         return model.section == .events ? "Events" : "Photos"
         #endif
+    }
+
+    private var searchRow: some View {
+        HStack(spacing: 8) {
+            TextField("Search name, date, folder, favorites", text: $model.searchText)
+                .textFieldStyle(.roundedBorder)
+            Button {
+                model.favoritesOnly.toggle()
+                #if os(macOS)
+                if model.favoritesOnly {
+                    sidebarSelection.select(.favorites)
+                    model.section = .photos
+                    model.openDay = nil
+                } else if sidebarSelection.item == .favorites {
+                    sidebarSelection.select(.photos)
+                }
+                #endif
+            } label: {
+                Image(systemName: model.favoritesOnly ? "heart.fill" : "heart")
+            }
+            .buttonStyle(.bordered)
+            .help("Favorites")
+        }
+    }
+
+    private var filterToken: String {
+        "\(model.catalogRevision)|\(model.marksRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")"
+    }
+
+    private func applyFilter() async {
+        let query = filterQuery
+        guard query.isActive else {
+            shownPhotos = []
+            shownEvents = []
+            return
+        }
+        let day = model.openDay
+        let photos = day.map { model.photos(on: $0) } ?? model.photos
+        let events = model.events
+        let marks = model.annotations
+        let filtered = await Task.detached(priority: .userInitiated) {
+            (
+                LibrarySearch.photos(photos, marks: marks, query: query),
+                LibrarySearch.events(events, marks: marks, query: query)
+            )
+        }.value
+        shownPhotos = filtered.0
+        shownEvents = filtered.1
     }
 }
 
@@ -408,6 +519,7 @@ struct PhotoGrid: View {
     /// Passed through to each tile. The grid itself does not watch thumbnail
     /// updates, so a new preview does not diff the whole library.
     let thumbs: ThumbnailStore
+    var favoriteIDs: Set<String> = []
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
@@ -423,7 +535,7 @@ struct PhotoGrid: View {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(photos) { photo in
                         Button { open(photo) } label: {
-                            PhotoTile(photo: photo, thumbs: thumbs)
+                            PhotoTile(photo: photo, thumbs: thumbs, favorite: favoriteIDs.contains(photo.id))
                         }
                         .buttonStyle(.plain)
                     }
@@ -438,21 +550,36 @@ struct PhotoGrid: View {
 struct PhotoTile: View {
     let photo: LibraryPhoto
     @ObservedObject var thumbs: ThumbnailStore
+    var favorite = false
 
     var body: some View {
         VStack(spacing: 6) {
-            Group {
-                if let image = thumbs.image(for: photo.id) {
-                    PlatformImage.view(image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    AlbumenTheme.line
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let image = thumbs.image(for: photo.id) {
+                        PlatformImage.view(image)
+                            .resizable()
+                            .scaledToFill()
+                    } else if MediaPlayback.isVideo(name: photo.name) {
+                        ZStack {
+                            AlbumenTheme.line
+                            Image(systemName: "play.fill")
+                                .foregroundStyle(AlbumenTheme.ink)
+                        }
+                    } else {
+                        AlbumenTheme.line
+                    }
+                }
+                .frame(height: 120)
+                .frame(maxWidth: .infinity)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+                if favorite {
+                    Image(systemName: "heart.fill")
+                        .font(.caption)
+                        .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
+                        .padding(6)
                 }
             }
-            .frame(height: 120)
-            .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
             Text(photo.stamp)
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
@@ -467,6 +594,8 @@ struct PhotoTile: View {
 struct PhotoViewer: View {
     @ObservedObject var model: LibraryModel
     @State private var full: CGImage?
+    @State private var showInfo = false
+    @State private var report: SidecarReport?
 
     private var list: [LibraryPhoto] { model.viewerList }
 
@@ -480,25 +609,23 @@ struct PhotoViewer: View {
             Color.black.opacity(0.96).ignoresSafeArea()
             VStack(spacing: 12) {
                 HStack {
+                    if let current = model.viewer {
+                        Button {
+                            showInfo = true
+                        } label: {
+                            Image(systemName: "info.circle")
+                        }
+                        .buttonStyle(.bordered)
+                        .help("Info")
+                        markControls(current)
+                    }
                     Spacer()
                     Button("Close") { model.viewer = nil }
                         .keyboardShortcut(.escape, modifiers: [])
                         .buttonStyle(.bordered)
                 }
                 Spacer()
-                if let full {
-                    PlatformImage.view(full)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(.horizontal, 48)
-                } else if let current = model.viewer, let thumb = model.thumbs.image(for: current.id) {
-                    PlatformImage.view(thumb)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(.horizontal, 48)
-                } else {
-                    ProgressView()
-                }
+                viewerBody
                 Spacer()
                 if let current = model.viewer {
                     Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
@@ -528,8 +655,60 @@ struct PhotoViewer: View {
             .padding(.horizontal, 8)
         }
         .task(id: model.viewer?.id) {
+            full = nil
+            report = nil
             guard let current = model.viewer else { return }
-            full = await model.thumbs.fullImage(current)
+            if !MediaPlayback.isVideo(name: current.name) {
+                full = await model.thumbs.fullImage(current)
+            }
+            report = await model.sidecarReport(for: current)
+        }
+        .sheet(isPresented: $showInfo) {
+            if let current = model.viewer {
+                PhotoInspector(photo: current, report: report, model: model)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var viewerBody: some View {
+        if let current = model.viewer, MediaPlayback.isVideo(name: current.name),
+           let source = model.thumbs.mediaSource(for: current) {
+            LibraryPlayer(source: source)
+                .id(current.id)
+                .padding(.horizontal, 24)
+        } else if let full {
+            PlatformImage.view(full)
+                .resizable()
+                .scaledToFit()
+                .padding(.horizontal, 48)
+        } else if let current = model.viewer, let thumb = model.thumbs.image(for: current.id) {
+            PlatformImage.view(thumb)
+                .resizable()
+                .scaledToFit()
+                .padding(.horizontal, 48)
+        } else {
+            ProgressView()
+        }
+    }
+
+    private func markControls(_ photo: LibraryPhoto) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                Task { await model.toggleFavorite(photo) }
+            } label: {
+                Image(systemName: model.isFavorite(photo) ? "heart.fill" : "heart")
+            }
+            .buttonStyle(.bordered)
+            ForEach(1...5, id: \.self) { star in
+                Button {
+                    Task { await model.setRating(photo, star) }
+                } label: {
+                    Image(systemName: star <= model.rating(of: photo) ? "star.fill" : "star")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color(red: 0.86, green: 0.74, blue: 0.42))
+            }
         }
     }
 
@@ -538,6 +717,177 @@ struct PhotoViewer: View {
         let next = (index + delta + list.count) % list.count
         model.viewer = list[next]
         full = nil
+        report = nil
+    }
+}
+
+struct LibraryPlayer: View {
+    let source: MediaSource
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        Group {
+            if let player {
+                VideoPlayer(player: player)
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { prepare() }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+
+    private func prepare() {
+        let item: AVPlayerItem
+        switch source {
+        case let .file(url):
+            item = AVPlayerItem(url: url)
+        case let .remote(url, token):
+            let headers = MediaPlayback.assetHeaderFields(token: token)
+            let options: [String: Any] = [AVURLAssetHTTPHeaderFieldsKey: headers]
+            let asset = AVURLAsset(url: url, options: options)
+            item = AVPlayerItem(asset: asset)
+        }
+        let player = AVPlayer(playerItem: item)
+        self.player = player
+        player.play()
+    }
+}
+
+struct PhotoInspector: View {
+    let photo: LibraryPhoto
+    let report: SidecarReport?
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Merged metadata")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    metaLine("File", photo.name)
+                    metaLine("Capture date", photo.stamp)
+                    metaLine("Caption", report?.caption ?? "—")
+                    metaLine("Keywords", keywords)
+                    metaLine("Sidecar rating", report?.rating.map(String.init) ?? "—")
+                    metaLine("GPS", gps)
+                    HStack {
+                        Button {
+                            Task { await model.toggleFavorite(photo) }
+                        } label: {
+                            Label(
+                                model.isFavorite(photo) ? "Favorite" : "Not a favorite",
+                                systemImage: model.isFavorite(photo) ? "heart.fill" : "heart"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        ForEach(1...5, id: \.self) { star in
+                            Button {
+                                Task { await model.setRating(photo, star) }
+                            } label: {
+                                Image(systemName: star <= model.rating(of: photo) ? "star.fill" : "star")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color(red: 0.86, green: 0.74, blue: 0.42))
+                        }
+                    }
+                    Text("Sidecars")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    if let report, report.sidecars.isEmpty {
+                        Text("No sidecar is beside this photo.")
+                            .foregroundStyle(AlbumenTheme.mute)
+                    } else if report == nil {
+                        Text("Reading sidecars…")
+                            .foregroundStyle(AlbumenTheme.mute)
+                    } else if let report {
+                        ForEach(report.sidecars, id: \.filename) { sidecar in
+                            sidecarBlock(sidecar)
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Info")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                Button("Done") { dismiss() }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 480)
+    }
+
+    private var keywords: String {
+        let words = report?.keywords ?? []
+        return words.isEmpty ? "—" : words.joined(separator: ", ")
+    }
+
+    private var gps: String {
+        guard let lat = report?.latitude, let lon = report?.longitude else { return "—" }
+        return String(format: "%.5f, %.5f", lat, lon)
+    }
+
+    private func metaLine(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            Text(value)
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func sidecarBlock(_ sidecar: SidecarFile) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(sidecar.filename)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+            Text("\(sidecar.kind) · \(sidecar.sizeBytes) bytes")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            Text(sidecar.sha256)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+            Button(copied == sidecar.sha256 ? "Copied" : "Copy SHA-256") {
+                copy(sidecar.sha256)
+            }
+            .buttonStyle(.bordered)
+            DisclosureGroup("Text preview") {
+                Text(sidecar.preview.isEmpty ? "This sidecar has no text preview." : sidecar.preview)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .foregroundStyle(AlbumenTheme.ink)
+        }
+        .padding(12)
+        .background(AlbumenTheme.sidebar)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func copy(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+        copied = text
     }
 }
 

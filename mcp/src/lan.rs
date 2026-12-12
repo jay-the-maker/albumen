@@ -22,7 +22,7 @@
 //! list of IPv4 addresses to publish instead of the machine's own interfaces.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,8 +30,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use albumen_ingest::SourceRoot;
+use albumen_ingest::dest;
 use base64::Engine;
+
+use crate::library_file::open_library_file;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -128,7 +130,7 @@ impl RunningLan {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        let _ = fs::remove_file(self.home.join(STATUS_FILE));
+        dest::remove_file_best_effort(&self.home.join(STATUS_FILE));
     }
 }
 
@@ -155,7 +157,7 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         return Err(format!("library is not a directory: {}", library.display()));
     }
     ensure_outside(library, home)?;
-    fs::create_dir_all(home).map_err(|err| err.to_string())?;
+    dest::create_dir_all(home).map_err(|err| err.to_string())?;
     let state = build_state(library, home, &options)?;
     let listener = bind_listener(options.port)?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();
@@ -165,7 +167,7 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     let urls = lan_urls(port, &options.advertise);
     let admin_token = state.admin_token.clone();
     write_status(home, port, &urls, &admin_token, &state.library_name)?;
-    let _ = fs::write(home.join(PORT_FILE), format!("{port}\n"));
+    let _ = write_private(&home.join(PORT_FILE), format!("{port}\n").as_bytes());
     eprintln!("albumen-mcp: library server on port {port}");
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);
@@ -211,6 +213,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         max_connections: options.max_connections.max(1),
         records: Mutex::new(records),
         connections: AtomicUsize::new(0),
+        annotations: Mutex::new(()),
     }))
 }
 
@@ -225,6 +228,7 @@ struct State {
     max_connections: usize,
     records: Mutex<Records>,
     connections: AtomicUsize,
+    annotations: Mutex<()>,
 }
 
 struct Records {
@@ -407,14 +411,12 @@ fn dispatch(
             }
             pair(body, state)
         }
-        "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" => {
+        "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
+        | "/v1/annotations" => {
             if require_device(headers, state).is_err() {
                 return unauthorized();
             }
-            if method != "GET" {
-                return fail(405, "this library route uses GET");
-            }
-            dispatch_library(route, query, state)
+            dispatch_library(route, method, query, headers, body, state)
         }
         _ => fail(404, "not found"),
     }
@@ -429,13 +431,25 @@ fn dispatch_admin(route: &str, method: &str, body: &[u8], state: &State) -> Out 
     }
 }
 
-fn dispatch_library(route: &str, query: &str, state: &State) -> Out {
-    match route {
-        "/v1/library" => library_info(state),
-        "/v1/catalog" => catalog(state),
-        "/v1/thumb" => thumb(query, state),
-        "/v1/media" => media(query, state),
-        _ => fail(404, "not found"),
+fn dispatch_library(
+    route: &str,
+    method: &str,
+    query: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    state: &State,
+) -> Out {
+    match (route, method) {
+        ("/v1/library", "GET") => library_info(state),
+        ("/v1/catalog", "GET") => catalog(state),
+        ("/v1/thumb", "GET") => thumb(query, state),
+        ("/v1/media", "GET" | "HEAD") => media(query, headers, method == "HEAD", state),
+        ("/v1/sidecars", "GET") => sidecars(query, state),
+        ("/v1/annotations", "GET") => annotations_get(state),
+        ("/v1/annotations", "POST") => annotations_post(body, state),
+        ("/v1/media", _) => fail(405, "media uses GET or HEAD"),
+        ("/v1/annotations", _) => fail(405, "annotations use GET or POST"),
+        _ => fail(405, "this library route uses GET"),
     }
 }
 
@@ -616,6 +630,8 @@ fn catalog(state: &State) -> Out {
         return Out {
             status: 200,
             content_type: "application/x-ndjson",
+            extra: Vec::new(),
+            omit_body: false,
             body: OutBody::File(path),
         };
     }
@@ -626,11 +642,7 @@ fn catalog(state: &State) -> Out {
     });
     let mut text = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
     text.push('\n');
-    Out {
-        status: 200,
-        content_type: "application/x-ndjson",
-        body: OutBody::Bytes(text.into_bytes()),
-    }
+    plain(200, "application/x-ndjson", text.into_bytes())
 }
 
 fn thumb(query: &str, state: &State) -> Out {
@@ -660,28 +672,172 @@ fn thumb(query: &str, state: &State) -> Out {
         return fail(500, "a thumbnail is not available for that photo");
     };
     match base64::engine::general_purpose::STANDARD.decode(encoded) {
-        Ok(bytes) => Out {
-            status: 200,
-            content_type: "image/jpeg",
-            body: OutBody::Bytes(bytes),
-        },
+        Ok(bytes) => plain(200, "image/jpeg", bytes),
         Err(_) => fail(500, "a thumbnail is not available for that photo"),
     }
 }
 
-fn media(query: &str, state: &State) -> Out {
+fn media(query: &str, headers: &[(String, String)], head: bool, state: &State) -> Out {
     let relative = match query_path(query) {
         Ok(relative) => relative,
         Err(status) => return fail(status, "that path is not in the library"),
     };
-    match open_library_file(&state.library, &relative) {
-        Ok(path) => Out {
-            status: 200,
-            content_type: media_type(&relative),
-            body: OutBody::File(path),
+    let path = match open_library_file(&state.library, &relative) {
+        Ok(path) => path,
+        Err(status) => return fail(status, "that path is not in the library"),
+    };
+    let len = match fs::metadata(&path).map(|meta| meta.len()) {
+        Ok(len) => len,
+        Err(_) => return fail(404, "that path is not in the library"),
+    };
+    let content_type = media_type(&relative);
+    let mut extra = vec![("Accept-Ranges".to_string(), "bytes".to_string())];
+    let range = header_value(headers, "range");
+    if let Some(range) = range {
+        match byte_range(range, len) {
+            Ok((start, end)) => {
+                let length = end - start + 1;
+                extra.push((
+                    "Content-Range".to_string(),
+                    format!("bytes {start}-{end}/{len}"),
+                ));
+                return Out {
+                    status: 206,
+                    content_type,
+                    extra,
+                    omit_body: head,
+                    body: OutBody::Slice {
+                        path,
+                        start,
+                        length,
+                    },
+                };
+            }
+            Err(()) => {
+                extra.push(("Content-Range".to_string(), format!("bytes */{len}")));
+                let mut denied = fail(416, "range not satisfiable");
+                denied.extra = extra;
+                denied.omit_body = head;
+                return denied;
+            }
+        }
+    }
+    Out {
+        status: 200,
+        content_type,
+        extra,
+        omit_body: head,
+        body: OutBody::Slice {
+            path,
+            start: 0,
+            length: len,
         },
+    }
+}
+
+/// One satisfiable byte range as an inclusive end, or `Err` when it is not.
+fn byte_range(header: &str, total: u64) -> Result<(u64, u64), ()> {
+    let spec = header.trim().strip_prefix("bytes=").ok_or(())?;
+    if spec.is_empty() || spec.contains(',') {
+        return Err(());
+    }
+    if let Some(suffix) = spec.strip_prefix('-') {
+        if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(());
+        }
+        let n: u64 = suffix.parse().map_err(|_| ())?;
+        if n == 0 || total == 0 {
+            return Err(());
+        }
+        let n = n.min(total);
+        return Ok((total - n, total - 1));
+    }
+    let (start_text, end_text) = spec.split_once('-').ok_or(())?;
+    if start_text.is_empty() || !start_text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let start: u64 = start_text.parse().map_err(|_| ())?;
+    if total == 0 || start >= total {
+        return Err(());
+    }
+    let end = if end_text.is_empty() {
+        total - 1
+    } else {
+        if !end_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(());
+        }
+        let end: u64 = end_text.parse().map_err(|_| ())?;
+        if end < start {
+            return Err(());
+        }
+        end.min(total - 1)
+    };
+    Ok((start, end))
+}
+
+fn sidecars(query: &str, state: &State) -> Out {
+    let relative = match query_path(query) {
+        Ok(relative) => relative,
+        Err(status) => return fail(status, "that path is not in the library"),
+    };
+    match crate::sidecars::describe(&state.library, &relative) {
+        Ok(value) => json_out(200, value),
         Err(status) => fail(status, "that path is not in the library"),
     }
+}
+
+fn annotations_get(state: &State) -> Out {
+    let _guard = lock_annotations(&state.annotations);
+    match crate::annotations::list(&state.home, &state.library) {
+        Ok(value) => json_out(200, value),
+        Err(crate::annotations::AnnoError::Status(status, message)) => fail(status, message),
+        Err(crate::annotations::AnnoError::Store) => fail(500, "annotations could not be read"),
+    }
+}
+
+fn annotations_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "annotations need JSON"),
+    };
+    let relative = value.get("path").and_then(Value::as_str).unwrap_or("");
+    if relative.is_empty() {
+        return fail(400, "a path inside the library is required");
+    }
+    let favorite = match crate::annotations::favorite_value(value.get("favorite")) {
+        Ok(favorite) => favorite,
+        Err(crate::annotations::AnnoError::Status(status, message)) => {
+            return fail(status, message)
+        }
+        Err(crate::annotations::AnnoError::Store) => {
+            return fail(500, "annotations could not be saved")
+        }
+    };
+    let rating = match crate::annotations::rating_value(value.get("rating")) {
+        Ok(rating) => rating,
+        Err(crate::annotations::AnnoError::Status(status, message)) => {
+            return fail(status, message)
+        }
+        Err(crate::annotations::AnnoError::Store) => {
+            return fail(500, "annotations could not be saved")
+        }
+    };
+    let _guard = lock_annotations(&state.annotations);
+    match crate::annotations::update(
+        &state.home,
+        &state.library,
+        relative,
+        crate::annotations::Change { favorite, rating },
+        &rfc3339(now_secs()),
+    ) {
+        Ok(value) => json_out(200, value),
+        Err(crate::annotations::AnnoError::Status(status, message)) => fail(status, message),
+        Err(crate::annotations::AnnoError::Store) => fail(500, "annotations could not be saved"),
+    }
+}
+
+fn lock_annotations(annotations: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    annotations.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn query_path(query: &str) -> Result<String, u16> {
@@ -727,58 +883,6 @@ fn require_device(headers: &[(String, String)], state: &State) -> Result<(), ()>
     }
 }
 
-fn open_library_file(library: &Path, relative: &str) -> Result<PathBuf, u16> {
-    if relative_rejected(relative) {
-        return Err(400);
-    }
-    let root = SourceRoot::open(library).map_err(|_| 404u16)?;
-    let canonical = root.canonical().to_path_buf();
-    let mut current = canonical.clone();
-    for part in relative.split(['/', '\\']) {
-        current.push(part);
-        let meta = match fs::symlink_metadata(&current) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(404),
-            Err(_) => return Err(403),
-        };
-        if meta.file_type().is_symlink() {
-            return Err(403);
-        }
-        if !current.starts_with(&canonical) {
-            return Err(403);
-        }
-        if !meta.is_dir() && !meta.is_file() {
-            return Err(403);
-        }
-    }
-    let meta = fs::symlink_metadata(&current).map_err(|_| 404u16)?;
-    if !meta.is_file() {
-        return Err(404);
-    }
-    Ok(current)
-}
-
-fn relative_rejected(relative: &str) -> bool {
-    if relative.is_empty() || relative.len() > 4096 {
-        return true;
-    }
-    if relative.starts_with('/') || relative.starts_with('\\') || relative.contains('\0') {
-        return true;
-    }
-    let path = Path::new(relative);
-    if path.is_absolute() {
-        return true;
-    }
-    let mut parts = 0usize;
-    for part in relative.split(['/', '\\']) {
-        if part.is_empty() || part == "." || part == ".." {
-            return true;
-        }
-        parts += 1;
-    }
-    parts == 0
-}
-
 fn thumb_status(err: &str) -> u16 {
     let lower = err.to_ascii_lowercase();
     if lower.contains("symlink") {
@@ -806,6 +910,9 @@ fn media_type(relative: &str) -> &'static str {
         "heic" => "image/heic",
         "heif" => "image/heif",
         "webp" => "image/webp",
+        "mov" => "video/quicktime",
+        "mp4" | "m4v" => "video/mp4",
+        // `.dng` and the other raw extensions use this fallback.
         _ => "application/octet-stream",
     }
 }
@@ -1051,38 +1158,23 @@ fn write_status(
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-        }
-    }
     let name = path
         .file_name()
         .map(|text| text.to_string_lossy().into_owned())
         .unwrap_or_else(|| "albumen.tmp".to_string());
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
-    {
-        let mut file = File::create(&tmp).map_err(|err| err.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = file
-                .metadata()
-                .map_err(|err| err.to_string())?
-                .permissions();
-            permissions.set_mode(0o600);
-            file.set_permissions(permissions)
-                .map_err(|err| err.to_string())?;
+    dest::write_private(&tmp, bytes).map_err(|err| err.to_string())?;
+    if let Err(err) = dest::rename(&tmp, path) {
+        dest::remove_file_best_effort(&tmp);
+        return Err(err.to_string());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dest::sync_dir(parent).map_err(|err| err.to_string())?;
         }
-        file.write_all(bytes).map_err(|err| err.to_string())?;
-        file.sync_all().map_err(|err| err.to_string())?;
     }
-    #[cfg(windows)]
-    {
-        let _ = fs::remove_file(path);
-    }
-    fs::rename(&tmp, path).map_err(|err| err.to_string())
+    Ok(())
 }
 
 fn bind_listener(port: Option<u16>) -> Result<TcpListener, String> {
@@ -1241,21 +1333,34 @@ fn wait_stdin() {
 struct Out {
     status: u16,
     content_type: &'static str,
+    extra: Vec<(String, String)>,
+    omit_body: bool,
     body: OutBody,
 }
 
 enum OutBody {
     Bytes(Vec<u8>),
     File(PathBuf),
+    Slice {
+        path: PathBuf,
+        start: u64,
+        length: u64,
+    },
+}
+
+fn plain(status: u16, content_type: &'static str, bytes: Vec<u8>) -> Out {
+    Out {
+        status,
+        content_type,
+        extra: Vec::new(),
+        omit_body: false,
+        body: OutBody::Bytes(bytes),
+    }
 }
 
 fn json_out(status: u16, value: Value) -> Out {
     let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
-    Out {
-        status,
-        content_type: "application/json",
-        body: OutBody::Bytes(bytes),
-    }
+    plain(status, "application/json", bytes)
 }
 
 fn fail(status: u16, error: &str) -> Out {
@@ -1268,48 +1373,95 @@ fn unauthorized() -> Out {
 
 fn write_out(stream: &mut TcpStream, out: &Out) -> io::Result<()> {
     match &out.body {
-        OutBody::Bytes(bytes) => write_bytes(stream, out.status, out.content_type, bytes),
+        OutBody::Bytes(bytes) => write_bytes(stream, out, bytes),
         OutBody::File(path) => {
             let mut file = match File::open(path) {
                 Ok(file) => file,
-                Err(_) => {
-                    return write_bytes(
-                        stream,
-                        404,
-                        "application/json",
-                        br#"{"error":"not found"}"#,
-                    );
-                }
+                Err(_) => return write_json_error(stream, 404, "not found"),
             };
             let len = file.metadata()?.len();
-            write_head(stream, out.status, out.content_type, len)?;
-            io::copy(&mut file, stream)?;
+            write_head(stream, out.status, out.content_type, len, &out.extra)?;
+            if !out.omit_body {
+                io::copy(&mut file, stream)?;
+            }
+            Ok(())
+        }
+        OutBody::Slice {
+            path,
+            start,
+            length,
+        } => {
+            let mut file = match File::open(path) {
+                Ok(file) => file,
+                Err(_) => return write_json_error(stream, 404, "not found"),
+            };
+            let available = file.metadata()?.len();
+            if start.saturating_add(*length) > available {
+                return write_json_error(stream, 416, "range not satisfiable");
+            }
+            write_head(stream, out.status, out.content_type, *length, &out.extra)?;
+            if !out.omit_body && *length > 0 {
+                file.seek(SeekFrom::Start(*start))?;
+                let mut limited = file.take(*length);
+                io::copy(&mut limited, stream)?;
+            }
             Ok(())
         }
     }
 }
 
-fn write_bytes(
+fn write_json_error(stream: &mut TcpStream, status: u16, message: &str) -> io::Result<()> {
+    let out = fail(status, message);
+    let bytes = match &out.body {
+        OutBody::Bytes(bytes) => bytes.clone(),
+        _ => Vec::new(),
+    };
+    write_bytes(stream, &out, &bytes)
+}
+
+fn write_bytes(stream: &mut TcpStream, out: &Out, bytes: &[u8]) -> io::Result<()> {
+    write_head(
+        stream,
+        out.status,
+        out.content_type,
+        bytes.len() as u64,
+        &out.extra,
+    )?;
+    if out.omit_body {
+        Ok(())
+    } else {
+        stream.write_all(bytes)
+    }
+}
+
+fn write_head(
     stream: &mut TcpStream,
     status: u16,
     content_type: &str,
-    bytes: &[u8],
+    len: u64,
+    extra: &[(String, String)],
 ) -> io::Result<()> {
-    write_head(stream, status, content_type, bytes.len() as u64)?;
-    stream.write_all(bytes)
-}
-
-fn write_head(stream: &mut TcpStream, status: u16, content_type: &str, len: u64) -> io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\nConnection: close\r\nCache-Control: private\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n",
         reason(status)
     );
+    for (name, value) in extra {
+        if value.bytes().any(|byte| byte == b'\r' || byte == b'\n') {
+            continue;
+        }
+        head.push_str(name);
+        head.push_str(": ");
+        head.push_str(value);
+        head.push_str("\r\n");
+    }
+    head.push_str("Connection: close\r\nCache-Control: private\r\n\r\n");
     stream.write_all(head.as_bytes())
 }
 
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1317,6 +1469,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
@@ -1564,6 +1717,25 @@ mod tests {
     }
 
     #[test]
+    fn byte_ranges_and_media_types() {
+        assert_eq!(byte_range("bytes=0-9", 100).unwrap(), (0, 9));
+        assert_eq!(byte_range("bytes=10-", 100).unwrap(), (10, 99));
+        assert_eq!(byte_range("bytes=-5", 100).unwrap(), (95, 99));
+        assert!(byte_range("bytes=100-120", 100).is_err());
+        assert!(byte_range("bytes=50-10", 100).is_err());
+        assert!(byte_range("bytes=abc", 100).is_err());
+        assert_eq!(media_type("clip.mov"), "video/quicktime");
+        assert_eq!(media_type("clip.MP4"), "video/mp4");
+        assert_eq!(media_type("clip.m4v"), "video/mp4");
+        assert_eq!(media_type("photo.heic"), "image/heic");
+        assert_eq!(media_type("photo.jpg"), "image/jpeg");
+        assert_eq!(media_type("photo.jpeg"), "image/jpeg");
+        assert_eq!(media_type("photo.png"), "image/png");
+        assert_eq!(media_type("photo.dng"), "application/octet-stream");
+        assert_eq!(media_type("photo.CR2"), "application/octet-stream");
+    }
+
+    #[test]
     fn epoch_formats_as_utc() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
@@ -1571,11 +1743,11 @@ mod tests {
 
     #[test]
     fn parent_and_absolute_paths_are_rejected_before_the_disk() {
-        assert!(relative_rejected("../secret"));
-        assert!(relative_rejected("/etc/passwd"));
-        assert!(relative_rejected("foo/../../secret"));
-        assert!(relative_rejected(""));
-        assert!(!relative_rejected("2020/01/a.jpg"));
+        assert!(crate::library_file::relative_rejected("../secret"));
+        assert!(crate::library_file::relative_rejected("/etc/passwd"));
+        assert!(crate::library_file::relative_rejected("foo/../../secret"));
+        assert!(crate::library_file::relative_rejected(""));
+        assert!(!crate::library_file::relative_rejected("2020/01/a.jpg"));
     }
 
     #[test]

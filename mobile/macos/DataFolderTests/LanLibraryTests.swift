@@ -93,7 +93,7 @@ final class LanLibraryTests: XCTestCase {
         )
     }
 
-    func testLanStatusAndDeviceListDecode() {
+    func testLanStatusAndDeviceListDecode() throws {
         let status = LanServerStatus.parse(
             """
             {"status":"running","pid":42,"port":9,"urls":["http://198.51.100.8:9"],"library_name":"Raid","admin_token":"admin"}
@@ -130,6 +130,15 @@ final class LanLibraryTests: XCTestCase {
         XCTAssertEqual(revoke?.httpMethod, "POST")
         XCTAssertEqual(revoke?.url?.path, "/v1/admin/revoke")
         XCTAssertEqual(revoke?.value(forHTTPHeaderField: "Authorization"), "Bearer admin")
+        let sidecars = try XCTUnwrap(
+            RemoteLibraryRequest.sidecars(base: "http://198.51.100.8:9", token: "device-token", path: "a.jpg")
+        )
+        XCTAssertEqual(sidecars.url?.absoluteString, "http://198.51.100.8:9/v1/sidecars?path=a.jpg")
+        let marks = try XCTUnwrap(
+            RemoteLibraryRequest.annotations(base: "http://198.51.100.8:9", token: "device-token")
+        )
+        XCTAssertEqual(marks.url?.path, "/v1/annotations")
+        XCTAssertEqual(marks.httpMethod, "GET")
     }
 
     func testIndexingStatusReplacesAnEmptyLibraryWhileTheMacIsScanning() {

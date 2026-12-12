@@ -84,7 +84,7 @@ final class BrowserStateTests: XCTestCase {
     }
 
     func testPairingSitsWithTheLibraryAndToolsSitInAdvanced() {
-        XCTAssertEqual(SidebarItem.librarySection, [.events, .photos, .pair])
+        XCTAssertEqual(SidebarItem.librarySection, [.events, .photos, .favorites, .pair])
         XCTAssertEqual(SidebarItem.advancedSection, [.agents, .diagnostics])
         var selection = SidebarSelection(item: .photos)
         selection.select(.pair)

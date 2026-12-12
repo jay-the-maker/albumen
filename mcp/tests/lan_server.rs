@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use albumen_mcp::lan::{LanOptions, RunningLan};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -46,7 +47,17 @@ impl Drop for Fixture {
 struct Reply {
     status: u16,
     content_type: String,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 impl Reply {
@@ -78,25 +89,40 @@ fn connect(port: u16) -> TcpStream {
     }
 }
 
-fn exchange(port: u16, head: &str) -> Reply {
-    let mut stream = connect(port);
-    stream.write_all(head.as_bytes()).unwrap();
-    read_reply(&mut stream)
+fn request(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> Reply {
+    request_extra(port, method, path, token, &[], body, true)
 }
 
-fn request(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> Reply {
+fn request_extra(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &str,
+    read_body: bool,
+) -> Reply {
     let auth = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
-    let length = if body.is_empty() && method == "GET" {
+    let length = if body.is_empty() && (method == "GET" || method == "HEAD") {
         String::new()
     } else {
         format!("Content-Length: {}\r\n", body.len())
     };
+    let mut more = String::new();
+    for (name, value) in extra {
+        more.push_str(name);
+        more.push_str(": ");
+        more.push_str(value);
+        more.push_str("\r\n");
+    }
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{length}\r\n{body}"
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{more}{length}\r\n{body}"
     );
-    exchange(port, &head)
+    let mut stream = connect(port);
+    stream.write_all(head.as_bytes()).unwrap();
+    read_reply(&mut stream, read_body)
 }
 
 fn get(port: u16, path: &str, token: Option<&str>) -> Reply {
@@ -107,7 +133,7 @@ fn post(port: u16, path: &str, token: Option<&str>, body: &str) -> Reply {
     request(port, "POST", path, token, body)
 }
 
-fn read_reply(stream: &mut TcpStream) -> Reply {
+fn read_reply(stream: &mut TcpStream, read_body: bool) -> Reply {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end = loop {
@@ -134,30 +160,39 @@ fn read_reply(stream: &mut TcpStream) -> Reply {
         .parse()
         .unwrap();
     let mut content_type = String::new();
+    let mut headers = Vec::new();
     let mut length = None;
     for line in head.lines().skip(1) {
         let Some((name, value)) = line.split_once(':') else {
             continue;
         };
+        let name = name.trim().to_string();
+        let value = value.trim().to_string();
         if name.eq_ignore_ascii_case("content-type") {
-            content_type = value.trim().to_string();
+            content_type.clone_from(&value);
         } else if name.eq_ignore_ascii_case("content-length") {
-            length = value.trim().parse().ok();
+            length = value.parse().ok();
         }
+        headers.push((name, value));
     }
-    if let Some(length) = length {
-        while body.len() < length {
-            let n = stream.read(&mut tmp).unwrap_or(0);
-            if n == 0 {
-                break;
+    if read_body {
+        if let Some(length) = length {
+            while body.len() < length {
+                let n = stream.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&tmp[..n]);
             }
-            body.extend_from_slice(&tmp[..n]);
+            body.truncate(length);
         }
-        body.truncate(length);
+    } else {
+        body.clear();
     }
     Reply {
         status,
         content_type,
+        headers,
         body,
     }
 }
@@ -626,4 +661,298 @@ fn serve_lan_stops_when_stdin_closes() {
     }
     let finished = child.wait().unwrap();
     assert!(finished.success(), "exit {finished}");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn device_token(fix: &Fixture) -> String {
+    pair_with(fix, mint(fix)["token"].as_str().unwrap()).json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn media_serves_byte_ranges_and_video_types() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let bytes: Vec<u8> = (0..100).map(|index| index as u8).collect();
+    fs::write(fix.library.path().join("clip.mov"), &bytes).unwrap();
+    fs::write(fix.library.path().join("clip.mp4"), b"mp4").unwrap();
+    fs::write(fix.library.path().join("clip.m4v"), b"m4v").unwrap();
+    fs::write(fix.library.path().join("photo.heic"), b"heic").unwrap();
+    fs::write(fix.library.path().join("photo.png"), b"png").unwrap();
+    fs::write(fix.library.path().join("photo.dng"), b"dng").unwrap();
+    let before = snapshot(fix.library.path());
+    let token = device_token(&fix);
+
+    let full = get(fix.server.port, "/v1/media?path=clip.mov", Some(&token));
+    assert_eq!(full.status, 200, "{}", full.text());
+    assert_eq!(full.content_type, "video/quicktime");
+    assert_eq!(full.header("Accept-Ranges"), Some("bytes"));
+    assert_eq!(full.header("Content-Length"), Some("100"));
+    assert_eq!(full.body, bytes);
+
+    let head = request_extra(
+        fix.server.port,
+        "HEAD",
+        "/v1/media?path=clip.mov",
+        Some(&token),
+        &[],
+        "",
+        false,
+    );
+    assert_eq!(head.status, 200, "{}", head.text());
+    assert_eq!(head.header("Content-Length"), Some("100"));
+    assert_eq!(head.header("Accept-Ranges"), Some("bytes"));
+    assert_eq!(head.content_type, "video/quicktime");
+    assert!(head.body.is_empty());
+
+    let partial = request_extra(
+        fix.server.port,
+        "GET",
+        "/v1/media?path=clip.mov",
+        Some(&token),
+        &[("Range", "bytes=0-9")],
+        "",
+        true,
+    );
+    assert_eq!(partial.status, 206, "{}", partial.text());
+    assert_eq!(partial.body, bytes[..10]);
+    assert_eq!(partial.header("Content-Range"), Some("bytes 0-9/100"));
+    assert_eq!(partial.header("Content-Length"), Some("10"));
+    assert_eq!(partial.header("Accept-Ranges"), Some("bytes"));
+
+    let open = request_extra(
+        fix.server.port,
+        "GET",
+        "/v1/media?path=clip.mov",
+        Some(&token),
+        &[("Range", "bytes=10-")],
+        "",
+        true,
+    );
+    assert_eq!(open.status, 206, "{}", open.text());
+    assert_eq!(open.body, bytes[10..]);
+    assert_eq!(open.header("Content-Range"), Some("bytes 10-99/100"));
+    assert_eq!(open.header("Content-Length"), Some("90"));
+
+    let invalid = request_extra(
+        fix.server.port,
+        "GET",
+        "/v1/media?path=clip.mov",
+        Some(&token),
+        &[("Range", "bytes=100-120")],
+        "",
+        true,
+    );
+    assert_eq!(invalid.status, 416, "{}", invalid.text());
+    assert_eq!(invalid.header("Content-Range"), Some("bytes */100"));
+    assert_eq!(invalid.header("Accept-Ranges"), Some("bytes"));
+
+    let backwards = request_extra(
+        fix.server.port,
+        "GET",
+        "/v1/media?path=clip.mov",
+        Some(&token),
+        &[("Range", "bytes=50-10")],
+        "",
+        true,
+    );
+    assert_eq!(backwards.status, 416, "{}", backwards.text());
+
+    assert_eq!(
+        get(fix.server.port, "/v1/media?path=clip.mp4", Some(&token)).content_type,
+        "video/mp4"
+    );
+    assert_eq!(
+        get(fix.server.port, "/v1/media?path=clip.m4v", Some(&token)).content_type,
+        "video/mp4"
+    );
+    assert_eq!(
+        get(fix.server.port, "/v1/media?path=photo.heic", Some(&token)).content_type,
+        "image/heic"
+    );
+    assert_eq!(
+        get(fix.server.port, "/v1/media?path=photo.png", Some(&token)).content_type,
+        "image/png"
+    );
+    assert_eq!(
+        get(fix.server.port, "/v1/media?path=photo.dng", Some(&token)).content_type,
+        "application/octet-stream"
+    );
+    assert_eq!(snapshot(fix.library.path()), before);
+}
+
+#[test]
+fn sidecars_merge_metadata_and_leave_the_library_unchanged() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let photo = b"not-a-real-photo";
+    fs::create_dir(fix.library.path().join("2020")).unwrap();
+    fs::write(fix.library.path().join("2020/IMG_0001.jpg"), photo).unwrap();
+    let albumen = br#"{"caption":"Dawn at the river","keywords":["trip","dawn"],"rating":4,"restored_date":"2020-05-20","gps":{"lat":37.5,"lon":-122.25}}"#;
+    let xmp = br#"<?xml version="1.0"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/">
+  <dc:description><rdf:Alt><rdf:li xml:lang="x-default">From xmp</rdf:li></rdf:Alt></dc:description>
+  <dc:subject><rdf:Bag><rdf:li>river</rdf:li><rdf:li>dawn</rdf:li></rdf:Bag></dc:subject>
+  <xmp:Rating>5</xmp:Rating>
+ </rdf:Description>
+</x:xmpmeta>"#;
+    let aae =
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist><string>adjustment</string></plist>";
+    fs::write(
+        fix.library.path().join("2020/IMG_0001.jpg.albumen.json"),
+        albumen,
+    )
+    .unwrap();
+    fs::write(fix.library.path().join("2020/IMG_0001.xmp"), xmp).unwrap();
+    let takeout = br#"{"title":"IMG_0001.jpg","photoTakenTime":{"timestamp":"1590000000"},"geoData":{"latitude":1.0,"longitude":2.0}}"#;
+    fs::write(fix.library.path().join("2020/IMG_0001.AAE"), aae).unwrap();
+    fs::write(fix.library.path().join("2020/IMG_0001.jpg.json"), takeout).unwrap();
+    let before = snapshot(fix.library.path());
+    let token = device_token(&fix);
+    let reply = get(
+        fix.server.port,
+        "/v1/sidecars?path=2020%2FIMG_0001.jpg",
+        Some(&token),
+    );
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let value = reply.json();
+    assert_eq!(value["relative_path"], "2020/IMG_0001.jpg");
+    assert_eq!(value["size"], photo.len() as u64);
+    assert_eq!(value["sha256"], sha256_hex(photo));
+    assert_eq!(value["caption"], "Dawn at the river");
+    assert_eq!(value["rating"], 4);
+    assert_eq!(value["restored_date"], "2020-05-20");
+    assert_eq!(value["gps"]["lat"], 37.5);
+    assert_eq!(value["gps"]["lon"], -122.25);
+    let keywords = value["keywords"].as_array().unwrap();
+    assert!(keywords.iter().any(|item| item.as_str() == Some("trip")));
+    assert!(keywords.iter().any(|item| item.as_str() == Some("river")));
+    let sidecars = value["sidecars"].as_array().unwrap();
+    let kinds: Vec<&str> = sidecars
+        .iter()
+        .map(|item| item["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"albumen_json"), "{kinds:?}");
+    assert!(kinds.contains(&"xmp"), "{kinds:?}");
+    assert!(kinds.contains(&"aae"), "{kinds:?}");
+    assert!(kinds.contains(&"takeout_json"), "{kinds:?}");
+    let albumen_row = sidecars
+        .iter()
+        .find(|item| item["kind"] == "albumen_json")
+        .unwrap();
+    assert_eq!(albumen_row["filename"], "IMG_0001.jpg.albumen.json");
+    assert_eq!(albumen_row["size_bytes"], albumen.len() as u64);
+    assert_eq!(albumen_row["sha256"], sha256_hex(albumen));
+    assert!(albumen_row["preview"]
+        .as_str()
+        .unwrap()
+        .contains("Dawn at the river"));
+    let aae_row = sidecars.iter().find(|item| item["kind"] == "aae").unwrap();
+    assert_eq!(aae_row["filename"], "IMG_0001.AAE");
+    assert_eq!(aae_row["sha256"], sha256_hex(aae));
+    assert_eq!(snapshot(fix.library.path()), before);
+
+    for path in [
+        "/v1/sidecars?path=..%2Fsecret",
+        "/v1/sidecars?path=%2Fetc%2Fpasswd",
+        "/v1/sidecars?path=2020%2F..%2Fsecret",
+    ] {
+        let reply = get(fix.server.port, path, Some(&token));
+        assert!(
+            reply.status == 400 || reply.status == 403,
+            "{path} -> {} {}",
+            reply.status,
+            reply.text()
+        );
+    }
+    assert_eq!(snapshot(fix.library.path()), before);
+}
+
+#[test]
+fn annotations_round_trip_in_the_data_folder() {
+    let library = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(library.path().join("a.jpg"), b"photo-a").unwrap();
+    let before = snapshot(library.path());
+    let key = albumen_mcp::library_scan::library_key(library.path());
+    let stored = home.path().join("annotations").join(format!("{key}.json"));
+
+    let token = {
+        let server =
+            albumen_mcp::lan::start(library.path(), home.path(), LanOptions::testing(vec![]))
+                .unwrap();
+        let fix = Fixture {
+            library: tempfile::tempdir().unwrap(),
+            home: tempfile::tempdir().unwrap(),
+            server,
+        };
+        // Pair against the server that owns `library`, not the unused temps.
+        let token = device_token(&fix);
+        let missing = post(
+            fix.server.port,
+            "/v1/annotations",
+            Some(&token),
+            &json!({"path": "a.jpg", "rating": 6}).to_string(),
+        );
+        assert_eq!(missing.status, 400, "{}", missing.text());
+        assert!(!stored.exists());
+        let climbed = post(
+            fix.server.port,
+            "/v1/annotations",
+            Some(&token),
+            &json!({"path": "../secret", "favorite": true}).to_string(),
+        );
+        assert!(
+            climbed.status == 400 || climbed.status == 403,
+            "{}",
+            climbed.text()
+        );
+        assert!(!stored.exists());
+        let saved = post(
+            fix.server.port,
+            "/v1/annotations",
+            Some(&token),
+            &json!({"path": "a.jpg", "favorite": true}).to_string(),
+        );
+        assert_eq!(saved.status, 200, "{}", saved.text());
+        assert_eq!(saved.json()["favorite"], true);
+        assert!(saved.json()["updated"].as_str().unwrap().ends_with('Z'));
+        let rated = post(
+            fix.server.port,
+            "/v1/annotations",
+            Some(&token),
+            &json!({"path": "a.jpg", "rating": 4}).to_string(),
+        );
+        assert_eq!(rated.status, 200, "{}", rated.text());
+        assert_eq!(rated.json()["favorite"], true);
+        assert_eq!(rated.json()["rating"], 4);
+        let listed = get(fix.server.port, "/v1/annotations", Some(&token));
+        assert_eq!(listed.status, 200, "{}", listed.text());
+        assert_eq!(listed.json()["items"]["a.jpg"]["favorite"], true);
+        assert_eq!(listed.json()["items"]["a.jpg"]["rating"], 4);
+        assert!(
+            stored.is_file(),
+            "annotations were not stored in the data folder"
+        );
+        assert!(stored.starts_with(home.path()));
+        let on_disk: Value = serde_json::from_slice(&fs::read(&stored).unwrap()).unwrap();
+        assert_eq!(on_disk["items"]["a.jpg"]["favorite"], true);
+        assert_eq!(on_disk["items"]["a.jpg"]["rating"], 4);
+        assert_eq!(snapshot(library.path()), before);
+        token
+    };
+
+    let server =
+        albumen_mcp::lan::start(library.path(), home.path(), LanOptions::testing(vec![])).unwrap();
+    let listed = get(server.port, "/v1/annotations", Some(&token));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert_eq!(listed.json()["items"]["a.jpg"]["favorite"], true);
+    assert_eq!(listed.json()["items"]["a.jpg"]["rating"], 4);
+    assert_eq!(snapshot(library.path()), before);
+    drop(server);
 }

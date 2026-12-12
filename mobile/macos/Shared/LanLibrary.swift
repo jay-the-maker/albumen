@@ -333,6 +333,38 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/media", token: token, query: [("path", path)], timeout: 60)
     }
 
+    static func sidecars(base: String, token: String, path: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/sidecars", token: token, query: [("path", path)], timeout: 20)
+    }
+
+    static func annotations(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/annotations", token: token, timeout: 20)
+    }
+
+    static func updateAnnotation(
+        base: String,
+        token: String,
+        path: String,
+        favorite: Bool?,
+        rating: Int?
+    ) -> URLRequest? {
+        guard let url = endpoint(base: base, path: "/v1/annotations") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var body: [String: Any] = ["path": path]
+        if let favorite {
+            body["favorite"] = favorite
+        }
+        if let rating {
+            body["rating"] = rating
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     static func pair(base: String, pairingToken: String, deviceName: String) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/pair") else { return nil }
         var request = URLRequest(url: url)

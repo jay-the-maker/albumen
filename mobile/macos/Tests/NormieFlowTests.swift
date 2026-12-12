@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import XCTest
+@testable import AlbumenFolder
+
+final class NormieFlowTests: XCTestCase {
+    func testSha256MatchesTheKnownVectors() {
+        XCTAssertEqual(
+            Sha256Hasher.hex(Data()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
+        XCTAssertEqual(
+            Sha256Hasher.hex(Data("abc".utf8)),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+    }
+
+    func testLibraryKeyCleansThePath() {
+        XCTAssertEqual(LibraryIdentity.canonical("/photos/./raid/../raid"), "/photos/raid")
+        XCTAssertEqual(LibraryIdentity.canonical("/photos/raid/"), "/photos/raid")
+        let key = LibraryIdentity.key("/photos/raid")
+        XCTAssertEqual(key.count, 64)
+        XCTAssertEqual(LibraryIdentity.key("/photos/./raid/../raid"), key)
+        XCTAssertNotEqual(LibraryIdentity.key("/photos/other"), key)
+    }
+
+    func testAnnotationsPersistBesideTheDataFolder() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-marks-\(UUID().uuidString)", isDirectory: true)
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-lib-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            try? FileManager.default.removeItem(at: library)
+        }
+        let photo = library.appendingPathComponent("2020/a.jpg")
+        try FileManager.default.createDirectory(at: photo.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("photo".utf8).write(to: photo)
+        let before = try directorySnapshot(library)
+
+        XCTAssertThrowsError(
+            try AnnotationStore.update(
+                dataRoot: root,
+                libraryPath: library.path,
+                relativePath: "../secret",
+                favorite: true,
+                rating: nil
+            )
+        ) { error in
+            XCTAssertEqual(error as? AnnotationError, .path)
+        }
+        XCTAssertThrowsError(
+            try AnnotationStore.update(
+                dataRoot: root,
+                libraryPath: library.path,
+                relativePath: "2020/a.jpg",
+                favorite: nil,
+                rating: 6
+            )
+        ) { error in
+            XCTAssertEqual(error as? AnnotationError, .rating)
+        }
+        XCTAssertThrowsError(
+            try AnnotationStore.update(
+                dataRoot: library,
+                libraryPath: library.path,
+                relativePath: "2020/a.jpg",
+                favorite: true,
+                rating: nil
+            )
+        ) { error in
+            XCTAssertEqual(error as? AnnotationError, .insideLibrary)
+        }
+
+        let saved = try AnnotationStore.update(
+            dataRoot: root,
+            libraryPath: library.path,
+            relativePath: "2020/a.jpg",
+            favorite: true,
+            rating: nil
+        )
+        XCTAssertTrue(saved.favorite)
+        XCTAssertNil(saved.rating)
+        let rated = try AnnotationStore.update(
+            dataRoot: root,
+            libraryPath: library.path,
+            relativePath: "2020/a.jpg",
+            favorite: nil,
+            rating: 4
+        )
+        XCTAssertTrue(rated.favorite)
+        XCTAssertEqual(rated.rating, 4)
+        XCTAssertFalse(rated.updated.isEmpty)
+        let loaded = AnnotationStore.load(dataRoot: root, libraryPath: library.path)
+        XCTAssertEqual(loaded["2020/a.jpg"]?.favorite, true)
+        XCTAssertEqual(loaded["2020/a.jpg"]?.rating, 4)
+        let file = AnnotationStore.file(dataRoot: root, libraryPath: library.path)
+        XCTAssertTrue(file.path.hasPrefix(root.path))
+        XCTAssertFalse(file.path.hasPrefix(library.path))
+        XCTAssertEqual(try directorySnapshot(library), before)
+
+        let roundTrip = try JSONSerialization.data(withJSONObject: [
+            "items": [
+                "2020/a.jpg": ["favorite": true, "rating": 4, "updated": rated.updated],
+            ],
+        ])
+        XCTAssertEqual(AnnotationDecoder.items(from: roundTrip)["2020/a.jpg"]?.rating, 4)
+        let one = try JSONSerialization.data(withJSONObject: [
+            "path": "2020/a.jpg", "favorite": true, "rating": 4, "updated": rated.updated,
+        ])
+        XCTAssertEqual(AnnotationDecoder.record(from: one)?.mark.favorite, true)
+    }
+
+    func testSidecarsAreReadWithoutWritingTheLibrary() throws {
+        let library = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-side-\(UUID().uuidString)", isDirectory: true)
+        let folder = library.appendingPathComponent("2020", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: library) }
+        let photo = Data("not-a-real-photo".utf8)
+        let albumen = Data(#"{"caption":"Dawn at the river","keywords":["trip","dawn"],"rating":4,"restored_date":"2020-05-20","gps":{"lat":37.5,"lon":-122.25}}"#.utf8)
+        let xmp = Data("""
+        <x:xmpmeta xmlns:x="adobe:ns:meta/">
+         <rdf:Description>
+          <dc:description><rdf:Alt><rdf:li>From xmp</rdf:li></rdf:Alt></dc:description>
+          <dc:subject><rdf:Bag><rdf:li>river</rdf:li></rdf:Bag></dc:subject>
+          <xmp:Rating>5</xmp:Rating>
+         </rdf:Description>
+        </x:xmpmeta>
+        """.utf8)
+        let aae = Data("<?xml version=\"1.0\"?><plist><string>adjustment</string></plist>".utf8)
+        try photo.write(to: folder.appendingPathComponent("IMG_0001.jpg"))
+        try albumen.write(to: folder.appendingPathComponent("IMG_0001.jpg.albumen.json"))
+        try xmp.write(to: folder.appendingPathComponent("IMG_0001.xmp"))
+        try aae.write(to: folder.appendingPathComponent("IMG_0001.AAE"))
+        let before = try directorySnapshot(library)
+
+        let report = try XCTUnwrap(SidecarInspect.read(libraryRoot: library, relativePath: "2020/IMG_0001.jpg"))
+        XCTAssertEqual(report.caption, "Dawn at the river")
+        XCTAssertEqual(report.rating, 4)
+        XCTAssertEqual(report.restoredDate, "2020-05-20")
+        XCTAssertEqual(report.latitude ?? 0, 37.5, accuracy: 0.0001)
+        XCTAssertEqual(report.longitude ?? 0, -122.25, accuracy: 0.0001)
+        XCTAssertTrue(report.keywords.contains("trip"))
+        XCTAssertTrue(report.keywords.contains("river"))
+        XCTAssertEqual(report.sha256, Sha256Hasher.hex(photo))
+        let kinds = report.sidecars.map(\.kind)
+        XCTAssertTrue(kinds.contains("albumen_json"))
+        XCTAssertTrue(kinds.contains("xmp"))
+        XCTAssertTrue(kinds.contains("aae"))
+        let albumenRow = try XCTUnwrap(report.sidecars.first { $0.kind == "albumen_json" })
+        XCTAssertEqual(albumenRow.sha256, Sha256Hasher.hex(albumen))
+        XCTAssertEqual(albumenRow.filename, "IMG_0001.jpg.albumen.json")
+        XCTAssertTrue(albumenRow.preview.contains("Dawn at the river"))
+        let aaeRow = try XCTUnwrap(report.sidecars.first { $0.kind == "aae" })
+        XCTAssertEqual(aaeRow.sha256, Sha256Hasher.hex(aae))
+        XCTAssertEqual(try directorySnapshot(library), before)
+        XCTAssertNil(SidecarInspect.read(libraryRoot: library, relativePath: "../secret"))
+        XCTAssertNil(SidecarInspect.read(libraryRoot: library, relativePath: "2020/../../secret"))
+        XCTAssertEqual(try directorySnapshot(library), before)
+    }
+
+    func testSearchFiltersFavoritesDatesAndNamesOffTheCatalog() {
+        let dawn = LibraryPhoto(
+            id: "2020/Trip/dawn.jpg",
+            name: "dawn.jpg",
+            date: nil,
+            day: "2020-03-02",
+            fileURL: nil,
+            assetLocalID: nil
+        )
+        let night = LibraryPhoto(
+            id: "2019/night.jpg",
+            name: "night.jpg",
+            date: nil,
+            day: "2019-11-01",
+            fileURL: nil,
+            assetLocalID: nil
+        )
+        let marks = [
+            dawn.id: PhotoMark(favorite: true, rating: 4, updated: "2020-03-02T00:00:00Z"),
+        ]
+        let photos = [dawn, night]
+        let favorites = LibrarySearch.photos(photos, marks: marks, query: LibrarySearch.Query(text: "", favoritesOnly: true))
+        XCTAssertEqual(favorites.map(\.id), [dawn.id])
+        let byWord = LibrarySearch.photos(photos, marks: marks, query: LibrarySearch.Query(text: "favorites", favoritesOnly: false))
+        XCTAssertEqual(byWord.map(\.id), [dawn.id])
+        let byYear = LibrarySearch.photos(photos, marks: marks, query: LibrarySearch.Query(text: "2019", favoritesOnly: false))
+        XCTAssertEqual(byYear.map(\.id), [night.id])
+        let byMonth = LibrarySearch.photos(photos, marks: marks, query: LibrarySearch.Query(text: "march", favoritesOnly: false))
+        XCTAssertEqual(byMonth.map(\.id), [dawn.id])
+        let byFolder = LibrarySearch.photos(photos, marks: marks, query: LibrarySearch.Query(text: "trip", favoritesOnly: false))
+        XCTAssertEqual(byFolder.map(\.id), [dawn.id])
+        let byStars = LibrarySearch.photos(photos, marks: marks, query: LibrarySearch.Query(text: "4 stars", favoritesOnly: false))
+        XCTAssertEqual(byStars.map(\.id), [dawn.id])
+        let events = [
+            LibraryEvent(day: "2020-03-02", photos: [dawn]),
+            LibraryEvent(day: "2019-11-01", photos: [night]),
+        ]
+        let kept = LibrarySearch.events(events, marks: marks, query: LibrarySearch.Query(text: "", favoritesOnly: true))
+        XCTAssertEqual(kept.map(\.day), ["2020-03-02"])
+    }
+
+    func testRemotePlaybackCarriesTheBearer() throws {
+        XCTAssertTrue(MediaPlayback.isVideo(name: "clip.MOV"))
+        XCTAssertFalse(MediaPlayback.isVideo(name: "still.jpg"))
+        XCTAssertEqual(MediaPlayback.httpHeaderFieldsKey, "AVURLAssetHTTPHeaderFieldsKey")
+        XCTAssertEqual(
+            MediaPlayback.assetHeaderFields(token: "device-token"),
+            ["Authorization": "Bearer device-token"]
+        )
+        let media = try XCTUnwrap(
+            RemoteLibraryRequest.media(base: "http://198.51.100.8:9", token: "device-token", path: "2020/clip.mov")
+        )
+        XCTAssertEqual(media.url?.absoluteString, "http://198.51.100.8:9/v1/media?path=2020%2Fclip.mov")
+        XCTAssertEqual(media.value(forHTTPHeaderField: "Authorization"), "Bearer device-token")
+        let sidecars = try XCTUnwrap(
+            RemoteLibraryRequest.sidecars(base: "http://198.51.100.8:9/", token: "device-token", path: "2020/a.jpg")
+        )
+        XCTAssertEqual(sidecars.url?.path, "/v1/sidecars")
+        XCTAssertEqual(sidecars.value(forHTTPHeaderField: "Authorization"), "Bearer device-token")
+        let update = try XCTUnwrap(
+            RemoteLibraryRequest.updateAnnotation(
+                base: "http://198.51.100.8:9",
+                token: "device-token",
+                path: "2020/a.jpg",
+                favorite: true,
+                rating: 4
+            )
+        )
+        XCTAssertEqual(update.httpMethod, "POST")
+        let body = try XCTUnwrap(update.httpBody)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertEqual(object["path"] as? String, "2020/a.jpg")
+        XCTAssertEqual(object["favorite"] as? Bool, true)
+        XCTAssertEqual(object["rating"] as? Int, 4)
+    }
+
+    private func directorySnapshot(_ root: URL) throws -> [String: Data] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [:] }
+        var files: [String: Data] = [:]
+        for case let url as URL in enumerator {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            let relative = url.path.replacingOccurrences(of: root.path, with: "")
+            files[relative] = try Data(contentsOf: url)
+        }
+        return files
+    }
+}
