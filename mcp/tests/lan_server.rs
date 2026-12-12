@@ -1147,8 +1147,53 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
     let listed_json = listed.json();
     assert_eq!(listed_json["device"]["device_id"], "this");
     assert_eq!(listed_json["device"]["roles"]["archive"], true);
+    let folder = fix
+        .library
+        .path()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_ne!(listed_json["device"]["device_name"], folder);
+    assert_eq!(
+        listed_json["device"]["device_name"],
+        albumen_mcp::roles::host_name()
+    );
+    assert_eq!(
+        listed_json["device"]["device_type"],
+        albumen_mcp::roles::host_type()
+    );
+    assert!(listed_json["device"]["archive_directory"].is_null());
     assert_eq!(listed_json["devices"][0]["device_id"], device_id);
     assert_eq!(listed_json["devices"][0]["roles"]["source"], true);
+    assert_eq!(listed_json["devices"][0]["device_type"], "iphone");
+    assert_eq!(
+        listed_json["devices"][0]["source_directory"],
+        "Photos library"
+    );
+
+    let named = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({
+            "device_id": "this",
+            "device_name": "Studio Mac",
+            "device_type": "mac",
+            "archive_directory": "/archives/photos",
+            "roles": {"archive": true, "source": false, "viewer": true}
+        })
+        .to_string(),
+    );
+    assert_eq!(named.status, 200, "{}", named.text());
+    let named_json = named.json();
+    assert_eq!(named_json["device"]["device_name"], "Studio Mac");
+    assert_eq!(named_json["device"]["device_type"], "mac");
+    assert_eq!(
+        named_json["device"]["archive_directory"],
+        "/archives/photos"
+    );
+    assert_ne!(named_json["device"]["device_name"], folder);
 
     let ready = post(fix.server.port, "/v1/originals", Some(&token), "{}");
     assert_eq!(ready.status, 200, "{}", ready.text());

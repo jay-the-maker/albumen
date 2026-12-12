@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
 /// What one device is allowed to do. The three choices combine.
 struct DeviceRoles: Codable, Equatable, Sendable {
@@ -36,17 +39,23 @@ enum RoleGate {
     }
 
     /// A line for the backup section, or nil when this device is not sending.
+    /// The name is the archive computer, not a photo folder.
     static func backupStatus(
         source: DeviceRoles,
         archive: DeviceRoles,
         archiveName: String,
+        archiveDirectory: String?,
         backedUp: Bool
     ) -> String? {
         guard source.source, archive.archive else { return nil }
+        let name = archiveName.isEmpty ? "your archive" : archiveName
+        let directory = archiveDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if directory.isEmpty {
+            return "Choose an archive directory on \(name) to start backing up"
+        }
         if backedUp {
             return "Backed up"
         }
-        let name = archiveName.isEmpty ? "your archive" : archiveName
         return "Ready to send new photos & videos to \(name)"
     }
 
@@ -57,15 +66,36 @@ enum DeviceRoleStore {
     static let fileName = "device-roles.json"
 
     static func load(directory: URL, fallback: DeviceRoles) -> DeviceRoles {
-        let file = directory.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: file),
-              let roles = try? JSONDecoder().decode(DeviceRoles.self, from: data)
-        else { return fallback }
-        return roles
+        loadProfile(directory: directory, fallback: fallback).roles
     }
 
     static func save(_ roles: DeviceRoles, directory: URL) throws {
-        let data = try JSONEncoder().encode(roles)
+        var profile = loadProfile(directory: directory, fallback: roles)
+        profile.roles = roles
+        try saveProfile(profile, directory: directory)
+    }
+
+    static func loadProfile(directory: URL, fallback: DeviceRoles) -> DeviceProfile {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return DeviceProfile(
+                id: "this",
+                deviceName: DeviceIdentity.machineName,
+                deviceType: DeviceIdentity.machineType,
+                roles: fallback,
+                archiveDirectory: nil,
+                sourceDirectory: nil,
+                viewerLibrary: nil
+            )
+        }
+        return DeviceProfile.parse(object, id: "this", fallbackType: DeviceIdentity.machineType, fallbackName: DeviceIdentity.machineName, fallbackRoles: fallback)
+    }
+
+    static func saveProfile(_ profile: DeviceProfile, directory: URL) throws {
+        let object = profile.object()
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
         let file = directory.appendingPathComponent(fileName)
         let temporary = directory.appendingPathComponent(".\(fileName).\(UUID().uuidString).tmp")
         try data.write(to: temporary, options: .atomic)
@@ -77,48 +107,187 @@ enum DeviceRoleStore {
     }
 }
 
+struct DeviceProfile: Equatable, Identifiable {
+    var id: String
+    var deviceName: String
+    var deviceType: String
+    var roles: DeviceRoles
+    var archiveDirectory: String?
+    var sourceDirectory: String?
+    var viewerLibrary: String?
+
+    var headline: String {
+        "\(deviceName) · \(DeviceIdentity.label(deviceType))"
+    }
+
+    func object() -> [String: Any] {
+        var body: [String: Any] = [
+            "device_name": deviceName,
+            "device_type": deviceType,
+            "archive": roles.archive,
+            "source": roles.source,
+            "viewer": roles.viewer,
+            "roles": roles.object,
+        ]
+        body["archive_directory"] = archiveDirectory ?? NSNull()
+        body["source_directory"] = sourceDirectory ?? NSNull()
+        return body
+    }
+
+    static func parse(
+        _ object: [String: Any],
+        id: String,
+        fallbackType: String,
+        fallbackName: String,
+        fallbackRoles: DeviceRoles
+    ) -> DeviceProfile {
+        let nested = object["roles"] as? [String: Any]
+        let roles = DeviceDirectory.roles(nested ?? object) ?? fallbackRoles
+        let name = DeviceDirectory.text(object, "device_name")
+            ?? DeviceDirectory.text(object, "name")
+            ?? fallbackName
+        let kind = DeviceIdentity.canonical(DeviceDirectory.text(object, "device_type") ?? "") ?? fallbackType
+        return DeviceProfile(
+            id: id,
+            deviceName: name,
+            deviceType: kind,
+            roles: roles,
+            archiveDirectory: DeviceDirectory.text(object, "archive_directory"),
+            sourceDirectory: DeviceDirectory.text(object, "source_directory"),
+            viewerLibrary: DeviceDirectory.text(object, "viewer_library")
+        )
+    }
+}
+
 struct DeviceDirectory: Equatable {
-    var hostName: String
-    var host: DeviceRoles
-    var phoneID: String
-    var phoneName: String
-    var phone: DeviceRoles
+    var host: DeviceProfile
+    var paired: [DeviceProfile]
 
     static func parse(_ data: Data) -> DeviceDirectory? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let host = object["device"] as? [String: Any]
         else { return nil }
-        let hostRoles = roles(host["roles"]) ?? .macLibrary
-        let name = (host["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "This Mac"
-        var phoneID = ""
-        var phoneName = "iPhone"
-        var phone = DeviceRoles.pairedPhone
-        if let rows = object["devices"] as? [Any],
-           let first = rows.first as? [String: Any] {
-            phoneID = first["device_id"] as? String ?? ""
-            phoneName = (first["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "iPhone"
-            phone = roles(first["roles"]) ?? .pairedPhone
-        }
-        return DeviceDirectory(
-            hostName: name,
-            host: hostRoles,
-            phoneID: phoneID,
-            phoneName: phoneName,
-            phone: phone
+        let hostProfile = DeviceProfile.parse(
+            host,
+            id: "this",
+            fallbackType: "mac",
+            fallbackName: "This Mac",
+            fallbackRoles: .macLibrary
         )
+        var paired: [DeviceProfile] = []
+        if let rows = object["devices"] as? [Any] {
+            for row in rows {
+                guard let item = row as? [String: Any] else { continue }
+                let id = text(item, "device_id") ?? ""
+                guard !id.isEmpty else { continue }
+                paired.append(
+                    DeviceProfile.parse(
+                        item,
+                        id: id,
+                        fallbackType: "iphone",
+                        fallbackName: "iPhone",
+                        fallbackRoles: .pairedPhone
+                    )
+                )
+            }
+        }
+        return DeviceDirectory(host: hostProfile, paired: paired)
     }
 
-    private static func roles(_ value: Any?) -> DeviceRoles? {
+    static func roles(_ value: Any?) -> DeviceRoles? {
         guard let object = value as? [String: Any] else { return nil }
         func flag(_ key: String, _ fallback: Bool) -> Bool {
             if let value = object[key] as? Bool { return value }
             if let value = object[key] as? NSNumber { return value.boolValue }
             return fallback
         }
+        guard object["archive"] != nil || object["source"] != nil || object["viewer"] != nil else {
+            return nil
+        }
         return DeviceRoles(
             archive: flag("archive", false),
             source: flag("source", false),
             viewer: flag("viewer", true)
         )
+    }
+
+    static func text(_ object: [String: Any], _ key: String) -> String? {
+        guard let value = object[key] as? String else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+enum DeviceIdentity {
+    static var machineName: String {
+        #if os(iOS)
+        let name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? "iPhone" : name
+        #elseif os(macOS)
+        if let name = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        return ProcessInfo.processInfo.hostName
+        #else
+        return ProcessInfo.processInfo.hostName
+        #endif
+    }
+
+    static var machineType: String {
+        #if os(iOS)
+        switch UIDevice.current.userInterfaceIdiom {
+        case .pad:
+            return "ipad"
+        default:
+            return "iphone"
+        }
+        #elseif os(macOS)
+        return "mac"
+        #else
+        return "linux"
+        #endif
+    }
+
+    static func canonical(_ text: String) -> String? {
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "mac", "macos":
+            return "mac"
+        case "iphone":
+            return "iphone"
+        case "ipad":
+            return "ipad"
+        case "windows":
+            return "windows"
+        case "linux":
+            return "linux"
+        case "android":
+            return "android"
+        case "nas":
+            return "nas"
+        default:
+            return nil
+        }
+    }
+
+    static func label(_ type: String) -> String {
+        switch type {
+        case "mac":
+            return "Mac"
+        case "iphone":
+            return "iPhone"
+        case "ipad":
+            return "iPad"
+        case "windows":
+            return "Windows"
+        case "linux":
+            return "Linux"
+        case "android":
+            return "Android"
+        case "nas":
+            return "NAS"
+        default:
+            return "Device"
+        }
     }
 }

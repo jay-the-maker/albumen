@@ -11,14 +11,31 @@ final class DeviceRolesTests: XCTestCase {
         XCTAssertFalse(RoleGate.acceptsOriginals(host: DeviceRoles(archive: false, source: false, viewer: true), caller: .pairedPhone))
         XCTAssertFalse(RoleGate.canBrowse(DeviceRoles(archive: false, source: true, viewer: false)))
         XCTAssertEqual(
-            RoleGate.backupStatus(source: .pairedPhone, archive: .macLibrary, archiveName: "Studio", backedUp: false),
-            "Ready to send new photos & videos to Studio"
+            RoleGate.backupStatus(
+                source: .pairedPhone,
+                archive: .macLibrary,
+                archiveName: "Studio Mac",
+                archiveDirectory: "/archives/photos",
+                backedUp: false
+            ),
+            "Ready to send new photos & videos to Studio Mac"
+        )
+        XCTAssertEqual(
+            RoleGate.backupStatus(
+                source: .pairedPhone,
+                archive: .macLibrary,
+                archiveName: "Studio Mac",
+                archiveDirectory: nil,
+                backedUp: false
+            ),
+            "Choose an archive directory on Studio Mac to start backing up"
         )
         XCTAssertNil(
             RoleGate.backupStatus(
                 source: DeviceRoles(archive: false, source: false, viewer: true),
                 archive: .macLibrary,
-                archiveName: "Studio",
+                archiveName: "Studio Mac",
+                archiveDirectory: "/archives/photos",
                 backedUp: false
             )
         )

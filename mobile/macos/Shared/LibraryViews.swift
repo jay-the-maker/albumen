@@ -3,6 +3,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import UniformTypeIdentifiers
 #if canImport(MapKit)
 import MapKit
 #endif
@@ -1626,69 +1627,66 @@ struct DeviceRoleToggles: View {
         _ detail: String,
         _ key: WritableKeyPath<DeviceRoles, Bool>
     ) -> some View {
-        Toggle(isOn: Binding(
-            get: { roles[keyPath: key] },
-            set: { value in
-                roles[keyPath: key] = value
-                changed(roles)
-            }
-        )) {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
                     .foregroundStyle(AlbumenTheme.ink)
                 Text(detail)
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            Spacer(minLength: 12)
+            Toggle("", isOn: Binding(
+                get: { roles[keyPath: key] },
+                set: { value in
+                    roles[keyPath: key] = value
+                    changed(roles)
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
         }
-        .toggleStyle(.switch)
     }
 }
 
 struct DevicesRolesSheet: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.dismiss) private var dismiss
-    @State private var host = DeviceRoles.macLibrary
-    @State private var phone = DeviceRoles.pairedPhone
-    @State private var phoneID = ""
-    @State private var phoneName = "iPhone"
-    @State private var hostName = "This Mac"
+    @State private var host = DeviceProfile(
+        id: "this",
+        deviceName: DeviceIdentity.machineName,
+        deviceType: DeviceIdentity.machineType,
+        roles: .macLibrary,
+        archiveDirectory: nil,
+        sourceDirectory: nil,
+        viewerLibrary: nil
+    )
+    @State private var paired: [DeviceProfile] = []
     @State private var backedUp = false
+    @State private var choosingArchive = false
+    @State private var choosingSource = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 22) {
                     Text("Devices & Roles")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(AlbumenTheme.ink)
-                    Text(hostName)
-                        .font(.headline)
-                        .foregroundStyle(AlbumenTheme.ink)
-                    DeviceRoleToggles(roles: $host) { updated in
-                        Task { await save(deviceID: "this", roles: updated) }
+                    deviceCard(profile: host, local: model.pairedDevice == nil) { updated in
+                        host.roles = updated
+                        Task { await save(host) }
                     }
-                    if !phoneID.isEmpty {
-                        Text(phoneName)
-                            .font(.headline)
-                            .foregroundStyle(AlbumenTheme.ink)
-                        DeviceRoleToggles(roles: $phone) { updated in
-                            Task { await save(deviceID: phoneID, roles: updated) }
-                        }
-                    } else if model.pairedDevice != nil {
-                        Text("This iPhone")
-                            .font(.headline)
-                            .foregroundStyle(AlbumenTheme.ink)
-                        DeviceRoleToggles(roles: $phone) { updated in
-                            Task { await save(deviceID: model.pairedDevice?.deviceID ?? phoneID, roles: updated) }
+                    ForEach(paired) { device in
+                        deviceCard(profile: device, local: model.pairedDevice?.deviceID == device.id) { updated in
+                            if let index = paired.firstIndex(where: { $0.id == device.id }) {
+                                paired[index].roles = updated
+                                Task { await save(paired[index]) }
+                            }
                         }
                     }
-                    if let line = RoleGate.backupStatus(
-                        source: model.pairedDevice == nil && phoneID.isEmpty ? host : phone,
-                        archive: host,
-                        archiveName: hostName,
-                        backedUp: backedUp
-                    ) {
+                    if let line = backupLine {
                         Text("Backup")
                             .font(.headline)
                             .foregroundStyle(AlbumenTheme.ink)
@@ -1708,18 +1706,160 @@ struct DevicesRolesSheet: View {
                 Button("Done") { dismiss() }
             }
         }
-        .frame(minWidth: 420, minHeight: 520)
+        .frame(minWidth: 480, minHeight: 560)
         .task { await reload() }
+        #if os(macOS)
+        .fileImporter(isPresented: $choosingArchive, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            host.archiveDirectory = url.path
+            Task { await save(host) }
+        }
+        .fileImporter(isPresented: $choosingSource, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+            guard case let .success(urls) = result, let url = urls.first else { return }
+            host.sourceDirectory = url.path
+            Task { await save(host) }
+        }
+        #endif
+    }
+
+    private var backupLine: String? {
+        let sender = model.pairedDevice == nil ? host : (paired.first { $0.id == model.pairedDevice?.deviceID } ?? host)
+        return RoleGate.backupStatus(
+            source: sender.roles,
+            archive: host.roles,
+            archiveName: host.deviceName,
+            archiveDirectory: host.archiveDirectory,
+            backedUp: backedUp
+        )
+    }
+
+    private func deviceCard(
+        profile: DeviceProfile,
+        local: Bool,
+        changed: @escaping (DeviceRoles) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text(profile.headline)
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(DeviceIdentity.label(profile.deviceType))
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
+                    .foregroundStyle(AlbumenTheme.ink)
+            }
+            DeviceRoleToggles(roles: binding(profile, changed: changed)) { _ in }
+            if profile.roles.archive {
+                directoryRow(
+                    title: "Archive directory",
+                    value: profile.archiveDirectory ?? "Not chosen yet",
+                    hint: "Originals are saved in year and day folders, YYYY/YYYY-MM-DD. Your browsed library stays read-only until you choose an archive directory.",
+                    choose: archiveChooser(local: local)
+                )
+            }
+            if profile.roles.source {
+                directoryRow(
+                    title: "Source",
+                    value: sourceValue(profile),
+                    hint: profile.deviceType == "iphone" || profile.deviceType == "ipad"
+                        ? "New photos and videos come from the Photos library."
+                        : "Choose the folder that holds new photos and videos.",
+                    choose: sourceChooser(local: local, type: profile.deviceType)
+                )
+            }
+            if profile.roles.viewer {
+                directoryRow(
+                    title: "Viewer",
+                    value: profile.viewerLibrary ?? "Paired library",
+                    hint: "This library is read only.",
+                    choose: nil
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func archiveChooser(local: Bool) -> (() -> Void)? {
+        #if os(macOS)
+        if local && model.pairedDevice == nil {
+            return { choosingArchive = true }
+        }
+        #endif
+        return nil
+    }
+
+    private func sourceChooser(local: Bool, type: String) -> (() -> Void)? {
+        #if os(macOS)
+        if local && model.pairedDevice == nil && type == "mac" {
+            return { choosingSource = true }
+        }
+        #endif
+        return nil
+    }
+
+    private func sourceValue(_ profile: DeviceProfile) -> String {
+        if let path = profile.sourceDirectory, !path.isEmpty {
+            return path
+        }
+        if profile.deviceType == "iphone" || profile.deviceType == "ipad" {
+            return "Photos library"
+        }
+        return "Not chosen yet"
+    }
+
+    private func directoryRow(title: String, value: String, hint: String, choose: (() -> Void)?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+            HStack(alignment: .firstTextBaseline) {
+                Text(value)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .textSelection(.enabled)
+                Spacer(minLength: 12)
+                if let choose {
+                    Button("Choose…", action: choose)
+                        .buttonStyle(.bordered)
+                }
+            }
+            Text(hint)
+                .font(.caption2)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func binding(_ profile: DeviceProfile, changed: @escaping (DeviceRoles) -> Void) -> Binding<DeviceRoles> {
+        Binding(
+            get: {
+                if profile.id == "this" {
+                    return host.roles
+                }
+                return paired.first { $0.id == profile.id }?.roles ?? profile.roles
+            },
+            set: { updated in
+                changed(updated)
+            }
+        )
     }
 
     private func reload() async {
+        if model.pairedDevice == nil {
+            host.deviceName = DeviceIdentity.machineName
+            host.deviceType = DeviceIdentity.machineType
+        }
         if let directory = try? AlbumenDataFolder.root() {
-            let fallback: DeviceRoles = model.pairedDevice == nil ? .macLibrary : .pairedPhone
-            let stored = DeviceRoleStore.load(directory: directory, fallback: fallback)
+            let stored = DeviceRoleStore.loadProfile(
+                directory: directory,
+                fallback: model.pairedDevice == nil ? .macLibrary : .pairedPhone
+            )
             if model.pairedDevice == nil {
                 host = stored
-            } else {
-                phone = stored
+                host.deviceName = DeviceIdentity.machineName
+                host.deviceType = "mac"
             }
         }
         guard let (base, token) = credentials(),
@@ -1729,37 +1869,43 @@ struct DevicesRolesSheet: View {
               let directory = DeviceDirectory.parse(data)
         else { return }
         host = directory.host
-        hostName = directory.hostName
-        if !directory.phoneID.isEmpty {
-            phoneID = directory.phoneID
-            phoneName = directory.phoneName
-            phone = directory.phone
+        paired = directory.paired
+        if model.pairedDevice == nil {
+            host.deviceName = DeviceIdentity.machineName
+            host.deviceType = "mac"
+            await save(host)
         }
     }
 
-    private func save(deviceID: String, roles: DeviceRoles) async {
+    private func save(_ profile: DeviceProfile) async {
         let ownID = model.pairedDevice?.deviceID ?? "this"
-        if deviceID == ownID {
+        if profile.id == ownID || (model.pairedDevice == nil && profile.id == "this") {
             if let directory = try? AlbumenDataFolder.root() {
-                try? DeviceRoleStore.save(roles, directory: directory)
+                try? DeviceRoleStore.saveProfile(profile, directory: directory)
             }
         }
         guard let (base, token) = credentials(),
-              let request = RemoteLibraryRequest.updateRoles(
+              let request = RemoteLibraryRequest.updateDevice(
                 base: base,
                 token: token,
-                deviceID: deviceID,
-                roles: roles
+                profile: profile
               )
         else { return }
         _ = try? await URLSession.shared.data(for: request)
-        if model.pairedDevice != nil, deviceID == ownID {
-            model.viewingPaused = !roles.viewer
-            if !roles.viewer {
+        if model.pairedDevice != nil, profile.id == ownID {
+            model.viewingPaused = !profile.roles.viewer
+            if !profile.roles.viewer {
                 model.status = RoleGate.viewerOff
             }
         }
-        await reload()
+        if let (base, token) = credentials(),
+           let request = RemoteLibraryRequest.devices(base: base, token: token),
+           let (data, response) = try? await URLSession.shared.data(for: request),
+           let http = response as? HTTPURLResponse, http.statusCode == 200,
+           let directory = DeviceDirectory.parse(data) {
+            host = directory.host
+            paired = directory.paired
+        }
     }
 
     private func credentials() -> (String, String)? {

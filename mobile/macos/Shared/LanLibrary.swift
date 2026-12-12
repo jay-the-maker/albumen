@@ -395,19 +395,25 @@ enum RemoteLibraryRequest {
         base: String,
         pairingToken: String,
         deviceName: String,
-        roles: DeviceRoles? = nil
+        roles: DeviceRoles? = nil,
+        deviceType: String? = nil
     ) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/pair") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let roles {
-            let body: [String: Any] = [
+        if roles != nil || deviceType != nil {
+            var body: [String: Any] = [
                 "token": pairingToken,
                 "device_name": deviceName,
-                "roles": roles.object,
             ]
+            if let roles {
+                body["roles"] = roles.object
+            }
+            if let deviceType {
+                body["device_type"] = deviceType
+            }
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         } else {
             let body: [String: String] = ["token": pairingToken, "device_name": deviceName]
@@ -421,13 +427,39 @@ enum RemoteLibraryRequest {
     }
 
     static func updateRoles(base: String, token: String, deviceID: String, roles: DeviceRoles) -> URLRequest? {
+        updateDevice(
+            base: base,
+            token: token,
+            profile: DeviceProfile(
+                id: deviceID,
+                deviceName: "",
+                deviceType: "",
+                roles: roles,
+                archiveDirectory: nil,
+                sourceDirectory: nil,
+                viewerLibrary: nil
+            ),
+            includeIdentity: false
+        )
+    }
+
+    static func updateDevice(base: String, token: String, profile: DeviceProfile, includeIdentity: Bool = true) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/devices/roles") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        let body: [String: Any] = ["device_id": deviceID, "roles": roles.object]
+        var body: [String: Any] = [
+            "device_id": profile.id,
+            "roles": profile.roles.object,
+        ]
+        if includeIdentity {
+            body["device_name"] = profile.deviceName
+            body["device_type"] = profile.deviceType
+            body["archive_directory"] = profile.archiveDirectory ?? NSNull()
+            body["source_directory"] = profile.sourceDirectory ?? NSNull()
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         return request
     }

@@ -22,28 +22,14 @@ struct StatusScreen: View {
                 Text("Albumen")
                     .font(.title)
                 Text("Copies originals to your receiver. Photos stay in the library.")
-                Toggle(isOn: archiveBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(DeviceRoles.archiveTitle)
-                        Text(DeviceRoles.archiveDetail).font(.caption)
-                    }
-                }
-                Toggle(isOn: sourceBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(DeviceRoles.sourceTitle)
-                        Text(DeviceRoles.sourceDetail).font(.caption)
-                    }
-                }
-                Toggle(isOn: viewerBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(DeviceRoles.viewerTitle)
-                        Text(DeviceRoles.viewerDetail).font(.caption)
-                    }
-                }
+                roleRow(DeviceRoles.archiveTitle, DeviceRoles.archiveDetail, archiveBinding)
+                roleRow(DeviceRoles.sourceTitle, DeviceRoles.sourceDetail, sourceBinding)
+                roleRow(DeviceRoles.viewerTitle, DeviceRoles.viewerDetail, viewerBinding)
                 if let line = RoleGate.backupStatus(
                     source: roles,
                     archive: .macLibrary,
-                    archiveName: endpoint.isEmpty ? "your archive" : endpoint,
+                    archiveName: "your Mac",
+                    archiveDirectory: endpoint.isEmpty ? nil : endpoint,
                     backedUp: status.contains("Failures 0.") && status.contains("Verified") && !status.contains("Verified 0 this run")
                 ) {
                     Text("Backup").font(.headline)
@@ -72,6 +58,19 @@ struct StatusScreen: View {
             if phase == .active {
                 reload()
             }
+        }
+    }
+
+    private func roleRow(_ title: String, _ detail: String, _ isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail).font(.caption)
+            }
+            Spacer(minLength: 12)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
         }
     }
 

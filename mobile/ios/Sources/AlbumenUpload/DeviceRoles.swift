@@ -42,13 +42,18 @@ public enum RoleGate {
         source: DeviceRoles,
         archive: DeviceRoles,
         archiveName: String,
+        archiveDirectory: String?,
         backedUp: Bool
     ) -> String? {
         guard source.source, archive.archive else { return nil }
+        let name = archiveName.isEmpty ? "your archive" : archiveName
+        let directory = archiveDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if directory.isEmpty {
+            return "Choose an archive directory on \(name) to start backing up"
+        }
         if backedUp {
             return "Backed up"
         }
-        let name = archiveName.isEmpty ? "your archive" : archiveName
         return "Ready to send new photos & videos to \(name)"
     }
 

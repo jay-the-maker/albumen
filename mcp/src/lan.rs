@@ -257,6 +257,9 @@ struct Device {
     created: String,
     token_hash: String,
     roles: crate::roles::DeviceRoles,
+    device_type: String,
+    archive_directory: Option<String>,
+    source_directory: Option<String>,
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<State>, shutdown: Arc<AtomicBool>) {
@@ -587,12 +590,33 @@ fn pair(body: &[u8], state: &State) -> Out {
         Ok(bytes) => base64url(&bytes),
         Err(err) => return fail(500, &err),
     };
+    let mut paired = crate::roles::DeviceProfile {
+        roles: crate::roles::from_value(value.get("roles"), crate::roles::DeviceRoles::phone()),
+        device_name: name.clone(),
+        device_type: value
+            .get("device_type")
+            .and_then(Value::as_str)
+            .and_then(crate::roles::canonical_type)
+            .unwrap_or("iphone")
+            .to_string(),
+        archive_directory: None,
+        source_directory: None,
+    };
+    paired = crate::roles::apply_profile(&paired, &value);
+    if paired.source_directory.is_none()
+        && (paired.device_type == "iphone" || paired.device_type == "ipad")
+    {
+        paired.source_directory = Some("Photos library".to_string());
+    }
     let device = Device {
         id: hex(&random_bytes(16).unwrap_or_else(|_| uuid_fallback())),
-        name,
+        name: paired.device_name.clone(),
         created: rfc3339(now),
         token_hash: sha256_hex(&device_token),
-        roles: crate::roles::from_value(value.get("roles"), crate::roles::DeviceRoles::phone()),
+        roles: paired.roles,
+        device_type: paired.device_type,
+        archive_directory: paired.archive_directory,
+        source_directory: paired.source_directory,
     };
     // A failed random id still has to be unique. `uuid_fallback` is process-local
     // and only used when the system random source is unavailable.
@@ -607,7 +631,7 @@ fn pair(body: &[u8], state: &State) -> Out {
         records.codes[index].used = false;
         return fail(500, &err);
     }
-    let host = crate::roles::load_local(&state.home);
+    let host = crate::roles::load_profile(&state.home);
     json_out(
         200,
         json!({
@@ -615,9 +639,21 @@ fn pair(body: &[u8], state: &State) -> Out {
             "token": device_token,
             "library_name": state.library_name,
             "roles": device_roles.to_json(),
-            "host_roles": host.to_json(),
+            "host_roles": host.roles.to_json(),
+            "device_name": name,
+            "device_type": device_type_of(&records.devices, &device_id),
+            "host_name": host.device_name,
+            "host_type": host.device_type,
         }),
     )
+}
+
+fn device_type_of(devices: &[Device], id: &str) -> String {
+    devices
+        .iter()
+        .find(|device| device.id == id)
+        .map(|device| device.device_type.clone())
+        .unwrap_or_else(|| "iphone".to_string())
 }
 
 fn library_info(state: &State) -> Out {
@@ -1048,31 +1084,44 @@ fn dispatch_devices(
 }
 
 fn devices_get(state: &State) -> Out {
-    let host = crate::roles::load_local(&state.home);
+    let host = crate::roles::load_profile(&state.home);
+    let library = state.library.display().to_string();
     let records = lock(&state.records);
     let devices: Vec<Value> = records
         .devices
         .iter()
-        .map(|device| {
-            json!({
-                "device_id": device.id,
-                "name": device.name,
-                "created": device.created,
-                "roles": device.roles.to_json(),
-            })
-        })
+        .map(|device| device_json(device, &library))
         .collect();
     json_out(
         200,
         json!({
             "device": {
                 "device_id": "this",
-                "name": state.library_name,
-                "roles": host.to_json(),
+                "name": host.device_name,
+                "device_name": host.device_name,
+                "device_type": host.device_type,
+                "roles": host.roles.to_json(),
+                "archive_directory": host.archive_directory,
+                "source_directory": host.source_directory,
+                "viewer_library": library,
             },
             "devices": devices,
         }),
     )
+}
+
+fn device_json(device: &Device, library: &str) -> Value {
+    json!({
+        "device_id": device.id,
+        "name": device.name,
+        "device_name": device.name,
+        "device_type": device.device_type,
+        "created": device.created,
+        "roles": device.roles.to_json(),
+        "archive_directory": device.archive_directory,
+        "source_directory": device.source_directory,
+        "viewer_library": library,
+    })
 }
 
 fn devices_roles_post(body: &[u8], state: &State) -> Out {
@@ -1080,17 +1129,21 @@ fn devices_roles_post(body: &[u8], state: &State) -> Out {
         Ok(value) => value,
         Err(_) => return fail(400, "device roles need JSON"),
     };
-    let Some(patch) = value.get("roles") else {
+    if value.get("roles").is_none()
+        && value.get("device_name").is_none()
+        && value.get("archive_directory").is_none()
+        && value.get("source_directory").is_none()
+    {
         return fail(400, "roles are required");
-    };
+    }
     let id = value
         .get("device_id")
         .and_then(Value::as_str)
         .unwrap_or("this");
     if id.is_empty() || id == "this" {
-        let host = crate::roles::load_local(&state.home);
-        let roles = crate::roles::from_value(Some(patch), host);
-        if let Err(err) = crate::roles::save_local(&state.home, roles) {
+        let host = crate::roles::load_profile(&state.home);
+        let profile = crate::roles::apply_profile(&host, &value);
+        if let Err(err) = crate::roles::save_profile(&state.home, &profile) {
             return fail(500, &err);
         }
         return devices_get(state);
@@ -1099,10 +1152,22 @@ fn devices_roles_post(body: &[u8], state: &State) -> Out {
     let Some(index) = records.devices.iter().position(|device| device.id == id) else {
         return fail(404, "that device is not paired");
     };
-    let previous = records.devices[index].roles;
-    records.devices[index].roles = crate::roles::from_value(Some(patch), previous);
+    let previous = records.devices[index].clone();
+    let current = crate::roles::DeviceProfile {
+        roles: previous.roles,
+        device_name: previous.name.clone(),
+        device_type: previous.device_type.clone(),
+        archive_directory: previous.archive_directory.clone(),
+        source_directory: previous.source_directory.clone(),
+    };
+    let profile = crate::roles::apply_profile(&current, &value);
+    records.devices[index].roles = profile.roles;
+    records.devices[index].name = profile.device_name;
+    records.devices[index].device_type = profile.device_type;
+    records.devices[index].archive_directory = profile.archive_directory;
+    records.devices[index].source_directory = profile.source_directory;
     if let Err(err) = save_devices(&state.home.join(DEVICES_FILE), &records.devices) {
-        records.devices[index].roles = previous;
+        records.devices[index] = previous;
         return fail(500, &err);
     }
     drop(records);
@@ -1311,20 +1376,20 @@ fn load_devices(path: &Path) -> Result<Vec<Device>, String> {
         let Some(token_hash) = row.get("token_hash").and_then(Value::as_str) else {
             continue;
         };
+        let profile = crate::roles::paired_profile(row);
         devices.push(Device {
             id: id.to_string(),
-            name: row
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("iPhone")
-                .to_string(),
+            name: profile.device_name,
             created: row
                 .get("created")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
             token_hash: token_hash.to_string(),
-            roles: crate::roles::from_device_row(row),
+            roles: profile.roles,
+            device_type: profile.device_type,
+            archive_directory: profile.archive_directory,
+            source_directory: profile.source_directory,
         });
     }
     Ok(devices)
@@ -1353,9 +1418,13 @@ fn save_devices(path: &Path, devices: &[Device]) -> Result<(), String> {
             json!({
                 "device_id": device.id,
                 "name": device.name,
+                "device_name": device.name,
+                "device_type": device.device_type,
                 "created": device.created,
                 "token_hash": device.token_hash,
                 "roles": device.roles.to_json(),
+                "archive_directory": device.archive_directory,
+                "source_directory": device.source_directory,
             })
         })
         .collect();

@@ -775,8 +775,9 @@ final class LibraryModel: ObservableObject {
         guard let request = RemoteLibraryRequest.pair(
             base: base,
             pairingToken: token,
-            deviceName: "iPhone",
-            roles: roles
+            deviceName: DeviceIdentity.machineName,
+            roles: roles,
+            deviceType: DeviceIdentity.machineType
         ) else {
             return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: nil))
         }

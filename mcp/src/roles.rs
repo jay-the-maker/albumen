@@ -54,19 +54,224 @@ pub fn local_file(home: &Path) -> PathBuf {
     home.join(LOCAL_FILE)
 }
 
+/// A device people can recognize, plus the folders that belong to its roles.
+///
+/// The name is the computer or phone, not a photo folder. An older file that
+/// has only the three role flags still loads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceProfile {
+    pub roles: DeviceRoles,
+    pub device_name: String,
+    pub device_type: String,
+    pub archive_directory: Option<String>,
+    pub source_directory: Option<String>,
+}
+
+impl DeviceProfile {
+    pub fn this_computer() -> Self {
+        Self {
+            roles: DeviceRoles::mac(),
+            device_name: host_name(),
+            device_type: host_type().to_string(),
+            archive_directory: None,
+            source_directory: None,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "archive": self.roles.archive,
+            "source": self.roles.source,
+            "viewer": self.roles.viewer,
+            "device_name": self.device_name,
+            "device_type": self.device_type,
+            "archive_directory": self.archive_directory,
+            "source_directory": self.source_directory,
+        })
+    }
+}
+
+pub fn host_type() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "mac",
+        "windows" => "windows",
+        "android" => "android",
+        "ios" => "iphone",
+        _ => "linux",
+    }
+}
+
+pub fn canonical_type(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "mac" | "macos" => Some("mac"),
+        "iphone" => Some("iphone"),
+        "ipad" => Some("ipad"),
+        "windows" => Some("windows"),
+        "linux" => Some("linux"),
+        "android" => Some("android"),
+        "nas" => Some("nas"),
+        _ => None,
+    }
+}
+
+pub fn host_name() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(read_host_name).clone()
+}
+
+fn read_host_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = command_line("scutil", &["--get", "ComputerName"]) {
+        return name;
+    }
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let cleaned = clean_label(&value);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+    }
+    command_line("hostname", &[]).unwrap_or_else(|| "This computer".to_string())
+}
+
+fn command_line(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let cleaned = clean_label(String::from_utf8_lossy(&output.stdout).trim());
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub fn clean_label(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .take(80)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub fn load_local(home: &Path) -> DeviceRoles {
+    load_profile(home).roles
+}
+
+pub fn load_profile(home: &Path) -> DeviceProfile {
     let Ok(text) = std::fs::read_to_string(local_file(home)) else {
-        return DeviceRoles::mac();
+        return DeviceProfile::this_computer();
     };
     let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return DeviceRoles::mac();
+        return DeviceProfile::this_computer();
     };
-    from_value(Some(&value), DeviceRoles::mac())
+    profile_from_value(&value, DeviceProfile::this_computer())
 }
 
 pub fn save_local(home: &Path, roles: DeviceRoles) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(&roles.to_json()).map_err(|err| err.to_string())?;
+    let mut profile = load_profile(home);
+    profile.roles = roles;
+    save_profile(home, &profile)
+}
+
+pub fn save_profile(home: &Path, profile: &DeviceProfile) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(&profile.to_json()).map_err(|err| err.to_string())?;
     write_atomic(&local_file(home), &bytes)
+}
+
+/// Apply a roles update. Missing fields stay as they are. A null directory clears it.
+pub fn apply_profile(current: &DeviceProfile, value: &Value) -> DeviceProfile {
+    let mut next = current.clone();
+    if let Some(roles) = value.get("roles") {
+        next.roles = from_value(Some(roles), current.roles);
+    }
+    if let Some(name) = value.get("device_name").and_then(Value::as_str) {
+        let cleaned = clean_label(name);
+        if !cleaned.is_empty() {
+            next.device_name = cleaned;
+        }
+    }
+    if let Some(kind) = value.get("device_type").and_then(Value::as_str) {
+        if let Some(known) = canonical_type(kind) {
+            next.device_type = known.to_string();
+        }
+    }
+    if value.get("archive_directory").is_some() {
+        next.archive_directory = optional_text(value.get("archive_directory"));
+    }
+    if value.get("source_directory").is_some() {
+        next.source_directory = optional_text(value.get("source_directory"));
+    }
+    next
+}
+
+pub fn paired_profile(row: &Value) -> DeviceProfile {
+    let name = row
+        .get("device_name")
+        .and_then(Value::as_str)
+        .or_else(|| row.get("name").and_then(Value::as_str))
+        .map(clean_label)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "iPhone".to_string());
+    let device_type = row
+        .get("device_type")
+        .and_then(Value::as_str)
+        .and_then(canonical_type)
+        .unwrap_or("iphone")
+        .to_string();
+    let mut profile = DeviceProfile {
+        roles: from_device_row(row),
+        device_name: name,
+        device_type,
+        archive_directory: optional_text(row.get("archive_directory")),
+        source_directory: optional_text(row.get("source_directory")),
+    };
+    if profile.source_directory.is_none()
+        && (profile.device_type == "iphone" || profile.device_type == "ipad")
+        && profile.roles.source
+    {
+        profile.source_directory = Some("Photos library".to_string());
+    }
+    profile
+}
+
+fn profile_from_value(value: &Value, fallback: DeviceProfile) -> DeviceProfile {
+    let mut profile = fallback;
+    profile.roles = from_value(Some(value), profile.roles);
+    if let Some(name) = value.get("device_name").and_then(Value::as_str) {
+        let cleaned = clean_label(name);
+        if !cleaned.is_empty() {
+            profile.device_name = cleaned;
+        }
+    }
+    if let Some(kind) = value.get("device_type").and_then(Value::as_str) {
+        if let Some(known) = canonical_type(kind) {
+            profile.device_type = known.to_string();
+        }
+    }
+    if value.get("archive_directory").is_some() {
+        profile.archive_directory = optional_text(value.get("archive_directory"));
+    }
+    if value.get("source_directory").is_some() {
+        profile.source_directory = optional_text(value.get("source_directory"));
+    }
+    profile
+}
+
+fn optional_text(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?;
+    let cleaned = clean_label(text);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 /// A paired-device row. A file written before roles existed uses the phone preset.
@@ -201,5 +406,55 @@ mod tests {
             viewer: false,
         })
         .is_some());
+    }
+
+    #[test]
+    fn an_older_role_file_keeps_the_computer_name_and_an_empty_archive_directory() {
+        let home = std::env::temp_dir().join(format!(
+            "albumen-profile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            local_file(&home),
+            br#"{"archive":true,"source":false,"viewer":true}"#,
+        )
+        .unwrap();
+        let loaded = load_profile(&home);
+        assert_eq!(loaded.roles, DeviceRoles::mac());
+        assert_eq!(loaded.device_name, host_name());
+        assert_eq!(loaded.device_type, host_type());
+        assert!(loaded.archive_directory.is_none());
+        assert!(!loaded.device_name.is_empty());
+        let named = apply_profile(
+            &loaded,
+            &json!({
+                "device_name": "Studio Mac",
+                "device_type": "mac",
+                "archive_directory": "/archives/photos",
+                "roles": {"source": true}
+            }),
+        );
+        assert_eq!(named.device_name, "Studio Mac");
+        assert_eq!(named.archive_directory.as_deref(), Some("/archives/photos"));
+        assert!(named.roles.source);
+        assert!(named.roles.archive);
+        save_profile(&home, &named).unwrap();
+        save_local(&home, DeviceRoles::mac()).unwrap();
+        let kept = load_profile(&home);
+        assert_eq!(kept.device_name, "Studio Mac");
+        assert_eq!(kept.archive_directory.as_deref(), Some("/archives/photos"));
+        assert!(!kept.roles.source);
+        let legacy = json!({"device_id": "p", "name": "Ada's iPhone", "token_hash": "abc"});
+        let phone = paired_profile(&legacy);
+        assert_eq!(phone.device_name, "Ada's iPhone");
+        assert_eq!(phone.device_type, "iphone");
+        assert_eq!(phone.source_directory.as_deref(), Some("Photos library"));
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

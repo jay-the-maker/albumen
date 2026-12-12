@@ -327,18 +327,41 @@ final class NormieFlowTests: XCTestCase {
         )
         XCTAssertFalse(RoleGate.canBrowse(DeviceRoles(archive: true, source: true, viewer: false)))
         XCTAssertEqual(
-            RoleGate.backupStatus(source: .pairedPhone, archive: .macLibrary, archiveName: "Studio", backedUp: false),
-            "Ready to send new photos & videos to Studio"
+            RoleGate.backupStatus(
+                source: .pairedPhone,
+                archive: .macLibrary,
+                archiveName: "Studio Mac",
+                archiveDirectory: "/archives/photos",
+                backedUp: false
+            ),
+            "Ready to send new photos & videos to Studio Mac"
         )
         XCTAssertEqual(
-            RoleGate.backupStatus(source: .pairedPhone, archive: .macLibrary, archiveName: "Studio", backedUp: true),
+            RoleGate.backupStatus(
+                source: .pairedPhone,
+                archive: .macLibrary,
+                archiveName: "Studio Mac",
+                archiveDirectory: nil,
+                backedUp: false
+            ),
+            "Choose an archive directory on Studio Mac to start backing up"
+        )
+        XCTAssertEqual(
+            RoleGate.backupStatus(
+                source: .pairedPhone,
+                archive: .macLibrary,
+                archiveName: "Studio Mac",
+                archiveDirectory: "/archives/photos",
+                backedUp: true
+            ),
             "Backed up"
         )
         XCTAssertNil(
             RoleGate.backupStatus(
                 source: DeviceRoles(archive: false, source: false, viewer: true),
                 archive: .macLibrary,
-                archiveName: "Studio",
+                archiveName: "Studio Mac",
+                archiveDirectory: "/archives/photos",
                 backedUp: false
             )
         )
@@ -350,12 +373,41 @@ final class NormieFlowTests: XCTestCase {
         try DeviceRoleStore.save(chosen, directory: directory)
         XCTAssertEqual(DeviceRoleStore.load(directory: directory, fallback: .macLibrary), chosen)
         let listed = """
-        {"device":{"device_id":"this","name":"Studio","roles":{"archive":true,"source":false,"viewer":true}},"devices":[{"device_id":"phone","name":"iPhone","created":"","roles":{"archive":false,"source":true,"viewer":true}}]}
+        {"device":{"device_id":"this","name":"Original Media","device_name":"Studio Mac","device_type":"mac","roles":{"archive":true,"source":false,"viewer":true},"archive_directory":"/archives/photos","viewer_library":"/libraries/photos"},"devices":[{"device_id":"phone","name":"iPhone","device_name":"Ada's iPhone","device_type":"iphone","roles":{"archive":false,"source":true,"viewer":true},"source_directory":"Photos library"}]}
         """.data(using: .utf8)!
         let parsed = try XCTUnwrap(DeviceDirectory.parse(listed))
-        XCTAssertEqual(parsed.host, .macLibrary)
-        XCTAssertEqual(parsed.phone, .pairedPhone)
-        XCTAssertEqual(parsed.phoneID, "phone")
+        XCTAssertEqual(parsed.host.deviceName, "Studio Mac")
+        XCTAssertEqual(parsed.host.deviceType, "mac")
+        XCTAssertEqual(parsed.host.headline, "Studio Mac · Mac")
+        XCTAssertEqual(parsed.host.roles, .macLibrary)
+        XCTAssertEqual(parsed.host.archiveDirectory, "/archives/photos")
+        XCTAssertNotEqual(parsed.host.deviceName, "Original Media")
+        XCTAssertEqual(parsed.paired.first?.deviceName, "Ada's iPhone")
+        XCTAssertEqual(parsed.paired.first?.deviceType, "iphone")
+        XCTAssertEqual(parsed.paired.first?.sourceDirectory, "Photos library")
+        let legacy = """
+        {"device":{"device_id":"this","name":"Library","roles":{"archive":true,"source":false,"viewer":true}},"devices":[{"device_id":"phone","name":"iPhone","roles":{"archive":false,"source":true,"viewer":true}}]}
+        """.data(using: .utf8)!
+        let older = try XCTUnwrap(DeviceDirectory.parse(legacy))
+        XCTAssertEqual(older.host.deviceName, "Library")
+        XCTAssertEqual(older.host.deviceType, "mac")
+        XCTAssertNil(older.host.archiveDirectory)
+        XCTAssertEqual(older.paired.first?.deviceType, "iphone")
+        let profile = DeviceProfile(
+            id: "this",
+            deviceName: "Studio Mac",
+            deviceType: "mac",
+            roles: chosen,
+            archiveDirectory: "/archives/photos",
+            sourceDirectory: nil,
+            viewerLibrary: nil
+        )
+        try DeviceRoleStore.saveProfile(profile, directory: directory)
+        let stored = DeviceRoleStore.loadProfile(directory: directory, fallback: .macLibrary)
+        XCTAssertEqual(stored.deviceName, "Studio Mac")
+        XCTAssertEqual(stored.deviceType, "mac")
+        XCTAssertEqual(stored.archiveDirectory, "/archives/photos")
+        XCTAssertEqual(stored.roles, chosen)
         try? FileManager.default.removeItem(at: directory)
     }
 
