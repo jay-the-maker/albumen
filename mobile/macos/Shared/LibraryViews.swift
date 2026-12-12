@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SwiftUI
+import AVFoundation
 import AVKit
 #if os(macOS)
 import AppKit
@@ -748,7 +749,7 @@ struct LibraryPlayer: View {
             item = AVPlayerItem(url: url)
         case let .remote(url, token):
             let headers = MediaPlayback.assetHeaderFields(token: token)
-            let options: [String: Any] = [AVURLAssetHTTPHeaderFieldsKey: headers]
+            let options: [String: Any] = [MediaPlayback.httpHeaderFieldsKey: headers]
             let asset = AVURLAsset(url: url, options: options)
             item = AVPlayerItem(asset: asset)
         }
