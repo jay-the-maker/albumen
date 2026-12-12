@@ -422,6 +422,66 @@ enum RemoteLibraryRequest {
     }
 }
 
+/// What `GET /v1/library` says about the walk on the Mac.
+struct RemoteLibraryInfo: Equatable {
+    var photoCount: Int
+    var scanning: Bool
+    var seen: Int
+    var catalogStatus: String
+    var complete: Bool
+
+    static func parse(_ data: Data) -> RemoteLibraryInfo? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let count = intField(object["photo_count"]) ?? 0
+        let seen = intField(object["seen"]) ?? count
+        let scanning = object["scanning"] as? Bool ?? (object["catalog_status"] as? String == "scanning")
+        let complete = object["complete"] as? Bool ?? !scanning
+        return RemoteLibraryInfo(
+            photoCount: count,
+            scanning: scanning,
+            seen: seen,
+            catalogStatus: object["catalog_status"] as? String ?? "",
+            complete: complete
+        )
+    }
+
+    private static func intField(_ value: Any?) -> Int? {
+        if let number = value as? Int { return number }
+        if let number = value as? NSNumber { return number.intValue }
+        return nil
+    }
+}
+
+/// The line under the grid while a paired Mac is open.
+enum MacLibraryStatus {
+    static func text(libraryName: String, photoCount: Int, scanning: Bool, seen: Int) -> String {
+        if scanning {
+            let count = max(photoCount, seen)
+            return "Indexing on your Mac… (\(count) photos so far)"
+        }
+        if photoCount == 0 {
+            return "No photos in this library yet."
+        }
+        let noun = photoCount == 1 ? "photo" : "photos"
+        return "\(photoCount) \(noun) on \(libraryName). Read only."
+    }
+}
+
+/// Why a pairing POST did not return a device token.
+enum PairingFailureNote {
+    static func message(statusCode: Int?, networkDescription: String?) -> String {
+        if let statusCode {
+            if statusCode == 401 {
+                return "That pairing code already expired or was used. On your Mac, open Pair iPhone and scan the new code."
+            }
+            return "Albumen couldn't pair (HTTP \(statusCode)). You can scan the code again."
+        }
+        let reach = "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac"
+        guard let networkDescription, !networkDescription.isEmpty else { return reach }
+        return "\(reach). \(networkDescription)"
+    }
+}
+
 /// Photos from the saved catalog the Mac serves. `fileURL` stays nil: the bytes
 /// are read from the Mac, and the photo folder is not a path on this phone.
 enum RemoteCatalog {
@@ -448,6 +508,18 @@ enum RemoteCatalog {
             )
         }
         return photos
+    }
+
+    /// The first line of a catalog snapshot. `complete: false` means the Mac
+    /// is still walking the library.
+    static func isScanning(_ jsonl: String) -> Bool {
+        guard let line = jsonl.split(whereSeparator: \.isNewline).first,
+              let data = String(line).data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return false }
+        if object["scanning"] as? Bool == true { return true }
+        if object["complete"] as? Bool == false { return true }
+        return false
     }
 
     private static func dayDate(_ day: String) -> Date? {

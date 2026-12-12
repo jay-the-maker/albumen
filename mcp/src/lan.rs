@@ -575,17 +575,39 @@ fn pair(body: &[u8], state: &State) -> Out {
 
 fn library_info(state: &State) -> Out {
     let path = catalog_path(&state.home, &state.library);
-    let (count, updated) = summarize_catalog(&path);
-    let status = if path.is_file() { "ready" } else { "absent" };
+    let view = summarize_catalog(&path);
+    let scanning = scan_in_progress(&state.home);
+    let status = if scanning {
+        "scanning"
+    } else if path.is_file() {
+        "ready"
+    } else {
+        "absent"
+    };
     json_out(
         200,
         json!({
             "name": state.library_name,
-            "photo_count": count,
+            "photo_count": view.count,
             "catalog_status": status,
-            "catalog_updated": updated,
+            "catalog_updated": view.updated,
+            "scanning": scanning,
+            "seen": view.seen,
+            "complete": view.complete,
         }),
     )
+}
+
+/// The scan lock is held only while a walk is running. A crashed walk drops it.
+fn scan_in_progress(home: &Path) -> bool {
+    match crate::library_scan::ScanLock::try_acquire(home) {
+        Err(crate::library_scan::LockError::Busy) => true,
+        Ok(lock) => {
+            drop(lock);
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 fn catalog(state: &State) -> Out {
@@ -788,15 +810,34 @@ fn media_type(relative: &str) -> &'static str {
     }
 }
 
-fn summarize_catalog(path: &Path) -> (u64, Option<String>) {
+struct CatalogView {
+    count: u64,
+    updated: Option<String>,
+    seen: u64,
+    complete: bool,
+}
+
+fn summarize_catalog(path: &Path) -> CatalogView {
     if !path.is_file() {
-        return (0, None);
+        return CatalogView {
+            count: 0,
+            updated: None,
+            seen: 0,
+            complete: false,
+        };
     }
     let updated = file_mtime(path).map(rfc3339);
     let Ok(file) = File::open(path) else {
-        return (0, updated);
+        return CatalogView {
+            count: 0,
+            updated,
+            seen: 0,
+            complete: false,
+        };
     };
     let mut count = 0u64;
+    let mut seen = None;
+    let mut complete = true;
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let Ok(line) = line else {
             break;
@@ -805,13 +846,28 @@ fn summarize_catalog(path: &Path) -> (u64, Option<String>) {
             continue;
         }
         if index == 0 && line.contains("\"v\"") && !line.contains("\"path\"") {
+            if let Ok(header) = serde_json::from_str::<Value>(&line) {
+                if header.get("complete") == Some(&Value::Bool(false)) {
+                    complete = false;
+                }
+                if let Some(value) = header.get("seen").and_then(Value::as_u64) {
+                    seen = Some(value);
+                } else if let Some(value) = header.get("count").and_then(Value::as_u64) {
+                    seen = Some(value);
+                }
+            }
             continue;
         }
         if line.contains("\"path\"") {
             count += 1;
         }
     }
-    (count, updated)
+    CatalogView {
+        count,
+        updated,
+        seen: seen.unwrap_or(count),
+        complete,
+    }
 }
 
 fn catalog_path(home: &Path, library: &Path) -> PathBuf {
@@ -1031,11 +1087,27 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn bind_listener(port: Option<u16>) -> Result<TcpListener, String> {
     if let Some(port) = port {
-        if let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))) {
-            return Ok(listener);
+        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        // The previous listener can still own the port for a moment after it
+        // closes. Wait briefly before choosing a new port, so a paired iPhone
+        // keeps the address it already stored.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match TcpListener::bind(addr) {
+                Ok(listener) => return Ok(listener),
+                Err(err) if addr_in_use(&err) && std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
         }
     }
     TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).map_err(|err| err.to_string())
+}
+
+fn addr_in_use(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AddrInUse
+        || matches!(err.raw_os_error(), Some(48 | 98 | 10048))
 }
 
 fn saved_port(home: &Path) -> Option<u16> {

@@ -23,6 +23,7 @@ struct IOSRoot: View {
     @State private var paired: PairedMac?
     @State private var showConnect = false
     @State private var pairingMessage = ""
+    @State private var scanGeneration = 0
 
     private enum PhonePhase {
         case starting
@@ -46,7 +47,7 @@ struct IOSRoot: View {
         .preferredColorScheme(.dark)
         .task { await restore() }
         .sheet(isPresented: $showConnect) {
-            ConnectMacSheet(message: $pairingMessage) { code in
+            ConnectMacSheet(message: $pairingMessage, scanGeneration: $scanGeneration) { code in
                 Task { await submit(code) }
             }
         }
@@ -162,8 +163,10 @@ struct IOSRoot: View {
             return
         }
         pairingMessage = "Connecting…"
+        var failure = PairingFailureNote.message(statusCode: nil, networkDescription: nil)
         for base in payload.urls {
-            if let saved = await model.exchangePairing(base: base, token: payload.token) {
+            let outcome = await model.exchangePairing(base: base, token: payload.token)
+            if let saved = outcome.paired {
                 if let directory = try? AlbumenDataFolder.root() {
                     try? PairingStore.save(saved, directory: directory)
                 }
@@ -174,8 +177,15 @@ struct IOSRoot: View {
                 await model.connectMac(saved)
                 return
             }
+            if !outcome.message.isEmpty {
+                failure = outcome.message
+            }
+            if !failure.contains("Couldn't reach your Mac") {
+                break
+            }
         }
-        pairingMessage = "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac"
+        pairingMessage = failure
+        scanGeneration += 1
     }
 
     private func reopenMac() async {
@@ -274,14 +284,17 @@ struct IOSRoot: View {
 
 struct ConnectMacSheet: View {
     @Binding var message: String
+    @Binding var scanGeneration: Int
     var submit: (String) -> Void
     @State private var paste = ""
+    @State private var scannerArmed = true
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 16) {
-                QRScanner { code in
+                QRScanner(armed: scannerArmed) { code in
+                    scannerArmed = false
                     submit(code)
                 }
                 .frame(height: 280)
@@ -316,10 +329,14 @@ struct ConnectMacSheet: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: scanGeneration) { _, _ in
+            scannerArmed = true
+        }
     }
 }
 
 struct QRScanner: UIViewControllerRepresentable {
+    var armed: Bool
     var onCode: (String) -> Void
 
     func makeUIViewController(context: Context) -> QRCaptureController {
@@ -330,6 +347,9 @@ struct QRScanner: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: QRCaptureController, context: Context) {
         controller.onCode = onCode
+        if armed {
+            controller.rearm()
+        }
     }
 }
 
@@ -422,5 +442,19 @@ final class QRCaptureController: UIViewController, AVCaptureMetadataOutputObject
             }
         }
         onCode?(text)
+    }
+
+    /// Pairing can fail after the camera already read a code, including when
+    /// local network permission was just granted. The next scan should work
+    /// without leaving this screen.
+    func rearm() {
+        guard delivered else { return }
+        delivered = false
+        let capture = session
+        sessionQueue.async {
+            if !capture.isRunning {
+                capture.startRunning()
+            }
+        }
     }
 }

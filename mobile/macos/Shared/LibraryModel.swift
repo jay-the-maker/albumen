@@ -344,56 +344,139 @@ final class LibraryModel: ObservableObject {
         catalog = .empty
         openDay = nil
         viewer = nil
-        guard let request = RemoteLibraryRequest.catalog(base: paired.baseURL, token: paired.token) else {
-            markUnreachable()
-            return
-        }
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+        var lastSeen = -1
+        while generation == remoteGeneration && !Task.isCancelled {
+            let info = await Self.fetchLibrary(paired)
             guard generation == remoteGeneration else { return }
-            guard let http = response as? HTTPURLResponse else {
-                markUnreachable()
-                return
-            }
-            if http.statusCode == 401 {
+            switch info {
+            case .unauthorized:
                 busy = false
                 macNeedsPairing = true
                 macUnreachable = false
                 status = "This iPhone is no longer paired. Scan the code on your Mac to connect again."
                 return
-            }
-            guard (200..<300).contains(http.statusCode) else {
+            case .unreachable:
                 markUnreachable()
                 return
+            case let .ready(library):
+                let scanning = library.scanning
+                if !scanning || library.seen != lastSeen || catalog.photos.isEmpty {
+                    switch await Self.fetchCatalog(paired) {
+                    case .unauthorized:
+                        busy = false
+                        macNeedsPairing = true
+                        macUnreachable = false
+                        status = "This iPhone is no longer paired. Scan the code on your Mac to connect again."
+                        return
+                    case .unreachable:
+                        markUnreachable()
+                        return
+                    case let .ready(data):
+                        let text = String(data: data, encoding: .utf8) ?? ""
+                        let snapshot = await Task.detached(priority: .userInitiated) {
+                            LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text))
+                        }.value
+                        guard generation == remoteGeneration else { return }
+                        let previousDay = openDay
+                        let previousViewer = viewer
+                        catalog = snapshot
+                        if let previousDay, snapshot.byDay[previousDay] != nil {
+                            openDay = previousDay
+                        } else {
+                            openDay = nil
+                        }
+                        if let previousViewer, snapshot.photos.contains(previousViewer) {
+                            viewer = previousViewer
+                        } else {
+                            viewer = nil
+                        }
+                        session.showCached(snapshot.photos.map(\.id))
+                    }
+                }
+                guard generation == remoteGeneration else { return }
+                let count = catalog.photos.count
+                status = MacLibraryStatus.text(
+                    libraryName: paired.libraryName,
+                    photoCount: count,
+                    scanning: scanning,
+                    seen: library.seen
+                )
+                busy = scanning
+                lastSeen = library.seen
+                if !scanning {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
-            let text = String(data: data, encoding: .utf8) ?? ""
-            let snapshot = await Task.detached(priority: .userInitiated) {
-                LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text))
-            }.value
-            guard generation == remoteGeneration else { return }
-            catalog = snapshot
-            session.showCached(snapshot.photos.map(\.id))
-            let count = snapshot.photos.count
-            let noun = count == 1 ? "photo" : "photos"
-            status = count == 0
-                ? "No photos in this library yet."
-                : "\(count) \(noun) on \(paired.libraryName). Read only."
-            busy = false
-        } catch {
-            guard generation == remoteGeneration else { return }
-            markUnreachable()
         }
     }
 
-    func exchangePairing(base: String, token: String) async -> PairedMac? {
+    /// The device token when pairing succeeds, or a message the sheet can show.
+    func exchangePairing(base: String, token: String) async -> (paired: PairedMac?, message: String) {
         guard let request = RemoteLibraryRequest.pair(base: base, pairingToken: token, deviceName: "iPhone") else {
-            return nil
+            return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: nil))
         }
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              http.statusCode == 200
-        else { return nil }
-        return RemoteLibraryRequest.pairedMac(json: data, baseURL: base)
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode
+            guard let statusCode else {
+                return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: nil))
+            }
+            if statusCode == 200, let paired = RemoteLibraryRequest.pairedMac(json: data, baseURL: base) {
+                return (paired, "")
+            }
+            return (nil, PairingFailureNote.message(statusCode: statusCode, networkDescription: nil))
+        } catch {
+            return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: error.localizedDescription))
+        }
+    }
+
+    private enum RemoteBody {
+        case ready(Data)
+        case unauthorized
+        case unreachable
+    }
+
+    private enum RemoteInfo {
+        case ready(RemoteLibraryInfo)
+        case unauthorized
+        case unreachable
+    }
+
+    private static func fetchLibrary(_ paired: PairedMac) async -> RemoteInfo {
+        guard let request = RemoteLibraryRequest.library(base: paired.baseURL, token: paired.token) else {
+            return .unreachable
+        }
+        switch await fetch(request) {
+        case let .ready(data):
+            if let info = RemoteLibraryInfo.parse(data) {
+                return .ready(info)
+            }
+            return .unreachable
+        case .unauthorized:
+            return .unauthorized
+        case .unreachable:
+            return .unreachable
+        }
+    }
+
+    private static func fetchCatalog(_ paired: PairedMac) async -> RemoteBody {
+        guard let request = RemoteLibraryRequest.catalog(base: paired.baseURL, token: paired.token) else {
+            return .unreachable
+        }
+        return await fetch(request)
+    }
+
+    private static func fetch(_ request: URLRequest) async -> RemoteBody {
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else { return .unreachable }
+            if http.statusCode == 401 { return .unauthorized }
+            guard (200..<300).contains(http.statusCode) else { return .unreachable }
+            return .ready(data)
+        } catch {
+            return .unreachable
+        }
     }
 
     func disconnectMac() {

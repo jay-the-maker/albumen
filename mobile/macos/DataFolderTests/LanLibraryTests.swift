@@ -131,4 +131,50 @@ final class LanLibraryTests: XCTestCase {
         XCTAssertEqual(revoke?.url?.path, "/v1/admin/revoke")
         XCTAssertEqual(revoke?.value(forHTTPHeaderField: "Authorization"), "Bearer admin")
     }
+
+    func testIndexingStatusReplacesAnEmptyLibraryWhileTheMacIsScanning() {
+        XCTAssertEqual(
+            MacLibraryStatus.text(libraryName: "Raid", photoCount: 0, scanning: true, seen: 0),
+            "Indexing on your Mac… (0 photos so far)"
+        )
+        XCTAssertEqual(
+            MacLibraryStatus.text(libraryName: "Raid", photoCount: 12, scanning: true, seen: 40),
+            "Indexing on your Mac… (40 photos so far)"
+        )
+        XCTAssertEqual(
+            MacLibraryStatus.text(libraryName: "Raid", photoCount: 0, scanning: false, seen: 0),
+            "No photos in this library yet."
+        )
+        XCTAssertEqual(
+            MacLibraryStatus.text(libraryName: "Raid", photoCount: 2, scanning: false, seen: 2),
+            "2 photos on Raid. Read only."
+        )
+        let info = RemoteLibraryInfo.parse(Data(
+            #"{"photo_count":3,"catalog_status":"scanning","scanning":true,"seen":3,"complete":false}"#.utf8
+        ))
+        XCTAssertEqual(
+            info,
+            RemoteLibraryInfo(photoCount: 3, scanning: true, seen: 3, catalogStatus: "scanning", complete: false)
+        )
+        let jsonl = """
+        {"v":1,"count":1,"complete":false,"scanning":true,"seen":1}
+        {"path":"a.jpg","name":"a.jpg","day":"2020-01-02","mtime":1}
+        """
+        XCTAssertTrue(RemoteCatalog.isScanning(jsonl))
+        XCTAssertFalse(RemoteCatalog.isScanning("{\"v\":1,\"count\":1,\"complete\":true}\n"))
+    }
+
+    func testPairingFailuresNameTheStatusOrTheNetwork() {
+        XCTAssertEqual(
+            PairingFailureNote.message(statusCode: 401, networkDescription: nil),
+            "That pairing code already expired or was used. On your Mac, open Pair iPhone and scan the new code."
+        )
+        XCTAssertEqual(
+            PairingFailureNote.message(statusCode: 500, networkDescription: nil),
+            "Albumen couldn't pair (HTTP 500). You can scan the code again."
+        )
+        let offline = PairingFailureNote.message(statusCode: nil, networkDescription: "The local network connection was denied.")
+        XCTAssertTrue(offline.contains("Couldn't reach your Mac"))
+        XCTAssertTrue(offline.contains("The local network connection was denied."))
+    }
 }

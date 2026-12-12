@@ -317,6 +317,53 @@ fn a_missing_catalog_reports_absent_without_creating_the_library() {
 }
 
 #[test]
+fn an_incomplete_catalog_stays_visible_without_skipping_the_next_scan() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("roll")).unwrap();
+    fs::write(library.join("roll/one.jpg"), b"one").unwrap();
+    fs::write(library.join("two.jpg"), b"two").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    std::env::set_var("ALBUMEN_CATALOG_FLUSH_PHOTOS", "1");
+
+    let partial = library_scan::scan(&library, Some(1)).unwrap();
+    assert!(!partial.finished);
+    let text = fs::read_to_string(library_scan::catalog_file(&library)).unwrap();
+    assert!(text.contains("\"complete\":false"), "{text}");
+    assert!(text.contains("\"scanning\":true"), "{text}");
+    assert!(
+        text.contains("one.jpg") || text.contains("two.jpg"),
+        "{text}"
+    );
+    assert!(library_scan::load_catalog(&library).unwrap().is_none());
+
+    std::env::remove_var("ALBUMEN_CATALOG_FLUSH_PHOTOS");
+    let full = library_scan::scan(&library, None).unwrap();
+    assert!(full.finished);
+    let done = fs::read_to_string(library_scan::catalog_file(&library)).unwrap();
+    assert!(done.contains("\"complete\":true"), "{done}");
+    let loaded = library_scan::load_catalog(&library).unwrap().unwrap();
+    assert_eq!(names(&loaded), names(&full.photos));
+
+    let legacy = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "v": 1,
+            "library": library_scan::library_identity(&library),
+            "count": 1
+        }),
+        serde_json::json!({"path": "two.jpg", "name": "two.jpg", "day": "", "mtime": 1})
+    );
+    fs::write(library_scan::catalog_file(&library), legacy).unwrap();
+    let legacy_loaded = library_scan::load_catalog(&library).unwrap().unwrap();
+    assert_eq!(names(&legacy_loaded), vec!["two.jpg".to_string()]);
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
 fn an_unfinished_scan_does_not_publish_a_catalog() {
     let _lock = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();

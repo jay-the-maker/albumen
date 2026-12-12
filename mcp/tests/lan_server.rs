@@ -514,6 +514,53 @@ fn a_data_folder_inside_the_library_is_refused() {
 }
 
 #[test]
+fn a_live_scan_reports_the_photos_found_so_far() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let dir = fix
+        .home
+        .path()
+        .join("catalog")
+        .join(albumen_mcp::library_scan::library_key(fix.library.path()));
+    fs::create_dir_all(&dir).unwrap();
+    let header = serde_json::json!({
+        "v": 1,
+        "library": albumen_mcp::library_scan::library_identity(fix.library.path()),
+        "count": 1,
+        "complete": false,
+        "scanning": true,
+        "seen": 1,
+    });
+    let mut text = serde_json::to_string(&header).unwrap();
+    text.push('\n');
+    text.push_str(
+        &serde_json::to_string(
+            &json!({"path": "a.jpg", "name": "a.jpg", "day": "2020-01-02", "mtime": 1}),
+        )
+        .unwrap(),
+    );
+    text.push('\n');
+    fs::write(dir.join("photos.jsonl"), &text).unwrap();
+    let token = pair_with(&fix, mint(&fix)["token"].as_str().unwrap()).json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lock = albumen_mcp::library_scan::ScanLock::try_acquire(fix.home.path()).unwrap();
+    let info = get(fix.server.port, "/v1/library", Some(&token));
+    assert_eq!(info.status, 200, "{}", info.text());
+    assert_eq!(info.json()["scanning"], true);
+    assert_eq!(info.json()["catalog_status"], "scanning");
+    assert_eq!(info.json()["seen"], 1);
+    assert_eq!(info.json()["photo_count"], 1);
+    let catalog = get(fix.server.port, "/v1/catalog", Some(&token));
+    assert_eq!(catalog.status, 200, "{}", catalog.text());
+    assert!(catalog.text().contains("a.jpg"));
+    drop(lock);
+    let after = get(fix.server.port, "/v1/library", Some(&token));
+    assert_eq!(after.json()["scanning"], false, "{}", after.text());
+    assert_eq!(after.json()["catalog_status"], "ready");
+}
+
+#[test]
 fn the_published_port_can_be_used_again() {
     let home = tempfile::tempdir().unwrap();
     let library = tempfile::tempdir().unwrap();

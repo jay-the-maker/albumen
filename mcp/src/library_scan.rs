@@ -13,6 +13,15 @@
 //! walk can rebuild the catalog. Loading the catalog reads the data folder
 //! only. It does not open the library.
 //!
+//! While a walk is still going, a snapshot of the photos found so far is
+//! written to that same catalog about every 500 photos or 3 seconds
+//! (`ALBUMEN_CATALOG_FLUSH_PHOTOS`, `ALBUMEN_CATALOG_FLUSH_SECS`). The write
+//! is a temp file in the data folder renamed into place, so a reader never
+//! sees a half-written line. The header says `"complete": false` until the
+//! walk finishes. A catalog counts as finished when `complete` is true or
+//! absent (older catalogs were written only at the end). An unfinished
+//! catalog does not skip the next scan; the checkpoint resumes it.
+//!
 //! A checkpointed directory whose mtime still matches is reused from that
 //! record. One metadata call reads the directory mtime. That is the check
 //! that the directory changed. The directory is not listed again, and its
@@ -26,7 +35,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use albumen_ingest::dest;
 use serde_json::{json, Value};
@@ -208,6 +217,11 @@ fn parse_catalog(text: &str, library_id: &str) -> Result<Option<Vec<ScanPhoto>>,
     if header["v"].as_u64() != Some(1) || header["library"].as_str() != Some(library_id) {
         return Ok(None);
     }
+    // An in-progress snapshot is for the iPhone. The next launch resumes
+    // the walk instead of treating that snapshot as the finished catalog.
+    if header.get("complete") == Some(&Value::Bool(false)) {
+        return Ok(None);
+    }
     let mut photos = Vec::new();
     for line in lines {
         if line.is_empty() {
@@ -299,21 +313,32 @@ fn scan_inner(
         started,
         last_note: Instant::now(),
         noted: false,
+        inflight: Vec::new(),
+        flushed_at: 0,
+        last_flush: Instant::now(),
     };
+    if !ctx.dirs.is_empty() {
+        ctx.write_catalog_snapshot(false)?;
+        ctx.flushed_at = photos_from_dirs(&ctx.dirs).len() as u64;
+    }
     diag::begin(library, "scan");
     ctx.walk(library, "")?;
     ctx.note_resumed();
     if ctx.parent_left {
+        ctx.write_catalog_snapshot(false)?;
         return Ok(Outcome::ParentLeft);
     }
     ctx.replay_cached();
     if ctx.parent_left {
+        ctx.write_catalog_snapshot(false)?;
         return Ok(Outcome::ParentLeft);
     }
     let finished = !ctx.stop;
     if finished {
         ctx.compact()?;
-        ctx.write_catalog()?;
+        ctx.write_catalog_snapshot(true)?;
+    } else {
+        ctx.write_catalog_snapshot(false)?;
     }
     diag::finish(
         library,
@@ -354,6 +379,11 @@ struct Ctx {
     started: Instant,
     last_note: Instant,
     noted: bool,
+    /// Directories whose listing is still open, outermost first. Their files
+    /// are not in `dirs` yet. A snapshot includes them.
+    inflight: Vec<(String, Vec<FileNote>)>,
+    flushed_at: u64,
+    last_flush: Instant,
 }
 
 impl Ctx {
@@ -378,13 +408,13 @@ impl Ctx {
         self.note_resumed();
         self.listed_dirs.push(relative.to_string());
         self.read_dirs += 1;
+        self.inflight.push((relative.to_string(), Vec::new()));
         let mut names = Vec::new();
         for entry in fs::read_dir(path).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
             names.push(entry.file_name());
         }
         names.sort();
-        let mut files = Vec::new();
         let mut subdirs = Vec::new();
         for name in names {
             if self.stop || self.parent_stopped() {
@@ -427,13 +457,22 @@ impl Ctx {
             };
             let photo = photo_from(relative, &note);
             self.keep(photo);
-            files.push(note);
+            if let Some((_, files)) = self.inflight.last_mut() {
+                files.push(note);
+            }
             self.seen += 1;
             self.note_progress(&child_rel);
+            self.maybe_flush_catalog()?;
         }
         if self.stop {
             return Ok(());
         }
+        let files = self
+            .inflight
+            .pop()
+            .filter(|(dir, _)| dir == relative)
+            .map(|(_, files)| files)
+            .unwrap_or_default();
         let note = DirNote {
             mtime: current,
             files,
@@ -442,6 +481,7 @@ impl Ctx {
         self.append_dir(relative, &note)?;
         self.dirs.insert(relative.to_string(), note);
         self.completed_dirs.push(relative.to_string());
+        self.maybe_flush_catalog()?;
         if self.stop_after == Some(self.completed_dirs.len()) {
             self.stop = true;
         }
@@ -550,15 +590,40 @@ impl Ctx {
         dest::append_line(&self.checkpoint, &line).map_err(|err| err.to_string())
     }
 
-    fn write_catalog(&self) -> Result<(), String> {
+    fn maybe_flush_catalog(&mut self) -> Result<(), String> {
+        if self.seen == 0 || self.seen == self.flushed_at {
+            return Ok(());
+        }
+        let photos_due = self.seen.saturating_sub(self.flushed_at) >= flush_every();
+        let time_due = self.last_flush.elapsed() >= flush_interval();
+        if !photos_due && !time_due {
+            return Ok(());
+        }
+        self.write_catalog_snapshot(false)?;
+        self.flushed_at = self.seen;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    /// `complete` is true only when the walk finished. A snapshot uses the
+    /// same atomic replace as the finished catalog, under the data folder.
+    fn write_catalog_snapshot(&self, complete: bool) -> Result<(), String> {
         let home = catalog_root();
         refuse_catalog_inside(&self.library, &home)?;
-        let photos = photos_from_dirs(&self.dirs);
+        let mut photos = photos_from_dirs(&self.dirs);
+        for (dir, files) in &self.inflight {
+            for file in files {
+                photos.push(photo_from(dir, file));
+            }
+        }
         let path = catalog_file(&self.library);
         let header = json!({
             "v": 1,
             "library": library_identity(&self.library),
             "count": photos.len(),
+            "complete": complete,
+            "scanning": !complete,
+            "seen": photos.len(),
         });
         let mut text = String::new();
         text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
@@ -722,6 +787,23 @@ fn emit_line(value: &Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{value}");
     let _ = out.flush();
+}
+
+fn flush_every() -> u64 {
+    std::env::var("ALBUMEN_CATALOG_FLUSH_PHOTOS")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|count| *count >= 1)
+        .unwrap_or(500)
+}
+
+fn flush_interval() -> Duration {
+    let secs = std::env::var("ALBUMEN_CATALOG_FLUSH_SECS")
+        .ok()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|secs| *secs >= 0.0)
+        .unwrap_or(3.0);
+    Duration::from_secs_f64(secs)
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {
