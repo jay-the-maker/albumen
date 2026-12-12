@@ -22,6 +22,7 @@ final class LibraryModel: ObservableObject {
     @Published var busy = false
     @Published var macUnreachable = false
     @Published var macNeedsPairing = false
+    @Published var viewingPaused = false
     @Published var searchText = ""
     @Published var favoritesOnly = false
     @Published private(set) var annotations: [String: PhotoMark] = [:]
@@ -41,6 +42,7 @@ final class LibraryModel: ObservableObject {
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
     private var pairedMac: PairedMac?
+    var pairedDevice: PairedMac? { pairedMac }
 
     func isFavorite(_ photo: LibraryPhoto) -> Bool {
         annotations[photo.id]?.favorite == true
@@ -717,6 +719,9 @@ final class LibraryModel: ObservableObject {
                     case .unreachable:
                         markUnreachable()
                         return
+                    case .notViewer:
+                        showViewerOff()
+                        return
                     case let .ready(data):
                         let text = String(data: data, encoding: .utf8) ?? ""
                         let snapshot = await Task.detached(priority: .userInitiated) {
@@ -741,7 +746,8 @@ final class LibraryModel: ObservableObject {
                 }
                 guard generation == remoteGeneration else { return }
                 let count = catalog.photos.count
-                status = MacLibraryStatus.text(
+                        viewingPaused = false
+                        status = MacLibraryStatus.text(
                     libraryName: paired.libraryName,
                     photoCount: count,
                     scanning: scanning,
@@ -761,8 +767,17 @@ final class LibraryModel: ObservableObject {
     }
 
     /// The device token when pairing succeeds, or a message the sheet can show.
-    func exchangePairing(base: String, token: String) async -> (paired: PairedMac?, message: String) {
-        guard let request = RemoteLibraryRequest.pair(base: base, pairingToken: token, deviceName: "iPhone") else {
+    func exchangePairing(
+        base: String,
+        token: String,
+        roles: DeviceRoles = .pairedPhone
+    ) async -> (paired: PairedMac?, message: String) {
+        guard let request = RemoteLibraryRequest.pair(
+            base: base,
+            pairingToken: token,
+            deviceName: "iPhone",
+            roles: roles
+        ) else {
             return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: nil))
         }
         do {
@@ -784,6 +799,7 @@ final class LibraryModel: ObservableObject {
         case ready(Data)
         case unauthorized
         case unreachable
+        case notViewer
     }
 
     private enum RemoteInfo {
@@ -804,6 +820,8 @@ final class LibraryModel: ObservableObject {
             return .unreachable
         case .unauthorized:
             return .unauthorized
+        case .notViewer:
+            return .unreachable
         case .unreachable:
             return .unreachable
         }
@@ -821,6 +839,7 @@ final class LibraryModel: ObservableObject {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable }
             if http.statusCode == 401 { return .unauthorized }
+            if http.statusCode == 403 { return .notViewer }
             guard (200..<300).contains(http.statusCode) else { return .unreachable }
             return .ready(data)
         } catch {
@@ -837,6 +856,7 @@ final class LibraryModel: ObservableObject {
         sourceLabel = ""
         macUnreachable = false
         macNeedsPairing = false
+        viewingPaused = false
         openDay = nil
         viewer = nil
         busy = false
@@ -844,10 +864,19 @@ final class LibraryModel: ObservableObject {
         status = "Choose a folder of photos. Albumen only reads it."
     }
 
+    private func showViewerOff() {
+        busy = false
+        macUnreachable = false
+        macNeedsPairing = false
+        viewingPaused = true
+        status = RoleGate.viewerOff
+    }
+
     private func markUnreachable() {
         busy = false
         macUnreachable = true
         macNeedsPairing = false
+        viewingPaused = false
         status = "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac"
     }
 

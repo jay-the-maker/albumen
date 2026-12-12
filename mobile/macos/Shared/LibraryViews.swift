@@ -45,6 +45,7 @@ struct LibraryScreen: View {
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
     #endif
+    @State private var showDevices = false
     @State private var shownPhotos: [LibraryPhoto] = []
     @State private var shownEvents: [LibraryEvent] = []
 
@@ -105,6 +106,26 @@ struct LibraryScreen: View {
                 sidebarSelection.select(.places)
             }
             #endif
+        }
+        .sheet(isPresented: $showDevices) {
+            DevicesRolesSheet(model: model)
+        }
+        .overlay {
+            if model.viewingPaused {
+                VStack(spacing: 12) {
+                    Text("Viewer is off")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(RoleGate.viewerOff)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(AlbumenTheme.mute)
+                    Button("Devices & Roles") { showDevices = true }
+                        .buttonStyle(.bordered)
+                }
+                .padding(28)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AlbumenTheme.canvas)
+            }
         }
     }
 
@@ -171,6 +192,9 @@ struct LibraryScreen: View {
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
+                    Button("Devices") { showDevices = true }
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Menu("Library") {
                         Button("Choose folder", action: chooseFolder)
                         if let chooseLibrary {
@@ -220,6 +244,16 @@ struct LibraryScreen: View {
             #if os(macOS)
             macButton("Pair iPhone", system: "qrcode", item: .pair)
             #endif
+            Button {
+                showDevices = true
+            } label: {
+                Label("Devices & Roles", systemImage: "person.2")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 12)
+                    .foregroundStyle(AlbumenTheme.ink)
+            }
+            .buttonStyle(.plain)
             Spacer()
             #if os(macOS)
             Text("ADVANCED")
@@ -1415,6 +1449,8 @@ struct PairingPanel: View {
                     .foregroundStyle(AlbumenTheme.ink)
                 Text("Open Albumen on your iPhone and scan this code. You stay on the same Wi-Fi.")
                     .foregroundStyle(AlbumenTheme.mute)
+                Text("This Mac keeps the archive and browses the library. A new iPhone sends new photos and videos, and browses with thumbnails and sidecars.")
+                    .foregroundStyle(AlbumenTheme.ink)
                 Text(note)
                     .foregroundStyle(AlbumenTheme.mute)
                 if !link.isEmpty, !urls.isEmpty, let image = QrCode.image(link) {
@@ -1572,3 +1608,167 @@ struct PairingPanel: View {
     }
 }
 #endif
+
+struct DeviceRoleToggles: View {
+    @Binding var roles: DeviceRoles
+    var changed: (DeviceRoles) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            row(DeviceRoles.archiveTitle, DeviceRoles.archiveDetail, \.archive)
+            row(DeviceRoles.sourceTitle, DeviceRoles.sourceDetail, \.source)
+            row(DeviceRoles.viewerTitle, DeviceRoles.viewerDetail, \.viewer)
+        }
+    }
+
+    private func row(
+        _ title: String,
+        _ detail: String,
+        _ key: WritableKeyPath<DeviceRoles, Bool>
+    ) -> some View {
+        Toggle(isOn: Binding(
+            get: { roles[keyPath: key] },
+            set: { value in
+                roles[keyPath: key] = value
+                changed(roles)
+            }
+        )) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+        }
+        .toggleStyle(.switch)
+    }
+}
+
+struct DevicesRolesSheet: View {
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var host = DeviceRoles.macLibrary
+    @State private var phone = DeviceRoles.pairedPhone
+    @State private var phoneID = ""
+    @State private var phoneName = "iPhone"
+    @State private var hostName = "This Mac"
+    @State private var backedUp = false
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    Text("Devices & Roles")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(hostName)
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    DeviceRoleToggles(roles: $host) { updated in
+                        Task { await save(deviceID: "this", roles: updated) }
+                    }
+                    if !phoneID.isEmpty {
+                        Text(phoneName)
+                            .font(.headline)
+                            .foregroundStyle(AlbumenTheme.ink)
+                        DeviceRoleToggles(roles: $phone) { updated in
+                            Task { await save(deviceID: phoneID, roles: updated) }
+                        }
+                    } else if model.pairedDevice != nil {
+                        Text("This iPhone")
+                            .font(.headline)
+                            .foregroundStyle(AlbumenTheme.ink)
+                        DeviceRoleToggles(roles: $phone) { updated in
+                            Task { await save(deviceID: model.pairedDevice?.deviceID ?? phoneID, roles: updated) }
+                        }
+                    }
+                    if let line = RoleGate.backupStatus(
+                        source: model.pairedDevice == nil && phoneID.isEmpty ? host : phone,
+                        archive: host,
+                        archiveName: hostName,
+                        backedUp: backedUp
+                    ) {
+                        Text("Backup")
+                            .font(.headline)
+                            .foregroundStyle(AlbumenTheme.ink)
+                        Text(line)
+                            .foregroundStyle(AlbumenTheme.ink)
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Devices & Roles")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                Button("Done") { dismiss() }
+            }
+        }
+        .frame(minWidth: 420, minHeight: 520)
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        if let directory = try? AlbumenDataFolder.root() {
+            let fallback: DeviceRoles = model.pairedDevice == nil ? .macLibrary : .pairedPhone
+            let stored = DeviceRoleStore.load(directory: directory, fallback: fallback)
+            if model.pairedDevice == nil {
+                host = stored
+            } else {
+                phone = stored
+            }
+        }
+        guard let (base, token) = credentials(),
+              let request = RemoteLibraryRequest.devices(base: base, token: token),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let directory = DeviceDirectory.parse(data)
+        else { return }
+        host = directory.host
+        hostName = directory.hostName
+        if !directory.phoneID.isEmpty {
+            phoneID = directory.phoneID
+            phoneName = directory.phoneName
+            phone = directory.phone
+        }
+    }
+
+    private func save(deviceID: String, roles: DeviceRoles) async {
+        let ownID = model.pairedDevice?.deviceID ?? "this"
+        if deviceID == ownID {
+            if let directory = try? AlbumenDataFolder.root() {
+                try? DeviceRoleStore.save(roles, directory: directory)
+            }
+        }
+        guard let (base, token) = credentials(),
+              let request = RemoteLibraryRequest.updateRoles(
+                base: base,
+                token: token,
+                deviceID: deviceID,
+                roles: roles
+              )
+        else { return }
+        _ = try? await URLSession.shared.data(for: request)
+        if model.pairedDevice != nil, deviceID == ownID {
+            model.viewingPaused = !roles.viewer
+            if !roles.viewer {
+                model.status = RoleGate.viewerOff
+            }
+        }
+        await reload()
+    }
+
+    private func credentials() -> (String, String)? {
+        if let paired = model.pairedDevice {
+            return (paired.baseURL, paired.token)
+        }
+        if let status = LanServerStatus.current() {
+            return (status.loopbackBase, status.adminToken)
+        }
+        return nil
+    }
+}

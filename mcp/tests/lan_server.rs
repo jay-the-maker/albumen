@@ -1109,3 +1109,96 @@ fn people_rename_merge_and_hide_stay_in_the_data_folder() {
     assert!(stored.starts_with(fix.home.path()));
     assert_eq!(snapshot(fix.library.path()), before);
 }
+
+#[test]
+fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    fs::write(fix.library.path().join("a.jpg"), b"a").unwrap();
+    let before = snapshot(fix.library.path());
+    let legacy = json!({
+        "device_id": "legacy",
+        "name": "iPhone",
+        "created": "2020-01-01T00:00:00Z",
+        "token_hash": "abc"
+    });
+    assert_eq!(
+        albumen_mcp::roles::from_device_row(&legacy),
+        albumen_mcp::roles::DeviceRoles::phone()
+    );
+    let minted = mint(&fix);
+    let paired = post(
+        fix.server.port,
+        "/v1/pair/claim",
+        None,
+        &json!({"token": minted["token"], "device_name": "iPhone"}).to_string(),
+    );
+    assert_eq!(paired.status, 200, "{}", paired.text());
+    let paired_json = paired.json();
+    assert_eq!(paired_json["roles"]["archive"], false);
+    assert_eq!(paired_json["roles"]["source"], true);
+    assert_eq!(paired_json["roles"]["viewer"], true);
+    assert_eq!(paired_json["host_roles"]["archive"], true);
+    assert_eq!(paired_json["host_roles"]["viewer"], true);
+    let token = paired_json["token"].as_str().unwrap().to_string();
+    let device_id = paired_json["device_id"].as_str().unwrap().to_string();
+
+    let listed = get(fix.server.port, "/v1/devices", Some(&token));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    let listed_json = listed.json();
+    assert_eq!(listed_json["device"]["device_id"], "this");
+    assert_eq!(listed_json["device"]["roles"]["archive"], true);
+    assert_eq!(listed_json["devices"][0]["device_id"], device_id);
+    assert_eq!(listed_json["devices"][0]["roles"]["source"], true);
+
+    let ready = post(fix.server.port, "/v1/originals", Some(&token), "{}");
+    assert_eq!(ready.status, 200, "{}", ready.text());
+    assert_eq!(ready.json()["ready"], true);
+    assert_eq!(snapshot(fix.library.path()), before);
+
+    let hidden = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "roles": {"viewer": false}}).to_string(),
+    );
+    assert_eq!(hidden.status, 200, "{}", hidden.text());
+    let catalog = get(fix.server.port, "/v1/catalog", Some(&token));
+    assert_eq!(catalog.status, 403, "{}", catalog.text());
+    assert!(catalog.text().contains("Viewer"), "{}", catalog.text());
+
+    let closed = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({"device_id": "this", "roles": {"archive": false}}).to_string(),
+    );
+    assert_eq!(closed.status, 200, "{}", closed.text());
+    let blocked = post(fix.server.port, "/v1/originals", Some(&token), "{}");
+    assert_eq!(blocked.status, 403, "{}", blocked.text());
+    assert!(blocked.text().contains("archive"), "{}", blocked.text());
+
+    let reopened = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({"device_id": "this", "roles": {"archive": true}}).to_string(),
+    );
+    assert_eq!(reopened.status, 200, "{}", reopened.text());
+    let quiet = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "roles": {"source": false}}).to_string(),
+    );
+    assert_eq!(quiet.status, 200, "{}", quiet.text());
+    let stopped = post(fix.server.port, "/v1/originals", Some(&token), "{}");
+    assert_eq!(stopped.status, 403, "{}", stopped.text());
+    assert!(stopped.text().contains("source"), "{}", stopped.text());
+
+    let roles_file = fix.home.path().join("device-roles.json");
+    assert!(roles_file.is_file());
+    assert!(roles_file.starts_with(fix.home.path()));
+    let paired_file = fs::read_to_string(fix.home.path().join("paired-devices.json")).unwrap();
+    assert!(paired_file.contains("\"source\""));
+    assert_eq!(snapshot(fix.library.path()), before);
+}

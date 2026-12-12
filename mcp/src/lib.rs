@@ -27,6 +27,7 @@ pub mod page;
 mod paths;
 mod people;
 mod places;
+pub mod roles;
 mod scan_lock;
 pub mod selection;
 pub mod sidecars;

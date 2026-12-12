@@ -250,11 +250,13 @@ struct PairCode {
     used: bool,
 }
 
+#[derive(Clone)]
 struct Device {
     id: String,
     name: String,
     created: String,
     token_hash: String,
+    roles: crate::roles::DeviceRoles,
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<State>, shutdown: Arc<AtomicBool>) {
@@ -413,16 +415,28 @@ fn dispatch(
             }
             dispatch_admin(route, method, body, state)
         }
-        "/v1/pair" => {
+        "/v1/pair" | "/v1/pair/claim" => {
             if method != "POST" {
                 return fail(405, "pairing uses POST");
             }
             pair(body, state)
         }
+        "/v1/devices" | "/v1/devices/roles" => {
+            dispatch_devices(peer, route, method, headers, body, state)
+        }
         "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
-        | "/v1/annotations" | "/v1/places" | "/v1/people" => {
-            if require_device(headers, state).is_err() {
-                return unauthorized();
+        | "/v1/annotations" | "/v1/places" | "/v1/people" | "/v1/originals" => {
+            let device = match require_device(headers, state) {
+                Ok(device) => device,
+                Err(()) => return unauthorized(),
+            };
+            if wants_viewer(route, method) {
+                if let Some(reason) = crate::roles::viewer_reason(device.roles) {
+                    return fail(403, reason);
+                }
+            }
+            if route == "/v1/originals" {
+                return originals(method, state, &device);
             }
             dispatch_library(route, method, query, headers, body, state)
         }
@@ -578,10 +592,12 @@ fn pair(body: &[u8], state: &State) -> Out {
         name,
         created: rfc3339(now),
         token_hash: sha256_hex(&device_token),
+        roles: crate::roles::from_value(value.get("roles"), crate::roles::DeviceRoles::phone()),
     };
     // A failed random id still has to be unique. `uuid_fallback` is process-local
     // and only used when the system random source is unavailable.
     let device_id = device.id.clone();
+    let device_roles = device.roles;
     records.codes[index].used = true;
     records.devices.push(device);
     if let Err(err) = save_codes(&state.home.join(CODES_FILE), &records.codes)
@@ -591,12 +607,15 @@ fn pair(body: &[u8], state: &State) -> Out {
         records.codes[index].used = false;
         return fail(500, &err);
     }
+    let host = crate::roles::load_local(&state.home);
     json_out(
         200,
         json!({
             "device_id": device_id,
             "token": device_token,
             "library_name": state.library_name,
+            "roles": device_roles.to_json(),
+            "host_roles": host.to_json(),
         }),
     )
 }
@@ -970,23 +989,124 @@ fn require_admin(headers: &[(String, String)], state: &State) -> Result<(), ()> 
     }
 }
 
-fn require_device(headers: &[(String, String)], state: &State) -> Result<(), ()> {
+fn require_device(headers: &[(String, String)], state: &State) -> Result<Device, ()> {
     let Some(token) = bearer_token(headers) else {
         return Err(());
     };
     let hash = sha256_hex(&token);
     let records = lock(&state.records);
-    let mut ok = false;
     for device in &records.devices {
         if const_eq(&device.token_hash, &hash) {
-            ok = true;
+            return Ok(device.clone());
         }
     }
-    if ok {
-        Ok(())
-    } else {
-        Err(())
+    Err(())
+}
+
+fn wants_viewer(route: &str, method: &str) -> bool {
+    matches!(
+        (route, method),
+        ("/v1/catalog", "GET")
+            | ("/v1/thumb", "GET")
+            | ("/v1/media", "GET" | "HEAD")
+            | ("/v1/sidecars", "GET")
+            | ("/v1/places", "GET")
+            | ("/v1/people", "GET")
+    )
+}
+
+fn originals(method: &str, state: &State, caller: &Device) -> Out {
+    if method != "POST" {
+        return fail(405, "originals use POST");
     }
+    let host = crate::roles::load_local(&state.home);
+    if let Some(reason) = crate::roles::original_reason(host, caller.roles) {
+        return fail(403, reason);
+    }
+    json_out(200, json!({"ready": true}))
+}
+
+fn dispatch_devices(
+    peer: SocketAddr,
+    route: &str,
+    method: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    state: &State,
+) -> Out {
+    let allowed = (is_loopback(peer) && require_admin(headers, state).is_ok())
+        || require_device(headers, state).is_ok();
+    if !allowed {
+        return unauthorized();
+    }
+    match (route, method) {
+        ("/v1/devices", "GET") => devices_get(state),
+        ("/v1/devices/roles", "POST") => devices_roles_post(body, state),
+        ("/v1/devices", _) => fail(405, "devices use GET"),
+        _ => fail(405, "device roles use POST"),
+    }
+}
+
+fn devices_get(state: &State) -> Out {
+    let host = crate::roles::load_local(&state.home);
+    let records = lock(&state.records);
+    let devices: Vec<Value> = records
+        .devices
+        .iter()
+        .map(|device| {
+            json!({
+                "device_id": device.id,
+                "name": device.name,
+                "created": device.created,
+                "roles": device.roles.to_json(),
+            })
+        })
+        .collect();
+    json_out(
+        200,
+        json!({
+            "device": {
+                "device_id": "this",
+                "name": state.library_name,
+                "roles": host.to_json(),
+            },
+            "devices": devices,
+        }),
+    )
+}
+
+fn devices_roles_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "device roles need JSON"),
+    };
+    let Some(patch) = value.get("roles") else {
+        return fail(400, "roles are required");
+    };
+    let id = value
+        .get("device_id")
+        .and_then(Value::as_str)
+        .unwrap_or("this");
+    if id.is_empty() || id == "this" {
+        let host = crate::roles::load_local(&state.home);
+        let roles = crate::roles::from_value(Some(patch), host);
+        if let Err(err) = crate::roles::save_local(&state.home, roles) {
+            return fail(500, &err);
+        }
+        return devices_get(state);
+    }
+    let mut records = lock(&state.records);
+    let Some(index) = records.devices.iter().position(|device| device.id == id) else {
+        return fail(404, "that device is not paired");
+    };
+    let previous = records.devices[index].roles;
+    records.devices[index].roles = crate::roles::from_value(Some(patch), previous);
+    if let Err(err) = save_devices(&state.home.join(DEVICES_FILE), &records.devices) {
+        records.devices[index].roles = previous;
+        return fail(500, &err);
+    }
+    drop(records);
+    devices_get(state)
 }
 
 fn thumb_status(err: &str) -> u16 {
@@ -1204,6 +1324,7 @@ fn load_devices(path: &Path) -> Result<Vec<Device>, String> {
                 .unwrap_or("")
                 .to_string(),
             token_hash: token_hash.to_string(),
+            roles: crate::roles::from_device_row(row),
         });
     }
     Ok(devices)
@@ -1234,6 +1355,7 @@ fn save_devices(path: &Path, devices: &[Device]) -> Result<(), String> {
                 "name": device.name,
                 "created": device.created,
                 "token_hash": device.token_hash,
+                "roles": device.roles.to_json(),
             })
         })
         .collect();

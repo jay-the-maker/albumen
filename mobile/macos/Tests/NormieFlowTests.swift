@@ -315,6 +315,50 @@ final class NormieFlowTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2, String(format: "clustered 50,000 places in %.3fs", elapsed))
     }
 
+    func testDeviceRolesRoundTripAndGateTheLibrary() throws {
+        XCTAssertEqual(DeviceRoles.macLibrary, DeviceRoles(archive: true, source: false, viewer: true))
+        XCTAssertEqual(DeviceRoles.pairedPhone, DeviceRoles(archive: false, source: true, viewer: true))
+        XCTAssertTrue(RoleGate.acceptsOriginals(host: .macLibrary, caller: .pairedPhone))
+        XCTAssertFalse(
+            RoleGate.acceptsOriginals(
+                host: DeviceRoles(archive: false, source: false, viewer: true),
+                caller: .pairedPhone
+            )
+        )
+        XCTAssertFalse(RoleGate.canBrowse(DeviceRoles(archive: true, source: true, viewer: false)))
+        XCTAssertEqual(
+            RoleGate.backupStatus(source: .pairedPhone, archive: .macLibrary, archiveName: "Studio", backedUp: false),
+            "Ready to send new photos & videos to Studio"
+        )
+        XCTAssertEqual(
+            RoleGate.backupStatus(source: .pairedPhone, archive: .macLibrary, archiveName: "Studio", backedUp: true),
+            "Backed up"
+        )
+        XCTAssertNil(
+            RoleGate.backupStatus(
+                source: DeviceRoles(archive: false, source: false, viewer: true),
+                archive: .macLibrary,
+                archiveName: "Studio",
+                backedUp: false
+            )
+        )
+        let chosen = DeviceRoles(archive: true, source: true, viewer: false)
+        let data = try JSONEncoder().encode(chosen)
+        XCTAssertEqual(try JSONDecoder().decode(DeviceRoles.self, from: data), chosen)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try DeviceRoleStore.save(chosen, directory: directory)
+        XCTAssertEqual(DeviceRoleStore.load(directory: directory, fallback: .macLibrary), chosen)
+        let listed = """
+        {"device":{"device_id":"this","name":"Studio","roles":{"archive":true,"source":false,"viewer":true}},"devices":[{"device_id":"phone","name":"iPhone","created":"","roles":{"archive":false,"source":true,"viewer":true}}]}
+        """.data(using: .utf8)!
+        let parsed = try XCTUnwrap(DeviceDirectory.parse(listed))
+        XCTAssertEqual(parsed.host, .macLibrary)
+        XCTAssertEqual(parsed.phone, .pairedPhone)
+        XCTAssertEqual(parsed.phoneID, "phone")
+        try? FileManager.default.removeItem(at: directory)
+    }
+
     func testHandleClusterSelectionZoomsAWidePinAndOpensATightOne() {
         let bay = [
             GeoPoint(id: "a", latitude: 37.7, longitude: -122.4),

@@ -215,6 +215,13 @@ struct LanServerStatus: Equatable {
 
     var loopbackBase: String { "http://127.0.0.1:\(port)" }
 
+    static func current() -> LanServerStatus? {
+        guard let root = try? AlbumenDataFolder.root(),
+              let text = try? String(contentsOf: root.appendingPathComponent("lan-server.json"), encoding: .utf8)
+        else { return nil }
+        return parse(text)
+    }
+
     static func parse(_ text: String) -> LanServerStatus? {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -384,13 +391,43 @@ enum RemoteLibraryRequest {
         return request
     }
 
-    static func pair(base: String, pairingToken: String, deviceName: String) -> URLRequest? {
+    static func pair(
+        base: String,
+        pairingToken: String,
+        deviceName: String,
+        roles: DeviceRoles? = nil
+    ) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/pair") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: String] = ["token": pairingToken, "device_name": deviceName]
+        if let roles {
+            let body: [String: Any] = [
+                "token": pairingToken,
+                "device_name": deviceName,
+                "roles": roles.object,
+            ]
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        } else {
+            let body: [String: String] = ["token": pairingToken, "device_name": deviceName]
+            request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        }
+        return request
+    }
+
+    static func devices(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/devices", token: token, timeout: 8)
+    }
+
+    static func updateRoles(base: String, token: String, deviceID: String, roles: DeviceRoles) -> URLRequest? {
+        guard let url = endpoint(base: base, path: "/v1/devices/roles") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = ["device_id": deviceID, "roles": roles.object]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         return request
     }

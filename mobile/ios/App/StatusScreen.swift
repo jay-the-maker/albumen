@@ -13,6 +13,7 @@ struct StatusScreen: View {
     @State private var user = ""
     @State private var password = ""
     @State private var status = BackupReport().text
+    @State private var roles = DeviceRoles.pairedPhone
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -21,6 +22,34 @@ struct StatusScreen: View {
                 Text("Albumen")
                     .font(.title)
                 Text("Copies originals to your receiver. Photos stay in the library.")
+                Toggle(isOn: archiveBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(DeviceRoles.archiveTitle)
+                        Text(DeviceRoles.archiveDetail).font(.caption)
+                    }
+                }
+                Toggle(isOn: sourceBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(DeviceRoles.sourceTitle)
+                        Text(DeviceRoles.sourceDetail).font(.caption)
+                    }
+                }
+                Toggle(isOn: viewerBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(DeviceRoles.viewerTitle)
+                        Text(DeviceRoles.viewerDetail).font(.caption)
+                    }
+                }
+                if let line = RoleGate.backupStatus(
+                    source: roles,
+                    archive: .macLibrary,
+                    archiveName: endpoint.isEmpty ? "your archive" : endpoint,
+                    backedUp: status.contains("Failures 0.") && status.contains("Verified") && !status.contains("Verified 0 this run")
+                ) {
+                    Text("Backup").font(.headline)
+                    Text(line)
+                }
+                if roles.source {
                 TextField("Receiver", text: $endpoint)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -34,6 +63,7 @@ struct StatusScreen: View {
                 Text(status)
                     .font(.body.monospaced())
                     .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding()
         }
@@ -45,8 +75,31 @@ struct StatusScreen: View {
         }
     }
 
+    private var archiveBinding: Binding<Bool> {
+        binding(\.archive)
+    }
+
+    private var sourceBinding: Binding<Bool> {
+        binding(\.source)
+    }
+
+    private var viewerBinding: Binding<Bool> {
+        binding(\.viewer)
+    }
+
+    private func binding(_ key: WritableKeyPath<DeviceRoles, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { roles[keyPath: key] },
+            set: { value in
+                roles[keyPath: key] = value
+                try? DeviceRoleStore.save(roles, directory: BackupContainer.directory())
+            }
+        )
+    }
+
     private func reload() {
         let directory = BackupContainer.directory()
+        roles = DeviceRoleStore.load(directory: directory, fallback: .pairedPhone)
         status = BackupReportStore.readStatus(directory: directory)
         if let config = try? ReceiverEndpointStore.load(directory: directory) {
             if endpoint.isEmpty {
