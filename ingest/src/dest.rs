@@ -87,6 +87,20 @@ pub fn create_file(path: &Path) -> Result<File, IngestError> {
     File::create(&opened).map_err(|err| IngestError::io(path, err))
 }
 
+/// Link `from` onto `to` only when `to` does not exist.
+///
+/// An existing destination is left untouched. A link that cannot be made
+/// because the two paths are on different volumes returns the I/O error so
+/// the caller can copy into a new file instead.
+pub fn hard_link_new(from: &Path, to: &Path) -> Result<(), IngestError> {
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all(parent)?;
+        }
+    }
+    fs::hard_link(opened(from), opened(to)).map_err(|err| IngestError::io(to, err))
+}
+
 pub fn open_new(path: &Path) -> Result<File, IngestError> {
     let opened = opened(path);
     OpenOptions::new()

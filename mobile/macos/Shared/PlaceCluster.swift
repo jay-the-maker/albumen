@@ -99,8 +99,8 @@ enum PlaceSelection {
         else {
             return stepped(cluster: cluster, region: region)
         }
-        var latDelta = max((maxLat - minLat) * 1.4, 0.02)
-        var lonDelta = max((maxLon - minLon) * 1.4, 0.02)
+        let latDelta = max((maxLat - minLat) * 1.4, 0.02)
+        let lonDelta = max((maxLon - minLon) * 1.4, 0.02)
         if latDelta > region.latitudeDelta * 0.85 {
             return stepped(cluster: cluster, region: region)
         }

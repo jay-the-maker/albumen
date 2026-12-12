@@ -14,6 +14,7 @@ struct StatusScreen: View {
     @State private var password = ""
     @State private var status = BackupReport().text
     @State private var roles = DeviceRoles.pairedPhone
+    @State private var backup = SourceBackupController()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -25,15 +26,23 @@ struct StatusScreen: View {
                 roleRow(DeviceRoles.archiveTitle, DeviceRoles.archiveDetail, archiveBinding)
                 roleRow(DeviceRoles.sourceTitle, DeviceRoles.sourceDetail, sourceBinding)
                 roleRow(DeviceRoles.viewerTitle, DeviceRoles.viewerDetail, viewerBinding)
-                if let line = RoleGate.backupStatus(
-                    source: roles,
-                    archive: .macLibrary,
-                    archiveName: "your Mac",
-                    archiveDirectory: endpoint.isEmpty ? nil : endpoint,
-                    backedUp: status.contains("Failures 0.") && status.contains("Verified") && !status.contains("Verified 0 this run")
+                if let line = backup.configure(
+                    source: roles.source,
+                    archive: true,
+                    macName: "your Mac",
+                    archiveDirectory: endpoint.isEmpty ? nil : endpoint
                 ) {
                     Text("Backup").font(.headline)
                     Text(line)
+                    if case .needsArchive = backup.phase {
+                        EmptyView()
+                    } else {
+                        Button("Back up now") {
+                            Task { await backUpNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        Toggle("Automatic backup on Wi-Fi", isOn: $backup.automaticOnWifi)
+                    }
                 }
                 if roles.source {
                 TextField("Receiver", text: $endpoint)
@@ -94,6 +103,52 @@ struct StatusScreen: View {
                 try? DeviceRoleStore.save(roles, directory: BackupContainer.directory())
             }
         )
+    }
+
+    private func backUpNow() async {
+        let directory = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !directory.isEmpty else {
+            _ = backup.configure(source: roles.source, archive: true, macName: "your Mac", archiveDirectory: nil)
+            return
+        }
+        let scratch = BackupContainer.directory().appendingPathComponent("backup-scratch", isDirectory: true)
+        let assets = SourceLibrary.assets()
+        var files: [BackupFile] = []
+        var locations: [String: URL] = [:]
+        for asset in assets {
+            let exported = (try? await SourceLibrary.export(asset, scratch: scratch)) ?? []
+            for item in exported {
+                files.append(item.file)
+                locations[item.file.sha256.lowercased()] = item.url
+            }
+        }
+        let waiting = backup.begin(files)
+        for item in waiting {
+            guard let url = locations[item.sha256.lowercased()] else { continue }
+            if let server = await upload(item, file: url) {
+                _ = backup.confirm(localSha: item.sha256, serverSha: server)
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
+        backup.finish()
+        status = backup.statusLine
+    }
+
+    private func upload(_ item: BackupFile, file: URL) async -> String? {
+        guard let url = URL(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines) + "/v1/originals") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(item.sha256, forHTTPHeaderField: "X-Albumen-Sha256")
+        request.setValue(item.filename, forHTTPHeaderField: "X-Albumen-Filename")
+        guard let (data, response) = try? await URLSession.shared.upload(for: request, fromFile: file),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200 || http.statusCode == 201,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sha = object["sha256"] as? String
+        else { return nil }
+        return sha
     }
 
     private func reload() {

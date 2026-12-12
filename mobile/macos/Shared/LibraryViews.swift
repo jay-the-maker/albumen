@@ -1666,6 +1666,7 @@ struct DevicesRolesSheet: View {
     @State private var backedUp = false
     @State private var choosingArchive = false
     @State private var choosingSource = false
+    @State private var automaticOnWifi = true
 
     var body: some View {
         NavigationStack {
@@ -1692,6 +1693,23 @@ struct DevicesRolesSheet: View {
                             .foregroundStyle(AlbumenTheme.ink)
                         Text(line)
                             .foregroundStyle(AlbumenTheme.ink)
+                        if host.roles.archive, let folder = host.archiveDirectory, !folder.isEmpty {
+                            Button("Back up now") {
+                                #if os(iOS)
+                                if let paired = model.pairedDevice {
+                                    let base = paired.baseURL
+                                    let token = paired.token
+                                    Task {
+                                        await PhoneBackup.start(base: base, token: token) { text in
+                                            model.status = text
+                                        }
+                                    }
+                                }
+                                #endif
+                            }
+                            .buttonStyle(.bordered)
+                            Toggle("Automatic backup on Wi-Fi", isOn: $automaticOnWifi)
+                        }
                     }
                 }
                 .padding(20)

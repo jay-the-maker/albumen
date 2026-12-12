@@ -307,7 +307,23 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<State>)
         );
         return;
     }
-    let request = match read_request(&mut stream) {
+    let preface = match read_preface(&mut stream) {
+        Ok(preface) => preface,
+        Err(status) => {
+            let _ = write_out(&mut stream, &fail(status, "the request could not be read"));
+            return;
+        }
+    };
+    let (path, _) = split_target(&preface.target);
+    let route = path.trim_end_matches('/');
+    let route = if route.is_empty() { "/" } else { route };
+    if preface.method == "POST" && route == "/v1/originals" {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+        let out = receive_original(&mut stream, peer, &preface, &state);
+        let _ = write_out(&mut stream, &out);
+        return;
+    }
+    let request = match buffer_body(&mut stream, preface) {
         Ok(request) => request,
         Err(status) => {
             let _ = write_out(&mut stream, &fail(status, "the request could not be read"));
@@ -332,7 +348,15 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
+struct Preface {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    prefix: Vec<u8>,
+    content_length: usize,
+}
+
+fn read_preface(stream: &mut TcpStream) -> Result<Preface, u16> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     let header_end = loop {
@@ -367,29 +391,41 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, u16> {
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
         }
     }
-    let mut body = buf[header_end + 4..].to_vec();
-    let length = match header_value(&headers, "content-length") {
+    let mut prefix = buf[header_end + 4..].to_vec();
+    let content_length = match header_value(&headers, "content-length") {
         Some(text) => text.parse::<usize>().map_err(|_| 400u16)?,
         None => 0,
     };
-    if length > BODY_LIMIT {
+    if prefix.len() > content_length {
+        prefix.truncate(content_length);
+    }
+    Ok(Preface {
+        method,
+        target,
+        headers,
+        prefix,
+        content_length,
+    })
+}
+
+fn buffer_body(stream: &mut TcpStream, mut preface: Preface) -> Result<Request, u16> {
+    if preface.content_length > BODY_LIMIT {
         return Err(413);
     }
-    if body.len() > length {
-        body.truncate(length);
-    }
-    while body.len() < length {
+    let mut body = std::mem::take(&mut preface.prefix);
+    let mut tmp = [0u8; 1024];
+    while body.len() < preface.content_length {
         let n = stream.read(&mut tmp).map_err(|_| 400u16)?;
         if n == 0 {
             return Err(400);
         }
-        let need = length - body.len();
+        let need = preface.content_length - body.len();
         body.extend_from_slice(&tmp[..n.min(need)]);
     }
     Ok(Request {
-        method,
-        target,
-        headers,
+        method: preface.method,
+        target: preface.target,
+        headers: preface.headers,
         body,
     })
 }
@@ -426,6 +462,16 @@ fn dispatch(
         }
         "/v1/devices" | "/v1/devices/roles" => {
             dispatch_devices(peer, route, method, headers, body, state)
+        }
+        "/v1/originals/check" => {
+            let device = match require_device(headers, state) {
+                Ok(device) => device,
+                Err(()) => return unauthorized(),
+            };
+            if method != "POST" {
+                return fail(405, "an original check uses POST");
+            }
+            originals_check(body, state, &device)
         }
         "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
         | "/v1/annotations" | "/v1/places" | "/v1/people" | "/v1/originals" => {
@@ -1055,11 +1101,233 @@ fn originals(method: &str, state: &State, caller: &Device) -> Out {
     if method != "POST" {
         return fail(405, "originals use POST");
     }
-    let host = crate::roles::load_local(&state.home);
-    if let Some(reason) = crate::roles::original_reason(host, caller.roles) {
-        return fail(403, reason);
+    let _ = (state, caller);
+    fail(400, "an original is sent with its filename and fingerprint")
+}
+
+fn require_archive(state: &State, caller: &Device) -> Result<std::path::PathBuf, Out> {
+    let host = crate::roles::load_profile(&state.home);
+    if let Some(reason) = crate::roles::original_reason(host.roles, caller.roles) {
+        return Err(fail(403, reason));
     }
-    json_out(200, json!({"ready": true}))
+    let Some(folder) = host.archive_directory.as_deref() else {
+        return Err(fail(
+            409,
+            &format!("Choose an archive directory on {} first", host.device_name),
+        ));
+    };
+    let path = std::path::PathBuf::from(folder);
+    if !path.is_absolute() {
+        return Err(fail(
+            409,
+            &format!("Choose an archive directory on {} first", host.device_name),
+        ));
+    }
+    if albumen_ingest::dest::create_dir_all(&path).is_err() {
+        return Err(fail(
+            409,
+            &format!(
+                "The archive directory on {} could not be opened",
+                host.device_name
+            ),
+        ));
+    }
+    Ok(path)
+}
+
+fn originals_check(body: &[u8], state: &State, caller: &Device) -> Out {
+    if let Err(out) = require_archive(state, caller) {
+        return out;
+    }
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "an original check needs JSON"),
+    };
+    let wanted = value
+        .get("sha256")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(|text| text.trim().to_ascii_lowercase())
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let known = receipt_hashes(&state.home);
+    let present: Vec<&str> = wanted
+        .iter()
+        .filter(|sha| known.contains(*sha))
+        .map(String::as_str)
+        .collect();
+    json_out(200, json!({"present": present}))
+}
+
+fn receive_original(
+    stream: &mut TcpStream,
+    _peer: SocketAddr,
+    preface: &Preface,
+    state: &State,
+) -> Out {
+    let caller = match require_device(&preface.headers, state) {
+        Ok(device) => device,
+        Err(()) => return unauthorized(),
+    };
+    let archive = match require_archive(state, &caller) {
+        Ok(path) => path,
+        Err(out) => return out,
+    };
+    let filename = match header_value(&preface.headers, "x-albumen-filename") {
+        Some(name) if safe_original_name(name) => name.to_string(),
+        _ => return fail(400, "an original needs its filename"),
+    };
+    let expected = match header_value(&preface.headers, "x-albumen-sha256") {
+        Some(text) if !text.trim().is_empty() => text.trim().to_ascii_lowercase(),
+        _ => return fail(400, "an original needs its fingerprint"),
+    };
+    if preface.content_length == 0 {
+        return fail(400, "an original needs its bytes");
+    }
+    let mut reader = BodyReader {
+        prefix: &preface.prefix,
+        at: 0,
+        rest: stream,
+        left: (preface.content_length - preface.prefix.len()) as u64,
+    };
+    let staging = state.home.join("receipts").join("incoming");
+    let staged = match albumen_ingest::stage_upload(&mut reader, &staging, &expected) {
+        Ok(staged) => staged,
+        Err(albumen_ingest::StageError::Mismatch { .. }) => {
+            return fail(422, "The upload did not match its fingerprint.")
+        }
+        Err(albumen_ingest::StageError::Io(_)) => {
+            return fail(500, "the original could not be saved")
+        }
+    };
+    let day = crate::import::capture_day(&staged.path);
+    let relative = archive_relative(day.as_deref(), &filename);
+    match albumen_ingest::place_staged(&staged, &archive, &relative) {
+        Ok(placed) => {
+            remember_receipt(&state.home, &placed);
+            let status = if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
+                200
+            } else {
+                201
+            };
+            let label = if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
+                "already_present"
+            } else {
+                "stored"
+            };
+            json_out(
+                status,
+                json!({
+                    "status": label,
+                    "sha256": placed.sha256,
+                    "stored_path": placed.relative,
+                    "bytes": placed.bytes,
+                }),
+            )
+        }
+        Err(albumen_ingest::PlaceError::DifferentBytes) => {
+            fail(409, "A different original already uses that name.")
+        }
+        Err(albumen_ingest::PlaceError::BadName) => fail(400, "an original needs its filename"),
+        Err(albumen_ingest::PlaceError::Io(_)) => fail(500, "the original could not be saved"),
+    }
+}
+
+fn archive_relative(day: Option<&str>, filename: &str) -> String {
+    if let Some(day) = day {
+        let bytes = day.as_bytes();
+        if bytes.len() == 10
+            && bytes[4] == b'-'
+            && bytes[7] == b'-'
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || *byte == b'-')
+        {
+            return format!("{}/{day}/{filename}", &day[..4]);
+        }
+    }
+    format!("undated/{filename}")
+}
+
+fn safe_original_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 240
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|ch| ch.is_control())
+}
+
+fn remember_receipt(home: &Path, placed: &albumen_ingest::PlacedOriginal) {
+    if receipt_hashes(home).contains(&placed.sha256) {
+        return;
+    }
+    let line = serde_json::json!({
+        "sha256": placed.sha256,
+        "stored_path": placed.relative,
+        "bytes": placed.bytes,
+        "status": if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
+            "already_present"
+        } else {
+            "stored"
+        },
+    });
+    let Ok(text) = serde_json::to_string(&line) else {
+        return;
+    };
+    let path = home.join("receipts").join("originals.jsonl");
+    let _ = albumen_ingest::dest::append_line(&path, &text);
+}
+
+fn receipt_hashes(home: &Path) -> std::collections::HashSet<String> {
+    let path = home.join("receipts").join("originals.jsonl");
+    let Ok(file) = std::fs::File::open(path) else {
+        return std::collections::HashSet::new();
+    };
+    let mut found = std::collections::HashSet::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(sha) = value.get("sha256").and_then(Value::as_str) {
+            found.insert(sha.trim().to_ascii_lowercase());
+        }
+    }
+    found
+}
+
+struct BodyReader<'a> {
+    prefix: &'a [u8],
+    at: usize,
+    rest: &'a mut TcpStream,
+    left: u64,
+}
+
+impl Read for BodyReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.at < self.prefix.len() {
+            let n = (self.prefix.len() - self.at).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.at..self.at + n]);
+            self.at += n;
+            return Ok(n);
+        }
+        if self.left == 0 {
+            return Ok(0);
+        }
+        let max = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(buf.len()));
+        let n = self.rest.read(&mut buf[..max])?;
+        self.left = self.left.saturating_sub(n as u64);
+        Ok(n)
+    }
 }
 
 fn dispatch_devices(

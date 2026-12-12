@@ -48,6 +48,7 @@
 		B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
 		B30000000000000000000018 /* DeviceRoles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000018 /* DeviceRoles.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
+		B3000000000000000000000A /* PhoneBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000019 /* PhoneBackup.swift */; };
 		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
@@ -77,6 +78,7 @@
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
 		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F1000000000000000000000B /* AlbumenIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenIOSApp.swift; sourceTree = "<group>"; };
+		F10000000000000000000019 /* PhoneBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBackup.swift; sourceTree = "<group>"; };
 		F1000000000000000000000C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -148,6 +150,7 @@
 			isa = PBXGroup;
 			children = (
 				F1000000000000000000000B /* AlbumenIOSApp.swift */,
+				F10000000000000000000019 /* PhoneBackup.swift */,
 				F1000000000000000000000C /* Info.plist */,
 			);
 			path = iOS;
@@ -307,6 +310,7 @@
 				B30000000000000000000006 /* LibraryModel.swift in Sources */,
 				B30000000000000000000007 /* LibraryViews.swift in Sources */,
 				B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */,
+				B3000000000000000000000A /* PhoneBackup.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

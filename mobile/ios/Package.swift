@@ -14,10 +14,33 @@ let package = Package(
         .library(name: "AlbumenBackup", targets: ["AlbumenBackup"]),
     ],
     targets: [
-        .target(name: "AlbumenUpload"),
+        .target(
+            name: "AlbumenUpload",
+            path: "Sources/AlbumenUpload",
+            sources: [
+                "BackgroundUpload.swift",
+                "BackgroundUploadSession.swift",
+                "DeviceRoles.swift",
+                "ForegroundUpload.swift",
+                "OriginalPolicy.swift",
+                "Pairing.swift",
+                "ReceiverPassword.swift",
+                "Sha256File.swift",
+                "SourceBackupController.swift",
+                "UploadCheck.swift",
+                "WebDavUploader.swift",
+            ]
+        ),
         .target(
             name: "AlbumenBackup",
-            dependencies: ["AlbumenUpload"]
+            dependencies: ["AlbumenUpload"],
+            path: "Sources/AlbumenBackup",
+            sources: [
+                "CameraRollBackup.swift",
+                "OriginalExport.swift",
+                "PhotoLibraryBackup.swift",
+                "SourceLibrary.swift",
+            ]
         ),
         .testTarget(
             name: "AlbumenUploadTests",

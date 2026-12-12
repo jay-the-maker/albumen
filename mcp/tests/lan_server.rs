@@ -1172,6 +1172,15 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
         "Photos library"
     );
 
+    let unset = post(fix.server.port, "/v1/originals", Some(&token), "{}");
+    assert_eq!(unset.status, 409, "{}", unset.text());
+    assert!(
+        unset.text().contains("archive directory"),
+        "{}",
+        unset.text()
+    );
+    assert_eq!(snapshot(fix.library.path()), before);
+
     let named = post(
         fix.server.port,
         "/v1/devices/roles",
@@ -1194,11 +1203,6 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
         "/archives/photos"
     );
     assert_ne!(named_json["device"]["device_name"], folder);
-
-    let ready = post(fix.server.port, "/v1/originals", Some(&token), "{}");
-    assert_eq!(ready.status, 200, "{}", ready.text());
-    assert_eq!(ready.json()["ready"], true);
-    assert_eq!(snapshot(fix.library.path()), before);
 
     let hidden = post(
         fix.server.port,
@@ -1246,4 +1250,195 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
     let paired_file = fs::read_to_string(fix.home.path().join("paired-devices.json")).unwrap();
     assert!(paired_file.contains("\"source\""));
     assert_eq!(snapshot(fix.library.path()), before);
+}
+
+#[test]
+fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    fs::write(fix.library.path().join("keep.jpg"), b"library").unwrap();
+    let before = snapshot(fix.library.path());
+    let minted = mint(&fix);
+    let paired = pair_with(&fix, minted["token"].as_str().unwrap());
+    assert_eq!(paired.status, 200, "{}", paired.text());
+    let token = paired.json()["token"].as_str().unwrap().to_string();
+    let device_id = paired.json()["device_id"].as_str().unwrap().to_string();
+    let unset = post_original(&fix, &token, "IMG_0001.jpg", "ab", b"nope");
+    assert_eq!(unset.status, 409, "{}", unset.text());
+    assert!(
+        unset.text().contains("archive directory"),
+        "{}",
+        unset.text()
+    );
+
+    post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({"device_id": "this", "roles": {"archive": false}}).to_string(),
+    );
+    let closed = post_original(&fix, &token, "IMG_0001.jpg", "ab", b"nope");
+    assert_eq!(closed.status, 403, "{}", closed.text());
+
+    post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({"device_id": "this", "roles": {"archive": true}}).to_string(),
+    );
+    post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "roles": {"source": false}}).to_string(),
+    );
+    let quiet = post_original(&fix, &token, "IMG_0001.jpg", "ab", b"nope");
+    assert_eq!(quiet.status, 403, "{}", quiet.text());
+    assert!(quiet.text().contains("source"), "{}", quiet.text());
+    post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "roles": {"source": true, "viewer": true, "archive": false}}).to_string(),
+    );
+
+    let archive = std::env::temp_dir().join(format!(
+        "albumen-recv-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&archive).unwrap();
+    let chosen = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({
+            "device_id": "this",
+            "roles": {"archive": true, "viewer": true, "source": false},
+            "archive_directory": archive.display().to_string()
+        })
+        .to_string(),
+    );
+    assert_eq!(chosen.status, 200, "{}", chosen.text());
+
+    let jpeg = dated_jpeg();
+    let sha = sha256_hex(&jpeg);
+    let mismatch = post_original(&fix, &token, "IMG_0001.jpg", "0000", &jpeg);
+    assert_eq!(mismatch.status, 422, "{}", mismatch.text());
+    assert!(!archive.join("2018/2018-05-06/IMG_0001.jpg").exists());
+
+    let stored = post_original(&fix, &token, "IMG_0001.jpg", &sha, &jpeg);
+    assert_eq!(stored.status, 201, "{}", stored.text());
+    let stored_json = stored.json();
+    assert_eq!(stored_json["status"], "stored");
+    assert_eq!(stored_json["sha256"], sha);
+    assert_eq!(stored_json["stored_path"], "2018/2018-05-06/IMG_0001.jpg");
+    assert_eq!(
+        fs::read(archive.join("2018/2018-05-06/IMG_0001.jpg")).unwrap(),
+        jpeg
+    );
+    let receipt = fix.home.path().join("receipts").join("originals.jsonl");
+    assert!(receipt.starts_with(fix.home.path()));
+    assert!(fs::read_to_string(&receipt).unwrap().contains(&sha));
+
+    let again = post_original(&fix, &token, "IMG_0001.jpg", &sha, &jpeg);
+    assert_eq!(again.status, 200, "{}", again.text());
+    assert_eq!(again.json()["status"], "already_present");
+
+    let mut other = jpeg.clone();
+    let last = other.len() - 1;
+    other[last] ^= 0x01;
+    let other_sha = sha256_hex(&other);
+    let blocked = post_original(&fix, &token, "IMG_0001.jpg", &other_sha, &other);
+    assert_eq!(blocked.status, 409, "{}", blocked.text());
+    assert_eq!(
+        fs::read(archive.join("2018/2018-05-06/IMG_0001.jpg")).unwrap(),
+        jpeg
+    );
+
+    let check = post(
+        fix.server.port,
+        "/v1/originals/check",
+        Some(&token),
+        &json!({"sha256": [sha, "missing"]}).to_string(),
+    );
+    assert_eq!(check.status, 200, "{}", check.text());
+    let present = check.json()["present"].as_array().unwrap().clone();
+    assert_eq!(present.len(), 1);
+    assert_eq!(present[0], sha);
+    assert_eq!(snapshot(fix.library.path()), before);
+    let _ = fs::remove_dir_all(&archive);
+}
+
+fn post_original(fix: &Fixture, token: &str, filename: &str, sha: &str, body: &[u8]) -> Reply {
+    request_bytes(
+        fix.server.port,
+        "POST",
+        "/v1/originals",
+        Some(token),
+        &[("X-Albumen-Filename", filename), ("X-Albumen-Sha256", sha)],
+        body,
+    )
+}
+
+fn request_bytes(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    extra: &[(&str, &str)],
+    body: &[u8],
+) -> Reply {
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    let mut more = String::new();
+    for (name, value) in extra {
+        more.push_str(name);
+        more.push_str(": ");
+        more.push_str(value);
+        more.push_str("\r\n");
+    }
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{auth}{more}Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut stream = connect(port);
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    read_reply(&mut stream, true)
+}
+
+fn dated_jpeg() -> Vec<u8> {
+    let datetime = "2018:05:06 07:08:09";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"II");
+    payload.extend_from_slice(&42u16.to_le_bytes());
+    payload.extend_from_slice(&8u32.to_le_bytes());
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&0x8769u16.to_le_bytes());
+    payload.extend_from_slice(&4u16.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    let exif_ifd = 8u32 + 2 + 12 + 4;
+    payload.extend_from_slice(&exif_ifd.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(&1u16.to_le_bytes());
+    payload.extend_from_slice(&0x9003u16.to_le_bytes());
+    payload.extend_from_slice(&2u16.to_le_bytes());
+    payload.extend_from_slice(&20u32.to_le_bytes());
+    let value_off = exif_ifd + 2 + 12 + 4;
+    payload.extend_from_slice(&value_off.to_le_bytes());
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    payload.extend_from_slice(datetime.as_bytes());
+    payload.push(0);
+    let mut app = Vec::new();
+    app.extend_from_slice(b"Exif\0\0");
+    app.extend_from_slice(&payload);
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    jpeg.extend_from_slice(&((app.len() + 2) as u16).to_be_bytes());
+    jpeg.extend_from_slice(&app);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    jpeg
 }
