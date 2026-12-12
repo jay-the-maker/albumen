@@ -1,0 +1,547 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Locations read from a photo or the sidecar beside it.
+//!
+//! The photo folder is only read. A backfill cache lives under the data
+//! folder at `geo/<library-key>.jsonl`. `(0, 0)` is not a location.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use albumen_ingest::dest;
+use serde_json::{json, Value};
+
+use crate::library_file::{open_library_file, relative_rejected};
+use crate::library_scan::{library_identity, library_key};
+
+const PREFIX: usize = 256 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct GeoHit {
+    pub path: String,
+    pub name: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+pub struct Backfill {
+    pub checked: usize,
+    pub located: usize,
+    pub remaining: usize,
+}
+
+/// GPS for one file already known to sit inside the library. Read-only.
+pub fn locate(path: &Path) -> Option<(f64, f64)> {
+    sidecar_point(path).or_else(|| jpeg_point(path))
+}
+
+pub fn cache_file(home: &Path, library: &Path) -> PathBuf {
+    home.join("geo")
+        .join(format!("{}.jsonl", library_key(library)))
+}
+
+pub fn load(home: &Path, library: &Path) -> Vec<GeoHit> {
+    let text = fs::read_to_string(cache_file(home, library)).unwrap_or_default();
+    let mut hits = Vec::new();
+    for line in text.lines() {
+        if let Some(hit) = parse_hit(line) {
+            hits.push(hit);
+        }
+    }
+    hits
+}
+
+/// Read catalog rows that do not yet have a cache line, up to `limit` files.
+/// Misses are recorded so the same file is not opened again. The library is
+/// not modified.
+pub fn backfill(home: &Path, library: &Path, limit: usize) -> Result<Backfill, String> {
+    refuse_inside(library, home)?;
+    let limit = limit.max(1);
+    let known = known_paths(home, library);
+    let catalog = catalog_rows(home, library);
+    let mut pending = Vec::new();
+    for row in &catalog {
+        if known.contains(&row.path) {
+            continue;
+        }
+        pending.push(row.clone());
+    }
+    let remaining_before = pending.len();
+    pending.truncate(limit);
+    let mut lines = Vec::new();
+    let mut located = 0usize;
+    for row in &pending {
+        let point = match open_library_file(library, &row.path) {
+            Ok(path) => locate(&path),
+            Err(_) => None,
+        };
+        if let Some((latitude, longitude)) = point {
+            located += 1;
+            lines.push(json!({
+                "path": row.path,
+                "name": row.name,
+                "latitude": latitude,
+                "longitude": longitude,
+            }));
+        } else {
+            lines.push(json!({"path": row.path, "miss": true}));
+        }
+    }
+    if !lines.is_empty() {
+        append_lines(home, library, &lines)?;
+    }
+    Ok(Backfill {
+        checked: pending.len(),
+        located,
+        remaining: remaining_before.saturating_sub(pending.len()),
+    })
+}
+
+/// Places for the paired phone: cache hits, then coordinates already stored
+/// on catalog rows.
+pub fn places(home: &Path, library: &Path) -> Vec<GeoHit> {
+    let mut hits = load(home, library);
+    let mut seen: std::collections::BTreeSet<String> =
+        hits.iter().map(|hit| hit.path.clone()).collect();
+    for row in catalog_rows(home, library) {
+        if seen.contains(&row.path) {
+            continue;
+        }
+        if let (Some(latitude), Some(longitude)) = (row.latitude, row.longitude) {
+            if usable(latitude, longitude) {
+                seen.insert(row.path.clone());
+                hits.push(GeoHit {
+                    path: row.path,
+                    name: row.name,
+                    latitude,
+                    longitude,
+                });
+            }
+        }
+    }
+    hits
+}
+
+#[derive(Clone)]
+struct CatalogRow {
+    path: String,
+    name: String,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+}
+
+fn catalog_rows(home: &Path, library: &Path) -> Vec<CatalogRow> {
+    let path = home
+        .join("catalog")
+        .join(library_key(library))
+        .join("photos.jsonl");
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(path) = value.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if relative_rejected(path) {
+            continue;
+        }
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(path)
+            .to_string();
+        rows.push(CatalogRow {
+            path: path.to_string(),
+            name,
+            latitude: value.get("latitude").and_then(Value::as_f64),
+            longitude: value.get("longitude").and_then(Value::as_f64),
+        });
+    }
+    rows
+}
+
+fn known_paths(home: &Path, library: &Path) -> std::collections::BTreeSet<String> {
+    let text = fs::read_to_string(cache_file(home, library)).unwrap_or_default();
+    let mut paths = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(path) = value.get("path").and_then(Value::as_str) {
+            paths.insert(path.to_string());
+        }
+    }
+    paths
+}
+
+fn parse_hit(line: &str) -> Option<GeoHit> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    if value.get("miss").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let path = value.get("path").and_then(Value::as_str)?.to_string();
+    let latitude = value.get("latitude").and_then(Value::as_f64)?;
+    let longitude = value.get("longitude").and_then(Value::as_f64)?;
+    if !usable(latitude, longitude) {
+        return None;
+    }
+    let name = value
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(path.as_str())
+        .to_string();
+    Some(GeoHit {
+        path,
+        name,
+        latitude,
+        longitude,
+    })
+}
+
+fn append_lines(home: &Path, library: &Path, lines: &[Value]) -> Result<(), String> {
+    refuse_inside(library, home)?;
+    let path = cache_file(home, library);
+    let mut text = fs::read_to_string(&path).unwrap_or_default();
+    for line in lines {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&serde_json::to_string(line).map_err(|err| err.to_string())?);
+        text.push('\n');
+    }
+    write_cache(&path, text.as_bytes())
+}
+
+fn write_cache(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("geo"),
+        std::process::id()
+    ));
+    let write = (|| -> Result<(), String> {
+        let mut file = dest::create_file(&tmp).map_err(|err| err.to_string())?;
+        file.write_all(bytes).map_err(|err| err.to_string())?;
+        file.sync_all().map_err(|err| err.to_string())?;
+        dest::rename(&tmp, path).map_err(|err| err.to_string())?;
+        Ok(())
+    })();
+    if write.is_err() {
+        dest::remove_file_best_effort(&tmp);
+    }
+    write
+}
+
+fn refuse_inside(library: &Path, home: &Path) -> Result<(), String> {
+    let lib = library_identity(library);
+    let data = library_identity(home);
+    if data == lib || data.starts_with(&format!("{lib}/")) {
+        return Err("Albumen keeps place data in its data folder".to_string());
+    }
+    Ok(())
+}
+
+fn usable(latitude: f64, longitude: f64) -> bool {
+    latitude.is_finite()
+        && longitude.is_finite()
+        && (-90.0..=90.0).contains(&latitude)
+        && (-180.0..=180.0).contains(&longitude)
+        && !(latitude == 0.0 && longitude == 0.0)
+}
+
+fn sidecar_point(path: &Path) -> Option<(f64, f64)> {
+    for suffix in [".albumen.json", ".supplemental-metadata.json", ".json"] {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        let file = PathBuf::from(&name);
+        let Ok(meta) = fs::symlink_metadata(&file) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&file) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if let Some(point) = pair_of(&value) {
+            return Some(point);
+        }
+        if let Some(geo) = value.get("geoData").or_else(|| value.get("geoDataExif")) {
+            if let Some(point) = pair_of(geo) {
+                return Some(point);
+            }
+        }
+        if let Some(gps) = value.get("gps") {
+            if let Some(point) = pair_of(gps) {
+                return Some(point);
+            }
+        }
+    }
+    None
+}
+
+fn pair_of(value: &Value) -> Option<(f64, f64)> {
+    let latitude = value
+        .get("latitude")
+        .or_else(|| value.get("lat"))
+        .and_then(Value::as_f64)?;
+    let longitude = value
+        .get("longitude")
+        .or_else(|| value.get("lon"))
+        .and_then(Value::as_f64)?;
+    usable(latitude, longitude).then_some((latitude, longitude))
+}
+
+fn jpeg_point(path: &Path) -> Option<(f64, f64)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if ext != "jpg" && ext != "jpeg" {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut buf = vec![0u8; PREFIX];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    point_in_jpeg(&buf)
+}
+
+pub fn point_in_jpeg(bytes: &[u8]) -> Option<(f64, f64)> {
+    let tiff = jpeg_exif(bytes)?;
+    gps_in_tiff(tiff)
+}
+
+fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut index = 2;
+    while index + 4 < bytes.len() {
+        if bytes[index] != 0xFF {
+            return None;
+        }
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[index];
+        index += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if index + 2 > bytes.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([bytes[index], bytes[index + 1]]) as usize;
+        if len < 2 || index + len > bytes.len() {
+            return None;
+        }
+        let payload = &bytes[index + 2..index + len];
+        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
+            return Some(&payload[6..]);
+        }
+        index += len;
+    }
+    None
+}
+
+fn gps_in_tiff(tiff: &[u8]) -> Option<(f64, f64)> {
+    if tiff.len() < 8 {
+        return None;
+    }
+    let little = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_u16(tiff, 2, little)? != 42 {
+        return None;
+    }
+    let ifd = read_u32(tiff, 4, little)? as usize;
+    let gps = ifd_pointer(tiff, ifd, little, 0x8825)?;
+    let count = read_u16(tiff, gps, little)? as usize;
+    let mut latitude = None;
+    let mut latitude_ref = None;
+    let mut longitude = None;
+    let mut longitude_ref = None;
+    for index in 0..count {
+        let entry = gps + 2 + index * 12;
+        let tag = read_u16(tiff, entry, little)?;
+        let kind = read_u16(tiff, entry + 2, little)?;
+        let n = read_u32(tiff, entry + 4, little)? as usize;
+        let value_field = entry + 8;
+        match (tag, kind) {
+            (1, 2) => latitude_ref = read_ascii(tiff, value_field, n, little),
+            (3, 2) => longitude_ref = read_ascii(tiff, value_field, n, little),
+            (2, 5) => latitude = read_dms(tiff, value_field, n, little),
+            (4, 5) => longitude = read_dms(tiff, value_field, n, little),
+            _ => {}
+        }
+    }
+    let mut latitude = latitude?;
+    let mut longitude = longitude?;
+    if latitude_ref
+        .as_deref()
+        .is_some_and(|text| text.starts_with('S'))
+    {
+        latitude = -latitude.abs();
+    }
+    if longitude_ref
+        .as_deref()
+        .is_some_and(|text| text.starts_with('W'))
+    {
+        longitude = -longitude.abs();
+    }
+    usable(latitude, longitude).then_some((latitude, longitude))
+}
+
+fn ifd_pointer(tiff: &[u8], ifd: usize, little: bool, tag: u16) -> Option<usize> {
+    let count = read_u16(tiff, ifd, little)? as usize;
+    for index in 0..count {
+        let entry = ifd + 2 + index * 12;
+        if read_u16(tiff, entry, little)? == tag {
+            return Some(read_u32(tiff, entry + 8, little)? as usize);
+        }
+    }
+    None
+}
+
+fn read_dms(tiff: &[u8], value_field: usize, count: usize, little: bool) -> Option<f64> {
+    if count < 3 {
+        return None;
+    }
+    let offset = read_u32(tiff, value_field, little)? as usize;
+    let mut parts = [0.0; 3];
+    for (index, part) in parts.iter_mut().enumerate() {
+        let at = offset + index * 8;
+        let numerator = read_u32(tiff, at, little)? as f64;
+        let denominator = read_u32(tiff, at + 4, little)? as f64;
+        if denominator == 0.0 {
+            return None;
+        }
+        *part = numerator / denominator;
+    }
+    Some(parts[0] + parts[1] / 60.0 + parts[2] / 3600.0)
+}
+
+fn read_ascii(tiff: &[u8], value_field: usize, count: usize, little: bool) -> Option<String> {
+    let bytes = if count <= 4 {
+        tiff.get(value_field..value_field + count)?
+    } else {
+        let offset = read_u32(tiff, value_field, little)? as usize;
+        tiff.get(offset..offset + count)?
+    };
+    let text = bytes.split(|byte| *byte == 0).next().unwrap_or(bytes);
+    Some(String::from_utf8_lossy(text).into_owned())
+}
+
+fn read_u16(tiff: &[u8], offset: usize, little: bool) -> Option<u16> {
+    let bytes = tiff.get(offset..offset + 2)?;
+    Some(if little {
+        u16::from_le_bytes([bytes[0], bytes[1]])
+    } else {
+        u16::from_be_bytes([bytes[0], bytes[1]])
+    })
+}
+
+fn read_u32(tiff: &[u8], offset: usize, little: bool) -> Option<u32> {
+    let bytes = tiff.get(offset..offset + 4)?;
+    Some(if little {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    })
+}
+
+/// A tiny JPEG whose EXIF GPS is 37.5 N, 122.25 W. Tests use this.
+pub fn sample_gps_jpeg() -> Vec<u8> {
+    let tiff = sample_tiff();
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&tiff);
+    let len = (payload.len() + 2) as u16;
+    let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    jpeg.extend_from_slice(&len.to_be_bytes());
+    jpeg.extend_from_slice(&payload);
+    jpeg.extend_from_slice(&[0xFF, 0xD9]);
+    jpeg
+}
+
+fn sample_tiff() -> Vec<u8> {
+    // Little-endian TIFF. IFD0 points at a GPS IFD with 37 deg 30' N and
+    // 122 deg 15' W.
+    let mut tiff = vec![0u8; 256];
+    tiff[0] = b'I';
+    tiff[1] = b'I';
+    tiff[2] = 42;
+    tiff[4] = 8; // IFD0
+                 // IFD0 count 1
+    tiff[8] = 1;
+    // GPSInfo pointer
+    write_u16(&mut tiff, 10, 0x8825);
+    write_u16(&mut tiff, 12, 4);
+    write_u32(&mut tiff, 14, 1);
+    write_u32(&mut tiff, 18, 26); // GPS IFD offset
+                                  // GPS IFD at 26, 4 entries
+    write_u16(&mut tiff, 26, 4);
+    // lat ref ASCII inline "N"
+    write_entry(&mut tiff, 28, 1, 2, 2, u32::from_le_bytes(*b"N\0\0\0"));
+    // lat rationals at 128
+    write_entry(&mut tiff, 40, 2, 5, 3, 128);
+    write_entry(&mut tiff, 52, 3, 2, 2, u32::from_le_bytes(*b"W\0\0\0"));
+    write_entry(&mut tiff, 64, 4, 5, 3, 152);
+    write_rational(&mut tiff, 128, 37, 1);
+    write_rational(&mut tiff, 136, 30, 1);
+    write_rational(&mut tiff, 144, 0, 1);
+    write_rational(&mut tiff, 152, 122, 1);
+    write_rational(&mut tiff, 160, 15, 1);
+    write_rational(&mut tiff, 168, 0, 1);
+    tiff
+}
+
+fn write_entry(buf: &mut [u8], at: usize, tag: u16, kind: u16, count: u32, value: u32) {
+    write_u16(buf, at, tag);
+    write_u16(buf, at + 2, kind);
+    write_u32(buf, at + 4, count);
+    write_u32(buf, at + 8, value);
+}
+
+fn write_rational(buf: &mut [u8], at: usize, num: u32, den: u32) {
+    write_u32(buf, at, num);
+    write_u32(buf, at + 4, den);
+}
+
+fn write_u16(buf: &mut [u8], at: usize, value: u16) {
+    buf[at..at + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(buf: &mut [u8], at: usize, value: u32) {
+    buf[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_jpeg_is_north_and_west() {
+        let (lat, lon) = point_in_jpeg(&sample_gps_jpeg()).unwrap();
+        assert!((lat - 37.5).abs() < 0.001, "{lat}");
+        assert!((lon + 122.25).abs() < 0.001, "{lon}");
+    }
+
+    #[test]
+    fn zero_is_not_stored_from_a_sidecar_shape() {
+        let value = json!({"latitude": 0.0, "longitude": 0.0});
+        assert!(pair_of(&value).is_none());
+    }
+}

@@ -956,3 +956,81 @@ fn annotations_round_trip_in_the_data_folder() {
     assert_eq!(snapshot(library.path()), before);
     drop(server);
 }
+
+#[test]
+fn places_come_from_a_read_only_backfill_in_the_data_folder() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let jpeg = albumen_mcp::geo::sample_gps_jpeg();
+    fs::create_dir(fix.library.path().join("2020")).unwrap();
+    fs::write(fix.library.path().join("2020/IMG_0001.jpg"), &jpeg).unwrap();
+    fs::write(
+        fix.library.path().join("2020/note.jpg.albumen.json"),
+        br#"{"latitude":48.1,"longitude":2.3}"#,
+    )
+    .unwrap();
+    fs::write(fix.library.path().join("2020/note.jpg"), b"not-a-jpeg").unwrap();
+    let key = albumen_mcp::library_scan::library_key(fix.library.path());
+    let catalog = fix.home.path().join("catalog").join(&key);
+    fs::create_dir_all(&catalog).unwrap();
+    let header = json!({
+        "v": 1,
+        "library": albumen_mcp::library_scan::library_identity(fix.library.path()),
+        "count": 2,
+        "complete": true,
+    });
+    let mut text = serde_json::to_string(&header).unwrap();
+    text.push('\n');
+    text.push_str(
+        &serde_json::to_string(
+            &json!({"path":"2020/IMG_0001.jpg","name":"IMG_0001.jpg","day":"2020-01-02","mtime":1}),
+        )
+        .unwrap(),
+    );
+    text.push('\n');
+    text.push_str(
+        &serde_json::to_string(
+            &json!({"path":"2020/note.jpg","name":"note.jpg","day":"2020-01-03","mtime":1}),
+        )
+        .unwrap(),
+    );
+    text.push('\n');
+    fs::write(catalog.join("photos.jsonl"), text).unwrap();
+    let before = snapshot(fix.library.path());
+    let token = device_token(&fix);
+    let filled = post(
+        fix.server.port,
+        "/v1/places",
+        Some(&token),
+        &json!({"limit": 8}).to_string(),
+    );
+    assert_eq!(filled.status, 200, "{}", filled.text());
+    assert_eq!(filled.json()["located"], 2, "{}", filled.text());
+    let cache = fix.home.path().join("geo").join(format!("{key}.jsonl"));
+    assert!(cache.is_file());
+    assert!(cache.starts_with(fix.home.path()));
+    let places = get(fix.server.port, "/v1/places", Some(&token));
+    assert_eq!(places.status, 200, "{}", places.text());
+    assert_eq!(places.json()["count"], 2);
+    let rows = places.json()["places"].as_array().unwrap().clone();
+    let jpeg_row = rows
+        .iter()
+        .find(|row| row["path"] == "2020/IMG_0001.jpg")
+        .unwrap();
+    assert!((jpeg_row["latitude"].as_f64().unwrap() - 37.5).abs() < 0.001);
+    assert!((jpeg_row["longitude"].as_f64().unwrap() + 122.25).abs() < 0.001);
+    let note = rows
+        .iter()
+        .find(|row| row["path"] == "2020/note.jpg")
+        .unwrap();
+    assert_eq!(note["latitude"], 48.1);
+    assert_eq!(note["longitude"], 2.3);
+    assert_eq!(snapshot(fix.library.path()), before);
+    let again = post(
+        fix.server.port,
+        "/v1/places",
+        Some(&token),
+        &json!({"limit": 8}).to_string(),
+    );
+    assert_eq!(again.json()["checked"], 0, "{}", again.text());
+    assert_eq!(snapshot(fix.library.path()), before);
+}

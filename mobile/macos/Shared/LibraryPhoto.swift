@@ -11,6 +11,36 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
     let day: String
     let fileURL: URL?
     let assetLocalID: String?
+    var latitude: Double?
+    var longitude: Double?
+    var placeName: String?
+
+    init(
+        id: String,
+        name: String,
+        date: Date?,
+        day: String,
+        fileURL: URL?,
+        assetLocalID: String?,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        placeName: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.date = date
+        self.day = day
+        self.fileURL = fileURL
+        self.assetLocalID = assetLocalID
+        self.latitude = latitude
+        self.longitude = longitude
+        self.placeName = placeName
+    }
+
+    var hasPlace: Bool {
+        guard let latitude, let longitude else { return false }
+        return latitude != 0 || longitude != 0
+    }
 
     var stamp: String {
         guard let date else { return "No date" }

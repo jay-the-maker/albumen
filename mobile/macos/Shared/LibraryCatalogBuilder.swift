@@ -252,13 +252,17 @@ struct LibraryScanAssembler {
     private mutating func photo(_ fields: CatalogFields) -> LibraryPhoto {
         let path = fields.path
         let name = fields.name.isEmpty ? Self.lastComponent(path) : fields.name
+        let place = fields.placeName.isEmpty ? nil : fields.placeName
         return LibraryPhoto(
             id: path,
             name: name,
             date: dates.date(for: fields.day),
             day: fields.day,
             fileURL: URL(fileURLWithPath: path, isDirectory: false, relativeTo: root),
-            assetLocalID: nil
+            assetLocalID: nil,
+            latitude: fields.latitude,
+            longitude: fields.longitude,
+            placeName: place
         )
     }
 
@@ -287,6 +291,9 @@ struct CatalogFields {
     var scanning = false
     var complete: Bool?
     var count = 0
+    var latitude: Double?
+    var longitude: Double?
+    var placeName = ""
 
     static func parse(_ line: String) -> CatalogFields? {
         let utf8 = line.utf8
@@ -323,6 +330,7 @@ struct CatalogFields {
                 case "name": fields.name = value
                 case "day": fields.day = value
                 case "dir": fields.dir = value
+                case "place", "place_name": fields.placeName = value
                 default: break
                 }
                 index = next
@@ -353,6 +361,8 @@ struct CatalogFields {
                 case "seen": fields.seen = whole
                 case "count": fields.count = whole
                 case "per_second": fields.perSecond = real
+                case "latitude", "lat": fields.latitude = real
+                case "longitude", "lon": fields.longitude = real
                 default: break
                 }
             }

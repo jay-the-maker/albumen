@@ -55,12 +55,14 @@ const EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp", "mov", "mp4", "m4v",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScanPhoto {
     pub relative: String,
     pub name: String,
     pub mtime: i64,
     pub day: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -68,6 +70,8 @@ struct FileNote {
     name: String,
     mtime: i64,
     day: String,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -186,13 +190,7 @@ pub fn stream_catalog(library: &Path) -> Result<(), String> {
         }
         Some(photos) => {
             for photo in &photos {
-                emit_line(&json!({
-                    "event": "photo",
-                    "path": photo.relative,
-                    "name": photo.name,
-                    "day": photo.day,
-                    "mtime": photo.mtime,
-                }));
+                emit_line(&photo_event(photo));
             }
             emit_line(&json!({
                 "event": "done",
@@ -235,6 +233,8 @@ fn parse_catalog(text: &str, library_id: &str) -> Result<Option<Vec<ScanPhoto>>,
             name: value["name"].as_str().unwrap_or(path).to_string(),
             mtime: value["mtime"].as_i64().unwrap_or(0),
             day: value["day"].as_str().unwrap_or("").to_string(),
+            latitude: value.get("latitude").and_then(Value::as_f64),
+            longitude: value.get("longitude").and_then(Value::as_f64),
         });
     }
     Ok(Some(photos))
@@ -449,10 +449,13 @@ impl Ctx {
             let child_rel = join_rel(relative, &text);
             self.opened_files.push(child_rel.clone());
             let day = capture_day(&child).unwrap_or_default();
+            let point = crate::geo::locate(&child);
             let note = FileNote {
                 name: text.to_string(),
                 mtime: mtime_secs(&meta),
                 day,
+                latitude: point.map(|item| item.0),
+                longitude: point.map(|item| item.1),
             };
             let photo = photo_from(relative, &note);
             self.keep(photo);
@@ -568,13 +571,7 @@ impl Ctx {
 
     fn keep(&mut self, photo: ScanPhoto) {
         if self.echo {
-            emit_line(&json!({
-                "event": "photo",
-                "path": photo.relative,
-                "name": photo.name,
-                "day": photo.day,
-                "mtime": photo.mtime,
-            }));
+            emit_line(&photo_event(&photo));
         } else {
             self.photos.push(photo);
         }
@@ -628,12 +625,7 @@ impl Ctx {
         text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
         text.push('\n');
         for photo in &photos {
-            let line = json!({
-                "path": photo.relative,
-                "name": photo.name,
-                "day": photo.day,
-                "mtime": photo.mtime,
-            });
+            let line = photo_record(photo);
             text.push_str(&serde_json::to_string(&line).map_err(|err| err.to_string())?);
             text.push('\n');
         }
@@ -672,6 +664,48 @@ fn photo_from(relative: &str, file: &FileNote) -> ScanPhoto {
         name: file.name.clone(),
         mtime: file.mtime,
         day: file.day.clone(),
+        latitude: file.latitude,
+        longitude: file.longitude,
+    }
+}
+
+fn photo_event(photo: &ScanPhoto) -> Value {
+    let mut value = json!({
+        "event": "photo",
+        "path": photo.relative,
+        "name": photo.name,
+        "day": photo.day,
+        "mtime": photo.mtime,
+    });
+    attach_point(&mut value, photo.latitude, photo.longitude);
+    value
+}
+
+fn photo_record(photo: &ScanPhoto) -> Value {
+    let mut value = json!({
+        "path": photo.relative,
+        "name": photo.name,
+        "day": photo.day,
+        "mtime": photo.mtime,
+    });
+    attach_point(&mut value, photo.latitude, photo.longitude);
+    value
+}
+
+fn file_record(file: &FileNote) -> Value {
+    let mut value = json!({
+        "name": file.name,
+        "mtime": file.mtime,
+        "day": file.day,
+    });
+    attach_point(&mut value, file.latitude, file.longitude);
+    value
+}
+
+fn attach_point(value: &mut Value, latitude: Option<f64>, longitude: Option<f64>) {
+    if let (Some(latitude), Some(longitude)) = (latitude, longitude) {
+        value["latitude"] = json!(latitude);
+        value["longitude"] = json!(longitude);
     }
 }
 
@@ -680,11 +714,7 @@ fn dir_json(relative: &str, note: &DirNote) -> Value {
         "dir": relative,
         "mtime": note.mtime,
         "subdirs": note.subdirs,
-        "files": note.files.iter().map(|file| json!({
-            "name": file.name,
-            "mtime": file.mtime,
-            "day": file.day,
-        })).collect::<Vec<_>>(),
+        "files": note.files.iter().map(file_record).collect::<Vec<_>>(),
     })
 }
 
@@ -717,6 +747,8 @@ fn note_from(value: &Value) -> DirNote {
                 name: file["name"].as_str()?.to_string(),
                 mtime: file["mtime"].as_i64().unwrap_or(0),
                 day: file["day"].as_str().unwrap_or("").to_string(),
+                latitude: file.get("latitude").and_then(Value::as_f64),
+                longitude: file.get("longitude").and_then(Value::as_f64),
             })
         })
         .collect();

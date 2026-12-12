@@ -14,6 +14,7 @@ mod diag;
 mod events;
 pub mod faces;
 pub mod gate;
+pub mod geo;
 mod import;
 pub mod io;
 pub mod lan;

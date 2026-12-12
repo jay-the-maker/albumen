@@ -3,6 +3,9 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+#if canImport(MapKit)
+import MapKit
+#endif
 #if os(macOS)
 import AppKit
 import CoreImage
@@ -50,13 +53,18 @@ struct LibraryScreen: View {
     }
 
     private var gridPhotos: [LibraryPhoto] {
+        let base: [LibraryPhoto]
         if filterQuery.isActive {
-            return shownPhotos
+            base = shownPhotos
+        } else if let day = model.openDay {
+            base = model.photos(on: day)
+        } else {
+            base = model.photos
         }
-        if let day = model.openDay {
-            return model.photos(on: day)
+        if let ids = model.placeIDs {
+            return base.filter { ids.contains($0.id) }
         }
-        return model.photos
+        return base
     }
 
     private var gridEvents: [LibraryEvent] {
@@ -91,6 +99,13 @@ struct LibraryScreen: View {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
+        .onChange(of: model.showingPlaces) { _, show in
+            #if os(macOS)
+            if show {
+                sidebarSelection.select(.places)
+            }
+            #endif
+        }
     }
 
     private var wideBody: some View {
@@ -114,9 +129,25 @@ struct LibraryScreen: View {
                 .onChange(of: model.section) { _, _ in
                     model.openDay = nil
                     model.favoritesOnly = false
+                    model.showingPlaces = false
                 }
+                HStack {
+                    Button(model.showingPlaces ? "Photos" : "Places") {
+                        model.showingPlaces.toggle()
+                        if !model.showingPlaces {
+                            model.placeIDs = nil
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
                 searchRow
-                grid
+                if model.showingPlaces {
+                    placesScreen
+                } else {
+                    grid
+                }
             }
             .background(AlbumenTheme.canvas)
             .navigationTitle(title)
@@ -170,6 +201,7 @@ struct LibraryScreen: View {
                 .padding(.top, 16)
             sectionButton("Events", system: "rectangle.stack", section: .events)
             sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
+            placesButton()
             favoritesButton()
             #if os(macOS)
             macButton("Pair iPhone", system: "qrcode", item: .pair)
@@ -243,11 +275,41 @@ struct LibraryScreen: View {
             model.section = section
             model.openDay = nil
             model.favoritesOnly = false
+            model.showingPlaces = false
+            model.placeIDs = nil
             #if os(macOS)
             sidebarSelection.select(section == .events ? .events : .photos)
             #endif
         } label: {
             Label(title, systemImage: system)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private func placesButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return sidebarSelection.isHighlighted(.places)
+            #else
+            return model.showingPlaces
+            #endif
+        }()
+        return Button {
+            model.placeIDs = nil
+            model.openDay = nil
+            model.showingPlaces = true
+            #if os(macOS)
+            sidebarSelection.select(.places)
+            #endif
+        } label: {
+            Label("Places", systemImage: "map")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
@@ -318,6 +380,8 @@ struct LibraryScreen: View {
                     titleBar
                     grid
                 }
+            case .places:
+                placesScreen
             case .pair:
                 PairingPanel()
             case .agents:
@@ -351,7 +415,16 @@ struct LibraryScreen: View {
 
     private var titleBar: some View {
         HStack(spacing: 12) {
-            if model.openDay != nil {
+            if model.placeIDs != nil {
+                Button("Places") {
+                    model.clearPlaceFilter()
+                    model.showingPlaces = true
+                    #if os(macOS)
+                    sidebarSelection.select(.places)
+                    #endif
+                }
+                .buttonStyle(.bordered)
+            } else if model.openDay != nil {
                 Button("Events") { model.openDay = nil }
                     .buttonStyle(.bordered)
             }
@@ -380,6 +453,10 @@ struct LibraryScreen: View {
     private var title: String {
         if let day = model.openDay {
             return day.isEmpty ? "No date" : day
+        }
+        if model.placeIDs != nil {
+            let count = model.placeIDs?.count ?? 0
+            return "\(count) photos here"
         }
         if model.favoritesOnly {
             return "Favorites"
@@ -437,6 +514,18 @@ struct LibraryScreen: View {
         }.value
         shownPhotos = filtered.0
         shownEvents = filtered.1
+    }
+
+    private var placesScreen: some View {
+        PlacesMap(points: model.geoPoints, focus: model.placeFocus) { cluster in
+            model.show(place: Set(cluster.photoIDs))
+        }
+        .task {
+            while !Task.isCancelled {
+                await model.refreshPlaces()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
     }
 }
 
@@ -759,6 +848,103 @@ struct LibraryPlayer: View {
     }
 }
 
+#if canImport(MapKit)
+struct PlacesMap: View {
+    let points: [GeoPoint]
+    var focus: GeoPoint?
+    let open: (PlaceCluster) -> Void
+    @State private var position: MapCameraPosition = .automatic
+    @State private var region = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 20, longitude: 0),
+        span: MKCoordinateSpan(latitudeDelta: 80, longitudeDelta: 80)
+    )
+
+    var body: some View {
+        let mapRegion = MapRegion(
+            latitude: region.center.latitude,
+            longitude: region.center.longitude,
+            latitudeDelta: region.span.latitudeDelta,
+            longitudeDelta: region.span.longitudeDelta
+        )
+        let clusters = PlaceClusterer.cluster(points, region: mapRegion)
+        Map(position: $position) {
+            ForEach(clusters) { cluster in
+                Annotation("", coordinate: CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)) {
+                    Button {
+                        choose(cluster, mapRegion: mapRegion)
+                    } label: {
+                        Text(cluster.count == 1 ? "1" : "\(cluster.count)")
+                            .font(.caption.weight(.semibold))
+                            .padding(8)
+                            .background(.thinMaterial, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .onMapCameraChange(frequency: .onEnd) { context in
+            region = context.region
+        }
+        .onAppear { fit() }
+        .onChange(of: focus?.id) { _, _ in fit() }
+    }
+
+    private func fit() {
+        if let focus {
+            region.center = CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude)
+            region.span = MKCoordinateSpan(latitudeDelta: 0.2, longitudeDelta: 0.2)
+            position = .region(region)
+            return
+        }
+        guard !points.isEmpty else {
+            position = .region(region)
+            return
+        }
+        let lat = points.reduce(0.0) { $0 + $1.latitude } / Double(points.count)
+        let lon = points.reduce(0.0) { $0 + $1.longitude } / Double(points.count)
+        region.center = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+        position = .region(region)
+    }
+
+    private func choose(_ cluster: PlaceCluster, mapRegion: MapRegion) {
+        if PlaceClusterer.shouldZoom(cluster, region: mapRegion) {
+            region.center = CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)
+            region.span.latitudeDelta = max(region.span.latitudeDelta / 4, 0.02)
+            region.span.longitudeDelta = max(region.span.longitudeDelta / 4, 0.02)
+            position = .region(region)
+        } else {
+            open(cluster)
+        }
+    }
+}
+
+struct PlacePreview: View {
+    let name: String
+    let latitude: Double
+    let longitude: Double
+    let showPlaces: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Map(position: .constant(.region(MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+            )))) {
+                Marker(name, coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude))
+            }
+            .frame(height: 160)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(String(format: "%.5f, %.5f", latitude, longitude))
+                .font(.caption.monospaced())
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+            Button("Show in Places", action: showPlaces)
+                .buttonStyle(.bordered)
+        }
+    }
+}
+#endif
+
 struct PhotoInspector: View {
     let photo: LibraryPhoto
     let report: SidecarReport?
@@ -779,6 +965,17 @@ struct PhotoInspector: View {
                     metaLine("Keywords", keywords)
                     metaLine("Sidecar rating", report?.rating.map(String.init) ?? "—")
                     metaLine("GPS", gps)
+                    #if canImport(MapKit)
+                    if let latitude = photo.latitude ?? report?.latitude,
+                       let longitude = photo.longitude ?? report?.longitude,
+                       latitude != 0 || longitude != 0 {
+                        PlacePreview(name: photo.name, latitude: latitude, longitude: longitude) {
+                            model.placeFocus = GeoPoint(id: photo.id, latitude: latitude, longitude: longitude)
+                            model.placeIDs = nil
+                            model.showingPlaces = true
+                        }
+                    }
+                    #endif
                     HStack {
                         Button {
                             Task { await model.toggleFavorite(photo) }

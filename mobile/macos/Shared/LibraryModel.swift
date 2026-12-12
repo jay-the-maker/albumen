@@ -27,6 +27,10 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var annotations: [String: PhotoMark] = [:]
     @Published private(set) var catalogRevision = 0
     @Published private(set) var marksRevision = 0
+    @Published private(set) var geoPoints: [GeoPoint] = []
+    @Published var placeIDs: Set<String>?
+    @Published var showingPlaces = false
+    @Published var placeFocus: GeoPoint?
     let thumbs = ThumbnailStore()
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
@@ -421,6 +425,29 @@ final class LibraryModel: ObservableObject {
         let count = snapshot.photos.count
         let noun = count == 1 ? "photo" : "photos"
         status = count == 0 ? "No photos in this folder yet." : "\(count) \(noun). Read only."
+        reloadPlaces()
+    }
+
+    func reloadPlaces() {
+        var points: [GeoPoint] = []
+        var seen = Set<String>()
+        for photo in catalog.photos where photo.hasPlace {
+            if let latitude = photo.latitude, let longitude = photo.longitude {
+                points.append(GeoPoint(id: photo.id, latitude: latitude, longitude: longitude))
+                seen.insert(photo.id)
+            }
+        }
+        #if os(macOS)
+        if let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path {
+            for point in GeoCache.points(dataRoot: root, libraryPath: path) where !seen.contains(point.id) {
+                points.append(point)
+                seen.insert(point.id)
+            }
+        }
+        #endif
+        if points != geoPoints {
+            geoPoints = points
+        }
     }
 
     private struct McpLaunch {
@@ -474,6 +501,38 @@ final class LibraryModel: ObservableObject {
     }
 
     #endif
+
+    func show(place ids: Set<String>) {
+        placeIDs = ids
+        showingPlaces = false
+        section = .photos
+        openDay = nil
+    }
+
+    func clearPlaceFilter() {
+        placeIDs = nil
+    }
+
+    func refreshPlaces() async {
+        #if os(macOS)
+        reloadPlaces()
+        #else
+        if let paired = pairedMac {
+            await loadRemotePlaces(paired)
+        }
+        #endif
+    }
+
+    func loadRemotePlaces(_ paired: PairedMac) async {
+        guard let request = RemoteLibraryRequest.places(base: paired.baseURL, token: paired.token),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return }
+        let points = GeoPoint.places(from: data)
+        if points != geoPoints {
+            geoPoints = points
+        }
+    }
 
     func connectMac(_ paired: PairedMac) async {
         remoteGeneration += 1
@@ -551,6 +610,7 @@ final class LibraryModel: ObservableObject {
                 lastSeen = library.seen
                 if !scanning {
                     await reloadMarks()
+                    await loadRemotePlaces(paired)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)

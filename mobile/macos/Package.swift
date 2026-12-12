@@ -26,6 +26,7 @@ let package = Package(
                 "LibraryPhoto.swift",
                 "LibrarySearch.swift",
                 "MediaPlayback.swift",
+                "PlaceCluster.swift",
                 "Sha256.swift",
                 "SidecarInspect.swift",
             ]

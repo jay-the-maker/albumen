@@ -81,13 +81,14 @@ struct LibrarySession: Equatable {
 enum SidebarItem: String, Equatable, CaseIterable {
     case events
     case photos
+    case places
     case favorites
     case pair
     case agents
     case diagnostics
 
     /// Events, Photos, favorites, and pairing. These are the everyday library destinations.
-    static let librarySection: [SidebarItem] = [.events, .photos, .favorites, .pair]
+    static let librarySection: [SidebarItem] = [.events, .photos, .places, .favorites, .pair]
 
     /// Agent and diagnostic tools, kept out of the primary library group.
     static let advancedSection: [SidebarItem] = [.agents, .diagnostics]

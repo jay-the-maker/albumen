@@ -171,6 +171,12 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     eprintln!("albumen-mcp: library server on port {port}");
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);
+    if geo_backfill_enabled() {
+        let library = library.to_path_buf();
+        let home = home.to_path_buf();
+        let backfill_flag = Arc::clone(&shutdown);
+        thread::spawn(move || geo_backfill_loop(library, home, backfill_flag));
+    }
     let thread = thread::spawn(move || accept_loop(listener, state, flag));
     Ok(RunningLan {
         port,
@@ -214,6 +220,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         records: Mutex::new(records),
         connections: AtomicUsize::new(0),
         annotations: Mutex::new(()),
+        places: Mutex::new(()),
     }))
 }
 
@@ -229,6 +236,7 @@ struct State {
     records: Mutex<Records>,
     connections: AtomicUsize,
     annotations: Mutex<()>,
+    places: Mutex<()>,
 }
 
 struct Records {
@@ -412,7 +420,7 @@ fn dispatch(
             pair(body, state)
         }
         "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
-        | "/v1/annotations" => {
+        | "/v1/annotations" | "/v1/places" => {
             if require_device(headers, state).is_err() {
                 return unauthorized();
             }
@@ -447,8 +455,11 @@ fn dispatch_library(
         ("/v1/sidecars", "GET") => sidecars(query, state),
         ("/v1/annotations", "GET") => annotations_get(state),
         ("/v1/annotations", "POST") => annotations_post(body, state),
+        ("/v1/places", "GET") => places_get(state),
+        ("/v1/places", "POST") => places_backfill(body, state),
         ("/v1/media", _) => fail(405, "media uses GET or HEAD"),
         ("/v1/annotations", _) => fail(405, "annotations use GET or POST"),
+        ("/v1/places", _) => fail(405, "places use GET or POST"),
         _ => fail(405, "this library route uses GET"),
     }
 }
@@ -838,6 +849,72 @@ fn annotations_post(body: &[u8], state: &State) -> Out {
 
 fn lock_annotations(annotations: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
     annotations.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn geo_backfill_enabled() -> bool {
+    std::env::var("ALBUMEN_GEO_BACKFILL")
+        .ok()
+        .is_some_and(|text| text.trim() == "1")
+}
+
+fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Relaxed) {
+        match crate::geo::backfill(&home, &library, 24) {
+            Ok(report) if report.checked == 0 => break,
+            Ok(_) => thread::sleep(Duration::from_millis(40)),
+            Err(_) => break,
+        }
+    }
+}
+
+fn places_get(state: &State) -> Out {
+    let hits = crate::geo::places(&state.home, &state.library);
+    let places: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "path": hit.path,
+                "name": hit.name,
+                "latitude": hit.latitude,
+                "longitude": hit.longitude,
+            })
+        })
+        .collect();
+    json_out(
+        200,
+        json!({
+            "count": places.len(),
+            "places": places,
+        }),
+    )
+}
+
+fn places_backfill(body: &[u8], state: &State) -> Out {
+    let _guard = state.places.lock().unwrap_or_else(|err| err.into_inner());
+    let value: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(_) => return fail(400, "a backfill request needs JSON"),
+        }
+    };
+    let limit = value
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(32)
+        .min(512) as usize;
+    match crate::geo::backfill(&state.home, &state.library, limit.max(1)) {
+        Ok(report) => json_out(
+            200,
+            json!({
+                "checked": report.checked,
+                "located": report.located,
+                "remaining": report.remaining,
+            }),
+        ),
+        Err(_) => fail(500, "places could not be saved"),
+    }
 }
 
 fn query_path(query: &str) -> Result<String, u16> {

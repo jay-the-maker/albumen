@@ -337,6 +337,10 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/sidecars", token: token, query: [("path", path)], timeout: 20)
     }
 
+    static func places(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/places", token: token, timeout: 30)
+    }
+
     static func annotations(base: String, token: String) -> URLRequest? {
         authorized(base: base, path: "/v1/annotations", token: token, timeout: 20)
     }
@@ -539,6 +543,7 @@ enum RemoteCatalog {
                 continue
             }
             let name = fields.name.isEmpty ? lastComponent(fields.path) : fields.name
+            let place = fields.placeName.isEmpty ? nil : fields.placeName
             photos.append(
                 LibraryPhoto(
                     id: fields.path,
@@ -546,7 +551,10 @@ enum RemoteCatalog {
                     date: dates.date(for: fields.day),
                     day: fields.day,
                     fileURL: nil,
-                    assetLocalID: nil
+                    assetLocalID: nil,
+                    latitude: fields.latitude,
+                    longitude: fields.longitude,
+                    placeName: place
                 )
             )
         }

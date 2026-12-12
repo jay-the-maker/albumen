@@ -212,6 +212,7 @@ final class LanHost {
         proc.arguments = McpArguments.serveLan(library: library.path)
         var env = ProcessInfo.processInfo.environment
         env["ALBUMEN_HOME"] = data.path
+        env["ALBUMEN_GEO_BACKFILL"] = "1"
         proc.environment = env
         let input = Pipe()
         proc.standardInput = input

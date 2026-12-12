@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+
+/// One geotagged photo. The map clusters these; it does not read the file.
+struct GeoPoint: Hashable, Sendable {
+    var id: String
+    var latitude: Double
+    var longitude: Double
+}
+
+/// The region currently on screen. Deltas are degrees.
+struct MapRegion: Equatable, Sendable {
+    var latitude: Double
+    var longitude: Double
+    var latitudeDelta: Double
+    var longitudeDelta: Double
+
+    func contains(_ point: GeoPoint) -> Bool {
+        let halfLat = latitudeDelta / 2
+        let halfLon = longitudeDelta / 2
+        let latOK = point.latitude >= latitude - halfLat && point.latitude <= latitude + halfLat
+        let lonOK = point.longitude >= longitude - halfLon && point.longitude <= longitude + halfLon
+        return latOK && lonOK
+    }
+}
+
+/// A pin. A broad zoom holds many photos in one pin.
+struct PlaceCluster: Identifiable, Equatable, Sendable {
+    var id: String
+    var latitude: Double
+    var longitude: Double
+    var count: Int
+    var photoIDs: [String]
+
+    var isSingle: Bool { count == 1 }
+}
+
+/// Groups geotagged photos into a grid that matches the visible map.
+enum PlaceClusterer {
+    /// Columns across the visible region. More columns means smaller pins.
+    static let columns = 8
+
+    static func cluster(_ points: [GeoPoint], region: MapRegion, columns: Int = PlaceClusterer.columns) -> [PlaceCluster] {
+        let columns = max(columns, 1)
+        let latCell = max(region.latitudeDelta / Double(columns), 1e-8)
+        let lonCell = max(region.longitudeDelta / Double(columns), 1e-8)
+        var buckets: [String: [GeoPoint]] = [:]
+        for point in points where region.contains(point) {
+            let row = Int((point.latitude / latCell).rounded(.down))
+            let col = Int((point.longitude / lonCell).rounded(.down))
+            buckets["\(row):\(col)", default: []].append(point)
+        }
+        return buckets.map { key, group in
+            let latitude = group.reduce(0.0) { $0 + $1.latitude } / Double(group.count)
+            let longitude = group.reduce(0.0) { $0 + $1.longitude } / Double(group.count)
+            return PlaceCluster(
+                id: key,
+                latitude: latitude,
+                longitude: longitude,
+                count: group.count,
+                photoIDs: group.map(\.id)
+            )
+        }
+    }
+
+    /// A wide cluster should zoom before it opens a grid.
+    static func shouldZoom(_ cluster: PlaceCluster, region: MapRegion) -> Bool {
+        cluster.count > 1 && region.latitudeDelta > 0.2
+    }
+}
+
+enum GeoCache {
+    static func points(dataRoot: URL, libraryPath: String) -> [GeoPoint] {
+        let file = dataRoot
+            .appendingPathComponent("geo", isDirectory: true)
+            .appendingPathComponent(LibraryIdentity.key(libraryPath) + ".jsonl")
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        var points: [GeoPoint] = []
+        for line in text.split(whereSeparator: \.isNewline) {
+            guard let fields = CatalogFields.parse(String(line)),
+                  let latitude = fields.latitude,
+                  let longitude = fields.longitude,
+                  latitude != 0 || longitude != 0
+            else { continue }
+            points.append(GeoPoint(id: fields.path, latitude: latitude, longitude: longitude))
+        }
+        return points
+    }
+}
+
+extension GeoPoint {
+    static func places(from data: Data) -> [GeoPoint] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["places"] as? [Any]
+        else { return [] }
+        var points: [GeoPoint] = []
+        for row in rows {
+            guard let item = row as? [String: Any],
+                  let path = item["path"] as? String, !path.isEmpty
+            else { continue }
+            let latitude = (item["latitude"] as? NSNumber)?.doubleValue ?? (item["latitude"] as? Double)
+            let longitude = (item["longitude"] as? NSNumber)?.doubleValue ?? (item["longitude"] as? Double)
+            guard let latitude, let longitude, latitude != 0 || longitude != 0 else { continue }
+            points.append(GeoPoint(id: path, latitude: latitude, longitude: longitude))
+        }
+        return points
+    }
+}

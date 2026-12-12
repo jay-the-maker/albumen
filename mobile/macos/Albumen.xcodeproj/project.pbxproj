@@ -22,6 +22,7 @@
 		B20000000000000000000012 /* LibrarySearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* LibrarySearch.swift */; };
 		B20000000000000000000013 /* MediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* MediaPlayback.swift */; };
 		B20000000000000000000014 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* Sha256.swift */; };
+		B20000000000000000000015 /* PlaceCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* PlaceCluster.swift */; };
 		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
 		B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		B30000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
@@ -39,6 +40,7 @@
 		B30000000000000000000012 /* LibrarySearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* LibrarySearch.swift */; };
 		B30000000000000000000013 /* MediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* MediaPlayback.swift */; };
 		B30000000000000000000014 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* Sha256.swift */; };
+		B30000000000000000000015 /* PlaceCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* PlaceCluster.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
 		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
@@ -61,6 +63,7 @@
 		F10000000000000000000012 /* LibrarySearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearch.swift; sourceTree = "<group>"; };
 		F10000000000000000000013 /* MediaPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlayback.swift; sourceTree = "<group>"; };
 		F10000000000000000000014 /* Sha256.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sha256.swift; sourceTree = "<group>"; };
+		F10000000000000000000015 /* PlaceCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaceCluster.swift; sourceTree = "<group>"; };
 		F10000000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
 		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -109,6 +112,7 @@
 				F10000000000000000000012 /* LibrarySearch.swift */,
 				F10000000000000000000013 /* MediaPlayback.swift */,
 				F10000000000000000000014 /* Sha256.swift */,
+				F10000000000000000000015 /* PlaceCluster.swift */,
 				F10000000000000000000003 /* DataFolder.swift */,
 				F10000000000000000000004 /* FolderLibrary.swift */,
 				F10000000000000000000005 /* ThumbnailStore.swift */,
@@ -254,6 +258,7 @@
 				B20000000000000000000012 /* LibrarySearch.swift in Sources */,
 				B20000000000000000000013 /* MediaPlayback.swift in Sources */,
 				B20000000000000000000014 /* Sha256.swift in Sources */,
+				B20000000000000000000015 /* PlaceCluster.swift in Sources */,
 				B20000000000000000000003 /* DataFolder.swift in Sources */,
 				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
@@ -277,6 +282,7 @@
 				B30000000000000000000012 /* LibrarySearch.swift in Sources */,
 				B30000000000000000000013 /* MediaPlayback.swift in Sources */,
 				B30000000000000000000014 /* Sha256.swift in Sources */,
+				B30000000000000000000015 /* PlaceCluster.swift in Sources */,
 				B30000000000000000000003 /* DataFolder.swift in Sources */,
 				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,

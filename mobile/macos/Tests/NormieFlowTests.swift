@@ -238,6 +238,44 @@ final class NormieFlowTests: XCTestCase {
         XCTAssertEqual(object["rating"] as? Int, 4)
     }
 
+    func testCatalogKeepsGpsWhenTheLineHasIt() {
+        let line = #"{"event":"photo","path":"2020/a.jpg","name":"a.jpg","day":"2020-05-20","latitude":37.5,"longitude":-122.25,"place_name":"Bay"}"#
+        let fields = CatalogFields.parse(line)
+        XCTAssertEqual(fields?.latitude ?? 0, 37.5, accuracy: 0.0001)
+        XCTAssertEqual(fields?.longitude ?? 0, -122.25, accuracy: 0.0001)
+        XCTAssertEqual(fields?.placeName, "Bay")
+        let plain = #"{"event":"photo","path":"2020/b.jpg","name":"b.jpg","day":"2020-05-21"}"#
+        XCTAssertNil(CatalogFields.parse(plain)?.latitude)
+        var assembler = LibraryScanAssembler(root: URL(fileURLWithPath: "/library", isDirectory: true), cachedMode: true)
+        _ = assembler.ingest(line: line, now: 0)
+        guard case .finished(let snapshot, _) = assembler.ingest(line: #"{"event":"done","cached":true}"#, now: 1) else {
+            return XCTFail("expected a snapshot")
+        }
+        XCTAssertEqual(snapshot.photos.first?.latitude ?? 0, 37.5, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.photos.first?.placeName, "Bay")
+    }
+
+    func testPlaceClustererKeepsAWideMapSmall() {
+        var points: [GeoPoint] = []
+        for index in 0..<50_000 {
+            let lat = -60 + Double(index % 200) * 0.6
+            let lon = -170 + Double(index % 340) * 1.0
+            points.append(GeoPoint(id: "p\(index)", latitude: lat, longitude: lon))
+        }
+        let world = MapRegion(latitude: 0, longitude: 0, latitudeDelta: 160, longitudeDelta: 340)
+        let started = Date()
+        let clusters = PlaceClusterer.cluster(points, region: world)
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(clusters.count, 200, "world zoom made \(clusters.count) pins")
+        XCTAssertEqual(clusters.reduce(0) { $0 + $1.count }, 50_000)
+        XCTAssertTrue(clusters.allSatisfy { PlaceClusterer.shouldZoom($0, region: world) || $0.count == 1 })
+        let tight = MapRegion(latitude: points[0].latitude, longitude: points[0].longitude, latitudeDelta: 0.05, longitudeDelta: 0.05)
+        let near = PlaceClusterer.cluster(points, region: tight)
+        XCTAssertLessThan(near.reduce(0) { $0 + $1.count }, 50_000)
+        print(String(format: "clustered 50,000 places in %.3fs into %d pins", elapsed, clusters.count))
+        XCTAssertLessThan(elapsed, 2, String(format: "clustered 50,000 places in %.3fs", elapsed))
+    }
+
     func testCachedCatalogPublishesOneSnapshot() {
         let root = URL(fileURLWithPath: "/library", isDirectory: true)
         var assembler = LibraryScanAssembler(root: root, cachedMode: true)
