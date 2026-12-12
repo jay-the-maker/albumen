@@ -635,6 +635,7 @@ fn validate_filename(name: &str) -> Result<(), String> {
         || name.contains('\\')
         || name.contains('\0')
         || name.chars().any(char::is_control)
+        || albumen_ingest::is_windows_reserved_component(name)
     {
         return Err(format!("refusing filename {name}"));
     }

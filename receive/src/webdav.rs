@@ -358,6 +358,9 @@ async fn put_destination(
     destination_id: &str,
     headers: &crate::destinations::UploadHeaders,
 ) -> std::io::Result<()> {
+    if let Err(message) = crate::destinations::check_upload_headers(destination_id, headers) {
+        return write_status(socket, 400, &message, &[]).await;
+    }
     let reply = match library.with_commit_lock(|| {
         crate::destinations::place_upload(spool, arrival, destination_id, headers)
     }) {

@@ -117,8 +117,6 @@ pub fn needs_windows_extended(absolute: &str) -> bool {
 }
 
 /// `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, and `LPT1`–`LPT9`, with or without an extension.
-#[cfg(any(windows, test))]
-#[allow(dead_code)]
 pub fn is_windows_reserved_component(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name);
     let stem = stem.trim_end_matches(' ');

@@ -411,6 +411,9 @@ mod tests {
             matches!(err, crate::IngestError::AlreadyExists { .. }),
             "{err}"
         );
+        let message = err.to_string();
+        assert!(message.contains("to.jpg"), "{message}");
+        assert!(message.contains("refusing to overwrite"), "{message}");
         assert_eq!(fs::read(&to).unwrap(), b"already-there");
         assert_eq!(fs::read(&from).unwrap(), b"new-bytes");
     }

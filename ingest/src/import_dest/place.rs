@@ -182,7 +182,9 @@ pub fn place(
         .filter(|plan| plan.kept_at.is_none())
         .cloned()
         .collect();
-    let (suffix, writes) = choose_suffix(&target, &needing)?;
+    let stem = split_name(&needing[0].base_name).0;
+    let floor = receipt::item_suffix(data_dir, &dest.id, &request.item_id, &stem)?;
+    let (suffix, writes) = choose_suffix(&target, &needing, floor)?;
     if writes.iter().all(|write| !*write) {
         let paths = final_paths(&rel_dir, &needing, suffix);
         for (plan, path) in needing.iter().zip(paths.iter()) {
@@ -505,6 +507,12 @@ fn assign_roles(
     let mut indexed: Vec<(IncomingFile, Kind)> = Vec::new();
     for file in files {
         check_filename(&file.filename)?;
+        if crate::platform::is_windows_reserved_component(&file.filename) {
+            return Err(rule(format!(
+                "refusing reserved filename {}",
+                file.filename
+            )));
+        }
         if file.filename.starts_with('.') || is_strict_partial(&file.filename) {
             return Err(rule(format!(
                 "refusing a hidden import name {}",
@@ -682,12 +690,17 @@ fn source_name(source: DateSource) -> String {
     source.as_str().to_string()
 }
 
-fn choose_suffix(dir: &Path, needing: &[Plan]) -> Result<(u32, Vec<bool>), ImportDestError> {
+fn choose_suffix(
+    dir: &Path,
+    needing: &[Plan],
+    floor: u32,
+) -> Result<(u32, Vec<bool>), ImportDestError> {
+    let floor = floor.max(1);
     if needing.is_empty() {
-        return Ok((1, Vec::new()));
+        return Ok((floor, Vec::new()));
     }
     if !dir.exists() {
-        return Ok((1, vec![true; needing.len()]));
+        return Ok((floor, vec![true; needing.len()]));
     }
     let mut count = 0usize;
     for entry in fs::read_dir(dir).map_err(|err| crate::IngestError::io(dir, err))? {
@@ -696,8 +709,9 @@ fn choose_suffix(dir: &Path, needing: &[Plan]) -> Result<(u32, Vec<bool>), Impor
     }
     let cap = u32::try_from(count.saturating_add(8))
         .unwrap_or(u32::MAX)
+        .max(floor)
         .max(8);
-    for suffix in 1..=cap {
+    for suffix in floor..=cap {
         let mut writes = Vec::with_capacity(needing.len());
         let mut clash = false;
         for plan in needing {
@@ -1542,5 +1556,94 @@ mod tests {
             .dest
             .join("2020/2020-05-20/IMG_0001.adjustment")
             .exists());
+    }
+
+    #[test]
+    fn a_reserved_windows_name_is_refused_before_any_destination_write() {
+        let world = world(false, None);
+        let before = tree(&world.dest);
+        let file = spool(&world.home, "CON.jpg", b"reserved");
+        let err = place(
+            &world.home,
+            &request(&world, vec![file], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("reserved filename"), "{err}");
+        assert_eq!(tree(&world.dest), before);
+        let file = spool(&world.home, "../IMG_0001.JPG", b"climb");
+        let err = place(
+            &world.home,
+            &request(&world, vec![file], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("filename"), "{err}");
+        assert_eq!(tree(&world.dest), before);
+    }
+
+    #[test]
+    fn a_later_companion_keeps_the_primary_suffix() {
+        let world = world(false, None);
+        let day = world.dest.join("2020/2020-05-20");
+        fs::create_dir_all(&day).unwrap();
+        fs::write(day.join("IMG_LIVE.HEIC"), b"old-heic").unwrap();
+        let heic = spool(&world.home, "IMG_LIVE.HEIC", b"new-heic");
+        let mut req = request(&world, vec![heic], false);
+        req.item_id = "live-1".to_string();
+        let report = place(&world.home, &req, &probe(), &dated).unwrap();
+        assert_eq!(
+            report.relative_paths,
+            vec!["2020/2020-05-20/IMG_LIVE__2.HEIC".to_string()]
+        );
+        let movie = spool(&world.home, "IMG_LIVE.MOV", b"movie");
+        let mut req = request(&world, vec![movie], false);
+        req.item_id = "live-1".to_string();
+        let report = place(&world.home, &req, &probe(), &dated).unwrap();
+        assert_eq!(report.result, PlaceResult::StoredSuffixed);
+        assert_eq!(
+            report.relative_paths,
+            vec!["2020/2020-05-20/IMG_LIVE__2.MOV".to_string()]
+        );
+        let adjustment = spool(&world.home, "IMG_LIVE.HEIC.adjustment", b"edits");
+        let mut req = request(&world, vec![adjustment], false);
+        req.item_id = "live-1".to_string();
+        let report = place(&world.home, &req, &probe(), &dated).unwrap();
+        assert_eq!(
+            report.relative_paths,
+            vec!["2020/2020-05-20/IMG_LIVE__2.AAE".to_string()]
+        );
+        assert_eq!(fs::read(day.join("IMG_LIVE.HEIC")).unwrap(), b"old-heic");
+        assert_eq!(fs::read(day.join("IMG_LIVE__2.AAE")).unwrap(), b"edits");
+    }
+
+    #[test]
+    fn a_device_segment_is_its_own_folder_and_shared_when_omitted() {
+        let named = world(false, Some("{YYYY}/{YYYY-MM-DD}/{member}/{device}"));
+        let file = spool(&named.home, "IMG_0001.JPG", b"ada-phone");
+        let mut req = request(&named, vec![file], false);
+        req.member = Some("ada".to_string());
+        req.device = "phone".to_string();
+        let report = place(&named.home, &req, &probe(), &dated).unwrap();
+        assert_eq!(
+            report.relative_paths,
+            vec!["2020/2020-05-20/ada/phone/IMG_0001.JPG".to_string()]
+        );
+        let shared = world(false, None);
+        let file = spool(&shared.home, "IMG_0002.JPG", b"shared-day");
+        let report = place(
+            &shared.home,
+            &request(&shared, vec![file], false),
+            &probe(),
+            &dated,
+        )
+        .unwrap();
+        assert_eq!(
+            report.relative_paths,
+            vec!["2020/2020-05-20/IMG_0002.JPG".to_string()]
+        );
+        assert!(!shared.dest.join("2020/2020-05-20/phone").exists());
     }
 }

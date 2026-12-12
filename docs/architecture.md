@@ -113,11 +113,13 @@ S3 does not have a Unix mtime. `Last-Modified` is the upload instant and must no
 
 ## Import destinations
 
-A camera-roll import can land in a folder the person chose. That folder is add-only. Albumen stages each original under a hidden partial name, checks the SHA-256 of the bytes it just wrote, and publishes the file with a link that leaves any existing name in place. A different file that already uses the camera filename keeps that name; the new bytes take a free name (`stem__2.ext`). Companions, including a Live Photo movie and an adjustment sidecar, take the same suffix. The adjustment sidecar is stored as `{stem}.AAE`.
+A camera-roll import can land in a folder the person chose. That folder is add-only. Albumen stages each original under a hidden partial name, checks the SHA-256 of the bytes it just wrote, and publishes the file with a link that leaves any existing name in place. A different file that already uses the camera filename keeps that name; the new bytes take a free name (`stem__2.ext`). Companions, including a Live Photo movie and an adjustment sidecar, take the same suffix, including a later upload of that same item. The adjustment sidecar is stored as `{stem}.AAE`.
 
 The capture day is the civil date in EXIF `DateTimeOriginal`, then `CreateDate`. The folder date is that civil date. File modification time is not a capture day. The default layout is `{YYYY}/{YYYY-MM-DD}`. A day Albumen cannot trust is placed in the destination's undated folder (`unsorted` unless another folder was chosen).
 
 The destination list, import receipts, session records, and the per-destination fingerprint index stay in the data folder (`ALBUMEN_HOME`). The index records path, size, modification time, and SHA-256 for files already in the folder, including copies placed by another program. Modification time only decides whether a stored digest can be reused. The destination folder holds photographs and their sidecars.
+
+`albumen compare-import` reads a reference folder and a destination and prints the SHA-256 multiset, files that differ, and whether each destination file sits in its capture-day folder. It writes neither tree. `--since` limits the reference to files modified at or after a unix timestamp.
 
 `albumen-receive` answers `GET /albumen/destinations` with that list and a live status. A PUT that names a destination with `X-Albumen-Destination` is placed through the same add-only path. A PUT without that header is still the camera library. DELETE and MOVE stay refused.
 

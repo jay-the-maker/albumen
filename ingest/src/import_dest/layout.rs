@@ -211,6 +211,9 @@ fn render_segment(
 
 fn check_token_value(value: &str) -> Result<(), ImportDestError> {
     check_filename(value)?;
+    if crate::platform::is_windows_reserved_component(value) {
+        return Err(rule(format!("refusing reserved layout value {value}")));
+    }
     if value.starts_with('.') || value.contains("albumen-partial") {
         return Err(rule(format!(
             "refusing layout value {value}: it is a hidden name"
@@ -420,6 +423,9 @@ mod tests {
         assert!(render_layout("{nope}", day(), None, None).is_err());
         assert!(render_layout("{YYYY}/{member}-x", day(), Some("ada"), None).is_err());
         assert!(render_layout("{YYYY}/{member}", day(), Some("../ada"), None).is_err());
+        assert!(render_layout("{YYYY}/{member}", day(), Some("CON"), None).is_err());
+        assert!(render_layout("{YYYY}/{device}", day(), None, Some("COM1")).is_err());
+        assert!(render_layout("{YYYY}/{device}", day(), None, Some("..\\phone")).is_err());
         assert!(render_layout("", day(), None, None).is_err());
     }
 

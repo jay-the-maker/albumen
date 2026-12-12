@@ -125,6 +125,61 @@ fn find_receipt(
     Ok(found)
 }
 
+/// Suffix already published for this item and filename stem.
+///
+/// A later companion of the same item uses that suffix, so a Live Photo
+/// movie and its `.AAE` stay beside `stem__2` when the still took that name.
+pub(crate) fn item_suffix(
+    data_dir: &Path,
+    destination_id: &str,
+    item_id: &str,
+    stem: &str,
+) -> Result<u32, ImportDestError> {
+    let path = data_dir.join(RECEIPTS);
+    let Some(bytes) = read_optional(&path)? else {
+        return Ok(1);
+    };
+    let text = String::from_utf8(bytes).map_err(|_| rule("import receipts are utf-8"))?;
+    let mut floor = 1u32;
+    for (index, line) in text.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let receipt: Receipt = serde_json::from_str(line).map_err(|err| {
+            rule(format!(
+                "import receipt line {} is unreadable: {err}",
+                index + 1
+            ))
+        })?;
+        if receipt.destination_id != destination_id
+            || receipt.item_id != item_id
+            || !kept(&receipt.result)
+        {
+            continue;
+        }
+        let Some(relative) = receipt.relative_path.as_deref() else {
+            continue;
+        };
+        let name = relative.rsplit('/').next().unwrap_or(relative);
+        if let Some(suffix) = suffix_number(name, stem) {
+            floor = floor.max(suffix);
+        }
+    }
+    Ok(floor)
+}
+
+fn suffix_number(filename: &str, stem: &str) -> Option<u32> {
+    let stored = match filename.rsplit_once('.') {
+        Some((stored, ext)) if !stored.is_empty() && !ext.is_empty() => stored,
+        _ => filename,
+    };
+    if stored == stem {
+        return Some(1);
+    }
+    let rest = stored.strip_prefix(stem)?.strip_prefix("__")?;
+    rest.parse::<u32>().ok().filter(|suffix| *suffix >= 2)
+}
+
 pub(crate) fn open_session(
     data_dir: &Path,
     destination_id: &str,

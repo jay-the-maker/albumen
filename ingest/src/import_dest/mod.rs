@@ -11,6 +11,7 @@
 //! Originals stay bit-exact. File mtime is not a capture day.
 
 mod capture;
+mod compare;
 mod index;
 mod layout;
 mod meta;
@@ -21,9 +22,10 @@ mod state;
 mod volume;
 
 pub use capture::{
-    resolve_capture_day, CaptureClocks, CaptureClocksSource, CaptureResolution, CivilDay,
-    ClockStamp, DateSource, UndatedReason, CAPTURE_CONFLICT_SECS,
+    parse_offset, resolve_capture_day, CaptureClocks, CaptureClocksSource, CaptureResolution,
+    CivilDay, ClockStamp, DateSource, UndatedReason, CAPTURE_CONFLICT_SECS,
 };
+pub use compare::{compare_trees, summary, CompareOptions, CompareReport};
 pub use index::{rebuild_index, update_index, Fingerprint, FingerprintIndex};
 pub use layout::{detect_layout, render_layout, RecognizedLayout, DEFAULT_LAYOUT};
 pub use meta::ExifToolClocks;

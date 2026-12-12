@@ -55,7 +55,7 @@ pub use local::{
     copy_verify_file, copy_verify_files_pipelined, pipelined_verifiers, prefetch_source,
     store_prefetched, LocalStore, PrefetchedSource, PREFETCH_MAX_BYTES,
 };
-pub use platform::platform_dirs;
+pub use platform::{is_windows_reserved_component, platform_dirs};
 pub use rclone::RcloneStore;
 pub use s3::{S3Config, S3Store};
 pub use scan::{scan_tree, verify_scan_manifest, ScanDrift, ScanStats};

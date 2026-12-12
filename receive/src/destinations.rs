@@ -82,6 +82,41 @@ fn describe(record: &ImportDestination) -> ListedDestination {
     }
 }
 
+/// Refuse a destination id or upload header that is not a single path segment.
+pub fn check_upload_headers(destination_id: &str, headers: &UploadHeaders) -> Result<(), String> {
+    refuse_segment("destination", destination_id)?;
+    if let Some(value) = headers.item_id.as_deref().filter(|text| !text.is_empty()) {
+        refuse_segment("item id", value)?;
+    }
+    if let Some(value) = headers.device.as_deref().filter(|text| !text.is_empty()) {
+        refuse_segment("device", value)?;
+    }
+    if let Some(value) = headers.member.as_deref().filter(|text| !text.is_empty()) {
+        refuse_segment("member", value)?;
+    }
+    if let Some(value) = headers
+        .capture_day
+        .as_deref()
+        .filter(|text| !text.is_empty())
+    {
+        refuse_segment("capture day", value)?;
+    }
+    Ok(())
+}
+
+fn refuse_segment(label: &str, value: &str) -> Result<(), String> {
+    let climbs = value.contains('/')
+        || value.contains('\\')
+        || value.contains('\0')
+        || value.contains("..")
+        || value.chars().any(char::is_control)
+        || albumen_ingest::is_windows_reserved_component(value);
+    if climbs {
+        return Err(format!("refusing {label}"));
+    }
+    Ok(())
+}
+
 /// Place one spooled upload into a registered destination.
 ///
 /// The caller holds the receiver commit lock. An unknown id is 404. A
