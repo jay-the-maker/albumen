@@ -33,7 +33,7 @@ struct LibraryScreen: View {
     let chooseFolder: () -> Void
     var chooseLibrary: (() -> Void)?
     #if os(macOS)
-    @State private var sidebar = SidebarSelection()
+    @State private var sidebarSelection = SidebarSelection()
     #endif
 
     private var gridPhotos: [LibraryPhoto] {
@@ -161,7 +161,7 @@ struct LibraryScreen: View {
     private func sectionIsOn(_ section: LibraryModel.Section) -> Bool {
         #if os(macOS)
         let item: SidebarItem = section == .events ? .events : .photos
-        return sidebar.isHighlighted(item)
+        return sidebarSelection.isHighlighted(item)
         #else
         return model.section == section && model.openDay == nil
         #endif
@@ -173,7 +173,7 @@ struct LibraryScreen: View {
             model.section = section
             model.openDay = nil
             #if os(macOS)
-            sidebar.select(section == .events ? .events : .photos)
+            sidebarSelection.select(section == .events ? .events : .photos)
             #endif
         } label: {
             Label(title, systemImage: system)
@@ -190,9 +190,9 @@ struct LibraryScreen: View {
 
     #if os(macOS)
     private func macButton(_ title: String, system: String, item: SidebarItem) -> some View {
-        let on = sidebar.isHighlighted(item)
+        let on = sidebarSelection.isHighlighted(item)
         return Button {
-            sidebar.select(item)
+            sidebarSelection.select(item)
             if item == .agents {
                 model.attachAgents()
             }
@@ -213,7 +213,7 @@ struct LibraryScreen: View {
     private var detail: some View {
         #if os(macOS)
         Group {
-            switch sidebar.item {
+            switch sidebarSelection.item {
             case .events, .photos:
                 VStack(alignment: .leading, spacing: 0) {
                     titleBar
@@ -269,7 +269,7 @@ struct LibraryScreen: View {
 
     private var showsEvents: Bool {
         #if os(macOS)
-        return sidebar.item == .events && model.openDay == nil
+        return sidebarSelection.item == .events && model.openDay == nil
         #else
         return model.section == .events && model.openDay == nil
         #endif
@@ -280,7 +280,7 @@ struct LibraryScreen: View {
             return day.isEmpty ? "No date" : day
         }
         #if os(macOS)
-        return sidebar.item == .photos ? "Photos" : "Events"
+        return sidebarSelection.item == .photos ? "Photos" : "Events"
         #else
         return model.section == .events ? "Events" : "Photos"
         #endif
