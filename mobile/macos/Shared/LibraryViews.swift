@@ -161,7 +161,12 @@ struct LibraryScreen: View {
             .navigationTitle(title)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if model.openDay != nil {
+                    if model.placeIDs != nil {
+                        Button("Map") {
+                            model.clearPlaceFilter()
+                            model.showingPlaces = true
+                        }
+                    } else if model.openDay != nil {
                         Button("Events") { model.openDay = nil }
                     }
                 }
@@ -456,7 +461,7 @@ struct LibraryScreen: View {
     private var titleBar: some View {
         HStack(spacing: 12) {
             if model.placeIDs != nil {
-                Button("Places") {
+                Button("Map") {
                     model.clearPlaceFilter()
                     model.showingPlaces = true
                     #if os(macOS)
@@ -560,6 +565,9 @@ struct LibraryScreen: View {
     private var placesScreen: some View {
         PlacesMap(points: model.geoPoints, focus: model.placeFocus) { cluster in
             model.show(place: Set(cluster.photoIDs))
+            #if os(macOS)
+            sidebarSelection.select(.photos)
+            #endif
         }
         .task {
             while !Task.isCancelled {
@@ -894,7 +902,9 @@ struct PlacesMap: View {
     let points: [GeoPoint]
     var focus: GeoPoint?
     let open: (PlaceCluster) -> Void
-    @State private var position: MapCameraPosition = .automatic
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var selectedClusterID: String?
+    @State private var selectionGate = ClusterSelectionGate()
     @State private var region = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 20, longitude: 0),
         span: MKCoordinateSpan(latitudeDelta: 80, longitudeDelta: 80)
@@ -908,20 +918,30 @@ struct PlacesMap: View {
             longitudeDelta: region.span.longitudeDelta
         )
         let clusters = PlaceClusterer.cluster(points, region: mapRegion)
-        Map(position: $position) {
+        Map(position: $cameraPosition, selection: $selectedClusterID) {
             ForEach(clusters) { cluster in
-                Annotation("", coordinate: CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)) {
+                Annotation(
+                    cluster.count == 1 ? "1 photo" : "\(cluster.count) photos",
+                    coordinate: CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)
+                ) {
                     Button {
-                        choose(cluster, mapRegion: mapRegion)
+                        handleClusterSelection(cluster, mapRegion: mapRegion)
                     } label: {
                         Text(cluster.count == 1 ? "1" : "\(cluster.count)")
                             .font(.caption.weight(.semibold))
-                            .padding(8)
+                            .padding(10)
                             .background(.thinMaterial, in: Circle())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .contentShape(Capsule())
                 }
+                .tag(cluster.id)
             }
+        }
+        .onChange(of: selectedClusterID) { _, id in
+            guard let id, let cluster = clusters.first(where: { $0.id == id }) else { return }
+            handleClusterSelection(cluster, mapRegion: mapRegion)
         }
         .onMapCameraChange(frequency: .onEnd) { context in
             region = context.region
@@ -934,29 +954,48 @@ struct PlacesMap: View {
         if let focus {
             region.center = CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude)
             region.span = MKCoordinateSpan(latitudeDelta: 0.2, longitudeDelta: 0.2)
-            position = .region(region)
+            cameraPosition = .region(region)
             return
         }
         guard !points.isEmpty else {
-            position = .region(region)
+            cameraPosition = .region(region)
             return
         }
         let lat = points.reduce(0.0) { $0 + $1.latitude } / Double(points.count)
         let lon = points.reduce(0.0) { $0 + $1.longitude } / Double(points.count)
         region.center = CLLocationCoordinate2D(latitude: lat, longitude: lon)
-        position = .region(region)
+        cameraPosition = .region(region)
     }
 
-    private func choose(_ cluster: PlaceCluster, mapRegion: MapRegion) {
-        if PlaceClusterer.shouldZoom(cluster, region: mapRegion) {
-            region.center = CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)
-            region.span.latitudeDelta = max(region.span.latitudeDelta / 4, 0.02)
-            region.span.longitudeDelta = max(region.span.longitudeDelta / 4, 0.02)
-            position = .region(region)
-        } else {
+    private func handleClusterSelection(_ cluster: PlaceCluster, mapRegion: MapRegion) {
+        if selectionGate.open {
+            selectedClusterID = nil
+            return
+        }
+        selectionGate.open = true
+        defer {
+            selectionGate.open = false
+            selectedClusterID = nil
+        }
+        switch PlaceSelection.handleClusterSelection(cluster: cluster, region: mapRegion, points: points) {
+        case let .zoom(next):
+            let nextRegion = MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: next.latitude, longitude: next.longitude),
+                span: MKCoordinateSpan(latitudeDelta: next.latitudeDelta, longitudeDelta: next.longitudeDelta)
+            )
+            region = nextRegion
+            withAnimation(.easeInOut(duration: 0.45)) {
+                cameraPosition = .region(nextRegion)
+            }
+        case .openGrid:
             open(cluster)
         }
     }
+}
+
+/// Keeps a map selection and a badge tap from handling the same click twice.
+private final class ClusterSelectionGate {
+    var open = false
 }
 
 struct PlacePreview: View {

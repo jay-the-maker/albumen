@@ -315,6 +315,46 @@ final class NormieFlowTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2, String(format: "clustered 50,000 places in %.3fs", elapsed))
     }
 
+    func testHandleClusterSelectionZoomsAWidePinAndOpensATightOne() {
+        let bay = [
+            GeoPoint(id: "a", latitude: 37.7, longitude: -122.4),
+            GeoPoint(id: "b", latitude: 37.8, longitude: -122.5),
+        ]
+        let pin = PlaceCluster(
+            id: "bay",
+            latitude: 37.75,
+            longitude: -122.45,
+            count: 2,
+            photoIDs: ["a", "b"]
+        )
+        let wide = MapRegion(latitude: 20, longitude: 0, latitudeDelta: 80, longitudeDelta: 80)
+        guard case let .zoom(closer) = PlaceSelection.handleClusterSelection(cluster: pin, region: wide, points: bay) else {
+            return XCTFail("a wide pin zooms")
+        }
+        XCTAssertLessThan(closer.latitudeDelta, 1)
+        XCTAssertEqual(closer.latitude, 37.75, accuracy: 0.001)
+        let tight = MapRegion(latitude: 37.75, longitude: -122.45, latitudeDelta: 0.05, longitudeDelta: 0.05)
+        XCTAssertEqual(
+            PlaceSelection.handleClusterSelection(cluster: pin, region: tight, points: bay),
+            .openGrid
+        )
+        let one = PlaceCluster(id: "one", latitude: 37.7, longitude: -122.4, count: 1, photoIDs: ["a"])
+        XCTAssertEqual(
+            PlaceSelection.handleClusterSelection(cluster: one, region: wide, points: bay),
+            .openGrid
+        )
+        let spread = [
+            GeoPoint(id: "n", latitude: 70, longitude: -100),
+            GeoPoint(id: "s", latitude: -70, longitude: 100),
+        ]
+        let worldPin = PlaceCluster(id: "world", latitude: 0, longitude: 0, count: 2, photoIDs: ["n", "s"])
+        let world = MapRegion(latitude: 0, longitude: 0, latitudeDelta: 160, longitudeDelta: 360)
+        guard case let .zoom(step) = PlaceSelection.handleClusterSelection(cluster: worldPin, region: world, points: spread) else {
+            return XCTFail("a world pin zooms")
+        }
+        XCTAssertEqual(step.latitudeDelta, 40, accuracy: 0.001)
+    }
+
     func testCachedCatalogPublishesOneSnapshot() {
         let root = URL(fileURLWithPath: "/library", isDirectory: true)
         var assembler = LibraryScanAssembler(root: root, cachedMode: true)

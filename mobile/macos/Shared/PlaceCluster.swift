@@ -70,6 +70,58 @@ enum PlaceClusterer {
     }
 }
 
+/// What a tap on a numbered pin does. A wide pin zooms. A tight pin opens the grid.
+enum PlaceSelection {
+    enum Action: Equatable {
+        case zoom(MapRegion)
+        case openGrid
+    }
+
+    static func handleClusterSelection(
+        cluster: PlaceCluster,
+        region: MapRegion,
+        points: [GeoPoint]
+    ) -> Action {
+        guard PlaceClusterer.shouldZoom(cluster, region: region) else {
+            return .openGrid
+        }
+        return .zoom(focus(cluster: cluster, points: points, region: region))
+    }
+
+    /// A region around the photos in the pin. A pin that still fills the map steps inward.
+    private static func focus(cluster: PlaceCluster, points: [GeoPoint], region: MapRegion) -> MapRegion {
+        let ids = Set(cluster.photoIDs)
+        let members = points.filter { ids.contains($0.id) }
+        guard let minLat = members.map(\.latitude).min(),
+              let maxLat = members.map(\.latitude).max(),
+              let minLon = members.map(\.longitude).min(),
+              let maxLon = members.map(\.longitude).max()
+        else {
+            return stepped(cluster: cluster, region: region)
+        }
+        var latDelta = max((maxLat - minLat) * 1.4, 0.02)
+        var lonDelta = max((maxLon - minLon) * 1.4, 0.02)
+        if latDelta > region.latitudeDelta * 0.85 {
+            return stepped(cluster: cluster, region: region)
+        }
+        return MapRegion(
+            latitude: (minLat + maxLat) / 2,
+            longitude: (minLon + maxLon) / 2,
+            latitudeDelta: latDelta,
+            longitudeDelta: lonDelta
+        )
+    }
+
+    private static func stepped(cluster: PlaceCluster, region: MapRegion) -> MapRegion {
+        MapRegion(
+            latitude: cluster.latitude,
+            longitude: cluster.longitude,
+            latitudeDelta: max(region.latitudeDelta / 4, 0.02),
+            longitudeDelta: max(region.longitudeDelta / 4, 0.02)
+        )
+    }
+}
+
 enum GeoCache {
     static func points(dataRoot: URL, libraryPath: String) -> [GeoPoint] {
         let file = dataRoot
