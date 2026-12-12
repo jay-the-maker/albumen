@@ -74,13 +74,13 @@ final class LibraryModel: ObservableObject {
         if let root = libraryURL, photo.fileURL != nil {
             let relative = photo.id
             return await Task.detached {
-                SidecarInspect.read(libraryRoot: root, relativePath: relative)
+                SidecarReport.read(libraryRoot: root, relativePath: relative)
             }.value
         }
         #endif
         if let file = photo.fileURL {
             return await Task.detached {
-                SidecarInspect.readBeside(file)
+                SidecarReport.readBeside(file)
             }.value
         }
         guard let paired = pairedMac,

@@ -137,7 +137,7 @@ final class NormieFlowTests: XCTestCase {
         try aae.write(to: folder.appendingPathComponent("IMG_0001.AAE"))
         let before = try directorySnapshot(library)
 
-        let report = try XCTUnwrap(SidecarInspect.read(libraryRoot: library, relativePath: "2020/IMG_0001.jpg"))
+        let report = try XCTUnwrap(SidecarReport.read(libraryRoot: library, relativePath: "2020/IMG_0001.jpg"))
         XCTAssertEqual(report.caption, "Dawn at the river")
         XCTAssertEqual(report.rating, 4)
         XCTAssertEqual(report.restoredDate, "2020-05-20")
@@ -157,8 +157,8 @@ final class NormieFlowTests: XCTestCase {
         let aaeRow = try XCTUnwrap(report.sidecars.first { $0.kind == "aae" })
         XCTAssertEqual(aaeRow.sha256, Sha256Hasher.hex(aae))
         XCTAssertEqual(try directorySnapshot(library), before)
-        XCTAssertNil(SidecarInspect.read(libraryRoot: library, relativePath: "../secret"))
-        XCTAssertNil(SidecarInspect.read(libraryRoot: library, relativePath: "2020/../../secret"))
+        XCTAssertNil(SidecarReport.read(libraryRoot: library, relativePath: "../secret"))
+        XCTAssertNil(SidecarReport.read(libraryRoot: library, relativePath: "2020/../../secret"))
         XCTAssertEqual(try directorySnapshot(library), before)
     }
 
