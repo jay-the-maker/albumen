@@ -420,7 +420,7 @@ fn dispatch(
             pair(body, state)
         }
         "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
-        | "/v1/annotations" | "/v1/places" => {
+        | "/v1/annotations" | "/v1/places" | "/v1/people" => {
             if require_device(headers, state).is_err() {
                 return unauthorized();
             }
@@ -457,9 +457,12 @@ fn dispatch_library(
         ("/v1/annotations", "POST") => annotations_post(body, state),
         ("/v1/places", "GET") => places_get(state),
         ("/v1/places", "POST") => places_backfill(body, state),
+        ("/v1/people", "GET") => people_get(state),
+        ("/v1/people", "POST") => people_post(body, state),
         ("/v1/media", _) => fail(405, "media uses GET or HEAD"),
         ("/v1/annotations", _) => fail(405, "annotations use GET or POST"),
         ("/v1/places", _) => fail(405, "places use GET or POST"),
+        ("/v1/people", _) => fail(405, "people use GET or POST"),
         _ => fail(405, "this library route uses GET"),
     }
 }
@@ -863,6 +866,31 @@ fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>)
             Ok(report) if report.checked == 0 => break,
             Ok(_) => thread::sleep(Duration::from_millis(40)),
             Err(_) => break,
+        }
+    }
+}
+
+fn people_get(state: &State) -> Out {
+    json_out(200, crate::vision_album::view(&state.home, &state.library))
+}
+
+fn people_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "people need JSON"),
+    };
+    match crate::vision_album::apply(&state.home, &state.library, &value) {
+        Ok(view) => json_out(200, view),
+        Err(err) => {
+            let status =
+                if err.contains("required") || err.contains("choose") || err.contains("stays") {
+                    400
+                } else if err.contains("not in the library") {
+                    404
+                } else {
+                    500
+                };
+            fail(status, &err)
         }
     }
 }

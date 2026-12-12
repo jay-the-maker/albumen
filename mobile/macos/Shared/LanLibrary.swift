@@ -337,6 +337,21 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/sidecars", token: token, query: [("path", path)], timeout: 20)
     }
 
+    static func people(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/people", token: token, timeout: 30)
+    }
+
+    static func updatePeople(base: String, token: String, body: [String: Any]) -> URLRequest? {
+        guard let url = endpoint(base: base, path: "/v1/people") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     static func places(base: String, token: String) -> URLRequest? {
         authorized(base: base, path: "/v1/places", token: token, timeout: 30)
     }

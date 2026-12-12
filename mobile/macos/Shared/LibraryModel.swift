@@ -31,6 +31,12 @@ final class LibraryModel: ObservableObject {
     @Published var placeIDs: Set<String>?
     @Published var showingPlaces = false
     @Published var placeFocus: GeoPoint?
+    @Published private(set) var peopleClusters: [PeopleCluster] = []
+    @Published private(set) var peopleStatus = ""
+    @Published var peoplePaused = false
+    @Published var showingPeople = false
+    @Published private(set) var peopleRevision = 0
+    private var peopleGeneration = 0
     let thumbs = ThumbnailStore()
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
@@ -426,6 +432,8 @@ final class LibraryModel: ObservableObject {
         let noun = count == 1 ? "photo" : "photos"
         status = count == 0 ? "No photos in this folder yet." : "\(count) \(noun). Read only."
         reloadPlaces()
+        reloadPeople()
+        beginPeopleIndex()
     }
 
     func reloadPlaces() {
@@ -448,6 +456,98 @@ final class LibraryModel: ObservableObject {
         if points != geoPoints {
             geoPoints = points
         }
+    }
+
+    func reloadPeople() {
+        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
+        let loaded = PeopleStore.load(dataRoot: root, libraryPath: path).clusters
+        if loaded != peopleClusters {
+            peopleClusters = loaded
+            peopleRevision += 1
+        }
+    }
+
+    func beginPeopleIndex() {
+        peopleGeneration += 1
+        let generation = peopleGeneration
+        let libraryPath = libraryURL?.path ?? ""
+        let photos = catalog.photos.compactMap { photo -> (String, URL)? in
+            guard let url = photo.fileURL else { return nil }
+            return (photo.id, url)
+        }
+        Task(priority: .background) {
+            await self.runPeopleIndex(photos, libraryPath: libraryPath, generation: generation)
+        }
+    }
+
+    private func runPeopleIndex(_ photos: [(String, URL)], libraryPath: String, generation: Int) async {
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        var file = PeopleStore.load(dataRoot: root, libraryPath: libraryPath)
+        let done = Set(file.processed)
+        let pending = photos.filter { !done.contains($0.0) }
+        var index = 0
+        while index < pending.count {
+            if peopleGeneration != generation { return }
+            while peoplePaused, peopleGeneration == generation {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            if peopleGeneration != generation { return }
+            let end = min(index + 2, pending.count)
+            let batch = Array(pending[index..<end])
+            index = end
+            let faces = await withTaskGroup(of: [FaceEmbedding].self) { group in
+                for item in batch {
+                    group.addTask {
+                        await Task.detached(priority: .background) {
+                            PeoplePetsIndexer.detections(at: item.1, path: item.0)
+                        }.value
+                    }
+                }
+                var all: [FaceEmbedding] = []
+                for await found in group {
+                    all.append(contentsOf: found)
+                }
+                return all
+            }
+            file.clusters = VisionClusterer.assign(faces, to: file.clusters)
+            file.processed.append(contentsOf: batch.map(\.0))
+            peopleClusters = file.clusters
+            peopleRevision += 1
+            peopleStatus = "Indexed \(file.processed.count) photos"
+            if file.processed.count % 50 < 2 {
+                try? PeopleStore.save(file, dataRoot: root, libraryPath: libraryPath)
+            }
+        }
+        try? PeopleStore.save(file, dataRoot: root, libraryPath: libraryPath)
+        if peopleGeneration == generation {
+            peopleStatus = file.clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
+        }
+    }
+
+    func renamePerson(_ id: String, name: String) {
+        peopleClusters = VisionClusterer.rename(peopleClusters, id: id, name: name)
+        peopleRevision += 1
+        persistPeople()
+    }
+
+    func hidePerson(_ id: String, hidden: Bool) {
+        peopleClusters = VisionClusterer.setHidden(peopleClusters, id: id, hidden: hidden)
+        peopleRevision += 1
+        persistPeople()
+    }
+
+    func mergePerson(_ source: String, into target: String) {
+        guard let merged = VisionClusterer.merge(peopleClusters, source: source, into: target) else { return }
+        peopleClusters = merged
+        peopleRevision += 1
+        persistPeople()
+    }
+
+    private func persistPeople() {
+        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
+        var file = PeopleStore.load(dataRoot: root, libraryPath: path)
+        file.clusters = peopleClusters
+        try? PeopleStore.save(file, dataRoot: root, libraryPath: path)
     }
 
     private struct McpLaunch {
@@ -521,6 +621,47 @@ final class LibraryModel: ObservableObject {
             await loadRemotePlaces(paired)
         }
         #endif
+    }
+
+    #if !os(macOS)
+    func renamePerson(_ id: String, name: String) {
+        peopleClusters = VisionClusterer.rename(peopleClusters, id: id, name: name)
+        peopleRevision += 1
+        Task { await postPeople(["action": "rename", "id": id, "name": name]) }
+    }
+
+    func hidePerson(_ id: String, hidden: Bool) {
+        peopleClusters = VisionClusterer.setHidden(peopleClusters, id: id, hidden: hidden)
+        peopleRevision += 1
+        Task { await postPeople(["action": "hide", "id": id, "hidden": hidden]) }
+    }
+
+    func mergePerson(_ source: String, into target: String) {
+        guard let merged = VisionClusterer.merge(peopleClusters, source: source, into: target) else { return }
+        peopleClusters = merged
+        peopleRevision += 1
+        Task { await postPeople(["action": "merge", "source": source, "into": target]) }
+    }
+
+    private func postPeople(_ body: [String: Any]) async {
+        guard let paired = pairedMac,
+              let request = RemoteLibraryRequest.updatePeople(base: paired.baseURL, token: paired.token, body: body)
+        else { return }
+        _ = try? await URLSession.shared.data(for: request)
+        await loadRemotePeople(paired)
+    }
+    #endif
+
+    func loadRemotePeople(_ paired: PairedMac) async {
+        guard let request = RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return }
+        let loaded = PeopleStore.decode(data).clusters
+        if loaded != peopleClusters {
+            peopleClusters = loaded
+            peopleRevision += 1
+        }
     }
 
     func loadRemotePlaces(_ paired: PairedMac) async {
@@ -611,6 +752,7 @@ final class LibraryModel: ObservableObject {
                 if !scanning {
                     await reloadMarks()
                     await loadRemotePlaces(paired)
+                    await loadRemotePeople(paired)
                     return
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)

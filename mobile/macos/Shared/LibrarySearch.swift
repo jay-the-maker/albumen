@@ -17,21 +17,23 @@ enum LibrarySearch {
     static func photos(
         _ photos: [LibraryPhoto],
         marks: [String: PhotoMark],
-        query: Query
+        query: Query,
+        albums: [NamedAlbum] = []
     ) -> [LibraryPhoto] {
         let parsed = parse(query)
         return photos.filter { photo in
-            matches(photo, marks: marks, parsed: parsed)
+            matches(photo, marks: marks, parsed: parsed, albums: albums)
         }
     }
 
     static func events(
         _ events: [LibraryEvent],
         marks: [String: PhotoMark],
-        query: Query
+        query: Query,
+        albums: [NamedAlbum] = []
     ) -> [LibraryEvent] {
         events.compactMap { event in
-            let kept = photos(event.photos, marks: marks, query: query)
+            let kept = photos(event.photos, marks: marks, query: query, albums: albums)
             if kept.isEmpty { return nil }
             return LibraryEvent(day: event.day, photos: kept)
         }
@@ -78,7 +80,12 @@ enum LibrarySearch {
         return Parsed(favorites: favorites, rating: rating, terms: terms)
     }
 
-    private static func matches(_ photo: LibraryPhoto, marks: [String: PhotoMark], parsed: Parsed) -> Bool {
+    private static func matches(
+        _ photo: LibraryPhoto,
+        marks: [String: PhotoMark],
+        parsed: Parsed,
+        albums: [NamedAlbum]
+    ) -> Bool {
         let mark = marks[photo.id]
         if parsed.favorites && mark?.favorite != true {
             return false
@@ -91,7 +98,12 @@ enum LibrarySearch {
         }
         let haystack = fields(photo)
         return parsed.terms.allSatisfy { term in
-            haystack.contains { $0.contains(term) }
+            if haystack.contains(where: { $0.contains(term) }) {
+                return true
+            }
+            return albums.contains { album in
+                album.name.lowercased().contains(term) && album.photoIDs.contains(photo.id)
+            }
         }
     }
 

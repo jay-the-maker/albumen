@@ -1034,3 +1034,78 @@ fn places_come_from_a_read_only_backfill_in_the_data_folder() {
     assert_eq!(again.json()["checked"], 0, "{}", again.text());
     assert_eq!(snapshot(fix.library.path()), before);
 }
+
+#[test]
+fn people_rename_merge_and_hide_stay_in_the_data_folder() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    fs::write(fix.library.path().join("a.jpg"), b"a").unwrap();
+    let before = snapshot(fix.library.path());
+    let key = albumen_mcp::library_scan::library_key(fix.library.path());
+    let dir = fix.home.path().join("vision").join(&key);
+    fs::create_dir_all(&dir).unwrap();
+    let doc = json!({
+        "version": 1,
+        "processed": ["a.jpg"],
+        "clusters": [
+            {"id":"p1","kind":"person","name":"","hidden":false,"cover_path":"a.jpg","crop_x":0.1,"crop_y":0.2,"crop_w":0.3,"crop_h":0.3,"members":["a.jpg"],"centroid":[1.0,0.0]},
+            {"id":"p2","kind":"person","name":"Sam","hidden":false,"cover_path":"a.jpg","crop_x":0.1,"crop_y":0.2,"crop_w":0.3,"crop_h":0.3,"members":["b.jpg"],"centroid":[0.9,0.1]},
+            {"id":"pet","kind":"pet","species":"dog","name":"","hidden":false,"cover_path":"a.jpg","crop_x":0.0,"crop_y":0.0,"crop_w":0.2,"crop_h":0.2,"members":["c.jpg"],"centroid":[0.0,1.0]}
+        ]
+    });
+    fs::write(
+        dir.join("people-pets.json"),
+        serde_json::to_vec_pretty(&doc).unwrap(),
+    )
+    .unwrap();
+    let token = device_token(&fix);
+    let renamed = post(
+        fix.server.port,
+        "/v1/people",
+        Some(&token),
+        &json!({"action":"rename","id":"p1","name":"Ada"}).to_string(),
+    );
+    assert_eq!(renamed.status, 200, "{}", renamed.text());
+    assert_eq!(renamed.json()["clusters"][0]["name"], "Ada");
+    let mixed = post(
+        fix.server.port,
+        "/v1/people",
+        Some(&token),
+        &json!({"action":"merge","source":"pet","into":"p1"}).to_string(),
+    );
+    assert_eq!(mixed.status, 400, "{}", mixed.text());
+    let merged = post(
+        fix.server.port,
+        "/v1/people",
+        Some(&token),
+        &json!({"action":"merge","source":"p2","into":"p1"}).to_string(),
+    );
+    assert_eq!(merged.status, 200, "{}", merged.text());
+    let merged_json = merged.json();
+    let clusters = merged_json["clusters"].as_array().unwrap();
+    assert_eq!(clusters.len(), 2);
+    let ada = clusters.iter().find(|row| row["id"] == "p1").unwrap();
+    assert!(ada["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "b.jpg"));
+    let hidden = post(
+        fix.server.port,
+        "/v1/people",
+        Some(&token),
+        &json!({"action":"hide","id":"pet","hidden":true}).to_string(),
+    );
+    assert_eq!(hidden.status, 200, "{}", hidden.text());
+    let hidden_json = hidden.json();
+    let pet = hidden_json["clusters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "pet")
+        .unwrap();
+    assert_eq!(pet["hidden"], true);
+    let stored = dir.join("people-pets.json");
+    assert!(stored.is_file());
+    assert!(stored.starts_with(fix.home.path()));
+    assert_eq!(snapshot(fix.library.path()), before);
+}

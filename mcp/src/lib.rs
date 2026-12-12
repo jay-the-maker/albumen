@@ -33,5 +33,6 @@ pub mod sidecars;
 mod smart;
 pub mod thumbnail;
 pub mod tools;
+mod vision_album;
 
 pub use tools::Library;

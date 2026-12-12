@@ -238,6 +238,45 @@ final class NormieFlowTests: XCTestCase {
         XCTAssertEqual(object["rating"] as? Int, 4)
     }
 
+    func testPeopleAndPetsStayInSeparateAlbums() throws {
+        let ada = FaceEmbedding(path: "a.jpg", kind: "person", species: nil, x: 0.1, y: 0.2, width: 0.3, height: 0.3, values: [1, 0, 0])
+        let adaAgain = FaceEmbedding(path: "b.jpg", kind: "person", species: nil, x: 0.1, y: 0.2, width: 0.3, height: 0.3, values: [0.99, 0.01, 0])
+        let dog = FaceEmbedding(path: "c.jpg", kind: "pet", species: "dog", x: 0, y: 0, width: 0.2, height: 0.2, values: [0, 1, 0])
+        var clusters = VisionClusterer.assign([ada, dog, adaAgain], to: [])
+        XCTAssertEqual(clusters.filter { $0.kind == "person" }.count, 1)
+        XCTAssertEqual(clusters.filter { $0.kind == "pet" }.count, 1)
+        let person = try XCTUnwrap(clusters.first { $0.kind == "person" })
+        XCTAssertTrue(person.members.contains("a.jpg"))
+        XCTAssertTrue(person.members.contains("b.jpg"))
+        XCTAssertFalse(person.members.contains("c.jpg"))
+        clusters = VisionClusterer.rename(clusters, id: person.id, name: "Ada")
+        clusters = VisionClusterer.setHidden(clusters, id: person.id, hidden: true)
+        XCTAssertTrue(clusters.first { $0.id == person.id }?.hidden == true)
+        clusters = VisionClusterer.setHidden(clusters, id: person.id, hidden: false)
+        let other = FaceEmbedding(path: "d.jpg", kind: "person", species: nil, x: 0, y: 0, width: 0.2, height: 0.2, values: [0, 0, 1])
+        clusters = VisionClusterer.assign([other], to: clusters)
+        let second = try XCTUnwrap(clusters.first { $0.kind == "person" && $0.id != person.id })
+        let merged = try XCTUnwrap(VisionClusterer.merge(clusters, source: second.id, into: person.id))
+        XCTAssertEqual(merged.filter { $0.kind == "person" }.count, 1)
+        XCTAssertNil(VisionClusterer.merge(merged, source: merged.first { $0.kind == "pet" }!.id, into: person.id))
+        let albums = VisionClusterer.albums(from: VisionClusterer.rename(merged, id: person.id, name: "Ada"))
+        let photos = [
+            LibraryPhoto(id: "a.jpg", name: "a.jpg", date: nil, day: "2020-01-01", fileURL: nil, assetLocalID: nil),
+            LibraryPhoto(id: "z.jpg", name: "z.jpg", date: nil, day: "2020-01-01", fileURL: nil, assetLocalID: nil),
+        ]
+        let found = LibrarySearch.photos(photos, marks: [:], query: LibrarySearch.Query(text: "Ada", favoritesOnly: false), albums: albums)
+        XCTAssertEqual(found.map(\.id), ["a.jpg"])
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-people-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = PeopleStore.File(processed: ["a.jpg"], clusters: merged)
+        try PeopleStore.save(file, dataRoot: root, libraryPath: "/photos/library")
+        let loaded = PeopleStore.load(dataRoot: root, libraryPath: "/photos/library")
+        XCTAssertEqual(loaded.processed, ["a.jpg"])
+        XCTAssertEqual(loaded.clusters.count, merged.count)
+        XCTAssertTrue(PeopleStore.url(dataRoot: root, libraryPath: "/photos/library").path.hasPrefix(root.path))
+    }
+
     func testCatalogKeepsGpsWhenTheLineHasIt() {
         let line = #"{"event":"photo","path":"2020/a.jpg","name":"a.jpg","day":"2020-05-20","latitude":37.5,"longitude":-122.25,"place_name":"Bay"}"#
         let fields = CatalogFields.parse(line)

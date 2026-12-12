@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! People and pet albums stored in the data folder.
+//!
+//! The photo folder is never written. Clusters, names, and embeddings live
+//! in `vision/<library-key>/people-pets.json`.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use albumen_ingest::dest;
+use serde_json::{json, Value};
+
+use crate::library_scan::{library_identity, library_key};
+
+pub fn file(home: &Path, library: &Path) -> PathBuf {
+    home.join("vision")
+        .join(library_key(library))
+        .join("people-pets.json")
+}
+
+pub fn load(home: &Path, library: &Path) -> Value {
+    let path = file(home, library);
+    let Ok(text) = fs::read_to_string(path) else {
+        return empty();
+    };
+    serde_json::from_str(&text).unwrap_or_else(|_| empty())
+}
+
+pub fn view(home: &Path, library: &Path) -> Value {
+    let doc = load(home, library);
+    let clusters = doc.get("clusters").cloned().unwrap_or_else(|| json!([]));
+    json!({
+        "version": 1,
+        "clusters": clusters,
+    })
+}
+
+pub fn apply(home: &Path, library: &Path, body: &Value) -> Result<Value, String> {
+    refuse_inside(library, home)?;
+    let action = body.get("action").and_then(Value::as_str).unwrap_or("");
+    let mut doc = load(home, library);
+    if doc.get("version").is_none() {
+        doc = empty();
+    }
+    let clusters = doc
+        .get_mut("clusters")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| "people file has no clusters".to_string())?;
+    match action {
+        "rename" => {
+            let id = required(body, "id")?;
+            let name = body.get("name").and_then(Value::as_str).unwrap_or("");
+            let cluster = find_mut(clusters, id)?;
+            cluster["name"] = json!(name);
+        }
+        "hide" => {
+            let id = required(body, "id")?;
+            let hidden = body
+                .get("hidden")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "hidden must be true or false".to_string())?;
+            let cluster = find_mut(clusters, id)?;
+            cluster["hidden"] = json!(hidden);
+        }
+        "merge" => {
+            let source = required(body, "source")?;
+            let into = required(body, "into")?;
+            if source == into {
+                return Err("choose two albums to merge".to_string());
+            }
+            let source_index = index_of(clusters, source)?;
+            let into_index = index_of(clusters, into)?;
+            let source_kind = clusters[source_index]
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let into_kind = clusters[into_index]
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if source_kind != into_kind {
+                return Err("a pet stays with pets, and a person stays with people".to_string());
+            }
+            let members = clusters[source_index]
+                .get("members")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let centroid = clusters[source_index].get("centroid").cloned();
+            let name = clusters[source_index]
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(extra) = members.as_array() {
+                let target = clusters[into_index]
+                    .as_object_mut()
+                    .ok_or_else(|| "that album is not in the library".to_string())?;
+                let list = target
+                    .entry("members".to_string())
+                    .or_insert_with(|| json!([]));
+                let list = list
+                    .as_array_mut()
+                    .ok_or_else(|| "members must be a list".to_string())?;
+                for item in extra {
+                    if !list.contains(item) {
+                        list.push(item.clone());
+                    }
+                }
+            }
+            if let Some(target) = clusters[into_index].as_object_mut() {
+                if target
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                    && !name.is_empty()
+                {
+                    target.insert("name".to_string(), json!(name));
+                }
+                if let Some(centroid) = centroid {
+                    target.insert("centroid".to_string(), centroid);
+                }
+            }
+            clusters.remove(source_index);
+        }
+        _ => return Err("use rename, merge, or hide".to_string()),
+    }
+    save(home, library, &doc)?;
+    Ok(view(home, library))
+}
+
+fn empty() -> Value {
+    json!({"version": 1, "processed": [], "clusters": []})
+}
+
+fn required<'a>(body: &'a Value, key: &str) -> Result<&'a str, String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("{key} is required"))
+}
+
+fn index_of(clusters: &[Value], id: &str) -> Result<usize, String> {
+    clusters
+        .iter()
+        .position(|cluster| cluster.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or_else(|| "that album is not in the library".to_string())
+}
+
+fn find_mut<'a>(clusters: &'a mut [Value], id: &str) -> Result<&'a mut Value, String> {
+    clusters
+        .iter_mut()
+        .find(|cluster| cluster.get("id").and_then(Value::as_str) == Some(id))
+        .ok_or_else(|| "that album is not in the library".to_string())
+}
+
+fn save(home: &Path, library: &Path, doc: &Value) -> Result<(), String> {
+    refuse_inside(library, home)?;
+    let path = file(home, library);
+    if let Some(parent) = path.parent() {
+        dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(doc).map_err(|err| err.to_string())?;
+    bytes.push(b'\n');
+    let tmp = path.with_file_name(format!(".people-pets.{}.tmp", std::process::id()));
+    let write = (|| -> Result<(), String> {
+        let mut handle = dest::create_file(&tmp).map_err(|err| err.to_string())?;
+        handle.write_all(&bytes).map_err(|err| err.to_string())?;
+        handle.sync_all().map_err(|err| err.to_string())?;
+        dest::rename(&tmp, &path).map_err(|err| err.to_string())?;
+        Ok(())
+    })();
+    if write.is_err() {
+        dest::remove_file_best_effort(&tmp);
+    }
+    write
+}
+
+fn refuse_inside(library: &Path, home: &Path) -> Result<(), String> {
+    let lib = library_identity(library);
+    let data = library_identity(home);
+    if data == lib || data.starts_with(&format!("{lib}/")) {
+        return Err("Albumen keeps people and pets in its data folder".to_string());
+    }
+    Ok(())
+}
