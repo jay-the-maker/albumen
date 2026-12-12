@@ -60,13 +60,13 @@ enum PeoplePetsIndexer {
         kind: String,
         species: String?
     ) -> FaceEmbedding? {
-        let request = VNGenerateFeaturePrintObservationRequest()
+        let request = VNGenerateImageFeaturePrintRequest()
         request.regionOfInterest = region
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         guard (try? handler.perform([request])) != nil,
-              let print = request.results?.first as? VNFeaturePrintObservation
+              let featurePrint = request.results?.first as? VNFeaturePrintObservation
         else { return nil }
-        let values = vector(print)
+        let values = vector(featurePrint)
         guard !values.isEmpty else { return nil }
         return FaceEmbedding(
             path: path,
@@ -80,9 +80,9 @@ enum PeoplePetsIndexer {
         )
     }
 
-    private static func vector(_ print: VNFeaturePrintObservation) -> [Double] {
-        let count = print.elementCount
-        let data = print.data
+    private static func vector(_ featurePrint: VNFeaturePrintObservation) -> [Double] {
+        let count = featurePrint.elementCount
+        let data = featurePrint.data
         var values: [Double] = []
         values.reserveCapacity(count)
         data.withUnsafeBytes { raw in
