@@ -630,7 +630,11 @@ final class LibraryModel: ObservableObject {
     }
 
     func faceThumb(for focus: PeopleFocus) async -> CGImage? {
+        #if os(macOS)
         let libraryPath = libraryURL?.path ?? ""
+        #else
+        let libraryPath = pairedMac?.libraryName ?? ""
+        #endif
         if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty,
            let cached = FaceThumbStore.read(dataRoot: root, libraryPath: libraryPath, clusterID: focus.id) {
             return cached
@@ -656,12 +660,7 @@ final class LibraryModel: ObservableObject {
         }.value
         guard let cropped else { return source }
         if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty {
-            let home = root
-            let library = libraryPath
-            let clusterID = focus.id
-            await Task.detached(priority: .utility) {
-                FaceThumbStore.write(cropped.image, dataRoot: home, libraryPath: library, clusterID: clusterID)
-            }.value
+            FaceThumbStore.write(cropped.image, dataRoot: root, libraryPath: libraryPath, clusterID: focus.id)
         }
         return cropped.image
     }
