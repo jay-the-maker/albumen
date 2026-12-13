@@ -675,13 +675,19 @@ enum SmartRules {
     }
 
     static func matching(_ items: [SmartFact], album: SmartAlbum) -> [Int] {
-        guard !album.rules.isEmpty else { return [] }
+        let checks = album.rules.map(compile)
+        if checks.isEmpty { return [] }
         var hits: [Int] = []
-        for (index, item) in items.enumerated() {
-            let matched = album.matchAll
-                ? album.rules.allSatisfy { matches($0, item) }
-                : album.rules.contains { matches($0, item) }
-            if matched { hits.append(index) }
+        hits.reserveCapacity(min(items.count, 4_096))
+        let count = items.count
+        if album.matchAll {
+            for index in 0..<count where passesAll(checks, items[index]) {
+                hits.append(index)
+            }
+        } else {
+            for index in 0..<count where passesAny(checks, items[index]) {
+                hits.append(index)
+            }
         }
         return hits
     }
@@ -706,70 +712,226 @@ enum SmartRules {
         }
     }
 
-    private static func matches(_ rule: SmartRule, _ item: SmartFact) -> Bool {
-        switch rule.field {
-        case "rating":
-            guard let number = Int(rule.value) else { return false }
-            return rule.cmp == "gte" ? item.rating >= number : item.rating == number
-        case "favorite":
-            return item.favorite == (rule.value == "true")
-        case "flagged":
-            return item.flagged == (rule.value == "true")
-        case "media":
-            if item.kind.compare(rule.value, options: .caseInsensitive) == .orderedSame { return true }
-            return item.media.split { $0 == " " || $0 == "," }.contains {
-                String($0).compare(rule.value, options: .caseInsensitive) == .orderedSame
-            }
-        case "date":
-            return !item.day.isEmpty && item.day >= rule.from && item.day <= rule.to
-        case "place":
-            return contains(item.place, rule.value, rule.cmp)
-        case "person":
-            return item.people.split(separator: "\n").contains { name in
-                let text = String(name)
-                if rule.cmp == "eq" {
-                    return text.compare(rule.value, options: .caseInsensitive) == .orderedSame
-                }
-                return contains(text, rule.value, "contains")
-            }
-        case "text":
-            return contains(item.text, rule.value, rule.cmp)
+    /// A rule with its needle already folded to lowercase ASCII bytes.
+    private enum Check {
+        case ratingGte(Int)
+        case ratingEq(Int)
+        case favorite(Bool)
+        case flagged(Bool)
+        case media([UInt8])
+        case date(from: String, to: String)
+        case placeContains([UInt8])
+        case placeEq([UInt8])
+        case personContains([UInt8])
+        case personEq([UInt8])
+        case textContains([UInt8])
+        case textEq([UInt8])
+        case never
+    }
+
+    private static func compile(_ rule: SmartRule) -> Check {
+        switch (rule.field, rule.cmp) {
+        case ("rating", "gte"):
+            guard let number = Int(rule.value), (0...5).contains(number) else { return .never }
+            return .ratingGte(number)
+        case ("rating", "eq"):
+            guard let number = Int(rule.value), (0...5).contains(number) else { return .never }
+            return .ratingEq(number)
+        case ("favorite", "eq"):
+            return .favorite(rule.value == "true")
+        case ("flagged", "eq"):
+            return .flagged(rule.value == "true")
+        case ("media", _):
+            return .media(folded(rule.value))
+        case ("date", "range"):
+            return .date(from: rule.from, to: rule.to)
+        case ("place", "eq"):
+            return .placeEq(folded(rule.value))
+        case ("place", _):
+            return .placeContains(folded(rule.value))
+        case ("person", "eq"):
+            return .personEq(folded(rule.value))
+        case ("person", _):
+            return .personContains(folded(rule.value))
+        case ("text", "eq"):
+            return .textEq(folded(rule.value))
+        case ("text", _):
+            return .textContains(folded(rule.value))
         default:
+            return .never
+        }
+    }
+
+    private static func folded(_ text: String) -> [UInt8] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(trimmed.utf8.count)
+        for byte in trimmed.utf8 {
+            bytes.append(byte >= 65 && byte <= 90 ? byte &+ 32 : byte)
+        }
+        return bytes
+    }
+
+    @inline(__always)
+    private static func passesAll(_ checks: [Check], _ item: SmartFact) -> Bool {
+        for check in checks where !eval(check, item) {
+            return false
+        }
+        return true
+    }
+
+    @inline(__always)
+    private static func passesAny(_ checks: [Check], _ item: SmartFact) -> Bool {
+        for check in checks where eval(check, item) {
+            return true
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func eval(_ check: Check, _ item: SmartFact) -> Bool {
+        switch check {
+        case let .ratingGte(number):
+            return item.rating >= number
+        case let .ratingEq(number):
+            return item.rating == number
+        case let .favorite(flag):
+            return item.favorite == flag
+        case let .flagged(flag):
+            return item.flagged == flag
+        case let .media(needle):
+            return mediaMatches(item.kind, item.media, needle)
+        case let .date(from, to):
+            return !item.day.isEmpty && item.day >= from && item.day <= to
+        case let .placeContains(needle):
+            return textContains(item.place, needle)
+        case let .placeEq(needle):
+            return textEquals(item.place, needle)
+        case let .personContains(needle):
+            return personMatches(item.people, needle, equals: false)
+        case let .personEq(needle):
+            return personMatches(item.people, needle, equals: true)
+        case let .textContains(needle):
+            return textContains(item.text, needle)
+        case let .textEq(needle):
+            return textEquals(item.text, needle)
+        case .never:
             return false
         }
     }
 
-    private static func contains(_ haystack: String, _ needle: String, _ cmp: String) -> Bool {
-        if cmp == "eq" {
-            return haystack.trimmingCharacters(in: .whitespacesAndNewlines)
-                .compare(needle.trimmingCharacters(in: .whitespacesAndNewlines), options: .caseInsensitive) == .orderedSame
-        }
-        let needle = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func textContains(_ haystack: String, _ needle: [UInt8]) -> Bool {
         if needle.isEmpty { return false }
-        return asciiContains(haystack, needle)
+        return needle.withUnsafeBufferPointer { needleBuf in
+            haystack.withUTF8 { raw in
+                let span = trimmed(raw)
+                return containsFolded(span, needleBuf)
+            }
+        }
     }
 
-    private static func asciiContains(_ haystack: String, _ needle: String) -> Bool {
-        let n = Array(needle.utf8)
-        if n.isEmpty { return false }
-        let h = Array(haystack.utf8)
-        if n.count > h.count { return false }
-        let last = h.count - n.count
-        for start in 0...last {
+    private static func textEquals(_ haystack: String, _ needle: [UInt8]) -> Bool {
+        needle.withUnsafeBufferPointer { needleBuf in
+            haystack.withUTF8 { raw in
+                let span = trimmed(raw)
+                return equalsFolded(span, needleBuf)
+            }
+        }
+    }
+
+    private static func trimmed(_ raw: UnsafeBufferPointer<UInt8>) -> UnsafeBufferPointer<UInt8> {
+        var start = 0
+        var end = raw.count
+        while start < end, raw[start] == 32 || raw[start] == 9 { start += 1 }
+        while end > start, raw[end - 1] == 32 || raw[end - 1] == 9 { end -= 1 }
+        return UnsafeBufferPointer(rebasing: raw[start..<end])
+    }
+
+    private static func containsFolded(
+        _ haystack: UnsafeBufferPointer<UInt8>,
+        _ needle: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        let needleCount = needle.count
+        let haystackCount = haystack.count
+        if needleCount == 0 || needleCount > haystackCount { return false }
+        var start = 0
+        let last = haystackCount - needleCount
+        while start <= last {
+            var offset = 0
             var matched = true
-            for offset in 0..<n.count {
-                var left = h[start + offset]
-                var right = n[offset]
-                if left >= 65 && left <= 90 { left += 32 }
-                if right >= 65 && right <= 90 { right += 32 }
-                if left != right {
+            while offset < needleCount {
+                var left = haystack[start + offset]
+                if left >= 65 && left <= 90 { left &+= 32 }
+                if left != needle[offset] {
                     matched = false
                     break
                 }
+                offset += 1
             }
             if matched { return true }
+            start += 1
         }
         return false
+    }
+
+    private static func equalsFolded(
+        _ haystack: UnsafeBufferPointer<UInt8>,
+        _ needle: UnsafeBufferPointer<UInt8>
+    ) -> Bool {
+        if haystack.count != needle.count { return false }
+        for index in 0..<haystack.count {
+            var left = haystack[index]
+            if left >= 65 && left <= 90 { left &+= 32 }
+            if left != needle[index] { return false }
+        }
+        return true
+    }
+
+    private static func mediaMatches(_ kind: String, _ media: String, _ needle: [UInt8]) -> Bool {
+        if textEquals(kind, needle) { return true }
+        return needle.withUnsafeBufferPointer { needleBuf in
+            media.withUTF8 { raw in
+                var start = 0
+                var index = 0
+                while index <= raw.count {
+                    let boundary = index == raw.count || raw[index] == 32 || raw[index] == 44
+                    if boundary {
+                        if start < index {
+                            let token = UnsafeBufferPointer(rebasing: raw[start..<index])
+                            if equalsFolded(token, needleBuf) { return true }
+                        }
+                        start = index + 1
+                    }
+                    index += 1
+                }
+                return false
+            }
+        }
+    }
+
+    private static func personMatches(_ people: String, _ needle: [UInt8], equals: Bool) -> Bool {
+        if needle.isEmpty { return false }
+        return needle.withUnsafeBufferPointer { needleBuf in
+            people.withUTF8 { raw in
+                var start = 0
+                var index = 0
+                while index <= raw.count {
+                    if index == raw.count || raw[index] == 10 {
+                        if start < index {
+                            let line = UnsafeBufferPointer(rebasing: raw[start..<index])
+                            if equals {
+                                if equalsFolded(line, needleBuf) { return true }
+                            } else if containsFolded(line, needleBuf) {
+                                return true
+                            }
+                        }
+                        start = index + 1
+                    }
+                    index += 1
+                }
+                return false
+            }
+        }
     }
 
     private static func day(_ text: String) -> Bool {

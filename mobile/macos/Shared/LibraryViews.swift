@@ -1104,7 +1104,9 @@ struct LibraryScreen: View {
     }
 
     private var albumBrowser: some View {
-        List {
+        let takeout = model.albumBook.imported(from: "takeout")
+        let photos = model.albumBook.imported(from: "photos-library")
+        return List {
             Section("Albums") {
                 ForEach(model.albumBook.userAlbums) { album in
                     Button(album.name) {
@@ -1143,7 +1145,6 @@ struct LibraryScreen: View {
                 }
                 Button("New Smart Album") { showSmartEditor = true }
             }
-            let takeout = model.albumBook.imported(from: "takeout")
             if !takeout.isEmpty {
                 Section("Takeout") {
                     ForEach(takeout) { album in
@@ -1154,7 +1155,6 @@ struct LibraryScreen: View {
                     }
                 }
             }
-            let photos = model.albumBook.imported(from: "photos-library")
             if !photos.isEmpty {
                 Section("Photos Library") {
                     ForEach(photos) { album in
@@ -1412,10 +1412,10 @@ struct PhotoGrid: View {
     var favoriteIDs: Set<String> = []
     var flaggedIDs: Set<String> = []
     var selected: Set<String> = []
-    var togglePhoto: ((LibraryPhoto) -> Void)?
     var emptyText = "No photos to show."
     var setKeyPhoto: ((LibraryPhoto) -> Void)?
     var removeFromPerson: ((LibraryPhoto) -> Void)?
+    var togglePhoto: ((LibraryPhoto) -> Void)? = nil
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
