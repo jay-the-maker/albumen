@@ -128,7 +128,64 @@ jobs:
 
       - name: Round-trip originals through the local filesystem and MinIO
         shell: bash
+        env:
+          ALBUMEN_REQUIRE_EXIFTOOL: "1"
         run: scripts/with-minio.sh cargo test --locked --all-targets
+
+  windows-workspace:
+    name: windows workspace
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF checkout on Windows
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install Perl for ExifTool
+        run: |
+          choco install strawberryperl -y --no-progress
+          echo "C:/Strawberry/perl/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned ExifTool
+        run: scripts/install-exiftool.sh
+
+      - name: Ban writes outside the destination module
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/check-dest-writes.py --self-test
+          "$PY" scripts/check-dest-writes.py
+
+      - name: Test the workspace
+        env:
+          ALBUMEN_REQUIRE_EXIFTOOL: "1"
+        run: cargo test --locked --workspace
+
+      - name: Build the release binaries
+        run: cargo build --release --locked -p albumen -p albumen-mcp -p albumen-receive
+
+      - name: Release binaries print a version
+        run: |
+          ext=".exe"
+          bin="target/release"
+          albumen="$("$bin/albumen$ext" --version)"
+          mcp="$("$bin/albumen-mcp$ext" --version)"
+          receive="$("$bin/albumen-receive$ext" --version)"
+          printf '%s\n' "$albumen" "$mcp" "$receive"
+          printf '%s\n' "$albumen" | grep -q 'albumen 0.1.0'
+          printf '%s\n' "$mcp" | grep -q 'albumen-mcp 0.1.1'
+          printf '%s\n' "$receive" | grep -q 'albumen-receive 0.1.0'
 
   android:
     name: android camera-roll backup
