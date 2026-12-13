@@ -367,6 +367,74 @@ fn an_incomplete_catalog_stays_visible_without_skipping_the_next_scan() {
 }
 
 #[test]
+fn an_incomplete_catalog_loads_every_saved_photo() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    let header = serde_json::json!({
+        "v": 1,
+        "library": library_scan::library_identity(&library),
+        "count": 3,
+        "complete": false,
+        "scanning": true,
+        "seen": 3,
+    });
+    let mut text = serde_json::to_string(&header).unwrap();
+    text.push('\n');
+    for name in ["one.jpg", "two.jpg", "three.jpg"] {
+        text.push_str(
+            &serde_json::to_string(&serde_json::json!({
+                "path": format!("roll/{name}"),
+                "name": name,
+                "day": "2020-01-02",
+                "mtime": 1,
+            }))
+            .unwrap(),
+        );
+        text.push('\n');
+    }
+    let file = library_scan::catalog_file(&library);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, &text).unwrap();
+
+    assert!(library_scan::load_catalog(&library).unwrap().is_none());
+    let (saved, complete) = library_scan::load_saved_catalog(&library).unwrap().unwrap();
+    assert!(!complete);
+    assert_eq!(
+        names(&saved),
+        vec![
+            "roll/one.jpg".to_string(),
+            "roll/three.jpg".to_string(),
+            "roll/two.jpg".to_string(),
+        ]
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"))
+        .arg("--library")
+        .arg(&library)
+        .arg("--catalog")
+        .env("ALBUMEN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("roll/one.jpg"), "{stdout}");
+    assert!(stdout.contains("roll/two.jpg"), "{stdout}");
+    assert!(stdout.contains("roll/three.jpg"), "{stdout}");
+    assert!(stdout.contains("\"complete\":false"), "{stdout}");
+    assert!(!stdout.contains("\"event\":\"absent\""), "{stdout}");
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
 fn an_unfinished_scan_does_not_publish_a_catalog() {
     let _lock = ENV_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();

@@ -31,6 +31,7 @@ mod receive;
 #[derive(Debug, Parser)]
 #[command(
     name = "albumen",
+    version,
     about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, and family namespaces. Export, import, and family writes require --apply or --execute. ledger and platform-dirs create nothing."
 )]
 struct Cli {

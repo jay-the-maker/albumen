@@ -116,15 +116,10 @@ fn handshake(client: &mut Client) {
 }
 
 fn skip_without_exiftool() -> bool {
-    let present = std::process::Command::new("exiftool")
-        .arg("-ver")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    if !present {
-        eprintln!("skipping: exiftool is not on PATH. Run scripts/install-exiftool.sh");
-    }
-    !present
+    !matches!(
+        albumen_ingest::exiftool_gate(),
+        albumen_ingest::ExiftoolGate::Run
+    )
 }
 
 fn assert_no_removed_tool(names: &[String]) {

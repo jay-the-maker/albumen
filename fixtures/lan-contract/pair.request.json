@@ -1,0 +1,10 @@
+{
+  "device_name": "Pixel Fold",
+  "device_type": "android",
+  "client_id": "phone-contract-1",
+  "roles": {
+    "archive": false,
+    "source": true,
+    "viewer": true
+  }
+}

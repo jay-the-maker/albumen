@@ -1,0 +1,4 @@
+{"v":1,"count":3,"complete":true}
+{"path":"2020/a.jpg","name":"a.jpg","day":"2020-05-20","mtime":1,"kind":"photo","media_types":[]}
+{"path":"clip.mov","name":"clip.mov","day":"2020-05-21","mtime":2,"kind":"video","media_types":["videos"]}
+{"path":"shot.dng","name":"shot.dng","day":"2020-06-01","mtime":3,"latitude":36.25,"longitude":-115.25}

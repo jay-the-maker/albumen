@@ -1,0 +1,14 @@
+{
+  "media_type": "raw",
+  "count": 1,
+  "photos": [
+    {
+      "path": "shot.dng",
+      "name": "shot.dng",
+      "day": "2020-06-01",
+      "mtime": 3,
+      "kind": "photo",
+      "media_types": ["raw"]
+    }
+  ]
+}

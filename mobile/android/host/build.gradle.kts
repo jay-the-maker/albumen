@@ -29,6 +29,15 @@ android {
     buildFeatures {
         compose = true
     }
+
+    testOptions {
+        unitTests.all {
+            it.systemProperty(
+                "albumen.lan.contract",
+                rootProject.file("../../fixtures/lan-contract").absolutePath,
+            )
+        }
+    }
 }
 
 dependencies {

@@ -79,6 +79,89 @@ final class LibraryCatalogTests: XCTestCase {
         XCTAssertEqual(snapshot.photos.count, 1)
     }
 
+    func testAnIncompleteCatalogLoadsEveryPhotoOnLaunch() {
+        var assembler = LibraryScanAssembler(
+            root: URL(fileURLWithPath: "/library", isDirectory: true),
+            cachedMode: true
+        )
+        let lines = [
+            #"{"event":"photo","path":"roll/one.jpg","name":"one.jpg","day":"2020-01-02","mtime":1}"#,
+            #"{"event":"photo","path":"roll/two.jpg","name":"two.jpg","day":"2020-01-02","mtime":2}"#,
+            #"{"event":"photo","path":"roll/three.jpg","name":"three.jpg","day":"2020-01-03","mtime":3}"#,
+            #"{"event":"done","count":3,"cached":true,"complete":false}"#,
+        ]
+        var updates: [LibraryScanUpdate] = []
+        for line in lines {
+            if let update = assembler.ingest(line: line, now: 0) {
+                updates.append(update)
+            }
+        }
+        XCTAssertEqual(updates.count, 1, "a saved catalog publishes one snapshot")
+        guard case .resumable(let snapshot) = updates[0] else {
+            return XCTFail("complete:false opens as the saved library")
+        }
+        // Newest capture day first, then file name. The saved line order is not the grid order.
+        XCTAssertEqual(snapshot.photos.count, 3)
+        XCTAssertEqual(
+            Set(snapshot.photos.map(\.id)),
+            ["roll/one.jpg", "roll/two.jpg", "roll/three.jpg"]
+        )
+        XCTAssertEqual(snapshot.events.map(\.day), ["2020-01-03", "2020-01-02"])
+        XCTAssertEqual(
+            snapshot.photos.map(\.id),
+            ["roll/three.jpg", "roll/one.jpg", "roll/two.jpg"]
+        )
+        XCTAssertEqual(snapshot.photos(on: "2020-01-02").map(\.name), ["one.jpg", "two.jpg"])
+    }
+
+    func testACatchUpWalkDoesNotPublishASmallerList() {
+        let saved = ["roll/one.jpg", "roll/two.jpg", "roll/three.jpg"]
+        var visible = saved
+        var live = LibraryScanAssembler(
+            root: URL(fileURLWithPath: "/library", isDirectory: true),
+            cachedMode: false
+        )
+        var sawPartial = false
+        for index in 0..<2 {
+            let line = #"{"event":"photo","path":"partial/\#(index).jpg","name":"\#(index).jpg","day":"2020-02-02","mtime":1}"#
+            guard let update = live.ingest(line: line, now: Double(index) + 1) else { continue }
+            guard case .photos(let snapshot) = update else { continue }
+            sawPartial = true
+            XCTAssertLessThan(snapshot.photos.count, saved.count)
+            if CatalogRefresh.publishesPartialList(refreshing: false) {
+                visible = snapshot.photos.map(\.id)
+            }
+        }
+        XCTAssertTrue(sawPartial)
+        XCTAssertLessThan(visible.count, saved.count)
+
+        visible = saved
+        var catchingUp = LibraryScanAssembler(
+            root: URL(fileURLWithPath: "/library", isDirectory: true),
+            cachedMode: false
+        )
+        for index in 0..<2 {
+            let line = #"{"event":"photo","path":"partial/\#(index).jpg","name":"\#(index).jpg","day":"2020-02-02","mtime":1}"#
+            guard let update = catchingUp.ingest(line: line, now: Double(index) + 1) else { continue }
+            if case .photos = update {
+                XCTAssertFalse(CatalogRefresh.publishesPartialList(refreshing: true))
+                if CatalogRefresh.publishesPartialList(refreshing: true) {
+                    visible = []
+                }
+            }
+            XCTAssertEqual(visible, saved)
+        }
+        guard case .finished(let snapshot, _) = catchingUp.ingest(
+            line: #"{"event":"done","count":2}"#,
+            now: 10
+        ) else {
+            return XCTFail("the finished walk replaces the saved list")
+        }
+        visible = snapshot.photos.map(\.id)
+        XCTAssertEqual(visible.count, 2)
+        XCTAssertNotEqual(visible, saved)
+    }
+
     func testFiftyThousandPhotosAreGroupedOffTheMainThread() async {
         let started = Date()
         let snapshot = await Task.detached(priority: .userInitiated) { () -> (LibraryCatalogSnapshot, Bool) in

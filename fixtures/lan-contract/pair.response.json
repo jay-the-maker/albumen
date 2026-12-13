@@ -1,0 +1,19 @@
+{
+  "device_id": "dev-contract",
+  "token": "bearer-contract",
+  "library_name": "Family",
+  "roles": {
+    "archive": false,
+    "source": true,
+    "viewer": true
+  },
+  "host_roles": {
+    "archive": true,
+    "source": false,
+    "viewer": true
+  },
+  "device_name": "Pixel Fold",
+  "device_type": "android",
+  "host_name": "Studio",
+  "host_type": "mac"
+}

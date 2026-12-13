@@ -45,7 +45,11 @@ pub use copy_profile::{
 };
 pub use discover::{discover, Asset, AssetFile, Role};
 pub use error::IngestError;
-pub use exiftool::exiftool_command;
+pub use exiftool::{
+    decide_exiftool_gate, exiftool_command, exiftool_gate, exiftool_missing_message,
+    exiftool_present, exiftool_required_by_env, ExiftoolGate, EXIFTOOL_REQUIRED_REASON,
+    EXIFTOOL_SKIP_REASON,
+};
 pub use export::{
     export_tree, format_manifest, parse_manifest, verify_tree, walk_sorted, write_manifest,
     DirectoryTree, ExportDest, ManifestEntry, Placed, WalkControl,
