@@ -478,6 +478,23 @@ def check_macos_library_claim(text: str, app_exists: bool) -> list[str]:
     return errors
 
 
+def check_family_sync_claim(files: list[tuple[str, str]], sync_exists: bool) -> list[str]:
+    if not sync_exists:
+        return []
+    errors: list[str] = []
+    for name, text in files:
+        for number, line in enumerate(text.splitlines(), start=1):
+            if (
+                "no `albumen family sync` command" in line
+                or "Remaining: an `albumen family sync` command" in line
+            ):
+                errors.append(
+                    f"{name}:{number}: `albumen family sync` is cli/src/family.rs Sync. "
+                    "Fix: describe that additive sync. Delete the claim that the command is absent."
+                )
+    return errors
+
+
 def check_feature_branch_checkout(files: list[tuple[str, str]]) -> list[str]:
     errors: list[str] = []
     for name, text in files:
@@ -547,7 +564,12 @@ def collect(root: Path) -> list[str]:
         errors.extend(
             check_macos_library_claim(arch.read_text(encoding="utf-8"), app.is_file())
         )
-    errors.extend(check_feature_branch_checkout(markdown_texts(root)))
+    docs = markdown_texts(root)
+    errors.extend(check_feature_branch_checkout(docs))
+    family = root / "cli" / "src" / "family.rs"
+    family_text = family.read_text(encoding="utf-8") if family.is_file() else ""
+    sync_exists = "Sync {" in family_text and "sync_family(" in family_text
+    errors.extend(check_family_sync_claim(docs, sync_exists))
     return errors
 
 
@@ -743,6 +765,19 @@ def self_test() -> None:
         raise SystemExit("self-test: the Mac library window was rejected")
     if check_macos_library_claim(stale_mac, False):
         raise SystemExit("self-test: a missing Mac app was still required")
+
+    stale_sync = (
+        "There is no `albumen family sync` command between two live family libraries yet.\n"
+        "Remaining: an `albumen family sync` command, and the real-device soak (XO-52).\n"
+    )
+    require(check_family_sync_claim([("docs/architecture.md", stale_sync)], True), "family sync called absent")
+    if check_family_sync_claim(
+        [("docs/architecture.md", "`albumen family sync` adds the files one live library lacks.\n")],
+        True,
+    ):
+        raise SystemExit("self-test: a present family sync command was rejected")
+    if check_family_sync_claim([("docs/architecture.md", stale_sync)], False):
+        raise SystemExit("self-test: a missing family sync command was still required")
 
     branch_doc = "git fetch origin cursor/apple-library-shell-159d\ngit switch cursor/apple-library-shell-159d\n"
     require(

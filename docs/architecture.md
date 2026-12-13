@@ -74,7 +74,7 @@ Two kinds of removal, and where each lives:
 
 In every row the stored original and sidecar stay, on the copy where the removal happened and on every other copy.
 
-Current gaps. There is no `albumen family sync` command between two live family libraries yet; the merge test carries new signed files with an additive copy. A copy made with plain `albumen export` records family state but does not interpret it. The library is a directory of ordinary files, so another program that can write the directory can unlink a file. Albumen's own commands leave the stored original in place.
+Current gaps. `albumen family sync` adds the files one live library lacks and refuses when a shared file differs. It does not replace or remove a stored original. A copy made with plain `albumen export` records family state but does not interpret it. The library is a directory of ordinary files, so another program that can write the directory can unlink a file. Albumen's own commands leave the stored original in place.
 
 ### No account lockout
 
