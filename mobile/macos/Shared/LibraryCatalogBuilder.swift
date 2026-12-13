@@ -161,11 +161,12 @@ enum LibraryScanUpdate: Sendable {
     case progress(String)
     case absent
     case finished(LibraryCatalogSnapshot, cached: Bool)
+    case resumable(LibraryCatalogSnapshot)
     case incomplete(LibraryCatalogSnapshot)
 
     var isTerminal: Bool {
         switch self {
-        case .absent, .finished, .incomplete:
+        case .absent, .finished, .resumable, .incomplete:
             return true
         case .photos, .progress:
             return false
@@ -220,6 +221,9 @@ struct LibraryScanAssembler {
             if cachedMode {
                 let snapshot = LibraryCatalogBuilder.grouped(pending)
                 pending.removeAll()
+                if fields.complete == false {
+                    return .resumable(snapshot)
+                }
                 return .finished(snapshot, cached: true)
             }
             return .finished(flush(), cached: cached)

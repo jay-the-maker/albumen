@@ -5,11 +5,11 @@
 //! The photo folder is only read. A backfill cache lives under the data
 //! folder at `geo/<library-key>.jsonl`. `(0, 0)` is not a location.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use albumen_ingest::dest;
 use serde_json::{json, Value};
@@ -77,12 +77,34 @@ pub fn backfill(home: &Path, library: &Path, limit: usize) -> Result<Backfill, S
     backfill_locked(home, library, limit)
 }
 
+type KnownMemo = HashMap<PathBuf, (u64, HashSet<String>)>;
+
+fn known_memo() -> &'static Mutex<KnownMemo> {
+    static MEMO: OnceLock<Mutex<KnownMemo>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn backfill_locked(home: &Path, library: &Path, limit: usize) -> Result<Backfill, String> {
     refuse_inside(library, home)?;
     let limit = limit.max(1);
-    let mut known = known_paths(home, library)?;
+    let cache = cache_file(home, library);
+    let cache_len = fs::metadata(&cache).map(|meta| meta.len()).unwrap_or(0);
+    let mut known = {
+        let mut memo = known_memo().lock().unwrap_or_else(|err| err.into_inner());
+        match memo.remove(&cache) {
+            Some((len, set)) if len == cache_len => set,
+            _ => {
+                drop(memo);
+                known_paths(home, library)?
+            }
+        }
+    };
     let path = catalog_path(home, library);
     let Ok(mut file) = File::open(&path) else {
+        known_memo()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(cache, (cache_len, known));
         return Ok(Backfill {
             checked: 0,
             located: 0,
@@ -123,7 +145,6 @@ fn backfill_locked(home: &Path, library: &Path, limit: usize) -> Result<Backfill
         }
     }
     let mut located = 0usize;
-    let cache = cache_file(home, library);
     for row in &batch {
         let point = match open_library_file(library, &row.path) {
             Ok(path) => locate(&path),
@@ -145,6 +166,11 @@ fn backfill_locked(home: &Path, library: &Path, limit: usize) -> Result<Backfill
         dest::append_line(&cache, &line).map_err(|err| err.to_string())?;
         known.insert(row.path.clone());
     }
+    let new_len = fs::metadata(&cache).map(|meta| meta.len()).unwrap_or(0);
+    known_memo()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .insert(cache, (new_len, known));
     save_cursor(home, library, offset, file_len, &prefix)?;
     Ok(Backfill {
         checked: batch.len(),
@@ -169,6 +195,34 @@ pub fn background_pause() -> std::time::Duration {
         .and_then(|text| text.trim().parse().ok())
         .unwrap_or(BACKGROUND_PAUSE_MS);
     std::time::Duration::from_millis(millis)
+}
+
+/// Sizes and modification times of the geo cache and the catalog. Equal
+/// stamps mean places() would return the same list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacesStamp {
+    geo_len: u64,
+    geo_mtime: Option<std::time::SystemTime>,
+    catalog_len: u64,
+    catalog_mtime: Option<std::time::SystemTime>,
+}
+
+fn file_stamp(path: &Path) -> (u64, Option<std::time::SystemTime>) {
+    match fs::metadata(path) {
+        Ok(meta) => (meta.len(), meta.modified().ok()),
+        Err(_) => (0, None),
+    }
+}
+
+pub fn places_stamp(home: &Path, library: &Path) -> PlacesStamp {
+    let (geo_len, geo_mtime) = file_stamp(&cache_file(home, library));
+    let (catalog_len, catalog_mtime) = file_stamp(&catalog_path(home, library));
+    PlacesStamp {
+        geo_len,
+        geo_mtime,
+        catalog_len,
+        catalog_mtime,
+    }
 }
 
 /// Places for the paired phone: cache hits, then coordinates already stored
@@ -804,5 +858,73 @@ mod tests {
         assert!(text.contains("roll/p43.jpg"));
         assert!(!text.contains("roll/p44.jpg"));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod stamp_and_memo_tests {
+    use super::*;
+
+    #[test]
+    fn places_stamp_changes_after_cache_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let first = places_stamp(&home, &library);
+        let second = places_stamp(&home, &library);
+        assert_eq!(first, second);
+
+        let cache = cache_file(&home, &library);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&cache)
+            .unwrap();
+        writeln!(file, r#"{{"path":"roll/p0.txt","miss":true}}"#).unwrap();
+        drop(file);
+
+        let third = places_stamp(&home, &library);
+        assert_ne!(first, third);
+    }
+
+    #[test]
+    fn backfill_memo_processes_one_per_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let catalog = catalog_path(&home, &library);
+        fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        let catalog_content = concat!(
+            r#"{"v":1,"count":3,"complete":true}"#, "\n",
+            r#"{"path":"roll/p0.txt","name":"p0.txt"}"#, "\n",
+            r#"{"path":"roll/p1.txt","name":"p1.txt"}"#, "\n",
+            r#"{"path":"roll/p2.txt","name":"p2.txt"}"#, "\n",
+        );
+        fs::write(&catalog, catalog_content).unwrap();
+
+        let first = backfill(&home, &library, 1).unwrap();
+        assert_eq!(first.checked, 1);
+
+        let second = backfill(&home, &library, 1).unwrap();
+        assert_eq!(second.checked, 1);
+
+        let cache_text = fs::read_to_string(cache_file(&home, &library)).unwrap();
+        let lines: Vec<&str> = cache_text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let mut paths = HashSet::new();
+        for line in lines {
+            let value: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(value.get("miss"), Some(&Value::Bool(true)));
+            let path = value.get("path").and_then(Value::as_str).unwrap();
+            paths.insert(path.to_string());
+        }
+        assert_eq!(paths.len(), 2);
     }
 }

@@ -178,15 +178,31 @@ pub fn load_catalog(library: &Path) -> Result<Option<Vec<ScanPhoto>>, String> {
     parse_catalog(&text, &library_identity(library))
 }
 
+/// The saved photo list for `library` along with whether the walk finished,
+/// or `None` when this folder has no saved catalog yet. Reads the data folder
+/// only.
+pub fn load_saved_catalog(library: &Path) -> Result<Option<(Vec<ScanPhoto>, bool)>, String> {
+    let path = catalog_file(library);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    parse_saved_catalog(&text, &library_identity(library), true)
+}
+
 /// Print the saved catalog as scan events. An absent catalog prints
 /// `{"event":"absent"}` and does not open the library.
 pub fn stream_catalog(library: &Path) -> Result<(), String> {
-    match load_catalog(library)? {
+    match load_saved_catalog(library)? {
         None => {
             emit_line(&json!({"event": "absent"}));
             Ok(())
         }
-        Some(photos) => {
+        Some((photos, false)) if photos.is_empty() => {
+            emit_line(&json!({"event": "absent"}));
+            Ok(())
+        }
+        Some((photos, complete)) => {
             for photo in &photos {
                 emit_line(&photo_event(photo));
             }
@@ -194,6 +210,7 @@ pub fn stream_catalog(library: &Path) -> Result<(), String> {
                 "event": "done",
                 "count": photos.len(),
                 "cached": true,
+                "complete": complete,
             }));
             Ok(())
         }
@@ -201,6 +218,14 @@ pub fn stream_catalog(library: &Path) -> Result<(), String> {
 }
 
 fn parse_catalog(text: &str, library_id: &str) -> Result<Option<Vec<ScanPhoto>>, String> {
+    Ok(parse_saved_catalog(text, library_id, false)?.map(|(photos, _)| photos))
+}
+
+fn parse_saved_catalog(
+    text: &str,
+    library_id: &str,
+    allow_incomplete: bool,
+) -> Result<Option<(Vec<ScanPhoto>, bool)>, String> {
     let mut lines = text.lines();
     let Some(header_line) = lines.next() else {
         return Ok(None);
@@ -212,9 +237,10 @@ fn parse_catalog(text: &str, library_id: &str) -> Result<Option<Vec<ScanPhoto>>,
     if header["v"].as_u64() != Some(1) || header["library"].as_str() != Some(library_id) {
         return Ok(None);
     }
+    let complete = header.get("complete") != Some(&Value::Bool(false));
     // An in-progress snapshot is for the iPhone. The next launch resumes
     // the walk instead of treating that snapshot as the finished catalog.
-    if header.get("complete") == Some(&Value::Bool(false)) {
+    if !complete && !allow_incomplete {
         return Ok(None);
     }
     let mut photos = Vec::new();
@@ -235,7 +261,7 @@ fn parse_catalog(text: &str, library_id: &str) -> Result<Option<Vec<ScanPhoto>>,
             longitude: value.get("longitude").and_then(Value::as_f64),
         });
     }
-    Ok(Some(photos))
+    Ok(Some((photos, complete)))
 }
 
 pub fn remembered_library(library: &Path) -> Result<Option<String>, String> {

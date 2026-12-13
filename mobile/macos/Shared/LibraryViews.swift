@@ -623,7 +623,9 @@ struct LibraryScreen: View {
                     photos: gridPhotos,
                     thumbs: model.thumbs,
                     favoriteIDs: favoriteIDs,
-                    emptyText: mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet.",
+                    emptyText: model.busy && gridPhotos.isEmpty
+                        ? "Loading photos…"
+                        : (mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet."),
                     setKeyPhoto: model.peopleFilter == nil ? nil : { photo in
                         if let id = model.peopleFilter?.id {
                             model.setKeyPhoto(id, path: photo.id)
@@ -770,7 +772,7 @@ struct LibraryScreen: View {
         .task {
             while !Task.isCancelled {
                 await model.refreshPlaces()
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
             }
         }
     }

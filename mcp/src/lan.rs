@@ -234,6 +234,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         connections: AtomicUsize::new(0),
         annotations: Mutex::new(()),
         places: Mutex::new(()),
+        places_cache: Mutex::new(None),
     }))
 }
 
@@ -250,6 +251,7 @@ struct State {
     connections: AtomicUsize,
     annotations: Mutex<()>,
     places: Mutex<()>,
+    places_cache: Mutex<Option<(crate::geo::PlacesStamp, Arc<Vec<u8>>)>>,
 }
 
 struct Records {
@@ -1108,6 +1110,20 @@ fn people_post(body: &[u8], state: &State) -> Out {
 }
 
 fn places_get(state: &State) -> Out {
+    let stamp = crate::geo::places_stamp(&state.home, &state.library);
+    let cached = {
+        let cache = state
+            .places_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match cache.as_ref() {
+            Some((cached_stamp, bytes)) if *cached_stamp == stamp => Some(Arc::clone(bytes)),
+            _ => None,
+        }
+    };
+    if let Some(bytes) = cached {
+        return plain(200, "application/json", bytes.as_ref().clone());
+    }
     let hits = crate::geo::places(&state.home, &state.library);
     let places: Vec<Value> = hits
         .iter()
@@ -1120,13 +1136,20 @@ fn places_get(state: &State) -> Out {
             })
         })
         .collect();
-    json_out(
-        200,
-        json!({
-            "count": places.len(),
-            "places": places,
-        }),
-    )
+    let value = json!({
+        "count": places.len(),
+        "places": places,
+    });
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = state
+            .places_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *cache = Some((stamp, shared));
+    }
+    plain(200, "application/json", bytes)
 }
 
 fn places_backfill(body: &[u8], state: &State) -> Out {

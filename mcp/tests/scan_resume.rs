@@ -339,6 +339,9 @@ fn an_incomplete_catalog_stays_visible_without_skipping_the_next_scan() {
         "{text}"
     );
     assert!(library_scan::load_catalog(&library).unwrap().is_none());
+    let (saved, complete) = library_scan::load_saved_catalog(&library).unwrap().unwrap();
+    assert!(!complete);
+    assert!(!saved.is_empty());
 
     std::env::remove_var("ALBUMEN_CATALOG_FLUSH_PHOTOS");
     let full = library_scan::scan(&library, None).unwrap();

@@ -261,10 +261,14 @@ final class LibraryModel: ObservableObject {
         }
         AgentHost.shared.start(library: url)
         guard generation == scanGeneration else { return }
+        let resuming = listed == .resumable
+        if resuming {
+            status = "Showing the saved library. Catching up on new folders…"
+        }
         _ = await readLines(
             url,
             arguments: McpArguments.scan(library: url.path),
-            refreshing: false,
+            refreshing: resuming,
             generation: generation
         )
         if generation == scanGeneration {
@@ -350,6 +354,7 @@ final class LibraryModel: ObservableObject {
 
     private enum ImportEnd {
         case cached
+        case resumable
         case scanned
         case absent
         case failed
@@ -398,6 +403,9 @@ final class LibraryModel: ObservableObject {
             case .finished(let snapshot, let cached):
                 showSnapshot(snapshot, refreshing: refreshing, cached: cached)
                 end = cached ? .cached : .scanned
+            case .resumable(let snapshot):
+                showSnapshot(snapshot, refreshing: false, cached: true)
+                end = .resumable
             case .incomplete(let snapshot):
                 if !refreshing, !snapshot.photos.isEmpty {
                     storeCatalog(snapshot)
@@ -441,26 +449,54 @@ final class LibraryModel: ObservableObject {
         beginPeopleIndex()
     }
 
+    private struct PlacesKey: Equatable {
+        var catalogRevision: Int
+        var stamp: GeoCacheStamp?
+    }
+
+    private var placesKey: PlacesKey?
+    private var placesLoading = false
+
     func reloadPlaces() {
-        var points: [GeoPoint] = []
-        var seen = Set<String>()
-        for photo in catalog.photos where photo.hasPlace {
-            if let latitude = photo.latitude, let longitude = photo.longitude {
-                points.append(GeoPoint(id: photo.id, latitude: latitude, longitude: longitude))
-                seen.insert(photo.id)
-            }
+        Task {
+            await self.loadPlaces(force: true)
         }
+    }
+
+    func loadPlaces(force: Bool) async {
         #if os(macOS)
-        if let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path {
-            for point in GeoCache.points(dataRoot: root, libraryPath: path) where !seen.contains(point.id) {
-                points.append(point)
-                seen.insert(point.id)
-            }
+        let root = try? AlbumenDataFolder.root()
+        let path = libraryURL?.path
+        let stamp: GeoCacheStamp? = await Task.detached(priority: .utility) {
+            guard let root, let path else { return nil }
+            return GeoCache.stamp(dataRoot: root, libraryPath: path)
+        }.value
+        guard libraryURL?.path == path else { return }
+        let revision = catalogRevision
+        let key = PlacesKey(catalogRevision: revision, stamp: stamp)
+        if !force, key == placesKey {
+            return
         }
-        #endif
-        if points != geoPoints {
+        if placesLoading {
+            return
+        }
+        placesLoading = true
+        defer { placesLoading = false }
+        let photos = catalog.photos
+        let points = await Task.detached(priority: .utility) {
+            let cache: [GeoPoint]
+            if let root, let path {
+                cache = GeoCache.points(dataRoot: root, libraryPath: path)
+            } else {
+                cache = []
+            }
+            return GeoCache.merge(catalog: photos, cache: cache)
+        }.value
+        if catalogRevision == revision, libraryURL?.path == path {
+            placesKey = key
             geoPoints = points
         }
+        #endif
     }
 
     func reloadPeople() {
@@ -731,7 +767,7 @@ final class LibraryModel: ObservableObject {
 
     func refreshPlaces() async {
         #if os(macOS)
-        reloadPlaces()
+        await loadPlaces(force: false)
         #else
         if let paired = pairedMac {
             await loadRemotePlaces(paired)

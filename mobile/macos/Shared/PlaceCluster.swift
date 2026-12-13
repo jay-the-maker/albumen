@@ -122,11 +122,30 @@ enum PlaceSelection {
     }
 }
 
+struct GeoCacheStamp: Equatable, Sendable {
+    var size: Int
+    var modified: Date?
+}
+
 enum GeoCache {
-    static func points(dataRoot: URL, libraryPath: String) -> [GeoPoint] {
-        let file = dataRoot
+    private static func file(dataRoot: URL, libraryPath: String) -> URL {
+        dataRoot
             .appendingPathComponent("geo", isDirectory: true)
             .appendingPathComponent(LibraryIdentity.key(libraryPath) + ".jsonl")
+    }
+
+    static func stamp(dataRoot: URL, libraryPath: String) -> GeoCacheStamp? {
+        let url = file(dataRoot: dataRoot, libraryPath: libraryPath)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+            return nil
+        }
+        let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        let modified = attrs[.modificationDate] as? Date
+        return GeoCacheStamp(size: size, modified: modified)
+    }
+
+    static func points(dataRoot: URL, libraryPath: String) -> [GeoPoint] {
+        let file = Self.file(dataRoot: dataRoot, libraryPath: libraryPath)
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
         var points: [GeoPoint] = []
         for line in text.split(whereSeparator: \.isNewline) {
@@ -136,6 +155,26 @@ enum GeoCache {
                   latitude != 0 || longitude != 0
             else { continue }
             points.append(GeoPoint(id: fields.path, latitude: latitude, longitude: longitude))
+        }
+        return points
+    }
+
+    static func merge(catalog photos: [LibraryPhoto], cache: [GeoPoint]) -> [GeoPoint] {
+        var catalogIDs = Set<String>()
+        catalogIDs.reserveCapacity(photos.count)
+        var points: [GeoPoint] = []
+        var seen = Set<String>()
+        for photo in photos {
+            catalogIDs.insert(photo.id)
+            if photo.hasPlace, let latitude = photo.latitude, let longitude = photo.longitude {
+                if seen.insert(photo.id).inserted {
+                    points.append(GeoPoint(id: photo.id, latitude: latitude, longitude: longitude))
+                }
+            }
+        }
+        for point in cache where catalogIDs.contains(point.id) && !seen.contains(point.id) {
+            points.append(point)
+            seen.insert(point.id)
         }
         return points
     }
