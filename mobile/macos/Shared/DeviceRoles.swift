@@ -331,19 +331,18 @@ enum DeviceCardText {
         name
     }
 
-    /// An archive directory the person chose. The browsed library is not one.
-    static func archiveDirectoryLabel(_ directory: String?, library: String?) -> String {
-        let value = directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if value.isEmpty {
-            return "Not set"
-        }
-        if let library {
-            let browsed = library.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !browsed.isEmpty && value == browsed {
-                return "Not set"
-            }
-        }
-        return value
+    /// The archive folder a person chose. An empty value stays unset.
+    static func archiveDirectoryLabel(_ directory: String?, library: String? = nil) -> String {
+        _ = library
+        return DirectoryChoice.normalize(directory ?? "") ?? "Not set"
+    }
+}
+
+enum DirectoryChoice {
+    /// A folder path ready to store. Spaces stay. An empty choice stays unset.
+    static func normalize(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 

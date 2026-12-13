@@ -394,7 +394,7 @@ final class NormieFlowTests: XCTestCase {
                 "/Volumes/Original Media target dir",
                 library: "/Volumes/Original Media target dir"
             ),
-            "Not set"
+            "/Volumes/Original Media target dir"
         )
         XCTAssertEqual(
             DeviceCardText.archiveDirectoryLabel("/archives/photos", library: "/Volumes/Original Media target dir"),
@@ -416,6 +416,38 @@ final class NormieFlowTests: XCTestCase {
             DeviceFingerprint.shortID("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
             "ID a1b2c3d4"
         )
+        let archive = "/Volumes/Original Media target dir"
+        XCTAssertEqual(DirectoryChoice.normalize("  \(archive)  "), archive)
+        let archiveHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-archive-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: archiveHome, withIntermediateDirectories: true)
+        let chosenArchive = DeviceProfile(
+            id: "mac-1",
+            deviceName: "Studio Mac",
+            deviceType: "mac",
+            roles: .macLibrary,
+            archiveDirectory: DirectoryChoice.normalize(archive),
+            sourceDirectory: nil,
+            viewerLibrary: archive,
+            isLocal: true
+        )
+        try DeviceRoleStore.saveProfile(chosenArchive, directory: archiveHome)
+        let storedArchive = DeviceRoleStore.loadProfile(directory: archiveHome, fallback: .macLibrary)
+        XCTAssertEqual(storedArchive.archiveDirectory, archive)
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel(storedArchive.archiveDirectory, library: archive),
+            archive
+        )
+        let listedArchive = """
+        {"device":{"device_id":"mac-1","device_name":"Studio Mac","device_type":"mac","roles":{"archive":true,"source":false,"viewer":true},"archive_directory":"\(archive)","viewer_library":"\(archive)"},"devices":[]}
+        """.data(using: .utf8)!
+        let roundTrip = try XCTUnwrap(DeviceDirectory.parse(listedArchive))
+        XCTAssertEqual(roundTrip.host.archiveDirectory, archive)
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel(roundTrip.host.archiveDirectory, library: roundTrip.host.viewerLibrary),
+            archive
+        )
+        try? FileManager.default.removeItem(at: archiveHome)
         XCTAssertEqual(parsed.host.roles, .macLibrary)
         XCTAssertEqual(parsed.host.archiveDirectory, "/archives/photos")
         XCTAssertNotEqual(parsed.host.deviceName, "Original Media")

@@ -3,7 +3,6 @@
 import SwiftUI
 import AVFoundation
 import AVKit
-import UniformTypeIdentifiers
 #if canImport(MapKit)
 import MapKit
 #endif
@@ -1671,15 +1670,28 @@ struct LibrarySettingsSheet: View {
                 }
             }
             .pickerStyle(.segmented)
-            switch tab {
-            case .devices:
-                VStack(alignment: .leading, spacing: 12) {
-                    Button("Pair device…") { showPairing = true }
-                        .buttonStyle(.borderedProminent)
-                    DevicesRolesSheet(model: model)
-                        .frame(minHeight: 420)
-                }
-            case .library:
+            settingsPage
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .padding(20)
+        .frame(minWidth: 720, minHeight: 640)
+        .background(AlbumenTheme.canvas)
+        .sheet(isPresented: $showPairing) {
+            PairingPanel()
+        }
+    }
+
+    @ViewBuilder
+    private var settingsPage: some View {
+        switch tab {
+        case .devices:
+            VStack(alignment: .leading, spacing: 12) {
+                Button("Pair device…") { showPairing = true }
+                    .buttonStyle(.borderedProminent)
+                DevicesRolesSheet(model: model, showsChrome: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .library:
                 VStack(alignment: .leading, spacing: 12) {
                     Text(model.sourceLabel.isEmpty ? "No folder chosen yet" : model.sourceLabel)
                         .font(.body.monospaced())
@@ -1714,21 +1726,30 @@ struct LibrarySettingsSheet: View {
                     DiagnosticsPanel()
                         .frame(minHeight: 180)
                 }
-            }
-            Spacer(minLength: 0)
         }
-        .padding(20)
-        .frame(minWidth: 640, minHeight: 560)
-        .background(AlbumenTheme.canvas)
-        .sheet(isPresented: $showPairing) {
-            PairingPanel()
-        }
+    }
+}
+#endif
+
+#if os(macOS)
+enum MacFolderPanel {
+    /// A folder the person picked. The panel is app-modal, so Open reaches this caller.
+    static func choose(message: String) -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+        panel.message = message
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return DirectoryChoice.normalize(url.path)
     }
 }
 #endif
 
 struct DevicesRolesSheet: View {
     @ObservedObject var model: LibraryModel
+    var showsChrome = true
     @Environment(\.dismiss) private var dismiss
     @State private var host = DeviceProfile(
         id: "this",
@@ -1742,81 +1763,87 @@ struct DevicesRolesSheet: View {
     )
     @State private var paired: [DeviceProfile] = []
     @State private var backedUp = false
-    @State private var choosingArchive = false
-    @State private var choosingSource = false
     @State private var automaticOnWifi = true
     @State private var nameDrafts: [String: String] = [:]
+    @State private var directoryError: String?
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+        Group {
+            if showsChrome {
+                NavigationStack {
+                    directoryList
+                        .navigationTitle("Devices & Roles")
+                        #if os(iOS)
+                        .navigationBarTitleDisplayMode(.inline)
+                        #endif
+                        .toolbar {
+                            Button("Done") { dismiss() }
+                        }
+                }
+                .frame(minWidth: 480, minHeight: 560)
+            } else {
+                directoryList
+            }
+        }
+        .task { await reload() }
+    }
+
+    private var directoryList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                if showsChrome {
                     Text("Devices & Roles")
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(AlbumenTheme.ink)
-                    deviceCard(profile: host, local: model.pairedDevice == nil) { updated in
-                        host.roles = updated
-                        Task { await save(host) }
-                    }
-                    ForEach(paired) { device in
-                        deviceCard(profile: device, local: model.pairedDevice?.deviceID == device.id) { updated in
-                            if let index = paired.firstIndex(where: { $0.id == device.id }) {
-                                paired[index].roles = updated
-                                Task { await save(paired[index]) }
-                            }
-                        }
-                    }
-                    if let line = backupLine {
-                        Text("Backup")
-                            .font(.headline)
-                            .foregroundStyle(AlbumenTheme.ink)
-                        Text(line)
-                            .foregroundStyle(AlbumenTheme.ink)
-                        if host.roles.archive, let folder = host.archiveDirectory, !folder.isEmpty {
-                            Button("Back up now") {
-                                #if os(iOS)
-                                if let paired = model.pairedDevice {
-                                    let base = paired.baseURL
-                                    let token = paired.token
-                                    Task {
-                                        await PhoneBackup.start(base: base, token: token) { text in
-                                            model.status = text
-                                        }
-                                    }
-                                }
-                                #endif
-                            }
-                            .buttonStyle(.bordered)
-                            Toggle("Automatic backup on Wi-Fi", isOn: $automaticOnWifi)
+                }
+                deviceCard(profile: host, local: model.pairedDevice == nil) { updated in
+                    host.roles = updated
+                    Task { await save(host) }
+                }
+                ForEach(paired) { device in
+                    deviceCard(profile: device, local: model.pairedDevice?.deviceID == device.id) { updated in
+                        if let index = paired.firstIndex(where: { $0.id == device.id }) {
+                            paired[index].roles = updated
+                            Task { await save(paired[index]) }
                         }
                     }
                 }
-                .padding(20)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                if let directoryError {
+                    Text(directoryError)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let line = backupLine {
+                    Text("Backup")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(line)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    if host.roles.archive, let folder = host.archiveDirectory, !folder.isEmpty {
+                        Button("Back up now") {
+                            #if os(iOS)
+                            if let paired = model.pairedDevice {
+                                let base = paired.baseURL
+                                let token = paired.token
+                                Task {
+                                    await PhoneBackup.start(base: base, token: token) { text in
+                                        model.status = text
+                                    }
+                                }
+                            }
+                            #endif
+                        }
+                        .buttonStyle(.bordered)
+                        Toggle("Automatic backup on Wi-Fi", isOn: $automaticOnWifi)
+                    }
+                }
             }
-            .background(AlbumenTheme.canvas)
-            .navigationTitle("Devices & Roles")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                Button("Done") { dismiss() }
-            }
+            .padding(showsChrome ? 20 : 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 480, minHeight: 560)
-        .task { await reload() }
-        #if os(macOS)
-        .fileImporter(isPresented: $choosingArchive, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            guard case let .success(urls) = result, let url = urls.first else { return }
-            host.archiveDirectory = url.path
-            Task { await save(host) }
-        }
-        .fileImporter(isPresented: $choosingSource, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
-            guard case let .success(urls) = result, let url = urls.first else { return }
-            host.sourceDirectory = url.path
-            Task { await save(host) }
-        }
-        #endif
+        .background(AlbumenTheme.canvas)
     }
 
     private var backupLine: String? {
@@ -1898,7 +1925,12 @@ struct DevicesRolesSheet: View {
     private func archiveChooser(local: Bool) -> (() -> Void)? {
         #if os(macOS)
         if local && model.pairedDevice == nil {
-            return { choosingArchive = true }
+            return {
+                guard let path = MacFolderPanel.choose(message: "Originals are saved here in year and day folders.") else { return }
+                host.archiveDirectory = path
+                directoryError = nil
+                Task { await save(host) }
+            }
         }
         #endif
         return nil
@@ -1907,7 +1939,12 @@ struct DevicesRolesSheet: View {
     private func sourceChooser(local: Bool, type: String) -> (() -> Void)? {
         #if os(macOS)
         if local && model.pairedDevice == nil && type == "mac" {
-            return { choosingSource = true }
+            return {
+                guard let path = MacFolderPanel.choose(message: "New photos and videos come from this folder.") else { return }
+                host.sourceDirectory = path
+                directoryError = nil
+                Task { await save(host) }
+            }
         }
         #endif
         return nil
@@ -1924,26 +1961,29 @@ struct DevicesRolesSheet: View {
     }
 
     private func directoryRow(title: String, value: String, hint: String, choose: (() -> Void)?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AlbumenTheme.ink)
-            HStack(alignment: .firstTextBaseline) {
-                Text(value)
-                    .font(.caption)
-                    .foregroundStyle(AlbumenTheme.mute)
-                    .textSelection(.enabled)
-                Spacer(minLength: 12)
-                if let choose {
-                    Button("Choose…", action: choose)
-                        .buttonStyle(.bordered)
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(AlbumenTheme.mute)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let choose {
+                Button("Choose…", action: choose)
+                    .buttonStyle(.bordered)
             }
             Text(hint)
                 .font(.caption2)
                 .foregroundStyle(AlbumenTheme.mute)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
     }
 
     private func binding(_ profile: DeviceProfile, changed: @escaping (DeviceRoles) -> Void) -> Binding<DeviceRoles> {
@@ -1972,11 +2012,9 @@ struct DevicesRolesSheet: View {
             )
             if model.pairedDevice == nil {
                 host = stored
+                host.isLocal = true
                 if host.deviceName.isEmpty {
                     host.deviceName = DeviceIdentity.machineName
-                }
-                if let library = host.viewerLibrary, host.archiveDirectory == library {
-                    host.archiveDirectory = nil
                 }
                 host.deviceType = "mac"
             }
@@ -1988,9 +2026,6 @@ struct DevicesRolesSheet: View {
               let directory = DeviceDirectory.parse(data)
         else { return }
         host = directory.host
-        if let library = host.viewerLibrary, host.archiveDirectory == library {
-            host.archiveDirectory = nil
-        }
         paired = directory.paired
         if model.pairedDevice == nil && host.deviceName.isEmpty {
             host.deviceName = DeviceIdentity.machineName
@@ -2034,7 +2069,12 @@ struct DevicesRolesSheet: View {
         let ownID = model.pairedDevice?.deviceID ?? host.id
         if profile.isLocal || profile.id == ownID {
             if let directory = try? AlbumenDataFolder.root() {
-                try? DeviceRoleStore.saveProfile(profile, directory: directory)
+                do {
+                    try DeviceRoleStore.saveProfile(profile, directory: directory)
+                } catch {
+                    directoryError = "Albumen could not save that folder."
+                    return
+                }
             }
         }
         guard let (base, token) = credentials(),
@@ -2044,21 +2084,37 @@ struct DevicesRolesSheet: View {
                 profile: profile
               )
         else { return }
-        _ = try? await URLSession.shared.data(for: request)
-        if model.pairedDevice != nil, profile.id == ownID {
-            model.viewingPaused = !profile.roles.viewer
-            if !profile.roles.viewer {
-                model.status = RoleGate.viewerOff
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let directory = DeviceDirectory.parse(data)
+            else {
+                directoryError = Self.note(from: data)
+                return
             }
-        }
-        if let (base, token) = credentials(),
-           let request = RemoteLibraryRequest.devices(base: base, token: token),
-           let (data, response) = try? await URLSession.shared.data(for: request),
-           let http = response as? HTTPURLResponse, http.statusCode == 200,
-           let directory = DeviceDirectory.parse(data) {
+            directoryError = nil
             host = directory.host
             paired = directory.paired
+            if model.pairedDevice != nil, profile.id == ownID {
+                model.viewingPaused = !profile.roles.viewer
+                if !profile.roles.viewer {
+                    model.status = RoleGate.viewerOff
+                }
+            }
+        } catch {
+            directoryError = "Albumen could not save that folder."
         }
+    }
+
+    private static func note(from data: Data) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = object["error"] as? String {
+            let trimmed = error.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "Albumen could not save that folder."
     }
 
     private func credentials() -> (String, String)? {

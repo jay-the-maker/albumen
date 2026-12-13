@@ -60,7 +60,7 @@ final class DeviceRolesTests: XCTestCase {
                 "/Volumes/Original Media target dir",
                 library: "/Volumes/Original Media target dir"
             ),
-            "Not set"
+            "/Volumes/Original Media target dir"
         )
         XCTAssertEqual(
             DeviceModelName.preferredName(reported: "iPhone", machine: "iPhone16,2"),

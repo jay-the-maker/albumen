@@ -266,12 +266,22 @@ fn profile_from_value(value: &Value, fallback: DeviceProfile) -> DeviceProfile {
 
 fn optional_text(value: Option<&Value>) -> Option<String> {
     let text = value?.as_str()?;
-    let cleaned = clean_label(text);
+    let cleaned = clean_path(text);
     if cleaned.is_empty() {
         None
     } else {
         Some(cleaned)
     }
+}
+
+/// A folder path. Spaces stay, and a long volume path is kept whole.
+pub fn clean_path(text: &str) -> String {
+    text.chars()
+        .filter(|ch| !ch.is_control())
+        .take(4096)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// A paired-device row. A file written before roles existed uses the phone preset.
@@ -600,6 +610,44 @@ mod tests {
         assert_eq!(phone.device_name, "Ada's iPhone");
         assert_eq!(phone.device_type, "iphone");
         assert_eq!(phone.source_directory.as_deref(), Some("Photos library"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_archive_directory_with_spaces_round_trips() {
+        let home = std::env::temp_dir().join(format!(
+            "albumen-archive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let path = "/Volumes/Original Media target dir";
+        let chosen = apply_profile(
+            &DeviceProfile::this_computer(),
+            &json!({
+                "device_name": "Studio Mac",
+                "device_type": "mac",
+                "archive_directory": path
+            }),
+        );
+        assert_eq!(chosen.archive_directory.as_deref(), Some(path));
+        save_profile(&home, &chosen).unwrap();
+        let loaded = load_profile(&home);
+        assert_eq!(loaded.archive_directory.as_deref(), Some(path));
+        assert_eq!(loaded.device_name, "Studio Mac");
+        let long = format!("{path}/Albumen Archive/year folders with a comfortably long name");
+        assert!(long.chars().count() > 80);
+        let deep = apply_profile(&loaded, &json!({ "archive_directory": long }));
+        assert_eq!(deep.archive_directory.as_deref(), Some(long.as_str()));
+        save_profile(&home, &deep).unwrap();
+        assert_eq!(
+            load_profile(&home).archive_directory.as_deref(),
+            Some(long.as_str())
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 

@@ -95,18 +95,10 @@ public enum DeviceCardText {
         name
     }
 
-    public static func archiveDirectoryLabel(_ directory: String?, library: String?) -> String {
-        let value = directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if value.isEmpty {
-            return "Not set"
-        }
-        if let library {
-            let browsed = library.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !browsed.isEmpty && value == browsed {
-                return "Not set"
-            }
-        }
-        return value
+    public static func archiveDirectoryLabel(_ directory: String?, library: String? = nil) -> String {
+        _ = library
+        let trimmed = directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "Not set" : trimmed
     }
 }
 
