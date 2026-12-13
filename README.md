@@ -10,7 +10,7 @@ Originals are stored bit-exact: Albumen does not recompress, transcode, or strip
 
 Albumen is an open-source photo library with the feel of classic iPhoto, built to keep working when the library is hundreds of thousands of items and multiple terabytes. You bring the storage. Agents can read the library; they do not get tools that delete or rewrite originals.
 
-**Status: early-stage.** `albumen-mcp` is in this repository. It speaks MCP over stdio. Search, browse, and ledger are on, including metadata search (capture date, camera, lens, a GPS box, and XMP/IPTC keywords and captions). The ledger reads the library locally and lists every stored file, every on-device analysis, and every recorded destination. Export and upload are off until that process is started with `--enable-export` or `--enable-upload`. There is no delete tool. The native apps and the on-disk catalog are not built yet. Ingest copies an original plus its sidecars, preserves filename and mtime, and verifies SHA-256. It does not delete sources.
+**Status.** `albumen-mcp` is in this repository. It speaks MCP over stdio. Search, browse, and ledger are on, including metadata search (capture date, camera, lens, a GPS box, and XMP/IPTC keywords and captions). The ledger reads the library locally and lists every stored file, every on-device analysis, and every recorded destination. Export and upload are off until that process is started with `--enable-export` or `--enable-upload`. There is no delete tool. The Mac library window, the Android host, import destinations, and `albumen compare-import` are in this tree. The library walk keeps a photo catalog in the data folder, and a later walk can rebuild it. Ingest copies an original plus its sidecars, preserves filename and mtime, and verifies SHA-256. It does not delete sources.
 
 ## Vision
 
@@ -29,6 +29,16 @@ Clients:
 - Android, Kotlin, with automatic camera-roll backup.
 
 The backup apps call the same ingest path as a drag-and-drop import. They do not recompress on the way in.
+
+## Library
+
+`mobile/macos` is the Mac library window. It reads a folder you choose. Events start as capture days. A merge, split, rename, move, or reorder is stored under `events-overrides` in the data folder and replayed onto the next catalog. Albums live in `library-albums`. A flag is an annotation in the data folder. Smart albums are saved rules in `smart-albums`, evaluated when you open them. Places are photos that already have a location in EXIF GPS or a sidecar. People and pets are separate albums in `vision/<library-key>/people-pets.json`. Media types are videos, panoramas, slo-mo, Live Photos, 3D and spatial, RAW, screenshots, and animated images. The photo folder is only read.
+
+The same library is served on the LAN. A paired phone sends the pairing token with each library request. `mobile/android/host` scans that pairing code, or takes a host, port, and code, and then shows Photos, Events, Places, People & Pets, and Devices & Backup. Photos can be filtered by media type. The pairing token stays in the app's private preferences. The host still backs up the camera roll.
+
+An import destination is a folder you choose. Originals land there add-only, sorted by capture day. The stage, the SHA-256 check, and the publish that leaves an existing file in place are in `ingest/src/dest.rs`. Receipts and the destination list stay in the data folder. `albumen compare-import` reads a reference folder and a destination and writes neither tree. The iOS package attaches a chosen destination to a camera-roll upload, and it does not start that upload when the destination is not ready.
+
+CI runs the ingest suite on `windows-2025` and `windows-latest`. The `windows-workspace` job on `windows-latest` installs the pinned ExifTool, checks that destination writes stay in `ingest/src/dest.rs`, tests the workspace, and builds the release binaries.
 
 Linux, Windows, and macOS are first-class for the ingest tools. `albumen platform-dirs` prints the native config and data directories and creates nothing. The receiver can read its password from the Keychain, Windows Credential Manager, or the Secret Service, and it can write a launchd, systemd, or Task Scheduler definition. Each of those is opt-in. See [docs/platforms.md](docs/platforms.md).
 
@@ -230,7 +240,7 @@ The SFTP host key is generated for that process. FTP passive mode advertises the
 
 `mobile/ios` is a PhotoKit library, not an app. It exports originals, including a Live Photo's paired video, and does not ask PhotoKit for a rendered preview. An iCloud-optimized asset is fetched with network access allowed. A derivative is not uploaded in its place; that failure is logged. The receiver password is in the Keychain. The background-upload extension is scoped in [docs/camera-roll-scope.md](docs/camera-roll-scope.md).
 
-`mobile/android/host` is the Android backup app. It opens MediaStore with `setRequireOriginal` and `ACCESS_MEDIA_LOCATION`, uploads to `albumen-receive` over WebDAV, and accepts the copy only when `X-Albumen-Sha256` matches the client's SHA-256. A mismatch is retried and shown. The first job runs on a network and is aimed at a verified copy within 5 minutes of setup. Later jobs run while the phone is idle, charging, and on a network. The receiver password is in Keystore-backed storage, not in WorkManager input. The camera-roll item stays. The debug APK is not published to a store. The path is [docs/mobile-android-backup.md](docs/mobile-android-backup.md).
+`mobile/android/host` is the Android host. It opens MediaStore with `setRequireOriginal` and `ACCESS_MEDIA_LOCATION`, uploads to `albumen-receive` over WebDAV, and accepts the copy only when `X-Albumen-Sha256` matches the client's SHA-256. A mismatch is retried and shown. The first job runs on a network and is aimed at a verified copy within 5 minutes of setup. Later jobs run while the phone is idle, charging, and on a network. The receiver password is in Keystore-backed storage, not in WorkManager input. The camera-roll item stays. The same app pairs with the Mac library server and browses Photos, Events, Places, and People & Pets. The debug APK is not published to a store. The path is [docs/mobile-android-backup.md](docs/mobile-android-backup.md).
 
 ## Agents
 
