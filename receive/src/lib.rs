@@ -6,6 +6,7 @@
 //! A hide or a failed receipt writes a tombstone and leaves the original.
 
 pub mod camera_setup;
+mod destinations;
 mod ftp;
 pub mod pairing;
 pub mod secrets;

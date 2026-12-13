@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(Photos)
 @preconcurrency import Photos
 
 import AlbumenUpload
@@ -60,3 +61,4 @@ public enum CameraRollBackup {
         }
     }
 }
+#endif

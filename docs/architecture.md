@@ -12,6 +12,7 @@ This is the outline of the system. The ingest crate, the export command, and the
 | --- | --- |
 | Charter, license, contribution rules | Here |
 | `albumen-ingest` copy/verify for local files, S3, and rclone (SFTP, WebDAV, B2) | Here |
+| Import destinations | Here. A chosen folder receives add-only originals sorted by capture day. Receipts stay in the data folder. |
 | Fixture corpus and MinIO round-trip CI | Here |
 | Catalog / search index | No on-disk catalog. MCP search reads files and sidecars into a process-local cache |
 | macOS, iOS, and Android apps | iOS is a PhotoKit library. Android `mobile/android/host` backs up the camera roll to `albumen-receive`. It is not published to a store. The macOS library UI is not started |
@@ -109,6 +110,18 @@ Android motion photos and Ultra HDR gain maps are one file each. The motion phot
 S3 does not have a Unix mtime. `Last-Modified` is the upload instant and must not be shown as the time the photo was taken or the file was last modified. The original mtime is user metadata `albumen-mtime-ns` (signed Unix nanoseconds). The source SHA-256 is `albumen-sha256`. After `PUT`, the object is read back and hashed. If the metadata did not stick, or the body hash differs, the object is deleted and the call fails.
 
 `GET` refuses to restore an object that is missing either metadata field. It writes the body, hashes it, compares it to `albumen-sha256`, then sets the local mtime from `albumen-mtime-ns`.
+
+## Import destinations
+
+A camera-roll import can land in a folder the person chose. That folder is add-only. Albumen stages each original under a hidden partial name, checks the SHA-256 of the bytes it just wrote, and publishes the file with a link that leaves any existing name in place. A different file that already uses the camera filename keeps that name; the new bytes take a free name (`stem__2.ext`). Companions, including a Live Photo movie and an adjustment sidecar, take the same suffix, including a later upload of that same item. The adjustment sidecar is stored as `{stem}.AAE`.
+
+The capture day is the civil date in EXIF `DateTimeOriginal`, then `CreateDate`. The folder date is that civil date. File modification time is not a capture day. The default layout is `{YYYY}/{YYYY-MM-DD}`. A day Albumen cannot trust is placed in the destination's undated folder (`unsorted` unless another folder was chosen).
+
+The destination list, import receipts, session records, and the per-destination fingerprint index stay in the data folder (`ALBUMEN_HOME`). The index records path, size, modification time, and SHA-256 for files already in the folder, including copies placed by another program. Modification time only decides whether a stored digest can be reused. The destination folder holds photographs and their sidecars.
+
+`albumen compare-import` reads a reference folder and a destination and prints the SHA-256 multiset, files that differ, and whether each destination file sits in its capture-day folder. It writes neither tree. `--since` limits the reference to files modified at or after a unix timestamp.
+
+`albumen-receive` answers `GET /albumen/destinations` with that list and a live status. A PUT that names a destination with `X-Albumen-Destination` is placed through the same add-only path. A PUT without that header is still the camera library. DELETE and MOVE stay refused.
 
 ## Edits
 

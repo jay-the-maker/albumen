@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(UserNotifications)
 import UserNotifications
+#endif
 
 /// Foreground WebDAV upload. The simulator does not finish a background
 /// `URLSession`, so this session sends the same PUT, answers the same Basic
@@ -11,7 +16,9 @@ public enum ForegroundUpload {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
+        #if canImport(Darwin)
         configuration.waitsForConnectivity = false
+        #endif
         return configuration
     }
 
@@ -104,11 +111,15 @@ public enum BackupNotice {
     }
 
     public static func post(_ message: String, completion: @escaping (Error?) -> Void = { _ in }) {
+        #if canImport(UserNotifications)
         let content = UNMutableNotificationContent()
         content.title = "Albumen backup"
         content.body = body(message)
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request, withCompletionHandler: completion)
+        #else
+        completion(nil)
+        #endif
     }
 }
 

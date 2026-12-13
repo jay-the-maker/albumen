@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// One background `URLSession` for this process. The delegate answers the
 /// receiver's Basic challenge from the Keychain and records every result.
@@ -37,13 +40,15 @@ public final class BackgroundUploadSession: NSObject, URLSessionDelegate, URLSes
         localIdentifier: String,
         mtimeSeconds: Int,
         endpoint: URL,
-        memberId: String? = nil
+        memberId: String? = nil,
+        destination: DestinationRequestHeaders? = nil
     ) throws {
         let request = try BackgroundPut.request(
             endpoint: endpoint,
             filename: filename,
             mtimeSeconds: mtimeSeconds,
-            memberId: memberId
+            memberId: memberId,
+            destination: destination
         )
         let id = UUID().uuidString
         try PendingUploadStore.update(directory: directory) { pending in

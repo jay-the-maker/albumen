@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
-//! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, and `albumen family`.
+//! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, `albumen family`,
+//! and `albumen compare-import`.
 //!
 //! Export is `copy_verify` across a library. It does not modify sources and
 //! it does not overwrite a destination that differs. Without `--apply` or
@@ -32,7 +33,7 @@ mod receive;
 #[command(
     name = "albumen",
     version,
-    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, and family namespaces. Export, import, and family writes require --apply or --execute. ledger and platform-dirs create nothing."
+    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, and a read-only import comparison. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -190,6 +191,28 @@ enum Command {
     Completions {
         /// Shell to generate the script for.
         shell: Shell,
+    },
+    /// Compare a reference folder with an import destination. Writes neither tree.
+    ///
+    /// The report is a SHA-256 multiset, so a flat reference can match a dated
+    /// destination. `--since` limits the reference to files whose mtime is at
+    /// or after that unix second. The destination is still read in full.
+    CompareImport {
+        /// Reference folder. Opened read-only.
+        #[arg(long)]
+        reference: PathBuf,
+        /// Albumen destination folder. Opened read-only.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Unix seconds. Older reference files stay out of the multiset.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Undated folder name inside the destination.
+        #[arg(long, default_value = "unsorted")]
+        undated_folder: String,
+        /// Fixed offset for a UTC-only video, such as `-07:00` or `Z`.
+        #[arg(long)]
+        timezone: Option<String>,
     },
     /// Show the write gate. Calls `apply_check` and writes nothing in the library.
     ///
@@ -404,6 +427,13 @@ fn run() -> Result<(), IngestError> {
             );
             Ok(())
         }
+        Command::CompareImport {
+            reference,
+            destination,
+            since,
+            undated_folder,
+            timezone,
+        } => compare_import(reference, destination, since, undated_folder, timezone),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "albumen", &mut std::io::stdout());
@@ -417,6 +447,50 @@ fn run() -> Result<(), IngestError> {
             open,
         } => gui::run(library, port, apply || execute, open),
     }
+}
+
+fn compare_import(
+    reference: PathBuf,
+    destination: PathBuf,
+    since: Option<i64>,
+    undated_folder: String,
+    timezone: Option<String>,
+) -> Result<(), IngestError> {
+    use albumen_ingest::import_dest::{
+        compare_trees, parse_offset, summary, CivilDay, CompareOptions, ExifToolClocks,
+    };
+    let dest_offset_seconds = match timezone {
+        Some(text) => Some(parse_offset(&text).map_err(|err| IngestError::Store {
+            operation: "compare-import",
+            filename: text,
+            message: err.to_string(),
+        })?),
+        None => None,
+    };
+    let options = CompareOptions {
+        undated_folder,
+        since_unix_secs: since,
+        dest_offset_seconds,
+        today: CivilDay::today_utc(),
+    };
+    let report =
+        compare_trees(&reference, &destination, &options, &ExifToolClocks).map_err(|err| {
+            IngestError::Store {
+                operation: "compare-import",
+                filename: reference.display().to_string(),
+                message: err.to_string(),
+            }
+        })?;
+    print!("{}", summary(&report));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| IngestError::Store {
+            operation: "compare-import",
+            filename: String::new(),
+            message: err.to_string(),
+        })?
+    );
+    Ok(())
 }
 
 fn refuse_export_targets(from: &Path, to: &str, manifest: &Path) -> Result<(), IngestError> {

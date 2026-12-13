@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#if canImport(CryptoKit)
 import CryptoKit
+#endif
 import Foundation
 
 /// `albumen-pair://v1` from `albumen-receive --pair`.
@@ -79,7 +81,11 @@ public enum Pairing {
 
     /// SHA-256 of the certificate encoding, lowercase hex.
     public static func fingerprint(encodedCertificate: Data) -> String {
-        SHA256.hash(data: encodedCertificate).map { String(format: "%02x", $0) }.joined()
+        #if canImport(CryptoKit)
+        return SHA256.hash(data: encodedCertificate).map { String(format: "%02x", $0) }.joined()
+        #else
+        return Sha256Bytes.hex(encodedCertificate)
+        #endif
     }
 
     /// Nil when the certificate matches the pairing code.
