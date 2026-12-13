@@ -5,6 +5,12 @@ import XCTest
 @testable import AlbumenFolder
 
 final class LibraryCatalogTests: XCTestCase {
+    func testCatalogCaptionStaysOnTheCaptureDay() {
+        var dates = CatalogDates()
+        let date = try! XCTUnwrap(dates.date(for: "2019-03-14"))
+        XCTAssertTrue(CaptureDate.isoStamp(date).hasPrefix("2019-03-14"), CaptureDate.isoStamp(date))
+    }
+
     func testMergedBatchesMatchAFullSort() {
         let photos = (0..<2_000).map { index in
             Self.sample(index)

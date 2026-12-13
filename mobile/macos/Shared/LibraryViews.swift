@@ -57,6 +57,7 @@ struct LibraryScreen: View {
     @State private var mediaSlug: String?
     @State private var mediaCounts: [String: Int] = [:]
     @State private var mediaMixed = false
+    @State private var mediaShown: MediaShown?
     @State private var selectedEvents: Set<String> = []
     @State private var selectedPhotos: Set<String> = []
     @State private var renameTarget: String?
@@ -85,7 +86,9 @@ struct LibraryScreen: View {
             return base.filter { ids.contains($0.id) }
         }
         if let mediaSlug {
-            return MediaKind.filter(base, slug: mediaSlug)
+            // Filtered on a background task. The grid never walks the library.
+            guard let shown = mediaShown, shown.slug == mediaSlug else { return [] }
+            return shown.photos
         }
         if collectionQuery.isActive {
             return shownPhotos
@@ -164,8 +167,15 @@ struct LibraryScreen: View {
         }
         #endif
         .task(id: model.catalogRevision) {
-            mediaCounts = MediaKind.counts(model.catalog.photos)
-            mediaMixed = MediaKind.isMixed(model.catalog.photos)
+            let photos = model.catalog.photos
+            let found = await Task.detached(priority: .userInitiated) {
+                (MediaKind.counts(photos), MediaKind.isMixed(photos))
+            }.value
+            mediaCounts = found.0
+            mediaMixed = found.1
+        }
+        .task(id: mediaToken) {
+            await applyMediaFilter()
         }
         .onChange(of: model.peopleFilter?.id) { _, id in
             guard id != nil else { return }
@@ -1241,6 +1251,30 @@ struct LibraryScreen: View {
         "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
     }
 
+    private var mediaToken: String {
+        "\(mediaSlug ?? "")|\(model.catalogRevision)|\(model.openDay ?? "")|\(filterQuery.isActive)"
+    }
+
+    private func applyMediaFilter() async {
+        guard let slug = mediaSlug else {
+            mediaShown = nil
+            return
+        }
+        let base: [LibraryPhoto]
+        if filterQuery.isActive {
+            base = shownPhotos
+        } else if let day = model.openDay {
+            base = model.photos(on: day)
+        } else {
+            base = model.photos
+        }
+        let found = await Task.detached(priority: .userInitiated) {
+            MediaKind.filter(base, slug: slug)
+        }.value
+        guard mediaSlug == slug else { return }
+        mediaShown = MediaShown(slug: slug, photos: found)
+    }
+
     private func applyFilter() async {
         let query = filterQuery
         let collection = collectionQuery
@@ -1272,6 +1306,9 @@ struct LibraryScreen: View {
         }.value
         shownPhotos = filtered.0
         shownEvents = filtered.1
+        if mediaSlug != nil, filterQuery.isActive {
+            await applyMediaFilter()
+        }
     }
 
     private var placesScreen: some View {
@@ -1288,6 +1325,12 @@ struct LibraryScreen: View {
             }
         }
     }
+}
+
+/// The photos for one media-type chip, filtered off the main actor.
+struct MediaShown {
+    let slug: String
+    let photos: [LibraryPhoto]
 }
 
 struct EventGrid: View {

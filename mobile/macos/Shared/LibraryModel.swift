@@ -527,43 +527,78 @@ final class LibraryModel: ObservableObject {
         #endif
     }
 
+    /// Reads the saved people file off the main actor, then publishes the result.
     func reloadPeople() {
         guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
-        let loaded = PeopleStore.load(dataRoot: root, libraryPath: path)
-        if loaded.clusters != peopleClusters {
-            peopleClusters = loaded.clusters
-            peopleRevision += 1
+        Task {
+            let loaded = await Task.detached(priority: .utility) {
+                PeopleStore.load(dataRoot: root, libraryPath: path)
+            }.value
+            guard libraryURL?.path == path else { return }
+            if loaded.clusters != peopleClusters {
+                peopleClusters = loaded.clusters
+                peopleRevision += 1
+            }
+            rejectedMergePairs = Set(loaded.rejectedPairs)
         }
-        rejectedMergePairs = Set(loaded.rejectedPairs)
     }
 
     func beginPeopleIndex() {
         peopleGeneration += 1
         let generation = peopleGeneration
         let libraryPath = libraryURL?.path ?? ""
-        let photos = catalog.photos.compactMap { photo -> (String, URL)? in
-            guard let url = photo.fileURL else { return nil }
-            return (photo.id, url)
-        }
+        // The array is copy-on-write, so handing it over costs nothing.
+        let photos = catalog.photos
         Task(priority: .background) {
             await self.runPeopleIndex(photos, libraryPath: libraryPath, generation: generation)
         }
     }
 
-    private func runPeopleIndex(_ photos: [(String, URL)], libraryPath: String, generation: Int) async {
+    private func isCurrentPeopleIndex(_ generation: Int) -> Bool {
+        peopleGeneration == generation
+    }
+
+    /// Waits while indexing is paused. False when a newer index replaced this one.
+    private func waitForPeopleIndex(_ generation: Int) async -> Bool {
+        while peoplePaused, peopleGeneration == generation {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+        }
+        return peopleGeneration == generation
+    }
+
+    private func publishPeople(_ clusters: [PeopleCluster], processed: Int, generation: Int) {
+        guard peopleGeneration == generation else { return }
+        if clusters != peopleClusters {
+            peopleClusters = clusters
+            peopleRevision += 1
+        }
+        peopleStatus = "Indexed \(processed) photos"
+    }
+
+    private func finishPeople(_ clusters: [PeopleCluster], generation: Int) {
+        guard peopleGeneration == generation else { return }
+        if clusters != peopleClusters {
+            peopleClusters = clusters
+            peopleRevision += 1
+        }
+        peopleStatus = clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
+    }
+
+    /// Reads and writes the people file, builds the pending list and clusters
+    /// faces on a background task. The main actor only hears small, throttled
+    /// results, so scrolling and clicking stay smooth on a very large library.
+    private func runPeopleIndex(_ photos: [LibraryPhoto], libraryPath: String, generation: Int) async {
         guard let root = try? AlbumenDataFolder.root() else { return }
-        var file = PeopleStore.load(dataRoot: root, libraryPath: libraryPath)
-        let done = Set(file.processed)
-        let pending = photos.filter { !done.contains($0.0) }
+        let state = await Task.detached(priority: .utility) {
+            PeopleIndexState(photos: photos, dataRoot: root, libraryPath: libraryPath)
+        }.value
+        let publishEvery: TimeInterval = 2
+        var lastPublish = Date()
         var index = 0
-        while index < pending.count {
-            if peopleGeneration != generation { return }
-            while peoplePaused, peopleGeneration == generation {
-                try? await Task.sleep(nanoseconds: 300_000_000)
-            }
-            if peopleGeneration != generation { return }
-            let end = min(index + 2, pending.count)
-            let batch = Array(pending[index..<end])
+        while index < state.pending.count {
+            if !(await waitForPeopleIndex(generation)) { return }
+            let end = min(index + 2, state.pending.count)
+            let batch = Array(state.pending[index..<end])
             index = end
             let faces = await withTaskGroup(of: [FaceEmbedding].self) { group in
                 for item in batch {
@@ -579,19 +614,17 @@ final class LibraryModel: ObservableObject {
                 }
                 return all
             }
-            file.clusters = VisionClusterer.assign(faces, to: file.clusters)
-            file.processed.append(contentsOf: batch.map(\.0))
-            peopleClusters = file.clusters
-            peopleRevision += 1
-            peopleStatus = "Indexed \(file.processed.count) photos"
-            if file.processed.count % 50 < 2 {
-                try? PeopleStore.save(file, dataRoot: root, libraryPath: libraryPath)
+            let step = await Task.detached(priority: .utility) {
+                state.absorb(faces, batch: batch.map(\.0))
+            }.value
+            if Date().timeIntervalSince(lastPublish) >= publishEvery {
+                lastPublish = Date()
+                publishPeople(step.clusters, processed: step.processed, generation: generation)
             }
         }
-        try? PeopleStore.save(file, dataRoot: root, libraryPath: libraryPath)
-        if peopleGeneration == generation {
-            peopleStatus = file.clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
-        }
+        if peopleGeneration != generation { return }
+        let final = await Task.detached(priority: .utility) { state.finish() }.value
+        finishPeople(final, generation: generation)
     }
 
     private struct McpLaunch {
@@ -780,10 +813,14 @@ final class LibraryModel: ObservableObject {
         peopleRevision += 1
         #if os(macOS)
         guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
-        var file = PeopleStore.load(dataRoot: root, libraryPath: path)
-        file.clusters = peopleClusters
-        file.rejectedPairs = rejectedMergePairs.sorted()
-        try? PeopleStore.save(file, dataRoot: root, libraryPath: path)
+        let clusters = peopleClusters
+        let rejected = rejectedMergePairs.sorted()
+        Task.detached(priority: .utility) {
+            var file = PeopleStore.load(dataRoot: root, libraryPath: path)
+            file.clusters = clusters
+            file.rejectedPairs = rejected
+            try? PeopleStore.save(file, dataRoot: root, libraryPath: path)
+        }
         #else
         Task { await postPeople(body) }
         #endif
@@ -818,7 +855,7 @@ final class LibraryModel: ObservableObject {
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
         else { return }
-        let loaded = PeopleStore.decode(data)
+        let loaded = await Task.detached(priority: .utility) { PeopleStore.decode(data) }.value
         if loaded.clusters != peopleClusters {
             peopleClusters = loaded.clusters
             peopleRevision += 1
@@ -1734,3 +1771,55 @@ enum HeldProcesses {
     }
 }
 #endif
+
+/// The people index's working state. Only one background step touches it at a
+/// time, so it needs no lock. It lives off the main actor on purpose: the saved
+/// file for a big library lists every photo already indexed.
+final class PeopleIndexState: @unchecked Sendable {
+    struct Step: Sendable {
+        let clusters: [PeopleCluster]
+        let processed: Int
+    }
+
+    let pending: [(String, URL)]
+    private var file: PeopleStore.File
+    private let dataRoot: URL
+    private let libraryPath: String
+    private var lastSave = Date()
+    private let saveEvery: TimeInterval = 30
+
+    init(photos: [LibraryPhoto], dataRoot: URL, libraryPath: String) {
+        self.dataRoot = dataRoot
+        self.libraryPath = libraryPath
+        let loaded = PeopleStore.load(dataRoot: dataRoot, libraryPath: libraryPath)
+        // Saved ids come back as bridged strings, which hash and compare slowly.
+        // Copy them into native Swift strings once.
+        var done = Set<String>(minimumCapacity: loaded.processed.count)
+        for id in loaded.processed {
+            done.insert(String(decoding: id.utf8, as: UTF8.self))
+        }
+        var pending: [(String, URL)] = []
+        for photo in photos where !done.contains(photo.id) {
+            if let url = photo.fileURL {
+                pending.append((photo.id, url))
+            }
+        }
+        self.pending = pending
+        self.file = loaded
+    }
+
+    func absorb(_ faces: [FaceEmbedding], batch: [String]) -> Step {
+        file.clusters = VisionClusterer.assign(faces, to: file.clusters)
+        file.processed.append(contentsOf: batch)
+        if Date().timeIntervalSince(lastSave) >= saveEvery {
+            lastSave = Date()
+            try? PeopleStore.save(file, dataRoot: dataRoot, libraryPath: libraryPath)
+        }
+        return Step(clusters: file.clusters, processed: file.processed.count)
+    }
+
+    func finish() -> [PeopleCluster] {
+        try? PeopleStore.save(file, dataRoot: dataRoot, libraryPath: libraryPath)
+        return file.clusters
+    }
+}

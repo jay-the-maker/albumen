@@ -550,9 +550,9 @@ struct CatalogDates {
     private var cache: [String: Date] = [:]
     private var missing: Set<String> = []
     private var calendar: Calendar = {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "UTC") ?? calendar.timeZone
-        return calendar
+        // The catalog only knows the capture day. Local midnight keeps the
+        // caption on that day, where UTC midnight shows the evening before.
+        Calendar(identifier: .gregorian)
     }()
 
     mutating func date(for day: String) -> Date? {
