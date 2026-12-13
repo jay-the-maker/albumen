@@ -264,6 +264,7 @@ struct LibraryScreen: View {
                 }
                 .buttonStyle(.bordered)
             }
+            .padding(12)
             #else
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
@@ -298,8 +299,8 @@ struct LibraryScreen: View {
                     .font(.caption2)
                     .foregroundStyle(AlbumenTheme.mute)
             }
-            #endif
             .padding(12)
+            #endif
         }
         .frame(minWidth: 200, idealWidth: 230, maxWidth: 260)
         .background(AlbumenTheme.sidebar)
