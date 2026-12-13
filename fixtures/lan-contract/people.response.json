@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "clusters": [
+    {
+      "id": "ada",
+      "kind": "person",
+      "name": "Ada",
+      "cover_path": "2020/a.jpg",
+      "members": ["2020/a.jpg", "shot.dng"],
+      "favorite": true,
+      "centroid": [1.0, 0.0],
+      "hidden": false
+    }
+  ],
+  "rejected_merge_pairs": ["ada|sam"]
+}

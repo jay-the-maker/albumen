@@ -66,6 +66,13 @@ data class DeviceBoard(
     val paired: List<DeviceCard>,
 )
 
+data class StoredOriginal(
+    val status: String,
+    val sha256: String,
+    val storedPath: String,
+    val bytes: Int,
+)
+
 object LanCodec {
     const val SUGGEST_DISTANCE = 0.62
 
@@ -275,6 +282,15 @@ object LanCodec {
     fun presentHashes(json: String): Set<String> {
         val rows = JSONObject(json).optJSONArray("present") ?: return emptySet()
         return stringList(rows).map { it.lowercase(Locale.US) }.toSet()
+    }
+
+    fun storedOriginal(json: String): StoredOriginal? {
+        val root = JSONObject(json)
+        val status = root.optString("status")
+        val sha = root.optString("sha256")
+        val path = root.optString("stored_path")
+        if (status.isEmpty() || sha.isEmpty() || path.isEmpty()) return null
+        return StoredOriginal(status, sha.lowercase(Locale.US), path, root.optInt("bytes"))
     }
 
     fun renameBody(id: String, name: String): String {

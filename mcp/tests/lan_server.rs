@@ -1652,3 +1652,274 @@ fn media_types_count_and_filter_an_older_catalog() {
     let missing = get(fix.server.port, "/v1/photos", Some(&token));
     assert_eq!(missing.status, 400, "{}", missing.text());
 }
+
+fn contract_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures/lan-contract")
+}
+
+fn contract_json(name: &str) -> Value {
+    let path = contract_dir().join(name);
+    let text =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|err| panic!("json {name}: {err}"))
+}
+
+fn contract_bytes(name: &str) -> Vec<u8> {
+    fs::read(contract_dir().join(name)).unwrap()
+}
+
+fn bind_contract_paths(value: &mut Value, library: &str, archive: &str) {
+    match value {
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                bind_contract_paths(item, library, archive);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                bind_contract_paths(item, library, archive);
+            }
+        }
+        Value::String(text) => {
+            if text == "ALBUMEN_LIBRARY_PATH" {
+                *text = library.to_string();
+            } else if text == "ALBUMEN_ARCHIVE_PATH" {
+                *text = archive.to_string();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn without_issued_secrets(value: &Value) -> Value {
+    let mut copy = value.clone();
+    if let Some(map) = copy.as_object_mut() {
+        map.remove("device_id");
+        map.remove("token");
+    }
+    copy
+}
+
+/// The shared fixtures are the LAN contract. The server's JSON matches them,
+/// and the phone decoders read the same files.
+#[test]
+fn lan_contract_fixtures_match_the_server() {
+    let root = tempfile::tempdir().unwrap();
+    let library = root.path().join("Family");
+    let home = root.path().join("home");
+    let archive = root.path().join("archive");
+    fs::create_dir_all(library.join("2020")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+    fs::write(library.join("keep.txt"), b"synthetic-library-file").unwrap();
+    fs::write(library.join("clip.mov"), b"synthetic-video").unwrap();
+    let library_text = library.display().to_string();
+    let archive_text = archive.display().to_string();
+
+    let key = albumen_mcp::library_scan::library_key(&library);
+    let catalog_dir = home.join("catalog").join(&key);
+    fs::create_dir_all(&catalog_dir).unwrap();
+    fs::write(
+        catalog_dir.join("photos.jsonl"),
+        contract_bytes("catalog.jsonl"),
+    )
+    .unwrap();
+    let geo = albumen_mcp::geo::cache_file(&home, &library);
+    fs::create_dir_all(geo.parent().unwrap()).unwrap();
+    fs::write(&geo, contract_bytes("geo.jsonl")).unwrap();
+    let people = home.join("vision").join(&key);
+    fs::create_dir_all(&people).unwrap();
+    fs::write(
+        people.join("people-pets.json"),
+        contract_bytes("people.response.json"),
+    )
+    .unwrap();
+    fs::create_dir_all(home.join("annotations")).unwrap();
+    fs::write(
+        home.join("annotations").join(format!("{key}.json")),
+        contract_bytes("annotations.response.json"),
+    )
+    .unwrap();
+    fs::write(home.join("device-id"), b"studio-mac\n").unwrap();
+    fs::write(
+        home.join("paired-devices.json"),
+        contract_bytes("devices.seed.json"),
+    )
+    .unwrap();
+    fs::write(
+        home.join("device-roles.json"),
+        serde_json::to_vec_pretty(&json!({
+            "archive": true,
+            "source": false,
+            "viewer": true,
+            "device_name": "Studio",
+            "device_type": "mac",
+            "archive_directory": archive_text,
+            "source_directory": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = albumen_mcp::lan::start(&library, &home, LanOptions::testing(vec![])).unwrap();
+    let token = "contract-bearer";
+    let photos = get(server.port, "/v1/photos?media_type=raw", Some(token));
+    assert_eq!(photos.status, 200, "{}", photos.text());
+    assert_eq!(photos.json(), contract_json("photos.raw.response.json"));
+    let places = get(server.port, "/v1/places", Some(token));
+    assert_eq!(places.status, 200, "{}", places.text());
+    assert_eq!(places.json(), contract_json("places.response.json"));
+    let people_body = get(server.port, "/v1/people", Some(token));
+    assert_eq!(people_body.status, 200, "{}", people_body.text());
+    assert_eq!(people_body.json(), contract_json("people.response.json"));
+    let kinds = get(server.port, "/v1/media-types", Some(token));
+    assert_eq!(kinds.status, 200, "{}", kinds.text());
+    assert_eq!(kinds.json(), contract_json("media-types.response.json"));
+    let marks = get(server.port, "/v1/annotations", Some(token));
+    assert_eq!(marks.status, 200, "{}", marks.text());
+    assert_eq!(marks.json(), contract_json("annotations.response.json"));
+
+    let mut devices = contract_json("devices.response.json");
+    bind_contract_paths(&mut devices, &library_text, &archive_text);
+    let listed = get(server.port, "/v1/devices", Some(token));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert_eq!(listed.json(), devices);
+
+    let request = contract_json("annotations.request.json");
+    let saved = post(
+        server.port,
+        "/v1/annotations",
+        Some(token),
+        &request.to_string(),
+    );
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    assert_eq!(saved.json()["path"], request["path"]);
+    assert_eq!(saved.json()["favorite"], request["favorite"]);
+    assert_eq!(saved.json()["rating"], request["rating"]);
+    assert!(saved.json()["updated"].as_str().unwrap().contains('T'));
+
+    let original = contract_bytes("original.bin");
+    let expected = contract_json("originals.response.json");
+    let sha = expected["sha256"].as_str().unwrap();
+    assert_eq!(sha256_hex(&original), sha);
+    let stored = request_bytes(
+        server.port,
+        "POST",
+        "/v1/originals",
+        Some(token),
+        &[
+            ("X-Albumen-Filename", "note.bin"),
+            ("X-Albumen-Sha256", sha),
+        ],
+        &original,
+    );
+    assert_eq!(stored.status, 201, "{}", stored.text());
+    assert_eq!(stored.json(), expected);
+    let check = post(
+        server.port,
+        "/v1/originals/check",
+        Some(token),
+        &contract_json("originals-check.request.json").to_string(),
+    );
+    assert_eq!(check.status, 200, "{}", check.text());
+    assert_eq!(check.json(), contract_json("originals-check.response.json"));
+    assert_eq!(
+        fs::read(library.join("keep.txt")).unwrap(),
+        b"synthetic-library-file"
+    );
+
+    let minted = post(
+        server.port,
+        "/v1/admin/pairing",
+        Some(&server.admin_token),
+        "{}",
+    );
+    assert_eq!(minted.status, 200, "{}", minted.text());
+    let mut pair_body = contract_json("pair.request.json");
+    pair_body["token"] = minted.json()["token"].clone();
+    let paired = post(server.port, "/v1/pair", None, &pair_body.to_string());
+    assert_eq!(paired.status, 200, "{}", paired.text());
+    let expected_pair = contract_json("pair.response.json");
+    assert_eq!(
+        without_issued_secrets(&paired.json()),
+        without_issued_secrets(&expected_pair)
+    );
+    assert!(!paired.json()["device_id"].as_str().unwrap_or("").is_empty());
+    assert!(!paired.json()["token"].as_str().unwrap_or("").is_empty());
+}
+
+#[test]
+fn places_answer_changes_when_the_geo_cache_or_catalog_changes() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let library = fix.library.path();
+    let home = fix.home.path();
+    let key = albumen_mcp::library_scan::library_key(library);
+    let catalog_dir = home.join("catalog").join(key);
+    fs::create_dir_all(&catalog_dir).unwrap();
+    let catalog = catalog_dir.join("photos.jsonl");
+    let text = concat!(
+        "{\"v\":1,\"count\":1}\n",
+        "{\"path\":\"roll/a.txt\",\"name\":\"a.txt\",\"day\":\"2020-01-02\",\"mtime\":1,\"latitude\":37.5,\"longitude\":-122.25}\n",
+    );
+    fs::write(&catalog, text).unwrap();
+    let token = pair_with(&fix, mint(&fix)["token"].as_str().unwrap()).json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let first = get(fix.server.port, "/v1/places", Some(&token));
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.json()["count"], 1);
+    assert_eq!(first.json()["places"][0]["latitude"], 37.5);
+    let cached = get(fix.server.port, "/v1/places", Some(&token));
+    assert_eq!(cached.body, first.body);
+
+    let rewritten = text.replace("37.5", "36.5");
+    assert_eq!(rewritten.len(), text.len());
+    fs::write(&catalog, rewritten).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&catalog)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+        )
+        .unwrap();
+    let after_catalog = get(fix.server.port, "/v1/places", Some(&token));
+    assert_eq!(after_catalog.status, 200, "{}", after_catalog.text());
+    assert_eq!(after_catalog.json()["places"][0]["latitude"], 36.5);
+    assert_ne!(after_catalog.body, first.body);
+
+    let cache = albumen_mcp::geo::cache_file(home, library);
+    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    fs::write(
+        &cache,
+        "{\"path\":\"roll/b.txt\",\"name\":\"b.txt\",\"latitude\":10.5,\"longitude\":-115.25}\n",
+    )
+    .unwrap();
+    let after_geo = get(fix.server.port, "/v1/places", Some(&token));
+    assert_eq!(after_geo.json()["count"], 2, "{}", after_geo.text());
+    assert_eq!(after_geo.json()["places"][0]["path"], "roll/b.txt");
+    assert_eq!(after_geo.json()["places"][0]["latitude"], 10.5);
+
+    let geo_text = fs::read_to_string(&cache).unwrap();
+    let geo_rewritten = geo_text.replace("10.5", "11.5");
+    assert_eq!(geo_rewritten.len(), geo_text.len());
+    fs::write(&cache, geo_rewritten).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&cache)
+        .unwrap()
+        .set_modified(
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_100),
+        )
+        .unwrap();
+    let after_mtime = get(fix.server.port, "/v1/places", Some(&token));
+    assert_eq!(
+        after_mtime.json()["places"][0]["latitude"],
+        11.5,
+        "{}",
+        after_mtime.text()
+    );
+    assert_ne!(after_mtime.body, after_geo.body);
+}

@@ -1,0 +1,18 @@
+{
+  "devices": [
+    {
+      "device_id": "phone-1",
+      "device_name": "Pixel Fold",
+      "device_type": "android",
+      "created": "2026-01-02T03:04:05Z",
+      "last_seen": "2026-01-02T03:04:05Z",
+      "token_hash": "13fc29891a4e2fe7a60a2c27cff1c63849dfd854f7b050e123ed4be19a6513d1",
+      "client_id": "phone-contract-1",
+      "roles": {
+        "archive": false,
+        "source": true,
+        "viewer": true
+      }
+    }
+  ]
+}

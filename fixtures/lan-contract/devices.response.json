@@ -1,0 +1,35 @@
+{
+  "device": {
+    "device_id": "studio-mac",
+    "name": "Studio",
+    "device_name": "Studio",
+    "device_type": "mac",
+    "roles": {
+      "archive": true,
+      "source": false,
+      "viewer": true
+    },
+    "archive_directory": "ALBUMEN_ARCHIVE_PATH",
+    "source_directory": null,
+    "viewer_library": "ALBUMEN_LIBRARY_PATH"
+  },
+  "devices": [
+    {
+      "device_id": "phone-1",
+      "name": "Pixel Fold",
+      "device_name": "Pixel Fold",
+      "device_type": "android",
+      "created": "2026-01-02T03:04:05Z",
+      "roles": {
+        "archive": false,
+        "source": true,
+        "viewer": true
+      },
+      "archive_directory": null,
+      "source_directory": null,
+      "viewer_library": "ALBUMEN_LIBRARY_PATH",
+      "client_id": "phone-contract-1",
+      "last_seen": "2026-01-02T03:04:05Z"
+    }
+  ]
+}

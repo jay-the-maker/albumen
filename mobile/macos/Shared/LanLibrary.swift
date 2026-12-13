@@ -641,35 +641,88 @@ enum RemoteCatalog {
                 }
                 continue
             }
-            let name = fields.name.isEmpty ? lastComponent(fields.path) : fields.name
-            let place = fields.placeName.isEmpty ? nil : fields.placeName
-            let resolved = MediaKind.resolved(
-                name: name,
-                kind: fields.kind,
-                types: fields.mediaTypes,
-                width: fields.width,
-                height: fields.height,
-                fps: fields.fps
-            )
-            photos.append(
-                LibraryPhoto(
-                    id: fields.path,
-                    name: name,
-                    date: dates.date(for: fields.day),
-                    day: fields.day,
-                    fileURL: nil,
-                    assetLocalID: nil,
-                    latitude: fields.latitude,
-                    longitude: fields.longitude,
-                    placeName: place,
-                    kind: resolved.kind,
-                    mediaTypes: resolved.types,
-                    pixelWidth: fields.width,
-                    pixelHeight: fields.height
-                )
-            )
+            photos.append(photo(from: fields, dates: &dates))
         }
         return photos
+    }
+
+    /// One page from `GET /v1/photos`. Each row uses the catalog field parser.
+    static func photoPage(from data: Data) -> [LibraryPhoto] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["photos"] as? [Any]
+        else { return [] }
+        var dates = CatalogDates()
+        var photos: [LibraryPhoto] = []
+        for row in rows {
+            guard JSONSerialization.isValidJSONObject(row),
+                  let line = try? JSONSerialization.data(withJSONObject: row),
+                  let text = String(data: line, encoding: .utf8),
+                  let fields = CatalogFields.parse(text),
+                  !fields.path.isEmpty
+            else { continue }
+            photos.append(photo(from: fields, dates: &dates))
+        }
+        return photos
+    }
+
+    static func mediaCounts(from data: Data) -> [String: Int] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        var counts: [String: Int] = [:]
+        for (key, value) in object {
+            if let number = value as? Int {
+                counts[key] = number
+            } else if let number = value as? NSNumber {
+                counts[key] = number.intValue
+            }
+        }
+        return counts
+    }
+
+    static func originalStored(from data: Data) -> (status: String, sha256: String, storedPath: String, bytes: Int)? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = object["status"] as? String,
+              let sha = object["sha256"] as? String,
+              let path = object["stored_path"] as? String
+        else { return nil }
+        let bytes = (object["bytes"] as? Int) ?? (object["bytes"] as? NSNumber)?.intValue ?? 0
+        return (status, sha, path, bytes)
+    }
+
+    static func presentHashes(from data: Data) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["present"] as? [String]
+        else { return [] }
+        return rows.map { $0.lowercased() }
+    }
+
+    private static func photo(from fields: CatalogFields, dates: inout CatalogDates) -> LibraryPhoto {
+        let name = fields.name.isEmpty ? lastComponent(fields.path) : fields.name
+        let place = fields.placeName.isEmpty ? nil : fields.placeName
+        let resolved = MediaKind.resolved(
+            name: name,
+            kind: fields.kind,
+            types: fields.mediaTypes,
+            width: fields.width,
+            height: fields.height,
+            fps: fields.fps
+        )
+        return LibraryPhoto(
+            id: fields.path,
+            name: name,
+            date: dates.date(for: fields.day),
+            day: fields.day,
+            fileURL: nil,
+            assetLocalID: nil,
+            latitude: fields.latitude,
+            longitude: fields.longitude,
+            placeName: place,
+            kind: resolved.kind,
+            mediaTypes: resolved.types,
+            pixelWidth: fields.width,
+            pixelHeight: fields.height
+        )
     }
 
     /// The first line of a catalog snapshot. `complete: false` means the Mac
