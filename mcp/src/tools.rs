@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Library tools. Search, browse, and ledger only read. Export and upload call
-//! `copy_verify` and refuse to overwrite. Nothing here deletes a source or
-//! renames one into quarantine.
+//! Library tools. Search, browse, ledger, and the library views only read.
+//! Export and upload call `copy_verify` and refuse to overwrite. Organizing
+//! writes are off unless `--enable-organize`, and they write the data folder.
+//! Nothing here deletes a source or renames one into quarantine.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ pub struct Library {
     destination: Option<PathBuf>,
     pub enable_export: bool,
     pub enable_upload: bool,
+    pub enable_organize: bool,
     pub apply: bool,
     metadata: Mutex<metadata::Cache>,
     index_dir: Option<PathBuf>,
@@ -63,6 +65,7 @@ impl Library {
             destination,
             enable_export,
             enable_upload,
+            enable_organize: false,
             apply,
             metadata: Mutex::new(metadata::Cache::default()),
             index_dir: albumen_ingest::index::default_index_dir(),
@@ -83,6 +86,13 @@ impl Library {
     /// `None` keeps no cache. A directory inside the library is refused.
     pub fn with_thumbnail_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.thumbnail_dir = dir;
+        self
+    }
+
+    /// Offer the organizing write tools. They stay a plan until `apply` is set,
+    /// and they write the data folder.
+    pub fn with_organize(mut self, enable: bool) -> Self {
+        self.enable_organize = enable;
         self
     }
 
@@ -196,6 +206,7 @@ impl Library {
             person_set_birthdate_def(),
             person_age_def(),
         ];
+        tools.extend(crate::library_organize::read_defs());
         if self.enable_export {
             tools.push(export_def());
             tools.push(export_selection_def());
@@ -203,6 +214,9 @@ impl Library {
         }
         if self.enable_upload {
             tools.push(upload_def());
+        }
+        if self.enable_organize {
+            tools.extend(crate::library_organize::write_defs());
         }
         tools.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
         tools
@@ -241,6 +255,22 @@ impl Library {
             "person_confirm" => self.person_confirm(arguments),
             "person_set_birthdate" => self.person_set_birthdate(arguments),
             "person_age" => self.person_age(arguments),
+            "library_events" => crate::library_organize::events(&self.root, arguments),
+            "library_albums" => crate::library_organize::albums(&self.root, arguments),
+            "library_flags" => crate::library_organize::flags(&self.root, arguments),
+            "library_smart_albums" => crate::library_organize::smart_albums(&self.root, arguments),
+            "library_smart_matches" => {
+                crate::library_organize::smart_matches(&self.root, arguments)
+            }
+            "library_places" => crate::library_organize::places(&self.root, arguments),
+            "library_people" => crate::library_organize::people(&self.root, arguments),
+            "library_media_types" => crate::library_organize::media_types(&self.root, arguments),
+            "organize_create_album"
+            | "organize_add_photos"
+            | "organize_drop_photos"
+            | "organize_set_mark"
+            | "organize_create_smart_album"
+            | "organize_rename_event" => self.organize(name, arguments),
             "export_selection" => self.export_selection(arguments),
             "export_pdf" => self.export_pdf(arguments),
             "search" => self.search(arguments),
@@ -356,6 +386,15 @@ impl Library {
             }
         }
         Ok(page_value(&page))
+    }
+
+    fn organize(&self, name: &str, arguments: &Value) -> Result<Value, String> {
+        if !self.enable_organize {
+            return Err(format!(
+                "{name} is disabled; start albumen-mcp with --enable-organize"
+            ));
+        }
+        crate::library_organize::write(&self.root, name, arguments, self.apply)
     }
 
     fn diagnostics(&self, arguments: &Value) -> Result<Value, String> {

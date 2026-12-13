@@ -2820,7 +2820,7 @@ fn uuid_fallback() -> Vec<u8> {
     bytes
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -2835,7 +2835,7 @@ fn file_mtime(path: &Path) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-fn rfc3339(secs: u64) -> String {
+pub(crate) fn rfc3339(secs: u64) -> String {
     let days = secs / 86_400;
     let tod = secs % 86_400;
     let hour = tod / 3_600;

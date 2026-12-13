@@ -2,10 +2,10 @@
 
 //! Stdio MCP server.
 //!
-//! Search and browse are always offered. Export and upload are offered only
-//! when the matching flag is set for this process, and both go through
-//! `copy_verify`. They return a plan and write nothing unless `--apply` or
-//! `--execute` is set. There is no delete tool.
+//! Search, browse, and the library views are always offered. Export, upload,
+//! and organizing writes are offered only when the matching flag is set.
+//! They return a plan and write nothing unless `--apply` or `--execute` is
+//! set. Organizing writes touch the data folder. There is no delete tool.
 
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -20,10 +20,10 @@ use serde_json::{json, Value};
 #[command(
     name = "albumen-mcp",
     version,
-    about = "MCP server for an Albumen library. Read-only unless write flags are set. Writes also require --apply or --execute. No delete tool."
+    about = "MCP server for an Albumen library. Read-only unless write flags are set. Writes also require --apply or --execute. Organizing writes use --enable-organize and stay in the data folder. No delete tool."
 )]
 struct Cli {
-    /// Library directory. Files here are not modified by search, browse, or export.
+    /// Library directory. Files here are not modified.
     #[arg(long)]
     library: PathBuf,
     /// Offer the export tool. Off unless this flag is present.
@@ -32,7 +32,10 @@ struct Cli {
     /// Offer the upload tool. Off unless this flag is present.
     #[arg(long)]
     enable_upload: bool,
-    /// Let export and upload write. Without this or `--execute`, those tools return a plan.
+    /// Offer organizing write tools. Off unless this flag is present. Those tools write the data folder.
+    #[arg(long)]
+    enable_organize: bool,
+    /// Let export, upload, and organizing tools write. Without this or `--execute`, those tools return a plan.
     #[arg(long)]
     apply: bool,
     /// Same as `--apply`.
@@ -108,6 +111,7 @@ fn main() -> ExitCode {
         Some(dir) => library.with_thumbnail_dir(Some(dir)),
         None => library,
     };
+    let library = library.with_organize(cli.enable_organize);
     if cli.scan_stream {
         return match albumen_mcp::library_scan::stream_stdout(library.root()) {
             Ok(()) => ExitCode::SUCCESS,

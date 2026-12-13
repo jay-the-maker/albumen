@@ -2,10 +2,11 @@
 
 //! MCP library surface. The `albumen-mcp` binary is a stdio loop over this.
 //!
-//! Search and browse only read. Export and upload go through `copy_verify`
-//! and are off unless the process asks for them. Even then they write only
-//! when the process was started with `--apply` or `--execute`. There is no
-//! delete tool.
+//! Search and browse only read. Library views read the data folder. Export
+//! and upload go through `copy_verify` and are off unless the process asks
+//! for them. Organizing writes are off unless `--enable-organize` is set.
+//! Even then they write only when the process was started with `--apply` or
+//! `--execute`, and only in the data folder. There is no delete tool.
 
 mod albums;
 pub mod annotations;
@@ -19,6 +20,7 @@ mod import;
 pub mod io;
 pub mod lan;
 pub mod library_file;
+mod library_organize;
 pub mod library_scan;
 pub mod media_kind;
 pub mod metadata;

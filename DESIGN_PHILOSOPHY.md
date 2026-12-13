@@ -30,7 +30,7 @@ Albumen is not a hosting service. You bring the storage, and the bytes stay wher
 - Google Drive and Dropbox through the synced folder you already have. Albumen reads and copies that folder as a filesystem, so the stored file is the file in the folder.
 - An iCloud Photos download, export, or Photos library copy imports into the library you choose. Those originals stay bit-exact.
 
-SFTP, WebDAV, and B2 go through `RcloneStore`. The exact mtime is kept in a sibling verify object because those backends do not store nanoseconds. S3 keeps mtime in `albumen-mtime-ns`. `Last-Modified` is the upload time and is not the photo's timestamp.
+SMB, SFTP, WebDAV, and B2 go through `RcloneStore`. A mounted SMB share is an ordinary filesystem directory. The exact mtime is kept in a sibling verify object because those backends do not store nanoseconds. S3 keeps mtime in `albumen-mtime-ns`. `Last-Modified` is the upload time and is not the photo's timestamp.
 
 Each connector refuses to overwrite, preserves the filename and mtime, and reports done only after the SHA-256 check.
 

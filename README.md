@@ -10,7 +10,7 @@ Originals are stored bit-exact: Albumen does not recompress, transcode, or strip
 
 Albumen is an open-source photo library with the feel of classic iPhoto, built to keep working when the library is hundreds of thousands of items and multiple terabytes. You bring the storage. Agents can read the library; they do not get tools that delete or rewrite originals.
 
-**Status: early-stage.** `albumen-mcp` is in this repository. It speaks MCP over stdio. Search, browse, and ledger are on, including metadata search (capture date, camera, lens, a GPS box, and XMP/IPTC keywords and captions). The ledger reads the library locally and lists every stored file, every on-device analysis, and every recorded destination. Export and upload are off until that process is started with `--enable-export` or `--enable-upload`. There is no delete tool. The native apps and the on-disk catalog are not built yet. Ingest copies an original plus its sidecars, preserves filename and mtime, and verifies SHA-256. It does not delete sources.
+**Status: early-stage.** `albumen-mcp` is in this repository. It speaks MCP over stdio. Search, browse, and ledger are on, including metadata search (capture date, camera, lens, a GPS box, and XMP/IPTC keywords and captions). The ledger reads the library locally and lists every stored file, every on-device analysis, and every recorded destination. Export and upload are off until that process is started with `--enable-export` or `--enable-upload`. Events, albums, flags, smart albums, places, people and pets, and media types are read from the data folder. Organizing writes are off until `--enable-organize`, and they still return a plan until `--apply` or `--execute`. There is no delete tool. The native apps and the on-disk catalog are not built yet. Ingest copies an original plus its sidecars, preserves filename and mtime, and verifies SHA-256. It does not delete sources.
 
 ## Vision
 
@@ -123,7 +123,7 @@ let report = copy_verify(&asset, &LocalStore::new("/library/originals"))?;
 
 S3-compatible stores use `S3Store` (`ALBUMEN_S3_ENDPOINT`, `ALBUMEN_S3_BUCKET`, `ALBUMEN_S3_ACCESS_KEY`, `ALBUMEN_S3_SECRET_KEY`). The CI credentials are disposable test values, not secrets.
 
-SFTP, WebDAV, and Backblaze B2 use `RcloneStore`. rclone is the transport and is not vendored. `put_verified` uploads, reads the bytes back, and checks SHA-256. The exact mtime is kept in a sibling `.{filename}.albumen-verify` object because those backends do not store nanoseconds. CI runs SFTP and WebDAV with `rclone serve` and points the B2 leg at MinIO.
+SMB, SFTP, WebDAV, and Backblaze B2 use `RcloneStore`. rclone is the transport and is not vendored. `put_verified` uploads, reads the bytes back, and checks SHA-256. The exact mtime is kept in a sibling `.{filename}.albumen-verify` object because those backends do not store nanoseconds. An existing object stays, and removing the source leaves the stored object in place. A mounted SMB share is an ordinary directory: `LocalStore` and `albumen export --to` copy that path as files. `RcloneStore::smb` is the path when the share is reached through rclone. CI runs SFTP and WebDAV with `rclone serve` and points the B2 leg at MinIO. The SMB integration test runs when `ALBUMEN_SMB_HOST` is set.
 
 ## Export
 
@@ -234,7 +234,7 @@ The SFTP host key is generated for that process. FTP passive mode advertises the
 
 ## Agents
 
-The agent guide is [AGENTS.md](AGENTS.md). `albumen-mcp` speaks MCP over stdio. Search, browse, and ledger are available immediately. Search can filter on capture date, camera, lens, a GPS box, and XMP/IPTC keywords and captions. It reads those from the files and sidecars and does not write a catalog. `albumen ledger` and the `ledger` tool print the same local account: path, SHA-256, size, member, the analyses that ran, and the destinations in the connection log. Export and upload are not available until that process is started with `--enable-export` or `--enable-upload`. Both write through `copy_verify` and do not overwrite. There is no delete tool.
+The agent guide is [AGENTS.md](AGENTS.md). `albumen-mcp` speaks MCP over stdio. Search, browse, and ledger are available immediately. Search can filter on capture date, camera, lens, a GPS box, and XMP/IPTC keywords and captions. It reads those from the files and sidecars and does not write a catalog. `albumen ledger` and the `ledger` tool print the same local account: path, SHA-256, size, member, the analyses that ran, and the destinations in the connection log. Export and upload are not available until that process is started with `--enable-export` or `--enable-upload`. Both write through `copy_verify` and do not overwrite. `library_events` applies saved event edits. `library_albums`, `library_flags`, `library_smart_albums`, `library_smart_matches`, `library_places`, `library_people`, and `library_media_types` read the data folder. `organize_create_album`, `organize_add_photos`, `organize_drop_photos`, `organize_set_mark`, `organize_create_smart_album`, and `organize_rename_event` are off until `--enable-organize`, write only that data folder, and return a plan until `--apply` or `--execute`. There is no delete tool.
 
 ```bash
 albumen-mcp --library ./library
