@@ -77,4 +77,39 @@ final class PlaceMergeTests: XCTestCase {
             ]
         )
     }
+
+    func testPinCountEqualsThePhotosThePinOpens() {
+        let catalog = [
+            photo("bay/one.txt", latitude: 37.8, longitude: -122.4),
+            photo("bay/two.txt", latitude: 37.81, longitude: -122.41),
+            photo("plain/three.txt"),
+        ]
+        let cache = [
+            GeoPoint(id: "bay/two.txt", latitude: 1, longitude: 2),
+            GeoPoint(id: "missing/orphan.txt", latitude: 37.8, longitude: -122.4),
+        ]
+        let merged = GeoCache.merge(catalog: catalog, cache: cache)
+        XCTAssertFalse(merged.contains { $0.id == "missing/orphan.txt" })
+        XCTAssertEqual(merged.count, 2)
+
+        let region = MapRegion(
+            latitude: 37.8,
+            longitude: -122.4,
+            latitudeDelta: 2,
+            longitudeDelta: 2
+        )
+        let clusters = PlaceClusterer.cluster(merged, region: region)
+        var opened = 0
+        for cluster in clusters {
+            XCTAssertEqual(cluster.count, cluster.photoIDs.count)
+            XCTAssertEqual(cluster.count, Set(cluster.photoIDs).count)
+            let shown = Set(cluster.photoIDs)
+            XCTAssertEqual(shown.count, cluster.count)
+            for id in cluster.photoIDs {
+                XCTAssertTrue(catalog.contains { $0.id == id })
+            }
+            opened += cluster.count
+        }
+        XCTAssertEqual(opened, merged.count)
+    }
 }

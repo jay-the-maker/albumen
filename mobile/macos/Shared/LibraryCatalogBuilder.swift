@@ -155,6 +155,15 @@ struct LibraryCatalogBuilder {
     }
 }
 
+/// Whether a walk may replace the grid before it finishes.
+enum CatalogRefresh {
+    /// A catch-up walk keeps the saved list until the finished snapshot arrives.
+    /// Partial batches stay off the grid, so the list does not shrink.
+    static func publishesPartialList(refreshing: Bool) -> Bool {
+        !refreshing
+    }
+}
+
 /// One message from a library walk, already parsed.
 enum LibraryScanUpdate: Sendable {
     case photos(LibraryCatalogSnapshot)

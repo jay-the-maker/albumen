@@ -902,10 +902,14 @@ mod stamp_and_memo_tests {
         let catalog = catalog_path(&home, &library);
         fs::create_dir_all(catalog.parent().unwrap()).unwrap();
         let catalog_content = concat!(
-            r#"{"v":1,"count":3,"complete":true}"#, "\n",
-            r#"{"path":"roll/p0.txt","name":"p0.txt"}"#, "\n",
-            r#"{"path":"roll/p1.txt","name":"p1.txt"}"#, "\n",
-            r#"{"path":"roll/p2.txt","name":"p2.txt"}"#, "\n",
+            r#"{"v":1,"count":3,"complete":true}"#,
+            "\n",
+            r#"{"path":"roll/p0.txt","name":"p0.txt"}"#,
+            "\n",
+            r#"{"path":"roll/p1.txt","name":"p1.txt"}"#,
+            "\n",
+            r#"{"path":"roll/p2.txt","name":"p2.txt"}"#,
+            "\n",
         );
         fs::write(&catalog, catalog_content).unwrap();
 
@@ -926,5 +930,101 @@ mod stamp_and_memo_tests {
             paths.insert(path.to_string());
         }
         assert_eq!(paths.len(), 2);
+    }
+
+    #[test]
+    fn places_stamp_tracks_size_and_mtime_of_the_geo_cache_and_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let missing = places_stamp(&home, &library);
+
+        let catalog = catalog_path(&home, &library);
+        fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        fs::write(&catalog, "{\"v\":1,\"count\":0}\n").unwrap();
+        let with_catalog = places_stamp(&home, &library);
+        assert_ne!(missing, with_catalog);
+
+        fs::File::options()
+            .write(true)
+            .open(&catalog)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let catalog_mtime = places_stamp(&home, &library);
+        assert_ne!(with_catalog, catalog_mtime);
+
+        let cache = cache_file(&home, &library);
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, "{\"path\":\"roll/p0.txt\",\"miss\":true}\n").unwrap();
+        let with_geo = places_stamp(&home, &library);
+        assert_ne!(catalog_mtime, with_geo);
+
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_050))
+            .unwrap();
+        let geo_mtime = places_stamp(&home, &library);
+        assert_ne!(with_geo, geo_mtime);
+    }
+
+    #[test]
+    fn backfill_keeps_known_paths_in_memory_between_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library");
+        let home = dir.path().join("home");
+        fs::create_dir_all(&library).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        let catalog = catalog_path(&home, &library);
+        fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+        fs::write(
+            &catalog,
+            concat!(
+                r#"{"v":1,"count":3,"complete":true}"#,
+                "\n",
+                r#"{"path":"roll/p0.txt","name":"p0.txt"}"#,
+                "\n",
+                r#"{"path":"roll/p1.txt","name":"p1.txt"}"#,
+                "\n",
+                r#"{"path":"roll/p2.txt","name":"p2.txt"}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+
+        let first = backfill(&home, &library, 1).unwrap();
+        assert_eq!(first.checked, 1);
+        let cache = cache_file(&home, &library);
+        let original = fs::read(&cache).unwrap();
+        assert!(
+            std::str::from_utf8(&original)
+                .unwrap()
+                .contains("roll/p0.txt"),
+            "{}",
+            String::from_utf8_lossy(&original)
+        );
+        // Same length, no path. A batch that re-reads the cache forgets p0.
+        fs::write(&cache, vec![b' '; original.len()]).unwrap();
+        assert_eq!(fs::metadata(&cache).unwrap().len(), original.len() as u64);
+        let cursor = cache.with_extension("cursor");
+        let _ = fs::remove_file(&cursor);
+
+        let second = backfill(&home, &library, 1).unwrap();
+        assert_eq!(second.checked, 1);
+        let after = fs::read(&cache).unwrap();
+        let appended = &after[original.len()..];
+        let appended = std::str::from_utf8(appended).unwrap();
+        assert!(
+            appended.contains("roll/p1.txt"),
+            "memo missed and re-read the cache: {appended}"
+        );
+        assert!(
+            !appended.contains("roll/p0.txt"),
+            "the next batch opened p0 again: {appended}"
+        );
     }
 }

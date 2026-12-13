@@ -395,7 +395,7 @@ final class LibraryModel: ObservableObject {
             case .progress(let text):
                 status = text
             case .photos(let snapshot):
-                guard !refreshing else { continue }
+                guard CatalogRefresh.publishesPartialList(refreshing: refreshing) else { continue }
                 storeCatalog(snapshot)
                 if !status.hasPrefix("Scanning") {
                     status = "Reading photos… · \(snapshot.photos.count)"
@@ -407,7 +407,7 @@ final class LibraryModel: ObservableObject {
                 showSnapshot(snapshot, refreshing: false, cached: true)
                 end = .resumable
             case .incomplete(let snapshot):
-                if !refreshing, !snapshot.photos.isEmpty {
+                if CatalogRefresh.publishesPartialList(refreshing: refreshing), !snapshot.photos.isEmpty {
                     storeCatalog(snapshot)
                 }
                 status = "The library scan stopped."
