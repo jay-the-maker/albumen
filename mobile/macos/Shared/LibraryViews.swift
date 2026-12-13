@@ -190,6 +190,14 @@ struct LibraryScreen: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 mediaTypeChips
+                if let focus = model.peopleFilter {
+                    PersonHeader(focus: focus, model: model) {
+                        model.closePerson()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    MergeSuggestionBanner(model: model, focus: focus)
+                }
                 HStack {
                     Button(model.showingPlaces ? "Photos" : "Places") {
                         model.showingPlaces.toggle()
@@ -222,7 +230,7 @@ struct LibraryScreen: View {
                 }
             }
             .background(AlbumenTheme.canvas)
-            .navigationTitle(title)
+            .navigationTitle(model.peopleFilter == nil ? title : "People")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     if model.peopleFilter != nil {
@@ -607,13 +615,28 @@ struct LibraryScreen: View {
                 model.openDay = event.day
             }
         } else {
-            PhotoGrid(
-                photos: gridPhotos,
-                thumbs: model.thumbs,
-                favoriteIDs: favoriteIDs,
-                emptyText: mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet."
-            ) { photo in
-                model.viewer = photo
+            VStack(spacing: 0) {
+                if let focus = model.peopleFilter, sizeClass != .compact {
+                    MergeSuggestionBanner(model: model, focus: focus)
+                }
+                PhotoGrid(
+                    photos: gridPhotos,
+                    thumbs: model.thumbs,
+                    favoriteIDs: favoriteIDs,
+                    emptyText: mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet.",
+                    setKeyPhoto: model.peopleFilter == nil ? nil : { photo in
+                        if let id = model.peopleFilter?.id {
+                            model.setKeyPhoto(id, path: photo.id)
+                        }
+                    },
+                    removeFromPerson: model.peopleFilter == nil ? nil : { photo in
+                        if let id = model.peopleFilter?.id {
+                            model.removePhoto(photo.id, from: id)
+                        }
+                    }
+                ) { photo in
+                    model.viewer = photo
+                }
             }
         }
     }
@@ -621,14 +644,12 @@ struct LibraryScreen: View {
     private var titleBar: some View {
         HStack(spacing: 12) {
             if let focus = model.peopleFilter {
-                Button("People") {
+                PersonHeader(focus: focus, model: model) {
                     model.closePerson()
                     #if os(macOS)
                     sidebarSelection.select(.people)
                     #endif
                 }
-                .buttonStyle(.bordered)
-                PersonAvatar(focus: focus, model: model, side: 36)
             } else if model.placeIDs != nil {
                 Button("Map") {
                     model.clearPlaceFilter()
@@ -642,9 +663,11 @@ struct LibraryScreen: View {
                 Button("Events") { model.openDay = nil }
                     .buttonStyle(.bordered)
             }
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(AlbumenTheme.ink)
+            if model.peopleFilter == nil {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+            }
             searchRow
             Spacer()
             if model.busy {
@@ -835,6 +858,8 @@ struct PhotoGrid: View {
     let thumbs: ThumbnailStore
     var favoriteIDs: Set<String> = []
     var emptyText = "No photos to show."
+    var setKeyPhoto: ((LibraryPhoto) -> Void)?
+    var removeFromPerson: ((LibraryPhoto) -> Void)?
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
@@ -853,6 +878,14 @@ struct PhotoGrid: View {
                             PhotoTile(photo: photo, thumbs: thumbs, favorite: favoriteIDs.contains(photo.id))
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            if let setKeyPhoto {
+                                Button("Set as Key Photo") { setKeyPhoto(photo) }
+                            }
+                            if let removeFromPerson {
+                                Button("Remove from this Person") { removeFromPerson(photo) }
+                            }
+                        }
                     }
                 }
                 .padding(20)
@@ -1326,9 +1359,284 @@ struct PersonAvatar: View {
         }
         .frame(width: side, height: side)
         .clipShape(Circle())
-        .task(id: focus.id) {
+        .task(id: "\(focus.id)|\(focus.coverPath)|\(focus.cropX)|\(focus.cropY)") {
             image = await model.faceThumb(for: focus)
         }
+    }
+}
+
+struct PersonHeader: View {
+    let focus: PeopleFocus
+    @ObservedObject var model: LibraryModel
+    var onBack: () -> Void
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var nameField: Bool
+    @State private var merging = false
+    @State private var reviewing = false
+
+    private var suggestions: [MergeSuggestion] {
+        VisionClusterer.suggestions(for: focus.id, in: model.peopleClusters, rejected: model.rejectedMergePairs)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button("People", action: onBack)
+                .buttonStyle(.bordered)
+            PersonAvatar(focus: focus, model: model, side: 36)
+            if editing {
+                TextField("Name", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+                    .focused($nameField)
+                    .onSubmit(saveName)
+                Button(action: saveName) {
+                    Image(systemName: "checkmark")
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Button(focus.name.isEmpty ? "Unnamed" : focus.name, action: beginRename)
+                    .buttonStyle(.plain)
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .lineLimit(1)
+            }
+            Menu {
+                Button("Rename…", action: beginRename)
+                if !suggestions.isEmpty {
+                    Button("Review Merge Suggestions… (\(suggestions.count))") { reviewing = true }
+                }
+                Button("Merge with…") { merging = true }
+                Button(focus.favorite ? "Unfavorite" : "Favorite") {
+                    model.favoritePerson(focus.id, favorite: !focus.favorite)
+                }
+                Button(focus.kind == "pet" ? "Hide Pet" : "Hide Person") {
+                    model.hidePerson(focus.id, hidden: true)
+                    onBack()
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .buttonStyle(.bordered)
+            .fixedSize()
+        }
+        .sheet(isPresented: $merging) {
+            MergePickerSheet(model: model, focus: focus)
+        }
+        .sheet(isPresented: $reviewing) {
+            MergeReviewSheet(model: model, focus: focus)
+        }
+        .onChange(of: editing) { _, isEditing in
+            if isEditing { nameField = true }
+        }
+    }
+
+    private func beginRename() {
+        draft = focus.name
+        editing = true
+    }
+
+    private func saveName() {
+        model.renamePerson(focus.id, name: draft)
+        editing = false
+    }
+}
+
+struct MergeSuggestionBanner: View {
+    @ObservedObject var model: LibraryModel
+    let focus: PeopleFocus
+
+    var body: some View {
+        let suggestions = VisionClusterer.suggestions(
+            for: focus.id,
+            in: model.peopleClusters,
+            rejected: model.rejectedMergePairs
+        )
+        if !suggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Possible matches (\(suggestions.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.mute)
+                ForEach(suggestions.prefix(3)) { suggestion in
+                    if let other = model.peopleClusters.first(where: { $0.id == suggestion.other(than: focus.id) }) {
+                        HStack(spacing: 8) {
+                            PersonAvatar(focus: PeopleFocus(other), model: model, side: 28)
+                            Text(other.name.isEmpty ? "Unnamed" : other.name)
+                                .foregroundStyle(AlbumenTheme.ink)
+                                .lineLimit(1)
+                            Text("\(other.members.count)")
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                            Spacer(minLength: 8)
+                            Button("Merge") { model.mergePerson(other.id, into: focus.id) }
+                                .buttonStyle(.bordered)
+                            Button("Not the same") { model.dismissMerge(focus.id, other.id) }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
+struct MergeSuggestionList: View {
+    @ObservedObject var model: LibraryModel
+    let suggestions: [MergeSuggestion]
+    @State private var expanded = true
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(suggestions) { suggestion in
+                    if let left = model.peopleClusters.first(where: { $0.id == suggestion.leftID }),
+                       let right = model.peopleClusters.first(where: { $0.id == suggestion.rightID }) {
+                        HStack(spacing: 8) {
+                            PersonAvatar(focus: PeopleFocus(left), model: model, side: 36)
+                            PersonAvatar(focus: PeopleFocus(right), model: model, side: 36)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(label(left))
+                                    .foregroundStyle(AlbumenTheme.ink)
+                                    .lineLimit(1)
+                                Text("\(left.members.count) and \(right.members.count) photos")
+                                    .font(.caption)
+                                    .foregroundStyle(AlbumenTheme.mute)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Merge") { model.mergePerson(right.id, into: left.id) }
+                                .buttonStyle(.bordered)
+                            Button("Not the same") { model.dismissMerge(left.id, right.id) }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("Merge Suggestions (\(suggestions.count))")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+        }
+    }
+
+    private func label(_ cluster: PeopleCluster) -> String {
+        let left = cluster.name.isEmpty ? "Unnamed" : cluster.name
+        return left
+    }
+}
+
+struct MergePickerSheet: View {
+    @ObservedObject var model: LibraryModel
+    let focus: PeopleFocus
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let suggestions = VisionClusterer.suggestions(
+            for: focus.id,
+            in: model.peopleClusters,
+            rejected: model.rejectedMergePairs
+        )
+        let suggested = Set(suggestions.map { $0.other(than: focus.id) })
+        let others = model.peopleClusters.filter { $0.id != focus.id && $0.kind == focus.kind && !$0.hidden }
+        let ordered = others.sorted { left, right in
+            let leftSuggested = suggested.contains(left.id)
+            let rightSuggested = suggested.contains(right.id)
+            if leftSuggested != rightSuggested { return leftSuggested }
+            return left.members.count > right.members.count
+        }
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(ordered) { cluster in
+                        Button {
+                            model.mergePerson(cluster.id, into: focus.id)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 44)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                    Text("\(PhotoCountText.grouped(cluster.members.count)) photos")
+                                        .font(.caption)
+                                        .foregroundStyle(AlbumenTheme.mute)
+                                }
+                                Spacer()
+                                if suggested.contains(cluster.id) {
+                                    Text("Suggested")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                    }
+                }
+                .padding(16)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Merge with…")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .frame(minWidth: 420, minHeight: 480)
+    }
+}
+
+struct MergeReviewSheet: View {
+    @ObservedObject var model: LibraryModel
+    let focus: PeopleFocus
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let suggestions = VisionClusterer.suggestions(
+            for: focus.id,
+            in: model.peopleClusters,
+            rejected: model.rejectedMergePairs
+        )
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(suggestions) { suggestion in
+                        if let other = model.peopleClusters.first(where: { $0.id == suggestion.other(than: focus.id) }) {
+                            HStack(spacing: 10) {
+                                PersonAvatar(focus: PeopleFocus(other), model: model, side: 48)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(other.name.isEmpty ? "Unnamed" : other.name)
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                    Text("\(other.members.count) photos")
+                                        .font(.caption)
+                                        .foregroundStyle(AlbumenTheme.mute)
+                                }
+                                Spacer()
+                                Button("Merge") {
+                                    model.mergePerson(other.id, into: focus.id)
+                                }
+                                .buttonStyle(.bordered)
+                                Button("Not the same") {
+                                    model.dismissMerge(focus.id, other.id)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Possible matches")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .frame(minWidth: 480, minHeight: 420)
     }
 }
 
@@ -1337,9 +1645,12 @@ struct PeopleScreen: View {
     @State private var personID: String?
     @State private var draft = ""
 
+    @State private var showHidden = false
+
     var body: some View {
-        let people = model.peopleClusters.filter { $0.kind == "person" && !$0.hidden }
-        let pets = model.peopleClusters.filter { $0.kind == "pet" && !$0.hidden }
+        let people = ordered(model.peopleClusters.filter { $0.kind == "person" && (showHidden || !$0.hidden) })
+        let pets = ordered(model.peopleClusters.filter { $0.kind == "pet" && (showHidden || !$0.hidden) })
+        let suggestions = VisionClusterer.mergeSuggestions(in: model.peopleClusters, rejected: model.rejectedMergePairs)
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
@@ -1352,12 +1663,25 @@ struct PeopleScreen: View {
                     }
                     .buttonStyle(.bordered)
                 }
+                if !suggestions.isEmpty {
+                    MergeSuggestionList(model: model, suggestions: suggestions)
+                }
                 group("People", people)
                 group("Pets", pets)
+                Toggle("Show hidden", isOn: $showHidden)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
             }
             .padding(20)
         }
         .background(AlbumenTheme.canvas)
+    }
+
+    private func ordered(_ clusters: [PeopleCluster]) -> [PeopleCluster] {
+        clusters.sorted { left, right in
+            if left.favorite != right.favorite { return left.favorite }
+            return left.members.count > right.members.count
+        }
     }
 
     private func group(_ title: String, _ clusters: [PeopleCluster]) -> some View {
@@ -1377,12 +1701,24 @@ struct PeopleScreen: View {
                         HStack(spacing: 12) {
                             PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 72)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
-                                    .font(.headline)
-                                    .foregroundStyle(AlbumenTheme.ink)
+                                HStack(spacing: 6) {
+                                    Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
+                                        .font(.headline)
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                    if cluster.favorite {
+                                        Image(systemName: "heart.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
+                                    }
+                                }
                                 Text("\(PhotoCountText.grouped(cluster.members.count)) photos")
                                     .font(.caption)
                                     .foregroundStyle(AlbumenTheme.mute)
+                                if cluster.hidden {
+                                    Text("Hidden")
+                                        .font(.caption2)
+                                        .foregroundStyle(AlbumenTheme.mute)
+                                }
                             }
                             Spacer(minLength: 8)
                         }
@@ -1396,7 +1732,9 @@ struct PeopleScreen: View {
                     .textFieldStyle(.roundedBorder)
                     HStack {
                         Button("Save name") { model.renamePerson(cluster.id, name: draft.isEmpty ? cluster.name : draft) }
-                        Button("Hide") { model.hidePerson(cluster.id, hidden: true) }
+                        Button(cluster.hidden ? "Unhide" : "Hide") {
+                            model.hidePerson(cluster.id, hidden: !cluster.hidden)
+                        }
                         Menu("Merge") {
                             ForEach(clusters.filter { $0.id != cluster.id }) { other in
                                 Button(other.name.isEmpty ? other.id : other.name) {

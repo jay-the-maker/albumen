@@ -30,6 +30,19 @@ struct PeopleCluster: Equatable, Identifiable, Sendable {
     var cropH: Double
     var members: [String]
     var centroid: [Double]
+    var favorite: Bool = false
+}
+
+struct MergeSuggestion: Equatable, Identifiable, Sendable {
+    var leftID: String
+    var rightID: String
+    var distance: Double
+
+    var id: String { VisionClusterer.pairKey(leftID, rightID) }
+
+    func other(than id: String) -> String {
+        leftID == id ? rightID : leftID
+    }
 }
 
 struct NamedAlbum: Equatable, Sendable {
@@ -40,6 +53,8 @@ struct NamedAlbum: Equatable, Sendable {
 enum VisionClusterer {
     /// Cosine distance at or below this joins a detection to a cluster.
     static let joinDistance = 0.42
+    /// Near-duplicates that did not auto-join still surface as suggestions.
+    static let suggestDistance = 0.62
 
     static func cosineDistance(_ left: [Double], _ right: [Double]) -> Double {
         let count = min(left.count, right.count)
@@ -132,6 +147,79 @@ enum VisionClusterer {
         return next
     }
 
+    static func setFavorite(_ clusters: [PeopleCluster], id: String, favorite: Bool) -> [PeopleCluster] {
+        clusters.map { cluster in
+            guard cluster.id == id else { return cluster }
+            var copy = cluster
+            copy.favorite = favorite
+            return copy
+        }
+    }
+
+    static func setKeyPhoto(_ clusters: [PeopleCluster], id: String, path: String) -> [PeopleCluster] {
+        clusters.map { cluster in
+            guard cluster.id == id, cluster.members.contains(path) else { return cluster }
+            var copy = cluster
+            if copy.coverPath != path {
+                copy.coverPath = path
+                copy.cropX = 0
+                copy.cropY = 0
+                copy.cropW = 0
+                copy.cropH = 0
+            }
+            return copy
+        }
+    }
+
+    static func removeMember(_ clusters: [PeopleCluster], id: String, path: String) -> [PeopleCluster] {
+        clusters.map { cluster in
+            guard cluster.id == id else { return cluster }
+            var copy = cluster
+            copy.members.removeAll { $0 == path }
+            if copy.coverPath == path {
+                copy.coverPath = copy.members.first ?? ""
+                copy.cropX = 0
+                copy.cropY = 0
+                copy.cropW = 0
+                copy.cropH = 0
+            }
+            return copy
+        }
+    }
+
+    static func pairKey(_ left: String, _ right: String) -> String {
+        left < right ? "\(left)|\(right)" : "\(right)|\(left)"
+    }
+
+    /// Closest same-kind albums first. Hidden albums and dismissed pairs stay out.
+    static func mergeSuggestions(
+        in clusters: [PeopleCluster],
+        rejected: Set<String>
+    ) -> [MergeSuggestion] {
+        var found: [MergeSuggestion] = []
+        for index in clusters.indices where !clusters[index].hidden {
+            for other in (index + 1)..<clusters.count where !clusters[other].hidden {
+                guard clusters[index].kind == clusters[other].kind else { continue }
+                let key = pairKey(clusters[index].id, clusters[other].id)
+                if rejected.contains(key) { continue }
+                let distance = cosineDistance(clusters[index].centroid, clusters[other].centroid)
+                guard distance <= suggestDistance else { continue }
+                found.append(
+                    MergeSuggestion(
+                        leftID: clusters[index].id,
+                        rightID: clusters[other].id,
+                        distance: distance
+                    )
+                )
+            }
+        }
+        return found.sorted { $0.distance < $1.distance }
+    }
+
+    static func suggestions(for id: String, in clusters: [PeopleCluster], rejected: Set<String>) -> [MergeSuggestion] {
+        mergeSuggestions(in: clusters, rejected: rejected).filter { $0.leftID == id || $0.rightID == id }
+    }
+
     static func albums(from clusters: [PeopleCluster]) -> [NamedAlbum] {
         clusters.compactMap { cluster in
             guard !cluster.hidden, !cluster.name.isEmpty else { return nil }
@@ -158,6 +246,7 @@ enum PeopleStore {
     struct File: Equatable {
         var processed: [String]
         var clusters: [PeopleCluster]
+        var rejectedPairs: [String] = []
     }
 
     static func url(dataRoot: URL, libraryPath: String) -> URL {
@@ -199,6 +288,7 @@ enum PeopleStore {
             return File(processed: [], clusters: [])
         }
         let processed = object["processed"] as? [String] ?? []
+        let rejected = object["rejected_merge_pairs"] as? [String] ?? []
         let rows = object["clusters"] as? [Any] ?? []
         var clusters: [PeopleCluster] = []
         for row in rows {
@@ -219,11 +309,12 @@ enum PeopleStore {
                     cropW: number(item["crop_w"]),
                     cropH: number(item["crop_h"]),
                     members: item["members"] as? [String] ?? [],
-                    centroid: centroid
+                    centroid: centroid,
+                    favorite: item["favorite"] as? Bool ?? false
                 )
             )
         }
-        return File(processed: processed, clusters: clusters)
+        return File(processed: processed, clusters: clusters, rejectedPairs: rejected)
     }
 
     static func encode(_ file: File) -> Data {
@@ -240,6 +331,7 @@ enum PeopleStore {
                 "crop_h": cluster.cropH,
                 "members": cluster.members,
                 "centroid": cluster.centroid,
+                "favorite": cluster.favorite,
             ]
             if let species = cluster.species {
                 row["species"] = species
@@ -249,6 +341,7 @@ enum PeopleStore {
         let object: [String: Any] = [
             "version": 1,
             "processed": file.processed,
+            "rejected_merge_pairs": file.rejectedPairs,
             "clusters": clusters,
         ]
         return (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? Data()
@@ -271,6 +364,8 @@ struct PeopleFocus: Equatable, Sendable {
     var cropW: Double
     var cropH: Double
     var members: Set<String>
+    var kind: String
+    var favorite: Bool
 
     init(_ cluster: PeopleCluster) {
         id = cluster.id
@@ -281,6 +376,8 @@ struct PeopleFocus: Equatable, Sendable {
         cropW = cluster.cropW
         cropH = cluster.cropH
         members = Set(cluster.members)
+        kind = cluster.kind
+        favorite = cluster.favorite
     }
 }
 
@@ -402,6 +499,13 @@ enum FaceThumbStore {
             [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary
         )
         CGImageDestinationFinalize(destinationStream)
+    }
+
+    static func remove(dataRoot: URL, libraryPath: String, clusterID: String) {
+        let url = file(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID)
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private static func safe(_ clusterID: String) -> String {

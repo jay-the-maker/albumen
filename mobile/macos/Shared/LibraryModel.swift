@@ -38,6 +38,7 @@ final class LibraryModel: ObservableObject {
     @Published var peoplePaused = false
     @Published var showingPeople = false
     @Published var peopleFilter: PeopleFocus?
+    @Published var rejectedMergePairs: Set<String> = []
     @Published private(set) var peopleRevision = 0
     private var peopleGeneration = 0
     let thumbs = ThumbnailStore()
@@ -464,11 +465,12 @@ final class LibraryModel: ObservableObject {
 
     func reloadPeople() {
         guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
-        let loaded = PeopleStore.load(dataRoot: root, libraryPath: path).clusters
-        if loaded != peopleClusters {
-            peopleClusters = loaded
+        let loaded = PeopleStore.load(dataRoot: root, libraryPath: path)
+        if loaded.clusters != peopleClusters {
+            peopleClusters = loaded.clusters
             peopleRevision += 1
         }
+        rejectedMergePairs = Set(loaded.rejectedPairs)
     }
 
     func beginPeopleIndex() {
@@ -526,32 +528,6 @@ final class LibraryModel: ObservableObject {
         if peopleGeneration == generation {
             peopleStatus = file.clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
         }
-    }
-
-    func renamePerson(_ id: String, name: String) {
-        peopleClusters = VisionClusterer.rename(peopleClusters, id: id, name: name)
-        peopleRevision += 1
-        persistPeople()
-    }
-
-    func hidePerson(_ id: String, hidden: Bool) {
-        peopleClusters = VisionClusterer.setHidden(peopleClusters, id: id, hidden: hidden)
-        peopleRevision += 1
-        persistPeople()
-    }
-
-    func mergePerson(_ source: String, into target: String) {
-        guard let merged = VisionClusterer.merge(peopleClusters, source: source, into: target) else { return }
-        peopleClusters = merged
-        peopleRevision += 1
-        persistPeople()
-    }
-
-    private func persistPeople() {
-        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
-        var file = PeopleStore.load(dataRoot: root, libraryPath: path)
-        file.clusters = peopleClusters
-        try? PeopleStore.save(file, dataRoot: root, libraryPath: path)
     }
 
     private struct McpLaunch {
@@ -665,6 +641,90 @@ final class LibraryModel: ObservableObject {
         return cropped.image
     }
 
+    func renamePerson(_ id: String, name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        peopleClusters = VisionClusterer.rename(peopleClusters, id: id, name: trimmed)
+        if peopleFilter?.id == id {
+            peopleFilter?.name = trimmed
+        }
+        rememberPeople(["action": "rename", "id": id, "name": trimmed])
+    }
+
+    func hidePerson(_ id: String, hidden: Bool) {
+        peopleClusters = VisionClusterer.setHidden(peopleClusters, id: id, hidden: hidden)
+        if hidden, peopleFilter?.id == id {
+            closePerson()
+        }
+        rememberPeople(["action": "hide", "id": id, "hidden": hidden])
+    }
+
+    func favoritePerson(_ id: String, favorite: Bool) {
+        peopleClusters = VisionClusterer.setFavorite(peopleClusters, id: id, favorite: favorite)
+        if peopleFilter?.id == id {
+            peopleFilter?.favorite = favorite
+        }
+        rememberPeople(["action": "favorite", "id": id, "favorite": favorite])
+    }
+
+    func setKeyPhoto(_ id: String, path: String) {
+        peopleClusters = VisionClusterer.setKeyPhoto(peopleClusters, id: id, path: path)
+        if let cluster = peopleClusters.first(where: { $0.id == id }), peopleFilter?.id == id {
+            peopleFilter = PeopleFocus(cluster)
+        }
+        #if os(macOS)
+        let libraryPath = libraryURL?.path ?? ""
+        #else
+        let libraryPath = pairedMac?.libraryName ?? ""
+        #endif
+        if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty {
+            FaceThumbStore.remove(dataRoot: root, libraryPath: libraryPath, clusterID: id)
+        }
+        rememberPeople(["action": "key_photo", "id": id, "path": path])
+    }
+
+    func removePhoto(_ path: String, from id: String) {
+        peopleClusters = VisionClusterer.removeMember(peopleClusters, id: id, path: path)
+        if let cluster = peopleClusters.first(where: { $0.id == id }) {
+            if cluster.members.isEmpty {
+                peopleClusters = VisionClusterer.setHidden(peopleClusters, id: id, hidden: true)
+                if peopleFilter?.id == id {
+                    closePerson()
+                }
+            } else if peopleFilter?.id == id {
+                peopleFilter = PeopleFocus(cluster)
+            }
+        }
+        rememberPeople(["action": "remove_member", "id": id, "path": path])
+    }
+
+    func mergePerson(_ source: String, into target: String) {
+        guard let merged = VisionClusterer.merge(peopleClusters, source: source, into: target) else { return }
+        peopleClusters = merged
+        if peopleFilter?.id == source || peopleFilter?.id == target,
+           let cluster = merged.first(where: { $0.id == target }) {
+            peopleFilter = PeopleFocus(cluster)
+        }
+        rememberPeople(["action": "merge", "source": source, "into": target])
+    }
+
+    func dismissMerge(_ left: String, _ right: String) {
+        rejectedMergePairs.insert(VisionClusterer.pairKey(left, right))
+        rememberPeople(["action": "dismiss_merge", "source": left, "into": right])
+    }
+
+    private func rememberPeople(_ body: [String: Any]) {
+        peopleRevision += 1
+        #if os(macOS)
+        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
+        var file = PeopleStore.load(dataRoot: root, libraryPath: path)
+        file.clusters = peopleClusters
+        file.rejectedPairs = rejectedMergePairs.sorted()
+        try? PeopleStore.save(file, dataRoot: root, libraryPath: path)
+        #else
+        Task { await postPeople(body) }
+        #endif
+    }
+
     func clearPlaceFilter() {
         placeIDs = nil
     }
@@ -680,25 +740,6 @@ final class LibraryModel: ObservableObject {
     }
 
     #if !os(macOS)
-    func renamePerson(_ id: String, name: String) {
-        peopleClusters = VisionClusterer.rename(peopleClusters, id: id, name: name)
-        peopleRevision += 1
-        Task { await postPeople(["action": "rename", "id": id, "name": name]) }
-    }
-
-    func hidePerson(_ id: String, hidden: Bool) {
-        peopleClusters = VisionClusterer.setHidden(peopleClusters, id: id, hidden: hidden)
-        peopleRevision += 1
-        Task { await postPeople(["action": "hide", "id": id, "hidden": hidden]) }
-    }
-
-    func mergePerson(_ source: String, into target: String) {
-        guard let merged = VisionClusterer.merge(peopleClusters, source: source, into: target) else { return }
-        peopleClusters = merged
-        peopleRevision += 1
-        Task { await postPeople(["action": "merge", "source": source, "into": target]) }
-    }
-
     private func postPeople(_ body: [String: Any]) async {
         guard let paired = pairedMac,
               let request = RemoteLibraryRequest.updatePeople(base: paired.baseURL, token: paired.token, body: body)
@@ -713,11 +754,12 @@ final class LibraryModel: ObservableObject {
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
         else { return }
-        let loaded = PeopleStore.decode(data).clusters
-        if loaded != peopleClusters {
-            peopleClusters = loaded
+        let loaded = PeopleStore.decode(data)
+        if loaded.clusters != peopleClusters {
+            peopleClusters = loaded.clusters
             peopleRevision += 1
         }
+        rejectedMergePairs = Set(loaded.rejectedPairs)
     }
 
     func loadRemotePlaces(_ paired: PairedMac) async {

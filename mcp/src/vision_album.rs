@@ -31,9 +31,14 @@ pub fn load(home: &Path, library: &Path) -> Value {
 pub fn view(home: &Path, library: &Path) -> Value {
     let doc = load(home, library);
     let clusters = doc.get("clusters").cloned().unwrap_or_else(|| json!([]));
+    let rejected = doc
+        .get("rejected_merge_pairs")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
     json!({
         "version": 1,
         "clusters": clusters,
+        "rejected_merge_pairs": rejected,
     })
 }
 
@@ -43,6 +48,13 @@ pub fn apply(home: &Path, library: &Path, body: &Value) -> Result<Value, String>
     let mut doc = load(home, library);
     if doc.get("version").is_none() {
         doc = empty();
+    }
+    if action == "dismiss_merge" {
+        let source = required(body, "source")?;
+        let into = required(body, "into")?;
+        remember_rejection(&mut doc, source, into);
+        save(home, library, &doc)?;
+        return Ok(view(home, library));
     }
     let clusters = doc
         .get_mut("clusters")
@@ -127,10 +139,89 @@ pub fn apply(home: &Path, library: &Path, body: &Value) -> Result<Value, String>
             }
             clusters.remove(source_index);
         }
+        "favorite" => {
+            let id = required(body, "id")?;
+            let favorite = body
+                .get("favorite")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| "favorite must be true or false".to_string())?;
+            let cluster = find_mut(clusters, id)?;
+            cluster["favorite"] = json!(favorite);
+        }
+        "key_photo" => {
+            let id = required(body, "id")?;
+            let path = required(body, "path")?;
+            let cluster = find_mut(clusters, id)?;
+            let members = cluster
+                .get("members")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if !members.iter().any(|item| item.as_str() == Some(path)) {
+                return Err("that photo is not in this album".to_string());
+            }
+            cluster["cover_path"] = json!(path);
+            cluster["crop_x"] = json!(0);
+            cluster["crop_y"] = json!(0);
+            cluster["crop_w"] = json!(0);
+            cluster["crop_h"] = json!(0);
+        }
+        "remove_member" => {
+            let id = required(body, "id")?;
+            let path = required(body, "path")?;
+            let cluster = find_mut(clusters, id)?;
+            let members = cluster
+                .get("members")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let kept: Vec<Value> = members
+                .into_iter()
+                .filter(|item| item.as_str() != Some(path))
+                .collect();
+            let cover = cluster
+                .get("cover_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if cover == path {
+                let next = kept
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                cluster["cover_path"] = json!(next);
+                cluster["crop_x"] = json!(0);
+                cluster["crop_y"] = json!(0);
+                cluster["crop_w"] = json!(0);
+                cluster["crop_h"] = json!(0);
+            }
+            if kept.is_empty() {
+                cluster["hidden"] = json!(true);
+            }
+            cluster["members"] = json!(kept);
+        }
         _ => return Err("use rename, merge, or hide".to_string()),
     }
     save(home, library, &doc)?;
     Ok(view(home, library))
+}
+
+fn remember_rejection(doc: &mut Value, left: &str, right: &str) {
+    let key = if left < right {
+        format!("{left}|{right}")
+    } else {
+        format!("{right}|{left}")
+    };
+    let object = doc.as_object_mut();
+    let Some(object) = object else { return };
+    let list = object
+        .entry("rejected_merge_pairs")
+        .or_insert_with(|| json!([]));
+    if let Some(list) = list.as_array_mut() {
+        if !list.iter().any(|item| item.as_str() == Some(key.as_str())) {
+            list.push(json!(key));
+        }
+    }
 }
 
 fn empty() -> Value {
@@ -187,4 +278,67 @@ fn refuse_inside(library: &Path, home: &Path) -> Result<(), String> {
         return Err("Albumen keeps people and pets in its data folder".to_string());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_a_favorite_and_a_dismissed_pair_stay_in_the_data_folder() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!("albumen-people-home-{stamp}"));
+        let library = std::env::temp_dir().join(format!("albumen-people-lib-{stamp}"));
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&library);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        let path = file(&home, &library);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"processed":[],"clusters":[{"id":"a","kind":"person","name":"","hidden":false,"cover_path":"one.jpg","members":["one.jpg","two.jpg"],"centroid":[1.0,0.0]},{"id":"b","kind":"person","name":"Sam","hidden":false,"cover_path":"three.jpg","members":["three.jpg"],"centroid":[0.0,1.0]}]}"#,
+        )
+        .unwrap();
+        let named = apply(
+            &home,
+            &library,
+            &json!({"action": "rename", "id": "a", "name": "Ada"}),
+        )
+        .unwrap();
+        assert_eq!(named["clusters"][0]["name"], "Ada");
+        let favorite = apply(
+            &home,
+            &library,
+            &json!({"action": "favorite", "id": "a", "favorite": true}),
+        )
+        .unwrap();
+        assert_eq!(favorite["clusters"][0]["favorite"], true);
+        let keyed = apply(
+            &home,
+            &library,
+            &json!({"action": "key_photo", "id": "a", "path": "two.jpg"}),
+        )
+        .unwrap();
+        assert_eq!(keyed["clusters"][0]["cover_path"], "two.jpg");
+        let trimmed = apply(
+            &home,
+            &library,
+            &json!({"action": "remove_member", "id": "a", "path": "one.jpg"}),
+        )
+        .unwrap();
+        assert_eq!(trimmed["clusters"][0]["members"], json!(["two.jpg"]));
+        let dismissed = apply(
+            &home,
+            &library,
+            &json!({"action": "dismiss_merge", "source": "b", "into": "a"}),
+        )
+        .unwrap();
+        assert_eq!(dismissed["rejected_merge_pairs"], json!(["a|b"]));
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&library);
+    }
 }
