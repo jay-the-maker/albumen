@@ -94,10 +94,18 @@ final class LibraryCatalogTests: XCTestCase {
         guard case .resumable(let snapshot) = updates[0] else {
             return XCTFail("complete:false opens as the saved library")
         }
+        // Newest capture day first, then file name. The saved line order is not the grid order.
+        XCTAssertEqual(snapshot.photos.count, 3)
         XCTAssertEqual(
-            snapshot.photos.map(\.id),
+            Set(snapshot.photos.map(\.id)),
             ["roll/one.jpg", "roll/two.jpg", "roll/three.jpg"]
         )
+        XCTAssertEqual(snapshot.events.map(\.day), ["2020-01-03", "2020-01-02"])
+        XCTAssertEqual(
+            snapshot.photos.map(\.id),
+            ["roll/three.jpg", "roll/one.jpg", "roll/two.jpg"]
+        )
+        XCTAssertEqual(snapshot.photos(on: "2020-01-02").map(\.name), ["one.jpg", "two.jpg"])
     }
 
     func testACatchUpWalkDoesNotPublishASmallerList() {
