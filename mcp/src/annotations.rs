@@ -20,8 +20,10 @@ use crate::library_scan::library_key;
 pub struct Change {
     pub favorite: Option<bool>,
     pub rating: Option<u8>,
+    pub flagged: Option<bool>,
 }
 
+#[derive(Debug)]
 pub enum AnnoError {
     Status(u16, &'static str),
     Store,
@@ -53,15 +55,19 @@ pub fn update(
         json!({
             "favorite": false,
             "rating": null,
+            "flagged": false,
             "updated": Value::Null,
         })
     });
-    let write = change.favorite.is_some() || change.rating.is_some();
+    let write = change.favorite.is_some() || change.rating.is_some() || change.flagged.is_some();
     if let Some(favorite) = change.favorite {
         record["favorite"] = json!(favorite);
     }
     if let Some(rating) = change.rating {
         record["rating"] = json!(rating);
+    }
+    if let Some(flagged) = change.flagged {
+        record["flagged"] = json!(flagged);
     }
     if write {
         record["updated"] = json!(updated);
@@ -120,6 +126,10 @@ fn load_items(path: &Path) -> Result<Value, AnnoError> {
             .get("rating")
             .and_then(Value::as_u64)
             .and_then(|number| u8::try_from(number).ok().filter(|rating| *rating <= 5));
+        let flagged = record
+            .get("flagged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let updated = record
             .get("updated")
             .and_then(Value::as_str)
@@ -130,6 +140,7 @@ fn load_items(path: &Path) -> Result<Value, AnnoError> {
             json!({
                 "favorite": favorite,
                 "rating": rating,
+                "flagged": flagged,
                 "updated": updated,
             }),
         );
@@ -216,5 +227,58 @@ pub fn favorite_value(value: Option<&Value>) -> Result<Option<bool>, AnnoError> 
         None => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(AnnoError::Status(400, "favorite is true or false")),
+    }
+}
+
+pub fn flagged_value(value: Option<&Value>) -> Result<Option<bool>, AnnoError> {
+    match value {
+        None => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(AnnoError::Status(400, "flagged is true or false")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flag_sits_beside_a_favorite_and_an_older_file_still_opens() {
+        let home = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        fs::write(library.path().join("a.jpg"), b"synthetic").unwrap();
+        let file = annotations_file(home.path(), library.path()).unwrap();
+        dest::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            br#"{"version":1,"items":{"a.jpg":{"favorite":true,"rating":4,"updated":"2020-01-01T00:00:00Z"}}}"#,
+        )
+        .unwrap();
+        let listed = list(home.path(), library.path()).unwrap();
+        assert_eq!(listed["items"]["a.jpg"]["favorite"], true);
+        assert_eq!(listed["items"]["a.jpg"]["flagged"], false);
+        let saved = update(
+            home.path(),
+            library.path(),
+            "a.jpg",
+            Change {
+                favorite: None,
+                rating: None,
+                flagged: Some(true),
+            },
+            "2020-01-02T00:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(saved["favorite"], true);
+        assert_eq!(saved["rating"], 4);
+        assert_eq!(saved["flagged"], true);
+        let again = list(home.path(), library.path()).unwrap();
+        assert_eq!(again["items"]["a.jpg"]["flagged"], true);
+        assert_eq!(again["items"]["a.jpg"]["favorite"], true);
+        assert!(file.starts_with(home.path()));
+        assert_eq!(
+            fs::read(library.path().join("a.jpg")).unwrap(),
+            b"synthetic"
+        );
     }
 }

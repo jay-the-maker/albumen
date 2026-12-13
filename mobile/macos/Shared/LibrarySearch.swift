@@ -35,7 +35,7 @@ enum LibrarySearch {
         events.compactMap { event in
             let kept = photos(event.photos, marks: marks, query: query, albums: albums)
             if kept.isEmpty { return nil }
-            return LibraryEvent(day: event.day, photos: kept)
+            return LibraryEvent(id: event.id, day: event.day, title: event.title, photos: kept)
         }
     }
 

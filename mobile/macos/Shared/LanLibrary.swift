@@ -372,7 +372,8 @@ enum RemoteLibraryRequest {
         token: String,
         path: String,
         favorite: Bool?,
-        rating: Int?
+        rating: Int?,
+        flagged: Bool? = nil
     ) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/annotations") else { return nil }
         var request = URLRequest(url: url)
@@ -387,6 +388,32 @@ enum RemoteLibraryRequest {
         if let rating {
             body["rating"] = rating
         }
+        if let flagged {
+            body["flagged"] = flagged
+        }
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    static func events(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/events", token: token, timeout: 20)
+    }
+
+    static func albums(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/albums", token: token, timeout: 20)
+    }
+
+    static func smartAlbums(base: String, token: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/smart-albums", token: token, timeout: 20)
+    }
+
+    static func postJSON(base: String, token: String, path: String, body: [String: Any]) -> URLRequest? {
+        guard let url = endpoint(base: base, path: path) else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         return request
     }

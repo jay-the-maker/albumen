@@ -6,9 +6,10 @@ import Foundation
 struct PhotoMark: Equatable, Sendable {
     var favorite: Bool
     var rating: Int?
+    var flagged: Bool = false
     var updated: String
 
-    static let empty = PhotoMark(favorite: false, rating: nil, updated: "")
+    static let empty = PhotoMark(favorite: false, rating: nil, flagged: false, updated: "")
 }
 
 enum AnnotationError: Error, Equatable, Sendable {
@@ -38,7 +39,8 @@ enum AnnotationStore {
         libraryPath: String,
         relativePath: String,
         favorite: Bool?,
-        rating: Int?
+        rating: Int?,
+        flagged: Bool? = nil
     ) throws -> PhotoMark {
         if rejected(relativePath) {
             throw AnnotationError.path
@@ -57,7 +59,10 @@ enum AnnotationStore {
         if let rating {
             mark.rating = rating
         }
-        if favorite != nil || rating != nil {
+        if let flagged {
+            mark.flagged = flagged
+        }
+        if favorite != nil || rating != nil || flagged != nil {
             mark.updated = stamp(Date())
             items[relativePath] = mark
             try write(items, dataRoot: dataRoot, libraryPath: libraryPath)
@@ -89,8 +94,9 @@ enum AnnotationStore {
             guard let record = value as? [String: Any] else { continue }
             let favorite = record["favorite"] as? Bool ?? false
             let rating = intField(record["rating"]).flatMap { $0 >= 0 && $0 <= 5 ? $0 : nil }
+            let flagged = record["flagged"] as? Bool ?? false
             let updated = record["updated"] as? String ?? ""
-            items[path] = PhotoMark(favorite: favorite, rating: rating, updated: updated)
+            items[path] = PhotoMark(favorite: favorite, rating: rating, flagged: flagged, updated: updated)
         }
         return items
     }
@@ -110,6 +116,7 @@ enum AnnotationStore {
         for (path, mark) in items {
             var record: [String: Any] = [
                 "favorite": mark.favorite,
+                "flagged": mark.flagged,
                 "updated": mark.updated,
             ]
             if let rating = mark.rating {
@@ -161,6 +168,7 @@ enum AnnotationDecoder {
         let path = object["path"] as? String ?? ""
         guard !path.isEmpty else { return nil }
         let favorite = object["favorite"] as? Bool ?? false
+        let flagged = object["flagged"] as? Bool ?? false
         let rating: Int?
         if let number = object["rating"] as? Int {
             rating = number
@@ -170,6 +178,6 @@ enum AnnotationDecoder {
             rating = nil
         }
         let updated = object["updated"] as? String ?? ""
-        return (path, PhotoMark(favorite: favorite, rating: rating, updated: updated))
+        return (path, PhotoMark(favorite: favorite, rating: rating, flagged: flagged, updated: updated))
     }
 }

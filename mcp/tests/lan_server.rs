@@ -1652,3 +1652,137 @@ fn media_types_count_and_filter_an_older_catalog() {
     let missing = get(fix.server.port, "/v1/photos", Some(&token));
     assert_eq!(missing.status, 400, "{}", missing.text());
 }
+
+#[test]
+fn organize_routes_require_a_token_and_round_trip_in_the_data_folder() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    fs::write(fix.library.path().join("a.jpg"), b"synthetic").unwrap();
+    fs::write(fix.library.path().join("b.jpg"), b"synthetic").unwrap();
+    let before = snapshot(fix.library.path());
+    for path in [
+        "/v1/events",
+        "/v1/albums",
+        "/v1/smart-albums",
+        "/v1/smart-albums/matches?id=smart-1",
+    ] {
+        let open = get(fix.server.port, path, None);
+        assert_eq!(open.status, 401, "{path} {}", open.text());
+    }
+    let denied = post(
+        fix.server.port,
+        "/v1/events",
+        None,
+        &json!({"op": "merge", "sources": ["2020-01-01", "2020-01-02"]}).to_string(),
+    );
+    assert_eq!(denied.status, 401, "{}", denied.text());
+    let token = device_token(&fix);
+
+    let merged = post(
+        fix.server.port,
+        "/v1/events",
+        Some(&token),
+        &json!({"op": "merge", "sources": ["2020-01-02", "2020-01-01"]}).to_string(),
+    );
+    assert_eq!(merged.status, 200, "{}", merged.text());
+    assert_eq!(merged.json()["ops"][0]["op"], "merge");
+    assert_eq!(merged.json()["ops"][0]["id"], "e1");
+    let listed = get(fix.server.port, "/v1/events", Some(&token));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    assert_eq!(listed.json()["ops"][0]["sources"][0], "2020-01-02");
+    let again = get(fix.server.port, "/v1/events", Some(&token));
+    assert_eq!(again.body, listed.body);
+    let undone = post(
+        fix.server.port,
+        "/v1/events",
+        Some(&token),
+        &json!({"op": "undo"}).to_string(),
+    );
+    assert_eq!(undone.status, 200, "{}", undone.text());
+    assert!(undone.json()["ops"].as_array().unwrap().is_empty());
+
+    let created = post(
+        fix.server.port,
+        "/v1/albums",
+        Some(&token),
+        &json!({"op": "create", "name": "Picks"}).to_string(),
+    );
+    assert_eq!(created.status, 200, "{}", created.text());
+    let added = post(
+        fix.server.port,
+        "/v1/albums",
+        Some(&token),
+        &json!({"op": "add", "id": "album-1", "paths": ["a.jpg"]}).to_string(),
+    );
+    assert_eq!(added.status, 200, "{}", added.text());
+    assert_eq!(added.json()["albums"][0]["members"][0], "a.jpg");
+    assert_eq!(added.json()["albums"][0]["read_only"], false);
+    let albums = get(fix.server.port, "/v1/albums", Some(&token));
+    assert_eq!(albums.status, 200, "{}", albums.text());
+    assert_eq!(albums.json()["albums"][0]["name"], "Picks");
+
+    let flagged = post(
+        fix.server.port,
+        "/v1/annotations",
+        Some(&token),
+        &json!({"path": "a.jpg", "flagged": true}).to_string(),
+    );
+    assert_eq!(flagged.status, 200, "{}", flagged.text());
+    assert_eq!(flagged.json()["flagged"], true);
+    assert_eq!(flagged.json()["favorite"], false);
+
+    let smart = post(
+        fix.server.port,
+        "/v1/smart-albums",
+        Some(&token),
+        &json!({
+            "op": "create",
+            "name": "Flagged photos",
+            "match": "all",
+            "rules": [{"field": "flagged", "cmp": "eq", "value": "true"}]
+        })
+        .to_string(),
+    );
+    assert_eq!(smart.status, 200, "{}", smart.text());
+    assert_eq!(smart.json()["albums"][0]["id"], "smart-1");
+    let key = albumen_mcp::library_scan::library_key(fix.library.path());
+    let catalog = fix.home.path().join("catalog").join(&key);
+    fs::create_dir_all(&catalog).unwrap();
+    fs::write(
+        catalog.join("photos.jsonl"),
+        "{\"v\":1,\"count\":2,\"complete\":true}\n{\"path\":\"a.jpg\",\"name\":\"a.jpg\",\"day\":\"2020-01-01\",\"kind\":\"photo\"}\n{\"path\":\"b.jpg\",\"name\":\"b.jpg\",\"day\":\"2020-01-02\",\"kind\":\"photo\"}\n",
+    )
+    .unwrap();
+    let matches = get(
+        fix.server.port,
+        "/v1/smart-albums/matches?id=smart-1",
+        Some(&token),
+    );
+    assert_eq!(matches.status, 200, "{}", matches.text());
+    assert_eq!(matches.json()["matches"], json!(["a.jpg"]));
+    let cached = get(
+        fix.server.port,
+        "/v1/smart-albums/matches?id=smart-1",
+        Some(&token),
+    );
+    assert_eq!(cached.body, matches.body);
+
+    let events_file = fix
+        .home
+        .path()
+        .join("events-overrides")
+        .join(format!("{key}.json"));
+    let albums_file = fix
+        .home
+        .path()
+        .join("library-albums")
+        .join(format!("{key}.json"));
+    let smart_file = fix
+        .home
+        .path()
+        .join("smart-albums")
+        .join(format!("{key}.json"));
+    assert!(events_file.starts_with(fix.home.path()));
+    assert!(albums_file.is_file());
+    assert!(smart_file.is_file());
+    assert_eq!(snapshot(fix.library.path()), before);
+}

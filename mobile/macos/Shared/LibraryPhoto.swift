@@ -61,11 +61,22 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
 }
 
 struct LibraryEvent: Identifiable, Hashable, Sendable {
-    var id: String { day }
+    let id: String
     let day: String
+    let title: String
     let photos: [LibraryPhoto]
 
-    var title: String { day.isEmpty ? "No date" : day }
+    init(day: String, photos: [LibraryPhoto]) {
+        let id = day.isEmpty ? "undated" : day
+        self.init(id: id, day: day, title: day.isEmpty ? "No date" : day, photos: photos)
+    }
+
+    init(id: String, day: String, title: String, photos: [LibraryPhoto]) {
+        self.id = id
+        self.day = day
+        self.title = title
+        self.photos = photos
+    }
 
     var countLabel: String {
         PhotoCountText.line(photos.count, mixed: MediaKind.isMixed(photos))

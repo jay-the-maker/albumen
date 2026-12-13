@@ -14,13 +14,16 @@
 //! - `ALBUMEN_LAN_MAX_DEVICES` — paired device records, default 32.
 //! - `ALBUMEN_LAN_MAX_PAIRING_CODES` — outstanding one-time codes, default 8.
 //! - `ALBUMEN_LAN_MAX_CONNECTIONS` — simultaneous connections, default 64.
-//! - Request headers are limited to 16 KiB and request bodies to 64 KiB.
+//! - Request headers are limited to 16 KiB. Request bodies are limited to
+//!   64 KiB, except `POST /v1/events`, `POST /v1/albums`, and
+//!   `POST /v1/smart-albums`, which accept 1 MiB so a batch of photo ids fits.
 //! - A thumbnail served here is at most 480 pixels on the long edge.
 //!
 //! `ALBUMEN_LAN_PORT` pins the port. Otherwise the port in `lan-port.txt` is
 //! tried, then an ephemeral port. `ALBUMEN_LAN_ADVERTISE` is a comma-separated
 //! list of IPv4 addresses to publish instead of the machine's own interfaces.
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -235,6 +238,11 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         annotations: Mutex::new(()),
         places: Mutex::new(()),
         places_cache: Mutex::new(None),
+        organize: Mutex::new(()),
+        events_cache: Mutex::new(None),
+        albums_cache: Mutex::new(None),
+        smart_cache: Mutex::new(None),
+        smart_match_cache: Mutex::new(None),
     }))
 }
 
@@ -252,6 +260,20 @@ struct State {
     annotations: Mutex<()>,
     places: Mutex<()>,
     places_cache: Mutex<Option<(crate::geo::PlacesStamp, Arc<Vec<u8>>)>>,
+    organize: Mutex<()>,
+    events_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
+    albums_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
+    smart_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
+    smart_match_cache: Mutex<Option<(SmartMatchKey, Arc<Vec<u8>>)>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SmartMatchKey {
+    id: String,
+    catalog: crate::organize::OrganizeStamp,
+    annotations: crate::organize::OrganizeStamp,
+    people: crate::organize::OrganizeStamp,
+    smart: crate::organize::OrganizeStamp,
 }
 
 struct Records {
@@ -340,7 +362,8 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<State>)
         let _ = write_out(&mut stream, &out);
         return;
     }
-    let request = match buffer_body(&mut stream, preface) {
+    let limit = body_limit(&preface.method, &preface.target);
+    let request = match buffer_body(&mut stream, preface, limit) {
         Ok(request) => request,
         Err(status) => {
             let _ = write_out(&mut stream, &fail(status, "the request could not be read"));
@@ -425,8 +448,21 @@ fn read_preface(stream: &mut TcpStream) -> Result<Preface, u16> {
     })
 }
 
-fn buffer_body(stream: &mut TcpStream, mut preface: Preface) -> Result<Request, u16> {
-    if preface.content_length > BODY_LIMIT {
+fn body_limit(method: &str, target: &str) -> usize {
+    if method != "POST" {
+        return BODY_LIMIT;
+    }
+    let (path, _) = split_target(target);
+    let route = path.trim_end_matches('/');
+    if matches!(route, "/v1/events" | "/v1/albums" | "/v1/smart-albums") {
+        1024 * 1024
+    } else {
+        BODY_LIMIT
+    }
+}
+
+fn buffer_body(stream: &mut TcpStream, mut preface: Preface, limit: usize) -> Result<Request, u16> {
+    if preface.content_length > limit {
         return Err(413);
     }
     let mut body = std::mem::take(&mut preface.prefix);
@@ -490,9 +526,21 @@ fn dispatch(
             }
             originals_check(body, state, &device)
         }
-        "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
-        | "/v1/annotations" | "/v1/places" | "/v1/people" | "/v1/originals" | "/v1/media-types"
-        | "/v1/photos" => {
+        "/v1/library"
+        | "/v1/catalog"
+        | "/v1/thumb"
+        | "/v1/media"
+        | "/v1/sidecars"
+        | "/v1/annotations"
+        | "/v1/places"
+        | "/v1/people"
+        | "/v1/originals"
+        | "/v1/media-types"
+        | "/v1/photos"
+        | "/v1/events"
+        | "/v1/albums"
+        | "/v1/smart-albums"
+        | "/v1/smart-albums/matches" => {
             let device = match require_device(headers, state) {
                 Ok(device) => device,
                 Err(()) => return unauthorized(),
@@ -536,6 +584,13 @@ fn dispatch_library(
         ("/v1/sidecars", "GET") => sidecars(query, state),
         ("/v1/annotations", "GET") => annotations_get(state),
         ("/v1/annotations", "POST") => annotations_post(body, state),
+        ("/v1/events", "GET") => events_get(state),
+        ("/v1/events", "POST") => events_post(body, state),
+        ("/v1/albums", "GET") => albums_get(state),
+        ("/v1/albums", "POST") => albums_post(body, state),
+        ("/v1/smart-albums", "GET") => smart_get(state),
+        ("/v1/smart-albums", "POST") => smart_post(body, state),
+        ("/v1/smart-albums/matches", "GET") => smart_matches(query, state),
         ("/v1/places", "GET") => places_get(state),
         ("/v1/places", "POST") => places_backfill(body, state),
         ("/v1/people", "GET") => people_get(state),
@@ -546,6 +601,10 @@ fn dispatch_library(
         ("/v1/media-types", _) => fail(405, "media types use GET"),
         ("/v1/photos", _) => fail(405, "photos use GET"),
         ("/v1/annotations", _) => fail(405, "annotations use GET or POST"),
+        ("/v1/events", _) => fail(405, "events use GET or POST"),
+        ("/v1/albums", _) => fail(405, "albums use GET or POST"),
+        ("/v1/smart-albums", _) => fail(405, "smart albums use GET or POST"),
+        ("/v1/smart-albums/matches", _) => fail(405, "smart album matches use GET"),
         ("/v1/places", _) => fail(405, "places use GET or POST"),
         ("/v1/people", _) => fail(405, "people use GET or POST"),
         _ => fail(405, "this library route uses GET"),
@@ -982,6 +1041,15 @@ fn annotations_post(body: &[u8], state: &State) -> Out {
             return fail(500, "annotations could not be saved")
         }
     };
+    let flagged = match crate::annotations::flagged_value(value.get("flagged")) {
+        Ok(flagged) => flagged,
+        Err(crate::annotations::AnnoError::Status(status, message)) => {
+            return fail(status, message)
+        }
+        Err(crate::annotations::AnnoError::Store) => {
+            return fail(500, "annotations could not be saved")
+        }
+    };
     let rating = match crate::annotations::rating_value(value.get("rating")) {
         Ok(rating) => rating,
         Err(crate::annotations::AnnoError::Status(status, message)) => {
@@ -996,7 +1064,11 @@ fn annotations_post(body: &[u8], state: &State) -> Out {
         &state.home,
         &state.library,
         relative,
-        crate::annotations::Change { favorite, rating },
+        crate::annotations::Change {
+            favorite,
+            rating,
+            flagged,
+        },
         &rfc3339(now_secs()),
     ) {
         Ok(value) => json_out(200, value),
@@ -1107,6 +1179,353 @@ fn people_post(body: &[u8], state: &State) -> Out {
             fail(status, &err)
         }
     }
+}
+
+const EMPTY_EVENTS: &[u8] = b"{\"version\":1,\"next\":1,\"ops\":[]}\n";
+const EMPTY_ALBUMS: &[u8] = b"{\"version\":1,\"next\":1,\"albums\":[]}\n";
+const EMPTY_SMART: &[u8] = b"{\"version\":1,\"next\":1,\"albums\":[]}\n";
+
+fn events_get(state: &State) -> Out {
+    let Ok(path) = crate::organize::events_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps events in its data folder, outside the photo folder",
+        );
+    };
+    let bytes = cached_overlay(&state.events_cache, &path, EMPTY_EVENTS);
+    plain(200, "application/json", bytes)
+}
+
+fn events_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "events need JSON"),
+    };
+    let _guard = lock_organize(&state.organize);
+    let mut doc = match crate::organize::load_events(&state.home, &state.library) {
+        Ok(doc) => doc,
+        Err(err) if err.contains("data folder") => return fail(400, &err),
+        Err(_) => return fail(500, "events could not be read"),
+    };
+    if let Err(err) = crate::organize::apply_event_action(&mut doc, &value) {
+        return fail(400, &err);
+    }
+    if let Err(err) = crate::organize::save_events(&state.home, &state.library, &doc) {
+        if err.contains("data folder") {
+            return fail(400, &err);
+        }
+        return fail(500, "events could not be saved");
+    }
+    json_out(200, crate::organize::events_value(&doc))
+}
+
+fn albums_get(state: &State) -> Out {
+    let Ok(path) = crate::organize::albums_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps albums in its data folder, outside the photo folder",
+        );
+    };
+    let bytes = cached_overlay(&state.albums_cache, &path, EMPTY_ALBUMS);
+    plain(200, "application/json", bytes)
+}
+
+fn albums_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "albums need JSON"),
+    };
+    let _guard = lock_organize(&state.organize);
+    let mut book = match crate::organize::load_albums(&state.home, &state.library) {
+        Ok(book) => book,
+        Err(err) if err.contains("data folder") => return fail(400, &err),
+        Err(_) => return fail(500, "albums could not be read"),
+    };
+    let outcome = match crate::organize::apply_album_action(&mut book, &value, &state.library) {
+        Ok(outcome) => outcome,
+        Err(err) => return fail(400, &err),
+    };
+    if let Err(err) = crate::organize::save_albums(&state.home, &state.library, &book) {
+        if err.contains("data folder") {
+            return fail(400, &err);
+        }
+        return fail(500, "albums could not be saved");
+    }
+    let mut saved = crate::organize::albums_value(&book);
+    if let Some(map) = saved.as_object_mut() {
+        map.insert("skipped".to_string(), json!(outcome.skipped));
+        map.insert("reason".to_string(), json!(outcome.reason));
+        map.insert("imported".to_string(), json!(outcome.albums.len()));
+    }
+    json_out(200, saved)
+}
+
+fn smart_get(state: &State) -> Out {
+    let Ok(path) = crate::organize::smart_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps smart albums in its data folder, outside the photo folder",
+        );
+    };
+    let bytes = cached_overlay(&state.smart_cache, &path, EMPTY_SMART);
+    plain(200, "application/json", bytes)
+}
+
+fn smart_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "smart albums need JSON"),
+    };
+    let _guard = lock_organize(&state.organize);
+    let mut book = match crate::organize::load_smart(&state.home, &state.library) {
+        Ok(book) => book,
+        Err(err) if err.contains("data folder") => return fail(400, &err),
+        Err(_) => return fail(500, "smart albums could not be read"),
+    };
+    if let Err(err) = crate::organize::apply_smart_action(&mut book, &value) {
+        return fail(400, &err);
+    }
+    if let Err(err) = crate::organize::save_smart(&state.home, &state.library, &book) {
+        if err.contains("data folder") {
+            return fail(400, &err);
+        }
+        return fail(500, "smart albums could not be saved");
+    }
+    json_out(200, crate::organize::smart_value(&book))
+}
+
+fn smart_matches(query: &str, state: &State) -> Out {
+    let pairs = match parse_query(query) {
+        Ok(pairs) => pairs,
+        Err(()) => return fail(400, "smart album matches need an id"),
+    };
+    let id = pairs
+        .iter()
+        .find(|(key, _)| key == "id")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    if id.is_empty() {
+        return fail(400, "smart album matches need an id");
+    }
+    let Ok(smart_file) = crate::organize::smart_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps smart albums in its data folder, outside the photo folder",
+        );
+    };
+    let catalog = catalog_store(&state.home, &state.library);
+    let annotations = state.home.join("annotations").join(format!(
+        "{}.json",
+        crate::library_scan::library_key(&state.library)
+    ));
+    let people = crate::vision_album::file(&state.home, &state.library);
+    let key = SmartMatchKey {
+        id: id.clone(),
+        catalog: crate::organize::file_stamp(&catalog),
+        annotations: crate::organize::file_stamp(&annotations),
+        people: crate::organize::file_stamp(&people),
+        smart: crate::organize::file_stamp(&smart_file),
+    };
+    {
+        let cache = state
+            .smart_match_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((cached, bytes)) = cache.as_ref() {
+            if *cached == key {
+                return plain(200, "application/json", bytes.as_ref().clone());
+            }
+        }
+    }
+    let book = match crate::organize::load_smart(&state.home, &state.library) {
+        Ok(book) => book,
+        Err(_) => return fail(500, "smart albums could not be read"),
+    };
+    let Some(album) = book.albums.into_iter().find(|album| album.id == id) else {
+        return fail(404, "unknown smart album");
+    };
+    let matches = evaluate_smart_album(state, &album);
+    let value = json!({
+        "id": album.id,
+        "matches": matches,
+    });
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = state
+            .smart_match_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *cache = Some((key, shared));
+    }
+    plain(200, "application/json", bytes)
+}
+
+type OverlayCache = Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>;
+
+fn cached_overlay(slot: &OverlayCache, path: &Path, empty: &[u8]) -> Vec<u8> {
+    let stamp = crate::organize::file_stamp(path);
+    {
+        let cache = slot.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((cached, bytes)) = cache.as_ref() {
+            if *cached == stamp {
+                return bytes.as_ref().clone();
+            }
+        }
+    }
+    let bytes = if stamp.len == 0 {
+        empty.to_vec()
+    } else {
+        fs::read(path).unwrap_or_else(|_| empty.to_vec())
+    };
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = slot.lock().unwrap_or_else(|err| err.into_inner());
+        *cache = Some((stamp, shared));
+    }
+    bytes
+}
+
+fn lock_organize(organize: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    organize.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn catalog_store(home: &Path, library: &Path) -> PathBuf {
+    home.join("catalog")
+        .join(crate::library_scan::library_key(library))
+        .join("photos.jsonl")
+}
+
+fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> Vec<String> {
+    let marks = annotation_marks(&state.home, &state.library);
+    let people = people_names(&state.home, &state.library);
+    let path = catalog_store(&state.home, &state.library);
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(photo) = value.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if crate::library_file::relative_rejected(photo) {
+            continue;
+        }
+        let name = value.get("name").and_then(Value::as_str).unwrap_or(photo);
+        let day = value.get("day").and_then(Value::as_str).unwrap_or("");
+        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+        let media = media_list(value.get("media_types"));
+        let place = value
+            .get("place")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("place_name").and_then(Value::as_str))
+            .unwrap_or("");
+        let keywords = keyword_text(value.get("keywords"));
+        let text = format!("{name} {keywords}");
+        let (favorite, rating, flagged) = marks.get(photo).copied().unwrap_or((false, 0, false));
+        let people_line = people.get(photo).map(String::as_str).unwrap_or("");
+        let item = crate::organize::SmartItem {
+            kind,
+            media: &media,
+            day,
+            place,
+            people: people_line,
+            text: &text,
+            rating,
+            favorite,
+            flagged,
+        };
+        if !crate::organize::eval_smart(std::slice::from_ref(&item), album).is_empty() {
+            matches.push(photo.to_string());
+        }
+    }
+    matches
+}
+
+fn media_list(value: Option<&Value>) -> String {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for row in rows {
+        let Some(token) = row.as_str() else { continue };
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(token);
+    }
+    text
+}
+
+fn keyword_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(rows)) => rows
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn annotation_marks(home: &Path, library: &Path) -> HashMap<String, (bool, u8, bool)> {
+    let mut marks = HashMap::new();
+    let Ok(value) = crate::annotations::list(home, library) else {
+        return marks;
+    };
+    let Some(items) = value.get("items").and_then(Value::as_object) else {
+        return marks;
+    };
+    for (path, record) in items {
+        let favorite = record
+            .get("favorite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rating = record
+            .get("rating")
+            .and_then(Value::as_u64)
+            .and_then(|number| u8::try_from(number).ok())
+            .unwrap_or(0);
+        let flagged = record
+            .get("flagged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        marks.insert(path.clone(), (favorite, rating, flagged));
+    }
+    marks
+}
+
+fn people_names(home: &Path, library: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let doc = crate::vision_album::load(home, library);
+    let Some(clusters) = doc.get("clusters").and_then(Value::as_array) else {
+        return names;
+    };
+    for cluster in clusters {
+        let name = cluster.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let Some(members) = cluster.get("members").and_then(Value::as_array) else {
+            continue;
+        };
+        for member in members {
+            let Some(path) = member.as_str() else {
+                continue;
+            };
+            let entry = names.entry(path.to_string()).or_default();
+            if !entry.is_empty() {
+                entry.push('\n');
+            }
+            entry.push_str(name);
+        }
+    }
+    names
 }
 
 fn places_get(state: &State) -> Out {

@@ -84,7 +84,10 @@ final class BrowserStateTests: XCTestCase {
     }
 
     func testPairingSitsWithTheLibraryAndToolsSitInAdvanced() {
-        XCTAssertEqual(SidebarItem.librarySection, [.events, .photos, .places, .people, .favorites])
+        XCTAssertEqual(
+            SidebarItem.librarySection,
+            [.events, .photos, .places, .people, .favorites, .flagged]
+        )
         XCTAssertEqual(SidebarItem.advancedSection, [.agents, .diagnostics])
         XCTAssertEqual(SettingsTab.order.map(\.title), ["Devices", "Library", "Advanced"])
         XCTAssertEqual(PhotoCountText.line(266_903), "266,903 photos")

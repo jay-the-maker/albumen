@@ -24,6 +24,7 @@ let package = Package(
                 "DeviceRoles.swift",
                 "LanLibrary.swift",
                 "LibraryCatalogBuilder.swift",
+                "LibraryOrganize.swift",
                 "LibraryPhoto.swift",
                 "LibrarySearch.swift",
                 "MediaKind.swift",

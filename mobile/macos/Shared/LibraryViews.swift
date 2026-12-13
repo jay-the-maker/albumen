@@ -53,9 +53,17 @@ struct LibraryScreen: View {
     @State private var shownPhotos: [LibraryPhoto] = []
     @State private var shownEvents: [LibraryEvent] = []
     @State private var mediaExpanded = true
+    @State private var albumsExpanded = true
     @State private var mediaSlug: String?
     @State private var mediaCounts: [String: Int] = [:]
     @State private var mediaMixed = false
+    @State private var selectedEvents: Set<String> = []
+    @State private var selectedPhotos: Set<String> = []
+    @State private var renameTarget: String?
+    @State private var renameText = ""
+    @State private var showSmartEditor = false
+    @State private var showAlbumList = false
+    @State private var newAlbumName = ""
 
     private var filterQuery: LibrarySearch.Query {
         LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
@@ -79,7 +87,20 @@ struct LibraryScreen: View {
         if let mediaSlug {
             return MediaKind.filter(base, slug: mediaSlug)
         }
+        if collectionQuery.isActive {
+            return shownPhotos
+        }
         return base
+    }
+
+    private var collectionQuery: CollectionQuery {
+        CollectionQuery(
+            flaggedOnly: model.flaggedOnly,
+            albumFilter: model.albumID != nil,
+            albumMembers: model.selectedAlbum()?.members ?? [],
+            smartFilter: model.smartAlbumID != nil,
+            smartIDs: model.smartAlbumID == nil ? [] : model.smartMatches
+        )
     }
 
     private var gridEvents: [LibraryEvent] {
@@ -108,9 +129,19 @@ struct LibraryScreen: View {
         .task(id: filterToken) {
             await applyFilter()
         }
+        .sheet(isPresented: $showSmartEditor) {
+            SmartAlbumSheet(model: model)
+        }
+        .sheet(isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            renameSheet
+        }
         .task {
             while !Task.isCancelled {
                 await model.reloadMarks()
+                await model.reloadOrganize()
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
         }
@@ -179,6 +210,7 @@ struct LibraryScreen: View {
                         model.section = value
                         model.openDay = nil
                         model.favoritesOnly = false
+                        model.clearCollection()
                         model.showingPlaces = false
                         mediaSlug = nil
                     }
@@ -207,6 +239,19 @@ struct LibraryScreen: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                    Button(model.flaggedOnly ? "Photos" : "Flagged") {
+                        if model.flaggedOnly {
+                            model.clearCollection()
+                            model.section = .photos
+                        } else {
+                            model.showFlagged()
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    Button(showAlbumList ? "Photos" : "Albums") {
+                        showAlbumList.toggle()
+                    }
+                    .buttonStyle(.bordered)
                     Button(model.showingPeople ? "Photos" : "People") {
                         if model.showingPeople {
                             model.showingPeople = false
@@ -225,6 +270,8 @@ struct LibraryScreen: View {
                     placesScreen
                 } else if model.showingPeople {
                     PeopleScreen(model: model)
+                } else if showAlbumList {
+                    albumBrowser
                 } else {
                     grid
                 }
@@ -246,6 +293,30 @@ struct LibraryScreen: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button("Devices") { showDevices = true }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Menu("Edit") {
+                        if selectedEvents.count >= 2 {
+                            Button("Merge Events") {
+                                let ids = selectedEvents.sorted()
+                                selectedEvents = []
+                                Task { await model.mergeEvents(ids) }
+                            }
+                        }
+                        if let open = model.openDay, selectedPhotos.count == 1, let photo = selectedPhotos.first {
+                            Button("Split at Photo") {
+                                Task { await model.splitEvent(open, at: photo) }
+                            }
+                        }
+                        if selectedEvents.count == 1, let id = selectedEvents.first {
+                            Button("Rename Event") {
+                                renameTarget = "event:\(id)"
+                                renameText = model.eventTitle(id)
+                            }
+                        }
+                        Button("Undo") { Task { await model.undoOrganize() } }
+                            .disabled(model.eventDocument.ops.isEmpty)
+                    }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu("Library") {
@@ -283,6 +354,7 @@ struct LibraryScreen: View {
     }
 
     private var sidebar: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 4) {
             Text("LIBRARY")
                 .font(.caption.weight(.semibold))
@@ -294,8 +366,9 @@ struct LibraryScreen: View {
             placesButton()
             peopleButton()
             favoritesButton()
+            flaggedButton()
             mediaTypesSection
-            Spacer()
+            albumsSection
             #if os(macOS)
             VStack(alignment: .leading, spacing: 8) {
                 Text(PhotoCountText.line(model.catalog.photos.count, mixed: mediaMixed))
@@ -346,6 +419,7 @@ struct LibraryScreen: View {
             .padding(12)
             #endif
         }
+        }
         .frame(minWidth: 200, idealWidth: 230, maxWidth: 260)
         .background(AlbumenTheme.sidebar)
     }
@@ -356,6 +430,7 @@ struct LibraryScreen: View {
         return mediaSlug == nil && sidebarSelection.isHighlighted(item)
         #else
         return mediaSlug == nil && model.section == section && model.openDay == nil
+            && !model.flaggedOnly && model.albumID == nil && model.smartAlbumID == nil && !model.favoritesOnly
         #endif
     }
 
@@ -365,6 +440,7 @@ struct LibraryScreen: View {
             model.section = section
             model.openDay = nil
             model.favoritesOnly = false
+            model.clearCollection()
             model.showingPlaces = false
             model.showingPeople = false
             model.placeIDs = nil
@@ -397,6 +473,7 @@ struct LibraryScreen: View {
         return Button {
             model.placeIDs = nil
             model.openDay = nil
+            model.clearCollection()
             model.showingPlaces = true
             model.peopleFilter = nil
             mediaSlug = nil
@@ -428,6 +505,7 @@ struct LibraryScreen: View {
             model.showingPeople = true
             model.showingPlaces = false
             model.openDay = nil
+            model.clearCollection()
             model.peopleFilter = nil
             mediaSlug = nil
             #if os(macOS)
@@ -457,6 +535,7 @@ struct LibraryScreen: View {
         return Button {
             model.section = .photos
             model.openDay = nil
+            model.clearCollection()
             model.favoritesOnly = true
             model.peopleFilter = nil
             mediaSlug = nil
@@ -476,7 +555,190 @@ struct LibraryScreen: View {
         .padding(.horizontal, 8)
     }
 
+    private func flaggedButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.flagged)
+            #else
+            return model.flaggedOnly
+            #endif
+        }()
+        return Button {
+            model.showFlagged()
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.flagged)
+            #endif
+        } label: {
+            Label("Flagged", systemImage: on ? "flag.fill" : "flag")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private var albumsSection: some View {
+        DisclosureGroup(isExpanded: $albumsExpanded) {
+            Button {
+                Task {
+                    if let id = await model.createAlbum(named: "Untitled Album") {
+                        model.showAlbum(id)
+                        #if os(macOS)
+                        sidebarSelection.select(.albums)
+                        renameTarget = "album:\(id)"
+                        renameText = "Untitled Album"
+                        #endif
+                    }
+                }
+            } label: {
+                Label("New Album", systemImage: "plus")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(AlbumenTheme.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            ForEach(model.albumBook.userAlbums) { album in
+                albumRow(album)
+            }
+            Button {
+                    showSmartEditor = true
+                } label: {
+                    Label("New Smart Album", systemImage: "slider.horizontal.3")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(AlbumenTheme.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            ForEach(model.smartBook.albums) { album in
+                smartRow(album)
+            }
+            importedGroup("Takeout", source: "takeout")
+            importedGroup("Photos Library", source: "photos-library")
+            #if os(macOS)
+            Button("Import Album Export…") { importTakeout() }
+                .buttonStyle(.plain)
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            Button("Import Photos Library…") { importPhotosLibrary() }
+                .buttonStyle(.plain)
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            #endif
+        } label: {
+            Text("ALBUMS")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.mute)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+    }
+
+    private func albumRow(_ album: LibraryAlbum) -> some View {
+        let on = model.albumID == album.id
+        return Button {
+            model.showAlbum(album.id)
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.albums)
+            #endif
+        } label: {
+            HStack {
+                Label(album.name, systemImage: album.readOnly ? "square.stack" : "rectangle.stack")
+                Spacer(minLength: 4)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+            .background(on ? AlbumenTheme.select : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !album.readOnly {
+                Button("Rename") {
+                    renameTarget = "album:\(album.id)"
+                    renameText = album.name
+                }
+                Button("Delete Album") { Task { await model.deleteAlbum(album.id) } }
+            }
+        }
+    }
+
+    private func smartRow(_ album: SmartAlbum) -> some View {
+        let on = model.smartAlbumID == album.id
+        return Button {
+            model.showSmartAlbum(album.id)
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.albums)
+            #endif
+        } label: {
+            Label(album.name, systemImage: "sparkles")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            #if os(macOS)
+            Button("Edit Rules") {
+                model.showSmartAlbum(album.id)
+                showSmartEditor = true
+            }
+            #endif
+            Button("Delete Smart Album") { Task { await model.deleteSmartAlbum(album.id) } }
+        }
+    }
+
+    @ViewBuilder
+    private func importedGroup(_ title: String, source: String) -> some View {
+        let rows = model.albumBook.imported(from: source)
+        if !rows.isEmpty {
+            Text(title.uppercased())
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+            ForEach(rows) { album in
+                albumRow(album)
+            }
+        }
+    }
+
     #if os(macOS)
+    private func importTakeout() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await model.importTakeout(from: url) }
+    }
+
+    private func importPhotosLibrary() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await model.importPhotosLibrary(from: url) }
+    }
+
     private func macButton(_ title: String, system: String, item: SidebarItem) -> some View {
         let on = sidebarSelection.isHighlighted(item)
         return Button {
@@ -581,7 +843,7 @@ struct LibraryScreen: View {
         #if os(macOS)
         Group {
             switch sidebarSelection.item {
-            case .events, .photos, .favorites:
+            case .events, .photos, .favorites, .flagged, .albums:
                 VStack(alignment: .leading, spacing: 0) {
                     titleBar
                     grid
@@ -611,18 +873,82 @@ struct LibraryScreen: View {
     @ViewBuilder
     private var grid: some View {
         if showsEvents {
-            EventGrid(events: gridEvents, thumbs: model.thumbs) { event in
-                model.openDay = event.day
-            }
+            EventGrid(
+                events: gridEvents,
+                thumbs: model.thumbs,
+                selected: selectedEvents,
+                open: { event in
+                    model.openDay = event.id
+                    selectedPhotos = []
+                },
+                toggle: { event in
+                    if selectedEvents.contains(event.id) {
+                        selectedEvents.remove(event.id)
+                    } else {
+                        selectedEvents.insert(event.id)
+                    }
+                },
+                dropPhotos: { event, paths in
+                    Task { await model.movePhotos(paths, to: event.id) }
+                },
+                dropEvent: { target, source in
+                    Task { await reorder(source, before: target.id) }
+                }
+            )
         } else {
             VStack(spacing: 0) {
                 if let focus = model.peopleFilter, sizeClass != .compact {
                     MergeSuggestionBanner(model: model, focus: focus)
                 }
+                if let smart = model.selectedSmartAlbum() {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(smart.matchAll ? "All of these rules" : "Any of these rules")
+                        ForEach(Array(smart.rules.enumerated()), id: \.offset) { _, rule in
+                            Text(rule.summary)
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
+                #if os(macOS)
+                if model.openDay != nil {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(model.events) { event in
+                                Text(event.title)
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(event.id == model.openDay ? AlbumenTheme.select : AlbumenTheme.line)
+                                    .clipShape(Capsule())
+                                    .dropDestination(for: String.self) { items, _ in
+                                        let paths = items.flatMap { item in
+                                            item.split(separator: "\n").compactMap { line -> String? in
+                                                let text = String(line)
+                                                guard text.hasPrefix("photo:") else { return nil }
+                                                return String(text.dropFirst(6))
+                                            }
+                                        }
+                                        guard !paths.isEmpty, event.id != model.openDay else { return false }
+                                        Task { await model.movePhotos(paths, to: event.id) }
+                                        return true
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                }
+                #endif
                 PhotoGrid(
                     photos: gridPhotos,
                     thumbs: model.thumbs,
                     favoriteIDs: favoriteIDs,
+                    flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
+                    selected: selectedPhotos,
                     emptyText: model.busy && gridPhotos.isEmpty
                         ? "Loading photos…"
                         : (mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet."),
@@ -635,8 +961,26 @@ struct LibraryScreen: View {
                         if let id = model.peopleFilter?.id {
                             model.removePhoto(photo.id, from: id)
                         }
+                    },
+                    togglePhoto: { photo in
+                        if selectedPhotos.contains(photo.id) {
+                            selectedPhotos.remove(photo.id)
+                        } else {
+                            selectedPhotos.insert(photo.id)
+                        }
                     }
                 ) { photo in
+                    #if os(macOS)
+                    if NSEvent.modifierFlags.contains(.command) {
+                        if selectedPhotos.contains(photo.id) {
+                            selectedPhotos.remove(photo.id)
+                        } else {
+                            selectedPhotos.insert(photo.id)
+                        }
+                        return
+                    }
+                    #endif
+                    selectedPhotos = [photo.id]
                     model.viewer = photo
                 }
             }
@@ -665,6 +1009,40 @@ struct LibraryScreen: View {
                 Button("Events") { model.openDay = nil }
                     .buttonStyle(.bordered)
             }
+            if selectedEvents.count >= 2 {
+                Button("Merge") {
+                    let ids = selectedEvents.sorted()
+                    selectedEvents = []
+                    Task { await model.mergeEvents(ids) }
+                }
+                .buttonStyle(.bordered)
+            }
+            if let open = model.openDay, selectedPhotos.count == 1, let photo = selectedPhotos.first {
+                Button("Split") {
+                    Task { await model.splitEvent(open, at: photo) }
+                }
+                .buttonStyle(.bordered)
+            }
+            if selectedEvents.count == 1, let id = selectedEvents.first {
+                Button("Rename") {
+                    renameTarget = "event:\(id)"
+                    renameText = model.eventTitle(id)
+                }
+                .buttonStyle(.bordered)
+            }
+            #if os(macOS)
+            if !model.eventDocument.ops.isEmpty {
+                Button("Undo") { Task { await model.undoOrganize() } }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .buttonStyle(.bordered)
+            }
+            Button("Flag") { flagSelection() }
+                .keyboardShortcut(".", modifiers: [])
+                .buttonStyle(.bordered)
+                .opacity(0.01)
+                .frame(width: 1, height: 1)
+                .accessibilityHidden(true)
+            #endif
             if model.peopleFilter == nil {
                 Text(title)
                     .font(.headline)
@@ -682,10 +1060,13 @@ struct LibraryScreen: View {
     }
 
     private var showsEvents: Bool {
+        let blocked = mediaSlug != nil || model.peopleFilter != nil || model.openDay != nil
+            || model.favoritesOnly || model.flaggedOnly || model.albumID != nil || model.smartAlbumID != nil
+        if blocked { return false }
         #if os(macOS)
-        return mediaSlug == nil && model.peopleFilter == nil && sidebarSelection.item == .events && model.openDay == nil
+        return sidebarSelection.item == .events
         #else
-        return mediaSlug == nil && model.peopleFilter == nil && model.section == .events && model.openDay == nil && !model.favoritesOnly
+        return model.section == .events
         #endif
     }
 
@@ -694,7 +1075,16 @@ struct LibraryScreen: View {
             return focus.name.isEmpty ? "Unnamed" : focus.name
         }
         if let day = model.openDay {
-            return day.isEmpty ? "No date" : day
+            return model.eventTitle(day)
+        }
+        if model.flaggedOnly {
+            return "Flagged"
+        }
+        if let album = model.selectedAlbum() {
+            return album.name
+        }
+        if let album = model.selectedSmartAlbum() {
+            return album.name
         }
         if model.placeIDs != nil {
             let count = model.placeIDs?.count ?? 0
@@ -711,6 +1101,117 @@ struct LibraryScreen: View {
         #else
         return model.section == .events ? "Events" : "Photos"
         #endif
+    }
+
+    private var albumBrowser: some View {
+        List {
+            Section("Albums") {
+                ForEach(model.albumBook.userAlbums) { album in
+                    Button(album.name) {
+                        model.showAlbum(album.id)
+                        showAlbumList = false
+                    }
+                }
+                TextField("New album", text: $newAlbumName)
+                Button("Create Album") {
+                    let name = newAlbumName
+                    newAlbumName = ""
+                    Task {
+                        if let id = await model.createAlbum(named: name.isEmpty ? "Untitled Album" : name) {
+                            model.showAlbum(id)
+                            showAlbumList = false
+                        }
+                    }
+                }
+            }
+            Section("Smart Albums") {
+                ForEach(model.smartBook.albums) { album in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button(album.name) {
+                            model.showSmartAlbum(album.id)
+                            showAlbumList = false
+                        }
+                        Text(album.matchAll ? "All of these rules" : "Any of these rules")
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                        ForEach(Array(album.rules.enumerated()), id: \.offset) { _, rule in
+                            Text(rule.summary)
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                        }
+                    }
+                }
+                Button("New Smart Album") { showSmartEditor = true }
+            }
+            let takeout = model.albumBook.imported(from: "takeout")
+            if !takeout.isEmpty {
+                Section("Takeout") {
+                    ForEach(takeout) { album in
+                        Button(album.name) {
+                            model.showAlbum(album.id)
+                            showAlbumList = false
+                        }
+                    }
+                }
+            }
+            let photos = model.albumBook.imported(from: "photos-library")
+            if !photos.isEmpty {
+                Section("Photos Library") {
+                    ForEach(photos) { album in
+                        Button(album.name) {
+                            model.showAlbum(album.id)
+                            showAlbumList = false
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(AlbumenTheme.canvas)
+    }
+
+    private var renameSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename")
+                .font(.headline)
+            TextField("Name", text: $renameText)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("Cancel") { renameTarget = nil }
+                Spacer()
+                Button("Save") {
+                    let text = renameText
+                    let target = renameTarget
+                    renameTarget = nil
+                    Task {
+                        if let target, target.hasPrefix("event:") {
+                            await model.renameEvent(String(target.dropFirst(6)), title: text)
+                        } else if let target, target.hasPrefix("album:") {
+                            await model.renameAlbum(String(target.dropFirst(6)), name: text)
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 280)
+        .background(AlbumenTheme.canvas)
+    }
+
+    private func flagSelection() {
+        let ids = selectedPhotos
+        let photo = model.viewer ?? model.photos.first { ids.contains($0.id) }
+        guard let photo else { return }
+        Task { await model.toggleFlag(photo) }
+    }
+
+    private func reorder(_ source: String, before target: String) async {
+        var ids = model.events.map(\.id)
+        guard let from = ids.firstIndex(of: source), let to = ids.firstIndex(of: target), from != to else { return }
+        let id = ids.remove(at: from)
+        ids.insert(id, at: to)
+        await model.reorderEvents(ids)
     }
 
     private var searchRow: some View {
@@ -737,12 +1238,13 @@ struct LibraryScreen: View {
     }
 
     private var filterToken: String {
-        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")"
+        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
     }
 
     private func applyFilter() async {
         let query = filterQuery
-        guard query.isActive else {
+        let collection = collectionQuery
+        guard query.isActive || collection.isActive else {
             shownPhotos = []
             shownEvents = []
             return
@@ -753,10 +1255,20 @@ struct LibraryScreen: View {
         let marks = model.annotations
         let albums = VisionClusterer.albums(from: model.peopleClusters)
         let filtered = await Task.detached(priority: .userInitiated) {
-            (
-                LibrarySearch.photos(photos, marks: marks, query: query, albums: albums),
-                LibrarySearch.events(events, marks: marks, query: query, albums: albums)
-            )
+            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums)
+            let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums)
+            if collection.flaggedOnly {
+                photos = photos.filter { marks[$0.id]?.flagged == true }
+            }
+            if !collection.albumMembers.isEmpty || collection.albumFilter {
+                let match = AlbumMatch(members: collection.albumMembers)
+                photos = photos.filter { match.contains(id: $0.id, name: $0.name) }
+            }
+            if collection.smartFilter {
+                let ids = Set(collection.smartIDs)
+                photos = photos.filter { ids.contains($0.id) }
+            }
+            return (photos, events)
         }.value
         shownPhotos = filtered.0
         shownEvents = filtered.1
@@ -783,7 +1295,11 @@ struct EventGrid: View {
     /// Passed through to each tile. The grid itself does not watch thumbnail
     /// updates, so a new preview does not diff the whole library.
     let thumbs: ThumbnailStore
+    var selected: Set<String> = []
     let open: (LibraryEvent) -> Void
+    var toggle: ((LibraryEvent) -> Void)?
+    var dropPhotos: ((LibraryEvent, [String]) -> Void)?
+    var dropEvent: ((LibraryEvent, String) -> Void)?
 
     private let columns = [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 16)]
 
@@ -797,10 +1313,45 @@ struct EventGrid: View {
             } else {
                 LazyVGrid(columns: columns, spacing: 22) {
                     ForEach(events) { event in
-                        Button { open(event) } label: {
+                        Button {
+                            #if os(macOS)
+                            if NSEvent.modifierFlags.contains(.command) {
+                                toggle?(event)
+                                return
+                            }
+                            #endif
+                            open(event)
+                        } label: {
                             EventTile(event: event, thumbs: thumbs)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(selected.contains(event.id) ? AlbumenTheme.select : Color.clear, lineWidth: 3)
+                                )
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(selected.contains(event.id) ? "Deselect" : "Select") { toggle?(event) }
+                        }
+                        #if os(macOS)
+                        .draggable("event:\(event.id)")
+                        .dropDestination(for: String.self) { items, _ in
+                            var photos: [String] = []
+                            var movedEvent: String?
+                            for item in items {
+                                for line in item.split(separator: "\n") {
+                                    let text = String(line)
+                                    if text.hasPrefix("photo:") {
+                                        photos.append(String(text.dropFirst(6)))
+                                    } else if text.hasPrefix("event:") {
+                                        movedEvent = String(text.dropFirst(6))
+                                    }
+                                }
+                            }
+                            if !photos.isEmpty { dropPhotos?(event, photos) }
+                            if let movedEvent, movedEvent != event.id { dropEvent?(event, movedEvent) }
+                            return !photos.isEmpty || movedEvent != nil
+                        }
+                        #endif
                     }
                 }
                 .padding(20)
@@ -859,6 +1410,9 @@ struct PhotoGrid: View {
     /// updates, so a new preview does not diff the whole library.
     let thumbs: ThumbnailStore
     var favoriteIDs: Set<String> = []
+    var flaggedIDs: Set<String> = []
+    var selected: Set<String> = []
+    var togglePhoto: ((LibraryPhoto) -> Void)?
     var emptyText = "No photos to show."
     var setKeyPhoto: ((LibraryPhoto) -> Void)?
     var removeFromPerson: ((LibraryPhoto) -> Void)?
@@ -877,10 +1431,22 @@ struct PhotoGrid: View {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(photos) { photo in
                         Button { open(photo) } label: {
-                            PhotoTile(photo: photo, thumbs: thumbs, favorite: favoriteIDs.contains(photo.id))
+                            PhotoTile(
+                                photo: photo,
+                                thumbs: thumbs,
+                                favorite: favoriteIDs.contains(photo.id),
+                                flagged: flaggedIDs.contains(photo.id),
+                                selected: selected.contains(photo.id)
+                            )
                         }
                         .buttonStyle(.plain)
+                        #if os(macOS)
+                        .draggable(photoDrag(photo))
+                        #endif
                         .contextMenu {
+                            if let togglePhoto {
+                                Button(selected.contains(photo.id) ? "Deselect" : "Select") { togglePhoto(photo) }
+                            }
                             if let setKeyPhoto {
                                 Button("Set as Key Photo") { setKeyPhoto(photo) }
                             }
@@ -895,12 +1461,21 @@ struct PhotoGrid: View {
         }
         .background(AlbumenTheme.canvas)
     }
+
+    private func photoDrag(_ photo: LibraryPhoto) -> String {
+        if selected.contains(photo.id), selected.count > 1 {
+            return selected.map { "photo:\($0)" }.joined(separator: "\n")
+        }
+        return "photo:\(photo.id)"
+    }
 }
 
 struct PhotoTile: View {
     let photo: LibraryPhoto
     @ObservedObject var thumbs: ThumbnailStore
     var favorite = false
+    var flagged = false
+    var selected = false
 
     var body: some View {
         VStack(spacing: 6) {
@@ -933,18 +1508,29 @@ struct PhotoTile: View {
                 MediaBadges(photo: photo)
                     .padding(6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-                if favorite {
-                    Image(systemName: "heart.fill")
-                        .font(.caption)
-                        .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
-                        .padding(6)
+                HStack(spacing: 4) {
+                    if flagged {
+                        Image(systemName: "flag.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.95, green: 0.62, blue: 0.28))
+                    }
+                    if favorite {
+                        Image(systemName: "heart.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
+                    }
                 }
+                .padding(6)
             }
             Text(photo.stamp)
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
                 .lineLimit(1)
         }
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .stroke(selected ? AlbumenTheme.select : Color.clear, lineWidth: 2)
+        )
         .task(id: photo.id) {
             await thumbs.loadThumb(photo)
         }
@@ -1151,6 +1737,13 @@ struct PhotoViewer: View {
                 Image(systemName: model.isFavorite(photo) ? "heart.fill" : "heart")
             }
             .buttonStyle(.bordered)
+            Button {
+                Task { await model.toggleFlag(photo) }
+            } label: {
+                Image(systemName: model.isFlagged(photo) ? "flag.fill" : "flag")
+            }
+            .buttonStyle(.bordered)
+            .help("Flag")
             ForEach(1...5, id: \.self) { star in
                 Button {
                     Task { await model.setRating(photo, star) }
@@ -2741,5 +3334,92 @@ struct DevicesRolesSheet: View {
             return (status.loopbackBase, status.adminToken)
         }
         return nil
+    }
+}
+
+struct SmartAlbumSheet: View {
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var matchAll = true
+    @State private var field = "rating"
+    @State private var value = "4"
+    @State private var fromDay = "2020-01-01"
+    @State private var toDay = "2020-12-31"
+    @State private var rules: [SmartRule] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Smart Album")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            TextField("Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+            Picker("Match", selection: $matchAll) {
+                Text("All rules").tag(true)
+                Text("Any rule").tag(false)
+            }
+            .pickerStyle(.segmented)
+            Picker("Field", selection: $field) {
+                ForEach(SmartRules.fields, id: \.self) { item in
+                    Text(item).tag(item)
+                }
+            }
+            if field == "date" {
+                TextField("From", text: $fromDay)
+                TextField("To", text: $toDay)
+            } else {
+                TextField("Value", text: $value)
+            }
+            Button("Add Rule") {
+                if let rule = makeRule() { rules.append(rule) }
+            }
+            ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
+                Text(rule.summary)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            #if os(iOS)
+            Text("A smart album stores its rules. This iPhone shows them and can add a new one.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            #endif
+            HStack {
+                Button("Cancel") { dismiss() }
+                Spacer()
+                Button("Create") {
+                    var draft = rules
+                    if draft.isEmpty, let rule = makeRule() { draft = [rule] }
+                    let albumName = name
+                    let all = matchAll
+                    Task {
+                        await model.createSmartAlbum(name: albumName, matchAll: all, rules: draft)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 360)
+        .background(AlbumenTheme.canvas)
+    }
+
+    private func makeRule() -> SmartRule? {
+        let rule: SmartRule
+        switch field {
+        case "rating":
+            rule = SmartRule(field: "rating", cmp: "gte", value: value, from: "", to: "")
+        case "favorite", "flagged":
+            let flag = value == "false" ? "false" : "true"
+            rule = SmartRule(field: field, cmp: "eq", value: flag, from: "", to: "")
+        case "date":
+            rule = SmartRule(field: "date", cmp: "range", value: "", from: fromDay, to: toDay)
+        case "media":
+            rule = SmartRule(field: "media", cmp: "eq", value: value, from: "", to: "")
+        default:
+            rule = SmartRule(field: field, cmp: "contains", value: value, from: "", to: "")
+        }
+        return SmartRules.valid(rule) ? rule : nil
     }
 }

@@ -84,12 +84,14 @@ enum SidebarItem: String, Equatable, CaseIterable {
     case places
     case people
     case favorites
+    case flagged
+    case albums
     case pair
     case agents
     case diagnostics
 
     /// The library views that stay in the sidebar.
-    static let librarySection: [SidebarItem] = [.events, .photos, .places, .people, .favorites]
+    static let librarySection: [SidebarItem] = [.events, .photos, .places, .people, .favorites, .flagged]
 
     /// Agent and diagnostic tools, kept in Settings.
     static let advancedSection: [SidebarItem] = [.agents, .diagnostics]

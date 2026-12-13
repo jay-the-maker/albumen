@@ -24,6 +24,7 @@ pub mod media_kind;
 pub mod metadata;
 pub mod mount;
 mod notes;
+pub mod organize;
 pub mod page;
 mod paths;
 mod people;
