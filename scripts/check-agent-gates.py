@@ -915,6 +915,10 @@ def self_test() -> None:
         ["bash", str(ROOT / "scripts" / "test-apple.sh"), "--self-test"],
         check=True,
     )
+    subprocess.run(
+        ["bash", str(ROOT / "scripts" / "macos-readonly-sandbox.sh"), "--self-test"],
+        check=True,
+    )
     print("check-agent-gates self-test ok")
 
 
