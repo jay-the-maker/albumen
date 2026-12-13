@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import CoreGraphics
 import Foundation
 #if os(macOS)
 import Darwin
@@ -638,7 +639,12 @@ final class LibraryModel: ObservableObject {
             ?? catalog.photos.first { focus.members.contains($0.id) }
         guard let photo else { return nil }
         await thumbs.loadThumb(photo)
-        let source = thumbs.image(for: photo.id) ?? await thumbs.fullImage(photo)
+        let source: CGImage?
+        if let cached = thumbs.image(for: photo.id) {
+            source = cached
+        } else {
+            source = await thumbs.fullImage(photo)
+        }
         guard let source else { return nil }
         let box = FaceImageBox(source)
         let cropX = focus.cropX
