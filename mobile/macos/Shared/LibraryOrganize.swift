@@ -561,6 +561,7 @@ enum PhotosLibraryAlbums {
     }
 
     private static func rows(_ database: URL, _ sql: String) -> [[String]] {
+        #if os(macOS)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
         process.arguments = [
@@ -585,6 +586,9 @@ enum PhotosLibraryAlbums {
         return text.split(whereSeparator: \.isNewline).map { line in
             line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
         }
+        #else
+        return []
+        #endif
     }
 }
 
@@ -823,7 +827,8 @@ enum SmartRules {
     private static func textContains(_ haystack: String, _ needle: [UInt8]) -> Bool {
         if needle.isEmpty { return false }
         return needle.withUnsafeBufferPointer { needleBuf in
-            haystack.withUTF8 { raw in
+            var haystack = haystack
+            return haystack.withUTF8 { raw in
                 let span = trimmed(raw)
                 return containsFolded(span, needleBuf)
             }
@@ -832,7 +837,8 @@ enum SmartRules {
 
     private static func textEquals(_ haystack: String, _ needle: [UInt8]) -> Bool {
         needle.withUnsafeBufferPointer { needleBuf in
-            haystack.withUTF8 { raw in
+            var haystack = haystack
+            return haystack.withUTF8 { raw in
                 let span = trimmed(raw)
                 return equalsFolded(span, needleBuf)
             }
@@ -890,7 +896,8 @@ enum SmartRules {
     private static func mediaMatches(_ kind: String, _ media: String, _ needle: [UInt8]) -> Bool {
         if textEquals(kind, needle) { return true }
         return needle.withUnsafeBufferPointer { needleBuf in
-            media.withUTF8 { raw in
+            var media = media
+            return media.withUTF8 { raw in
                 var start = 0
                 var index = 0
                 while index <= raw.count {
@@ -912,7 +919,8 @@ enum SmartRules {
     private static func personMatches(_ people: String, _ needle: [UInt8], equals: Bool) -> Bool {
         if needle.isEmpty { return false }
         return needle.withUnsafeBufferPointer { needleBuf in
-            people.withUTF8 { raw in
+            var people = people
+            return people.withUTF8 { raw in
                 var start = 0
                 var index = 0
                 while index <= raw.count {
