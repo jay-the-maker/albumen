@@ -399,7 +399,7 @@ fn read_exiftool(
             .arg("largefilesupport=1")
             .args(chunk)
             .output()
-            .map_err(|err| format!("exiftool is required to search metadata: {err}"))?;
+            .map_err(|err| albumen_ingest::exiftool_missing_message(&err))?;
         if !output.status.success() {
             return Err(format!(
                 "exiftool failed: {}",
@@ -855,15 +855,10 @@ mod tests {
     }
 
     fn skip_without_exiftool() -> bool {
-        let present = std::process::Command::new("exiftool")
-            .arg("-ver")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-        if !present {
-            eprintln!("skipping: exiftool is not on PATH. Run scripts/install-exiftool.sh");
-        }
-        !present
+        !matches!(
+            albumen_ingest::exiftool_gate(),
+            albumen_ingest::ExiftoolGate::Run
+        )
     }
 
     fn list_files(root: &Path) -> Vec<String> {
