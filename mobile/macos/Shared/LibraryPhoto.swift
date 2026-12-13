@@ -14,6 +14,10 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
     var latitude: Double?
     var longitude: Double?
     var placeName: String?
+    var kind: String
+    var mediaTypes: [String]
+    var pixelWidth: Int?
+    var pixelHeight: Int?
 
     init(
         id: String,
@@ -24,7 +28,11 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
         assetLocalID: String?,
         latitude: Double? = nil,
         longitude: Double? = nil,
-        placeName: String? = nil
+        placeName: String? = nil,
+        kind: String = "photo",
+        mediaTypes: [String] = [],
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil
     ) {
         self.id = id
         self.name = name
@@ -35,6 +43,10 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
         self.latitude = latitude
         self.longitude = longitude
         self.placeName = placeName
+        self.kind = kind
+        self.mediaTypes = mediaTypes
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
     }
 
     var hasPlace: Bool {
@@ -56,7 +68,6 @@ struct LibraryEvent: Identifiable, Hashable, Sendable {
     var title: String { day.isEmpty ? "No date" : day }
 
     var countLabel: String {
-        let noun = photos.count == 1 ? "photo" : "photos"
-        return "\(photos.count) \(noun)"
+        PhotoCountText.line(photos.count, mixed: MediaKind.isMixed(photos))
     }
 }

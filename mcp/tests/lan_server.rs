@@ -1600,3 +1600,55 @@ fn pairing_the_same_phone_updates_one_row_and_a_name_can_change() {
     assert_eq!(removed.status, 200, "{}", removed.text());
     assert!(removed.json()["devices"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn media_types_count_and_filter_an_older_catalog() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let dir = fix
+        .home
+        .path()
+        .join("catalog")
+        .join(albumen_mcp::library_scan::library_key(fix.library.path()));
+    fs::create_dir_all(&dir).unwrap();
+    let header = serde_json::json!({
+        "v": 1,
+        "library": albumen_mcp::library_scan::library_identity(fix.library.path()),
+        "count": 4,
+    });
+    let mut text = serde_json::to_string(&header).unwrap();
+    text.push('\n');
+    for line in [
+        json!({"path": "2020/a.jpg", "name": "a.jpg", "day": "2020-05-20", "mtime": 1}),
+        json!({"path": "clip.mov", "name": "clip.mov", "day": "2020-05-21", "mtime": 2, "kind": "video", "media_types": ["videos"]}),
+        json!({"path": "shot.dng", "name": "shot.dng", "day": "2020-05-21", "mtime": 3}),
+        json!({"path": "Screenshot.png", "name": "Screenshot.png", "day": "2020-05-22", "mtime": 4}),
+    ] {
+        text.push_str(&serde_json::to_string(&line).unwrap());
+        text.push('\n');
+    }
+    fs::write(dir.join("photos.jsonl"), text).unwrap();
+    let token = pair_with(&fix, mint(&fix)["token"].as_str().unwrap()).json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let counts = get(fix.server.port, "/v1/media-types", Some(&token));
+    assert_eq!(counts.status, 200, "{}", counts.text());
+    assert_eq!(counts.json()["videos"], 1);
+    assert_eq!(counts.json()["raw"], 1);
+    assert_eq!(counts.json()["screenshots"], 1);
+    assert_eq!(counts.json()["panoramas"], 0);
+    let raw = get(fix.server.port, "/v1/photos?media_type=raw", Some(&token));
+    assert_eq!(raw.status, 200, "{}", raw.text());
+    assert_eq!(raw.json()["count"], 1);
+    assert_eq!(raw.json()["photos"][0]["path"], "shot.dng");
+    assert_eq!(raw.json()["photos"][0]["kind"], "photo");
+    assert_eq!(raw.json()["photos"][0]["media_types"][0], "raw");
+    let videos = get(
+        fix.server.port,
+        "/v1/photos?media_type=videos",
+        Some(&token),
+    );
+    assert_eq!(videos.json()["photos"][0]["kind"], "video");
+    let missing = get(fix.server.port, "/v1/photos", Some(&token));
+    assert_eq!(missing.status, 400, "{}", missing.text());
+}

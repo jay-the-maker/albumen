@@ -3,7 +3,7 @@
 //! Read-only local-network library server for a paired iPhone.
 //!
 //! The process listens on `0.0.0.0` and serves the saved catalog, JPEG
-//! thumbnails, and original bytes. It does not scan the photo folder. Pairing
+//! thumbnails, and original bytes. Pairing
 //! records, the one-time code, and thumbnails are written under the data
 //! folder (`ALBUMEN_HOME`, otherwise the platform data directory).
 //!
@@ -72,6 +72,8 @@ pub struct LanOptions {
     pub max_devices: usize,
     pub max_pairing_codes: usize,
     pub max_connections: usize,
+    /// A finished older catalog is walked again so videos, RAW, and 3D join it.
+    pub media_pass: bool,
 }
 
 impl LanOptions {
@@ -98,6 +100,10 @@ impl LanOptions {
             max_devices: env_usize("ALBUMEN_LAN_MAX_DEVICES", DEFAULT_DEVICES).max(1),
             max_pairing_codes: env_usize("ALBUMEN_LAN_MAX_PAIRING_CODES", DEFAULT_CODES).max(1),
             max_connections: env_usize("ALBUMEN_LAN_MAX_CONNECTIONS", DEFAULT_CONNECTIONS).max(1),
+            media_pass: std::env::var("ALBUMEN_MEDIA_PASS")
+                .ok()
+                .map(|text| text.trim() != "0")
+                .unwrap_or(true),
         }
     }
 
@@ -110,6 +116,7 @@ impl LanOptions {
             max_devices: DEFAULT_DEVICES,
             max_pairing_codes: DEFAULT_CODES,
             max_connections: DEFAULT_CONNECTIONS,
+            media_pass: false,
         }
     }
 }
@@ -176,6 +183,12 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         let home = home.to_path_buf();
         let backfill_flag = Arc::clone(&shutdown);
         thread::spawn(move || geo_backfill_loop(library, home, backfill_flag));
+    }
+    if options.media_pass {
+        let library = library.to_path_buf();
+        let home = home.to_path_buf();
+        let media_flag = Arc::clone(&shutdown);
+        thread::spawn(move || media_pass_loop(library, home, media_flag));
     }
     let thread = thread::spawn(move || accept_loop(listener, state, flag));
     Ok(RunningLan {
@@ -476,7 +489,8 @@ fn dispatch(
             originals_check(body, state, &device)
         }
         "/v1/library" | "/v1/catalog" | "/v1/thumb" | "/v1/media" | "/v1/sidecars"
-        | "/v1/annotations" | "/v1/places" | "/v1/people" | "/v1/originals" => {
+        | "/v1/annotations" | "/v1/places" | "/v1/people" | "/v1/originals" | "/v1/media-types"
+        | "/v1/photos" => {
             let device = match require_device(headers, state) {
                 Ok(device) => device,
                 Err(()) => return unauthorized(),
@@ -524,7 +538,11 @@ fn dispatch_library(
         ("/v1/places", "POST") => places_backfill(body, state),
         ("/v1/people", "GET") => people_get(state),
         ("/v1/people", "POST") => people_post(body, state),
+        ("/v1/media-types", "GET") => media_types_get(state),
+        ("/v1/photos", "GET") => photos_get(query, state),
         ("/v1/media", _) => fail(405, "media uses GET or HEAD"),
+        ("/v1/media-types", _) => fail(405, "media types use GET"),
+        ("/v1/photos", _) => fail(405, "photos use GET"),
         ("/v1/annotations", _) => fail(405, "annotations use GET or POST"),
         ("/v1/places", _) => fail(405, "places use GET or POST"),
         ("/v1/people", _) => fail(405, "people use GET or POST"),
@@ -995,6 +1013,64 @@ fn geo_backfill_enabled() -> bool {
         .is_some_and(|text| text.trim() == "1")
 }
 
+fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
+    let catalog = catalog_path(&home, &library);
+    if !crate::media_kind::catalog_needs_pass(&catalog) {
+        let _ = crate::media_kind::enrich(&library, &catalog, &shutdown);
+        return;
+    }
+    thread::sleep(Duration::from_millis(400));
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = crate::library_scan::scan(&library, None);
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = crate::media_kind::enrich(&library, &catalog_path(&home, &library), &shutdown);
+}
+
+fn media_types_get(state: &State) -> Out {
+    match crate::media_kind::counts(&catalog_path(&state.home, &state.library)) {
+        Ok(value) => json_out(200, value),
+        Err(err) => fail(500, &err),
+    }
+}
+
+fn photos_get(query: &str, state: &State) -> Out {
+    let pairs = match parse_query(query) {
+        Ok(pairs) => pairs,
+        Err(()) => return fail(400, "photos need a media_type"),
+    };
+    let slug = pairs
+        .iter()
+        .find(|(key, _)| key == "media_type")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    if slug.is_empty() {
+        return fail(400, "photos need a media_type");
+    }
+    let cursor = pairs
+        .iter()
+        .find(|(key, _)| key == "cursor")
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0usize);
+    let limit = pairs
+        .iter()
+        .find(|(key, _)| key == "limit")
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(200usize);
+    match crate::media_kind::collection(
+        &catalog_path(&state.home, &state.library),
+        slug,
+        cursor,
+        limit,
+    ) {
+        Ok(value) => json_out(200, value),
+        Err(err) => fail(400, &err),
+    }
+}
+
 fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
     while !shutdown.load(Ordering::Relaxed) {
         let batch = crate::geo::background_batch();
@@ -1128,6 +1204,8 @@ fn wants_viewer(route: &str, method: &str) -> bool {
             | ("/v1/sidecars", "GET")
             | ("/v1/places", "GET")
             | ("/v1/people", "GET")
+            | ("/v1/media-types", "GET")
+            | ("/v1/photos", "GET")
     )
 }
 

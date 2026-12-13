@@ -643,6 +643,14 @@ enum RemoteCatalog {
             }
             let name = fields.name.isEmpty ? lastComponent(fields.path) : fields.name
             let place = fields.placeName.isEmpty ? nil : fields.placeName
+            let resolved = MediaKind.resolved(
+                name: name,
+                kind: fields.kind,
+                types: fields.mediaTypes,
+                width: fields.width,
+                height: fields.height,
+                fps: fields.fps
+            )
             photos.append(
                 LibraryPhoto(
                     id: fields.path,
@@ -653,7 +661,11 @@ enum RemoteCatalog {
                     assetLocalID: nil,
                     latitude: fields.latitude,
                     longitude: fields.longitude,
-                    placeName: place
+                    placeName: place,
+                    kind: resolved.kind,
+                    mediaTypes: resolved.types,
+                    pixelWidth: fields.width,
+                    pixelHeight: fields.height
                 )
             )
         }

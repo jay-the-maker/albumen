@@ -88,6 +88,8 @@ struct LibraryCatalogBuilder {
     /// One pass over a finished catalog: group by day, sort each day once.
     static func grouped(_ photos: [LibraryPhoto]) -> LibraryCatalogSnapshot {
         guard !photos.isEmpty else { return .empty }
+        var photos = photos
+        MediaKind.noteLivePairs(&photos)
         var groups: [String: [LibraryPhoto]] = [:]
         groups.reserveCapacity(min(photos.count, 4_096))
         for photo in photos {
@@ -253,6 +255,14 @@ struct LibraryScanAssembler {
         let path = fields.path
         let name = fields.name.isEmpty ? Self.lastComponent(path) : fields.name
         let place = fields.placeName.isEmpty ? nil : fields.placeName
+        let resolved = MediaKind.resolved(
+            name: name,
+            kind: fields.kind,
+            types: fields.mediaTypes,
+            width: fields.width,
+            height: fields.height,
+            fps: fields.fps
+        )
         return LibraryPhoto(
             id: path,
             name: name,
@@ -262,7 +272,11 @@ struct LibraryScanAssembler {
             assetLocalID: nil,
             latitude: fields.latitude,
             longitude: fields.longitude,
-            placeName: place
+            placeName: place,
+            kind: resolved.kind,
+            mediaTypes: resolved.types,
+            pixelWidth: fields.width,
+            pixelHeight: fields.height
         )
     }
 
@@ -294,6 +308,11 @@ struct CatalogFields {
     var latitude: Double?
     var longitude: Double?
     var placeName = ""
+    var kind = ""
+    var mediaTypes: [String] = []
+    var width: Int?
+    var height: Int?
+    var fps: Double?
 
     static func parse(_ line: String) -> CatalogFields? {
         let utf8 = line.utf8
@@ -331,6 +350,7 @@ struct CatalogFields {
                 case "day": fields.day = value
                 case "dir": fields.dir = value
                 case "place", "place_name": fields.placeName = value
+                case "kind": fields.kind = value
                 default: break
                 }
                 index = next
@@ -345,6 +365,22 @@ struct CatalogFields {
                 }
             } else if byte == UInt8(ascii: "n") {
                 index = utf8.index(index, offsetBy: 4, limitedBy: end) ?? end
+            } else if byte == UInt8(ascii: "[") {
+                if key == "media_types" {
+                    guard let (values, next) = readStringArray(line, utf8: utf8, from: index) else { return nil }
+                    fields.mediaTypes = values
+                    index = next
+                } else {
+                    guard let next = skipContainer(utf8, from: index, open: UInt8(ascii: "["), close: UInt8(ascii: "]")) else {
+                        return nil
+                    }
+                    index = next
+                }
+            } else if byte == UInt8(ascii: "{") {
+                guard let next = skipContainer(utf8, from: index, open: UInt8(ascii: "{"), close: UInt8(ascii: "}")) else {
+                    return nil
+                }
+                index = next
             } else {
                 let numberStart = index
                 while index < end {
@@ -363,11 +399,76 @@ struct CatalogFields {
                 case "per_second": fields.perSecond = real
                 case "latitude", "lat": fields.latitude = real
                 case "longitude", "lon": fields.longitude = real
+                case "width": fields.width = whole
+                case "height": fields.height = whole
+                case "fps": fields.fps = real
                 default: break
                 }
             }
         }
         return fields
+    }
+
+    private static func readStringArray(
+        _ line: String,
+        utf8: String.UTF8View,
+        from start: String.Index
+    ) -> ([String], String.Index)? {
+        var index = utf8.index(after: start)
+        let end = utf8.endIndex
+        var values: [String] = []
+        while index < end {
+            let byte = utf8[index]
+            if byte == UInt8(ascii: "]") {
+                return (values, utf8.index(after: index))
+            }
+            if byte == UInt8(ascii: "\"") {
+                guard let (value, next) = readString(line, utf8: utf8, from: utf8.index(after: index)) else {
+                    return nil
+                }
+                values.append(value)
+                index = next
+                continue
+            }
+            index = utf8.index(after: index)
+        }
+        return nil
+    }
+
+    private static func skipContainer(
+        _ utf8: String.UTF8View,
+        from start: String.Index,
+        open: UInt8,
+        close: UInt8
+    ) -> String.Index? {
+        var depth = 0
+        var index = start
+        let end = utf8.endIndex
+        var inString = false
+        var escaped = false
+        while index < end {
+            let byte = utf8[index]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == UInt8(ascii: "\\") {
+                    escaped = true
+                } else if byte == UInt8(ascii: "\"") {
+                    inString = false
+                }
+            } else if byte == UInt8(ascii: "\"") {
+                inString = true
+            } else if byte == open {
+                depth += 1
+            } else if byte == close {
+                depth -= 1
+                if depth == 0 {
+                    return utf8.index(after: index)
+                }
+            }
+            index = utf8.index(after: index)
+        }
+        return nil
     }
 
     private static func readString(

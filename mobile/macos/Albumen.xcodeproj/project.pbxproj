@@ -26,6 +26,7 @@
 		B20000000000000000000016 /* VisionCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* VisionCluster.swift */; };
 		B20000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
 		B20000000000000000000018 /* DeviceRoles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000018 /* DeviceRoles.swift */; };
+		B2000000000000000000001A /* MediaKind.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001A /* MediaKind.swift */; };
 		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
 		B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		B30000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
@@ -47,6 +48,7 @@
 		B30000000000000000000016 /* VisionCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* VisionCluster.swift */; };
 		B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
 		B30000000000000000000018 /* DeviceRoles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000018 /* DeviceRoles.swift */; };
+		B3000000000000000000001A /* MediaKind.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001A /* MediaKind.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
 		B3000000000000000000000A /* PhoneBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000019 /* PhoneBackup.swift */; };
 		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
@@ -74,6 +76,7 @@
 		F10000000000000000000016 /* VisionCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionCluster.swift; sourceTree = "<group>"; };
 		F10000000000000000000017 /* PeoplePetsIndexer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeoplePetsIndexer.swift; sourceTree = "<group>"; };
 		F10000000000000000000018 /* DeviceRoles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRoles.swift; sourceTree = "<group>"; };
+		F1000000000000000000001A /* MediaKind.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaKind.swift; sourceTree = "<group>"; };
 		F10000000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
 		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -127,6 +130,7 @@
 				F10000000000000000000016 /* VisionCluster.swift */,
 				F10000000000000000000017 /* PeoplePetsIndexer.swift */,
 				F10000000000000000000018 /* DeviceRoles.swift */,
+				F1000000000000000000001A /* MediaKind.swift */,
 				F10000000000000000000003 /* DataFolder.swift */,
 				F10000000000000000000004 /* FolderLibrary.swift */,
 				F10000000000000000000005 /* ThumbnailStore.swift */,
@@ -277,6 +281,7 @@
 				B20000000000000000000016 /* VisionCluster.swift in Sources */,
 				B20000000000000000000017 /* PeoplePetsIndexer.swift in Sources */,
 				B20000000000000000000018 /* DeviceRoles.swift in Sources */,
+				B2000000000000000000001A /* MediaKind.swift in Sources */,
 				B20000000000000000000003 /* DataFolder.swift in Sources */,
 				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
@@ -304,6 +309,7 @@
 				B30000000000000000000016 /* VisionCluster.swift in Sources */,
 				B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */,
 				B30000000000000000000018 /* DeviceRoles.swift in Sources */,
+				B3000000000000000000001A /* MediaKind.swift in Sources */,
 				B30000000000000000000003 /* DataFolder.swift in Sources */,
 				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,

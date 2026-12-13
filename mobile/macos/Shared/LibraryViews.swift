@@ -3,6 +3,9 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+#if canImport(SceneKit)
+import SceneKit
+#endif
 #if canImport(MapKit)
 import MapKit
 #endif
@@ -49,6 +52,10 @@ struct LibraryScreen: View {
     @State private var showDevices = false
     @State private var shownPhotos: [LibraryPhoto] = []
     @State private var shownEvents: [LibraryEvent] = []
+    @State private var mediaExpanded = true
+    @State private var mediaSlug: String?
+    @State private var mediaCounts: [String: Int] = [:]
+    @State private var mediaMixed = false
 
     private var filterQuery: LibrarySearch.Query {
         LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
@@ -65,6 +72,9 @@ struct LibraryScreen: View {
         }
         if let ids = model.placeIDs {
             return base.filter { ids.contains($0.id) }
+        }
+        if let mediaSlug {
+            return MediaKind.filter(base, slug: mediaSlug)
         }
         return base
     }
@@ -119,6 +129,10 @@ struct LibraryScreen: View {
             SettingsRequest.shared.open = { showSettings = true }
         }
         #endif
+        .task(id: model.catalogRevision) {
+            mediaCounts = MediaKind.counts(model.catalog.photos)
+            mediaMixed = MediaKind.isMixed(model.catalog.photos)
+        }
         .overlay {
             if model.viewingPaused {
                 VStack(spacing: 12) {
@@ -149,18 +163,23 @@ struct LibraryScreen: View {
     private var compactBody: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("Show", selection: $model.section) {
+                Picker("Show", selection: Binding(
+                    get: { model.section },
+                    set: { value in
+                        model.section = value
+                        model.openDay = nil
+                        model.favoritesOnly = false
+                        model.showingPlaces = false
+                        mediaSlug = nil
+                    }
+                )) {
                     Text("Events").tag(LibraryModel.Section.events)
                     Text("Photos").tag(LibraryModel.Section.photos)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .onChange(of: model.section) { _, _ in
-                    model.openDay = nil
-                    model.favoritesOnly = false
-                    model.showingPlaces = false
-                }
+                mediaTypeChips
                 HStack {
                     Button(model.showingPlaces ? "Photos" : "Places") {
                         model.showingPlaces.toggle()
@@ -250,10 +269,11 @@ struct LibraryScreen: View {
             placesButton()
             peopleButton()
             favoritesButton()
+            mediaTypesSection
             Spacer()
             #if os(macOS)
             VStack(alignment: .leading, spacing: 8) {
-                Text(PhotoCountText.line(model.catalog.photos.count))
+                Text(PhotoCountText.line(model.catalog.photos.count, mixed: mediaMixed))
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                 Button {
@@ -308,9 +328,9 @@ struct LibraryScreen: View {
     private func sectionIsOn(_ section: LibraryModel.Section) -> Bool {
         #if os(macOS)
         let item: SidebarItem = section == .events ? .events : .photos
-        return sidebarSelection.isHighlighted(item)
+        return mediaSlug == nil && sidebarSelection.isHighlighted(item)
         #else
-        return model.section == section && model.openDay == nil
+        return mediaSlug == nil && model.section == section && model.openDay == nil
         #endif
     }
 
@@ -323,6 +343,7 @@ struct LibraryScreen: View {
             model.showingPlaces = false
             model.showingPeople = false
             model.placeIDs = nil
+            mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(section == .events ? .events : .photos)
             #endif
@@ -342,7 +363,7 @@ struct LibraryScreen: View {
     private func placesButton() -> some View {
         let on: Bool = {
             #if os(macOS)
-            return sidebarSelection.isHighlighted(.places)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.places)
             #else
             return model.showingPlaces
             #endif
@@ -351,6 +372,7 @@ struct LibraryScreen: View {
             model.placeIDs = nil
             model.openDay = nil
             model.showingPlaces = true
+            mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.places)
             #endif
@@ -370,7 +392,7 @@ struct LibraryScreen: View {
     private func peopleButton() -> some View {
         let on: Bool = {
             #if os(macOS)
-            return sidebarSelection.isHighlighted(.people)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.people)
             #else
             return model.showingPeople
             #endif
@@ -379,6 +401,7 @@ struct LibraryScreen: View {
             model.showingPeople = true
             model.showingPlaces = false
             model.openDay = nil
+            mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.people)
             #endif
@@ -398,7 +421,7 @@ struct LibraryScreen: View {
     private func favoritesButton() -> some View {
         let on: Bool = {
             #if os(macOS)
-            return sidebarSelection.isHighlighted(.favorites)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.favorites)
             #else
             return model.favoritesOnly && model.section == .photos && model.openDay == nil
             #endif
@@ -407,6 +430,7 @@ struct LibraryScreen: View {
             model.section = .photos
             model.openDay = nil
             model.favoritesOnly = true
+            mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.favorites)
             #endif
@@ -444,6 +468,84 @@ struct LibraryScreen: View {
         .padding(.horizontal, 8)
     }
     #endif
+
+    private var mediaTypeChips: some View {
+        let visible = MediaKind.order.filter { (mediaCounts[$0] ?? 0) > 0 }
+        return Group {
+            if !visible.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(visible, id: \.self) { slug in
+                            Button {
+                                mediaSlug = mediaSlug == slug ? nil : slug
+                                model.section = .photos
+                                model.openDay = nil
+                                model.showingPlaces = false
+                                model.showingPeople = false
+                            } label: {
+                                Label(MediaKind.title(slug), systemImage: MediaKind.symbol(slug))
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(mediaSlug == slug ? AlbumenTheme.select : AlbumenTheme.mute)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+            }
+        }
+    }
+
+    private var mediaTypesSection: some View {
+        let visible = MediaKind.order.filter { (mediaCounts[$0] ?? 0) > 0 }
+        return Group {
+            if !visible.isEmpty {
+                DisclosureGroup(isExpanded: $mediaExpanded) {
+                    ForEach(visible, id: \.self) { slug in
+                        mediaTypeButton(slug)
+                    }
+                } label: {
+                    Text("MEDIA TYPES")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.mute)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+            }
+        }
+    }
+
+    private func mediaTypeButton(_ slug: String) -> some View {
+        let on = mediaSlug == slug
+        let count = mediaCounts[slug] ?? 0
+        return Button {
+            mediaSlug = slug
+            model.section = .photos
+            model.openDay = nil
+            model.showingPlaces = false
+            model.showingPeople = false
+            model.placeIDs = nil
+            #if os(macOS)
+            sidebarSelection.select(.photos)
+            #endif
+        } label: {
+            HStack(spacing: 8) {
+                Label(MediaKind.title(slug), systemImage: MediaKind.symbol(slug))
+                Spacer(minLength: 8)
+                Text(PhotoCountText.grouped(count))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(on ? Color.white.opacity(0.85) : AlbumenTheme.mute)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+            .background(on ? AlbumenTheme.select : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+    }
 
     private var detail: some View {
         #if os(macOS)
@@ -483,7 +585,12 @@ struct LibraryScreen: View {
                 model.openDay = event.day
             }
         } else {
-            PhotoGrid(photos: gridPhotos, thumbs: model.thumbs, favoriteIDs: favoriteIDs) { photo in
+            PhotoGrid(
+                photos: gridPhotos,
+                thumbs: model.thumbs,
+                favoriteIDs: favoriteIDs,
+                emptyText: mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet."
+            ) { photo in
                 model.viewer = photo
             }
         }
@@ -520,9 +627,9 @@ struct LibraryScreen: View {
 
     private var showsEvents: Bool {
         #if os(macOS)
-        return sidebarSelection.item == .events && model.openDay == nil
+        return mediaSlug == nil && sidebarSelection.item == .events && model.openDay == nil
         #else
-        return model.section == .events && model.openDay == nil && !model.favoritesOnly
+        return mediaSlug == nil && model.section == .events && model.openDay == nil && !model.favoritesOnly
         #endif
     }
 
@@ -533,6 +640,9 @@ struct LibraryScreen: View {
         if model.placeIDs != nil {
             let count = model.placeIDs?.count ?? 0
             return "\(count) photos here"
+        }
+        if let mediaSlug {
+            return MediaKind.title(mediaSlug)
         }
         if model.favoritesOnly {
             return "Favorites"
@@ -690,6 +800,7 @@ struct PhotoGrid: View {
     /// updates, so a new preview does not diff the whole library.
     let thumbs: ThumbnailStore
     var favoriteIDs: Set<String> = []
+    var emptyText = "No photos to show."
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
@@ -697,7 +808,7 @@ struct PhotoGrid: View {
     var body: some View {
         ScrollView {
             if photos.isEmpty {
-                Text("No photos to show.")
+                Text(emptyText)
                     .foregroundStyle(AlbumenTheme.mute)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
@@ -730,10 +841,17 @@ struct PhotoTile: View {
                         PlatformImage.view(image)
                             .resizable()
                             .scaledToFill()
-                    } else if MediaPlayback.isVideo(name: photo.name) {
+                    } else if MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name) {
                         ZStack {
                             AlbumenTheme.line
                             Image(systemName: "play.fill")
+                                .foregroundStyle(AlbumenTheme.ink)
+                        }
+                    } else if MediaKind.kind(of: photo) == "model3d" {
+                        ZStack {
+                            AlbumenTheme.line
+                            Image(systemName: "cube.transparent")
+                                .font(.title2)
                                 .foregroundStyle(AlbumenTheme.ink)
                         }
                     } else {
@@ -743,6 +861,9 @@ struct PhotoTile: View {
                 .frame(height: 120)
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 4))
+                MediaBadges(photo: photo)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 if favorite {
                     Image(systemName: "heart.fill")
                         .font(.caption)
@@ -757,6 +878,93 @@ struct PhotoTile: View {
         }
         .task(id: photo.id) {
             await thumbs.loadThumb(photo)
+        }
+    }
+}
+
+struct MediaBadges: View {
+    let photo: LibraryPhoto
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(badges, id: \.self) { symbol in
+                Image(systemName: symbol)
+                    .font(.caption2)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .padding(4)
+                    .background(Color.black.opacity(0.45), in: Capsule())
+            }
+        }
+    }
+
+    private var badges: [String] {
+        var symbols: [String] = []
+        for tag in photo.mediaTypes {
+            let symbol: String
+            switch tag {
+            case "videos": symbol = "play.fill"
+            case "slomo": symbol = "slowmo"
+            case "panoramas": symbol = "pano"
+            case "live_photos": symbol = "livephoto"
+            case "raw": symbol = "camera.aperture"
+            case "spatial_3d": symbol = "cube.transparent"
+            default: continue
+            }
+            if !symbols.contains(symbol) { symbols.append(symbol) }
+            if symbols.count == 3 { break }
+        }
+        return symbols
+    }
+}
+
+struct SpatialStage: View {
+    let photo: LibraryPhoto
+    let sha256: String?
+    let fileURL: URL?
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if SpatialPreview.showsScene(photo.name), let fileURL, let scene = try? SCNScene(url: fileURL, options: nil) {
+                SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting])
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "cube.transparent")
+                        .font(.largeTitle)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(photo.name)
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(photo.id)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.center)
+                    if let sha256, !sha256.isEmpty {
+                        Text(sha256)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 520)
+                .background(AlbumenTheme.line.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+            }
+            if let fileURL {
+                HStack(spacing: 12) {
+                    #if os(macOS)
+                    Button("Open in Default App") { NSWorkspace.shared.open(fileURL) }
+                        .buttonStyle(.bordered)
+                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+                        .buttonStyle(.bordered)
+                    #else
+                    Button("Open in Default App") { UIApplication.shared.open(fileURL) }
+                        .buttonStyle(.bordered)
+                    #endif
+                }
+            }
         }
     }
 }
@@ -828,7 +1036,8 @@ struct PhotoViewer: View {
             full = nil
             report = nil
             guard let current = model.viewer else { return }
-            if !MediaPlayback.isVideo(name: current.name) {
+            if MediaKind.kind(of: current) != "video", MediaKind.kind(of: current) != "model3d",
+               !MediaPlayback.isVideo(name: current.name) {
                 full = await model.thumbs.fullImage(current)
             }
             report = await model.sidecarReport(for: current)
@@ -842,7 +1051,10 @@ struct PhotoViewer: View {
 
     @ViewBuilder
     private var viewerBody: some View {
-        if let current = model.viewer, MediaPlayback.isVideo(name: current.name),
+        if let current = model.viewer, MediaKind.kind(of: current) == "model3d" {
+            SpatialStage(photo: current, sha256: report?.sha256, fileURL: current.fileURL)
+                .padding(.horizontal, 24)
+        } else if let current = model.viewer, MediaPlayback.isVideo(name: current.name),
            let source = model.thumbs.mediaSource(for: current) {
             LibraryPlayer(source: source)
                 .id(current.id)

@@ -116,8 +116,13 @@ enum SettingsTab: String, CaseIterable, Equatable {
 }
 
 enum PhotoCountText {
-    static func line(_ count: Int) -> String {
-        let noun = count == 1 ? "photo" : "photos"
+    static func line(_ count: Int, mixed: Bool = false) -> String {
+        let noun: String
+        if mixed {
+            noun = count == 1 ? "item" : "items"
+        } else {
+            noun = count == 1 ? "photo" : "photos"
+        }
         return "\(grouped(count)) \(noun)"
     }
 

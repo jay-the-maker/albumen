@@ -20,6 +20,7 @@ pub mod io;
 pub mod lan;
 pub mod library_file;
 pub mod library_scan;
+pub mod media_kind;
 pub mod metadata;
 pub mod mount;
 mod notes;

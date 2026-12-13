@@ -22,6 +22,7 @@ let package = Package(
                 "BackgroundUploadSession.swift",
                 "DeviceRoles.swift",
                 "ForegroundUpload.swift",
+                "MediaKind.swift",
                 "OriginalPolicy.swift",
                 "Pairing.swift",
                 "ReceiverPassword.swift",

@@ -31,7 +31,7 @@
 //! streamed again. Rescan is that walk. It replaces the catalog when it
 //! finishes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -50,10 +50,6 @@ pub use crate::scan_lock::{LockError, ScanLock};
 pub const BUSY_LOG: &str = "albumen-mcp: another scan is already walking this library";
 /// Printed when stdin closes, which is how a scan notices its parent left.
 pub const STDIN_CLOSED: &str = "albumen-mcp: stdin closed";
-
-const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp", "mov", "mp4", "m4v",
-];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScanPhoto {
@@ -77,6 +73,8 @@ struct FileNote {
 #[derive(Clone, Debug)]
 struct DirNote {
     mtime: i64,
+    /// `1` once this directory was listed with the current media extensions.
+    epoch: i64,
     files: Vec<FileNote>,
     subdirs: Vec<String>,
 }
@@ -315,6 +313,10 @@ fn scan_inner(
         inflight: Vec::new(),
         flushed_at: 0,
         last_flush: Instant::now(),
+        enriched: crate::media_kind::saved_facts(&catalog_file(library))
+            .into_iter()
+            .collect(),
+        upgrade_seen: 0,
     };
     if !ctx.dirs.is_empty() {
         ctx.write_catalog_snapshot(false)?;
@@ -383,6 +385,9 @@ struct Ctx {
     inflight: Vec<(String, Vec<FileNote>)>,
     flushed_at: u64,
     last_flush: Instant,
+    /// Width and frame rate already stored on catalog lines.
+    enriched: HashMap<String, crate::media_kind::Facts>,
+    upgrade_seen: u64,
 }
 
 impl Ctx {
@@ -391,8 +396,12 @@ impl Ctx {
             return Ok(());
         }
         let current = mtime_of(path)?;
+        let gentle = self
+            .dirs
+            .get(relative)
+            .is_some_and(|prev| prev.epoch < crate::media_kind::EPOCH);
         if let Some(prev) = self.dirs.get(relative).cloned() {
-            if prev.mtime == current {
+            if prev.mtime == current && prev.epoch >= crate::media_kind::EPOCH {
                 self.emit_cached(relative, &prev);
                 for name in prev.subdirs {
                     let child = path.join(&name);
@@ -401,6 +410,7 @@ impl Ctx {
                 }
                 return Ok(());
             }
+            self.dirs.remove(relative);
         }
         // Write the resume line before listing a changed directory. A long
         // listing must not hold the line until the walk returns.
@@ -443,7 +453,7 @@ impl Ctx {
                 }
                 continue;
             }
-            if !meta.is_file() || !is_image(&text) {
+            if !meta.is_file() || !crate::media_kind::indexed(&text) {
                 continue;
             }
             let child_rel = join_rel(relative, &text);
@@ -463,6 +473,12 @@ impl Ctx {
                 files.push(note);
             }
             self.seen += 1;
+            if gentle {
+                self.upgrade_seen += 1;
+                if self.upgrade_seen.is_multiple_of(48) {
+                    std::thread::sleep(std::time::Duration::from_millis(upgrade_pause_ms()));
+                }
+            }
             self.note_progress(&child_rel);
             self.maybe_flush_catalog()?;
         }
@@ -477,6 +493,7 @@ impl Ctx {
             .unwrap_or_default();
         let note = DirNote {
             mtime: current,
+            epoch: crate::media_kind::EPOCH,
             files,
             subdirs,
         };
@@ -613,7 +630,7 @@ impl Ctx {
             }
         }
         let path = catalog_file(&self.library);
-        let header = json!({
+        let mut header = json!({
             "v": 1,
             "library": library_identity(&self.library),
             "count": photos.len(),
@@ -621,14 +638,14 @@ impl Ctx {
             "scanning": !complete,
             "seen": photos.len(),
         });
+        if complete {
+            header["media"] = json!(crate::media_kind::EPOCH);
+        }
         let mut text = String::new();
         text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
         text.push('\n');
-        for photo in &photos {
-            let line = photo_record(photo);
-            text.push_str(&serde_json::to_string(&line).map_err(|err| err.to_string())?);
-            text.push('\n');
-        }
+        append_catalog_lines(&mut text, &self.dirs, &self.inflight, &self.enriched)?;
+        let _ = photos;
         write_text(&path, &text)
     }
 
@@ -645,6 +662,47 @@ impl Ctx {
         }
         write_text(&self.checkpoint, &lines)
     }
+}
+
+fn append_catalog_lines(
+    text: &mut String,
+    dirs: &BTreeMap<String, DirNote>,
+    inflight: &[(String, Vec<FileNote>)],
+    enriched: &HashMap<String, crate::media_kind::Facts>,
+) -> Result<(), String> {
+    for (relative, note) in dirs {
+        push_dir_files(text, relative, &note.files, enriched)?;
+    }
+    for (relative, files) in inflight {
+        push_dir_files(text, relative, files, enriched)?;
+    }
+    Ok(())
+}
+
+fn push_dir_files(
+    text: &mut String,
+    relative: &str,
+    files: &[FileNote],
+    enriched: &HashMap<String, crate::media_kind::Facts>,
+) -> Result<(), String> {
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    for file in files {
+        let photo = photo_from(relative, file);
+        let mut line = photo_record(&photo);
+        let facts = enriched
+            .get(&photo.relative)
+            .cloned()
+            .unwrap_or(crate::media_kind::Facts {
+                width: None,
+                height: None,
+                fps: None,
+                animated: None,
+            });
+        crate::media_kind::attach(&mut line, &file.name, &names, &facts);
+        text.push_str(&serde_json::to_string(&line).map_err(|err| err.to_string())?);
+        text.push('\n');
+    }
+    Ok(())
 }
 
 fn photos_from_dirs(dirs: &BTreeMap<String, DirNote>) -> Vec<ScanPhoto> {
@@ -713,6 +771,7 @@ fn dir_json(relative: &str, note: &DirNote) -> Value {
     json!({
         "dir": relative,
         "mtime": note.mtime,
+        "epoch": note.epoch,
         "subdirs": note.subdirs,
         "files": note.files.iter().map(file_record).collect::<Vec<_>>(),
     })
@@ -760,6 +819,7 @@ fn note_from(value: &Value) -> DirNote {
         .collect();
     DirNote {
         mtime: value["mtime"].as_i64().unwrap_or(0),
+        epoch: value["epoch"].as_i64().unwrap_or(0),
         files,
         subdirs,
     }
@@ -771,13 +831,6 @@ fn join_rel(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
-}
-
-fn is_image(name: &str) -> bool {
-    let ext = name.rsplit('.').next().unwrap_or("");
-    EXTENSIONS
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(ext))
 }
 
 fn is_package(name: &str) -> bool {
@@ -818,6 +871,13 @@ fn emit_line(value: &Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{value}");
     let _ = out.flush();
+}
+
+fn upgrade_pause_ms() -> u64 {
+    std::env::var("ALBUMEN_MEDIA_PAUSE_MS")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(20)
 }
 
 fn flush_every() -> u64 {
