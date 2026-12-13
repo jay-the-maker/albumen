@@ -169,7 +169,7 @@ struct DeviceDirectory: Equatable {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let host = object["device"] as? [String: Any]
         else { return nil }
-        let hostID = text(host, "device_id").filter { $0 != "this" } ?? "this"
+        let hostID = text(host, "device_id").flatMap { $0 == "this" ? nil : $0 } ?? "this"
         var hostProfile = DeviceProfile.parse(
             host,
             id: hostID,
