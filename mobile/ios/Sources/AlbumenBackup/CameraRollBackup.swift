@@ -31,11 +31,32 @@ public enum CameraRollBackup {
                 let sha256 = try UploadCheck.requireVerified(verdict)
                 verified.append(VerifiedUpload(filename: item.uploadFilename, sha256: sha256))
             } catch {
-                try? FileManager.default.removeItem(at: dest)
+                _ = removeScratchFile(dest, scratch: scratch)
                 throw error
             }
-            try? FileManager.default.removeItem(at: dest)
+            _ = removeScratchFile(dest, scratch: scratch)
         }
         return verified
+    }
+
+    /// Remove one scratch export. The path has to sit inside `scratch`.
+    /// Anything else, including a path that steps out with `..`, stays put.
+    @discardableResult
+    public static func removeScratchFile(_ url: URL, scratch: URL) -> Bool {
+        let root = scratch.standardizedFileURL.resolvingSymlinksInPath()
+        let file = url.standardizedFileURL.resolvingSymlinksInPath()
+        var rootPath = root.path
+        if !rootPath.hasSuffix("/") {
+            rootPath += "/"
+        }
+        guard file.path.hasPrefix(rootPath) else {
+            return false
+        }
+        do {
+            try FileManager.default.removeItem(at: file)
+            return true
+        } catch {
+            return false
+        }
     }
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import XCTest
+@testable import AlbumenBackup
 @testable import AlbumenUpload
 
 final class SourceBackupTests: XCTestCase {
@@ -39,5 +40,25 @@ final class SourceBackupTests: XCTestCase {
         XCTAssertNotNil(body)
         let present = OriginalUpload.presentHashes(from: Data("{\"present\":[\"aaa\"]}".utf8))
         XCTAssertEqual(present, ["aaa"])
+    }
+
+    func testScratchCleanupRefusesPathsOutsideBackupScratch() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-scratch-\(UUID().uuidString)", isDirectory: true)
+        let scratch = root.appendingPathComponent("backup-scratch", isDirectory: true)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        let inside = scratch.appendingPathComponent("export.bin")
+        let photo = library.appendingPathComponent("photo.jpg")
+        try Data("temp".utf8).write(to: inside)
+        try Data("keep".utf8).write(to: photo)
+        XCTAssertTrue(CameraRollBackup.removeScratchFile(inside, scratch: scratch))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: inside.path))
+        XCTAssertFalse(CameraRollBackup.removeScratchFile(photo, scratch: scratch))
+        let steppedOut = scratch.appendingPathComponent("../library/photo.jpg")
+        XCTAssertFalse(CameraRollBackup.removeScratchFile(steppedOut, scratch: scratch))
+        XCTAssertEqual(try Data(contentsOf: photo), Data("keep".utf8))
+        try FileManager.default.removeItem(at: root)
     }
 }

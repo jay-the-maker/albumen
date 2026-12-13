@@ -128,7 +128,7 @@ struct StatusScreen: View {
             if let server = await upload(item, file: url) {
                 _ = backup.confirm(localSha: item.sha256, serverSha: server)
             }
-            try? FileManager.default.removeItem(at: url)
+            CameraRollBackup.removeScratchFile(url, scratch: scratch)
         }
         backup.finish()
         status = backup.statusLine
