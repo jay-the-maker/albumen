@@ -6,6 +6,7 @@
 //! while its SHA-256 and length still match, and a search that misses
 //! re-reads that file with ExifTool. Sidecar metadata is joined in memory.
 
+pub use albumen_ingest::exiftool_batch;
 use albumen_ingest::{exiftool_command, sha256_hex};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -202,14 +203,6 @@ impl Cache {
     }
 }
 
-/// How many files one ExifTool process reads.
-///
-/// `ALBUMEN_EXIFTOOL_BATCH` overrides the soft default of 64. It is a process
-/// batch, not a limit on the library or on a page.
-pub fn exiftool_batch() -> usize {
-    positive_env("ALBUMEN_EXIFTOOL_BATCH").unwrap_or(64)
-}
-
 /// Soft cap on records kept in this process.
 ///
 /// Unset means 16384. `ALBUMEN_METADATA_CACHE_ITEMS=0` keeps every record the
@@ -224,13 +217,6 @@ pub fn cache_item_limit() -> Option<usize> {
         },
         Err(_) => Some(16_384),
     }
-}
-
-fn positive_env(name: &str) -> Option<usize> {
-    std::env::var(name)
-        .ok()
-        .and_then(|text| text.parse::<usize>().ok())
-        .filter(|value| *value >= 1)
 }
 
 /// Sidecar paths that sit beside `relative` and exist on disk.

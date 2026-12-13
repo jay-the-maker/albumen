@@ -509,6 +509,53 @@ def check_family_key_claim(files: list[tuple[str, str]], keygen_exists: bool) ->
     return errors
 
 
+def check_exiftool_batch(
+    rust_files: list[tuple[str, str]], scale_text: str, trial_text: str
+) -> list[str]:
+    errors: list[str] = []
+    consts = [name for name, text in rust_files if "EXIFTOOL_BATCH_DEFAULT" in text]
+    copies = []
+    for name, text in rust_files:
+        if "ALBUMEN_EXIFTOOL_BATCH" not in text:
+            continue
+        body = re.sub(r"EXIFTOOL_BATCH_DEFAULT:\s*usize\s*=\s*\d+\s*;", "", text)
+        if re.search(r"unwrap_or\(\s*64\s*\)|=>\s*64\b", body):
+            copies.append(name)
+    if consts != ["ingest/src/exiftool.rs"] or copies:
+        listed = ", ".join(copies) if copies else "none"
+        errors.append(
+            "ALBUMEN_EXIFTOOL_BATCH's default is copied "
+            f"({listed}). Fix: one EXIFTOOL_BATCH_DEFAULT in ingest/src/exiftool.rs. "
+            "Scan and metadata call exiftool_batch. Delete the other 64."
+        )
+    source = ""
+    for name, text in rust_files:
+        if name == "ingest/src/exiftool.rs":
+            source = text
+            break
+    found = re.search(r"EXIFTOOL_BATCH_DEFAULT:\s*usize\s*=\s*(\d+)\s*;", source)
+    if found is None:
+        return errors
+    default = found.group(1)
+    row = re.search(r"\|\s*ExifTool batch\s*\|\s*(\d+)\s*\|", scale_text)
+    if row is None or row.group(1) != default:
+        got = row.group(1) if row else "missing"
+        errors.append(
+            f"docs/scale.md: the ExifTool batch cell is {got}. "
+            f"Fix: set it to {default}, EXIFTOOL_BATCH_DEFAULT in ingest/src/exiftool.rs."
+        )
+    for number, line in enumerate(trial_text.splitlines(), start=1):
+        if "ALBUMEN_EXIFTOOL_BATCH" not in line:
+            continue
+        match = re.search(r"\(default\s+(\d+)\)", line)
+        if match and match.group(1) != default:
+            errors.append(
+                f"docs/trial-macos.md:{number}: the ExifTool batch default is {match.group(1)}. "
+                f"Fix: set it to {default}, EXIFTOOL_BATCH_DEFAULT in ingest/src/exiftool.rs."
+            )
+    return errors
+
+
 def check_feature_branch_checkout(files: list[tuple[str, str]]) -> list[str]:
     errors: list[str] = []
     for name, text in files:
@@ -586,6 +633,15 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_family_sync_claim(docs, sync_exists))
     keygen_exists = "Command::Keygen" in family_text and "create_key(" in family_text
     errors.extend(check_family_key_claim(docs, keygen_exists))
+    scale = root / "docs" / "scale.md"
+    trial = root / "docs" / "trial-macos.md"
+    errors.extend(
+        check_exiftool_batch(
+            rust_texts(root),
+            scale.read_text(encoding="utf-8") if scale.is_file() else "",
+            trial.read_text(encoding="utf-8") if trial.is_file() else "",
+        )
+    )
     return errors
 
 
@@ -806,6 +862,43 @@ def self_test() -> None:
         raise SystemExit("self-test: a present family keygen was rejected")
     if check_family_key_claim([("docs/architecture.md", stale_key)], False):
         raise SystemExit("self-test: a missing family keygen was still required")
+
+    copied_batch = [
+        (
+            "ingest/src/scan.rs",
+            'std::env::var("ALBUMEN_EXIFTOOL_BATCH").ok();\nunwrap_or(64)\n',
+        ),
+        (
+            "mcp/src/metadata.rs",
+            'std::env::var("ALBUMEN_EXIFTOOL_BATCH").ok();\nunwrap_or(64)\n',
+        ),
+    ]
+    require(
+        check_exiftool_batch(copied_batch, "| ExifTool batch | 64 | `ALBUMEN_EXIFTOOL_BATCH` |\n", ""),
+        "copied exiftool batch",
+    )
+    single = [
+        (
+            "ingest/src/exiftool.rs",
+            'pub const EXIFTOOL_BATCH_DEFAULT: usize = 64;\n'
+            'std::env::var("ALBUMEN_EXIFTOOL_BATCH")\n'
+            ".unwrap_or(EXIFTOOL_BATCH_DEFAULT)\n",
+        )
+    ]
+    if check_exiftool_batch(
+        single,
+        "| ExifTool batch | 64 | `ALBUMEN_EXIFTOOL_BATCH` |\n",
+        "`ALBUMEN_EXIFTOOL_BATCH` sets the batch (default 64).\n",
+    ):
+        raise SystemExit("self-test: the one ExifTool batch default was rejected")
+    require(
+        check_exiftool_batch(
+            single,
+            "| ExifTool batch | 32 | `ALBUMEN_EXIFTOOL_BATCH` |\n",
+            "",
+        ),
+        "scale doc drifts from the exiftool batch",
+    )
 
     branch_doc = "git fetch origin cursor/apple-library-shell-159d\ngit switch cursor/apple-library-shell-159d\n"
     require(

@@ -11,6 +11,23 @@
 
 use std::process::Command;
 
+/// Files one ExifTool process reads when `ALBUMEN_EXIFTOOL_BATCH` is unset.
+pub const EXIFTOOL_BATCH_DEFAULT: usize = 64;
+
+/// Files per ExifTool process. `ALBUMEN_EXIFTOOL_BATCH` overrides [`EXIFTOOL_BATCH_DEFAULT`].
+pub fn exiftool_batch() -> usize {
+    match std::env::var("ALBUMEN_EXIFTOOL_BATCH") {
+        Ok(text) => exiftool_batch_value(Some(&text)),
+        Err(_) => exiftool_batch_value(None),
+    }
+}
+
+pub(crate) fn exiftool_batch_value(raw: Option<&str>) -> usize {
+    raw.and_then(|text| text.parse::<usize>().ok())
+        .filter(|value| *value >= 1)
+        .unwrap_or(EXIFTOOL_BATCH_DEFAULT)
+}
+
 /// A `Command` that starts the pinned ExifTool and has no arguments yet.
 pub fn exiftool_command() -> Command {
     #[cfg(windows)]
@@ -25,7 +42,15 @@ pub fn exiftool_command() -> Command {
 
 #[cfg(test)]
 mod tests {
-    use super::exiftool_command;
+    use super::{exiftool_batch_value, exiftool_command, EXIFTOOL_BATCH_DEFAULT};
+
+    #[test]
+    fn exiftool_batch_keeps_a_positive_override() {
+        assert_eq!(exiftool_batch_value(None), EXIFTOOL_BATCH_DEFAULT);
+        assert_eq!(exiftool_batch_value(Some("0")), EXIFTOOL_BATCH_DEFAULT);
+        assert_eq!(exiftool_batch_value(Some("nope")), EXIFTOOL_BATCH_DEFAULT);
+        assert_eq!(exiftool_batch_value(Some("8")), 8);
+    }
 
     #[test]
     fn exiftool_command_reports_a_version() {

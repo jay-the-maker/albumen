@@ -308,7 +308,7 @@ fn write_ordered(
     let mut bytes = 0u64;
     let mut failure: Option<IngestError> = None;
     let mut last_progress = Instant::now();
-    let batch_size = exiftool_batch();
+    let batch_size = crate::exiftool::exiftool_batch();
 
     while let Ok(item) = done.recv() {
         if failure.is_some() {
@@ -833,17 +833,6 @@ fn push_strings(value: &Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
-    }
-}
-
-fn exiftool_batch() -> usize {
-    match std::env::var("ALBUMEN_EXIFTOOL_BATCH") {
-        Ok(text) => text
-            .parse::<usize>()
-            .ok()
-            .filter(|value| *value >= 1)
-            .unwrap_or(64),
-        Err(_) => 64,
     }
 }
 
