@@ -36,6 +36,7 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var peopleStatus = ""
     @Published var peoplePaused = false
     @Published var showingPeople = false
+    @Published var peopleFilter: PeopleFocus?
     @Published private(set) var peopleRevision = 0
     private var peopleGeneration = 0
     let thumbs = ThumbnailStore()
@@ -606,9 +607,57 @@ final class LibraryModel: ObservableObject {
 
     func show(place ids: Set<String>) {
         placeIDs = ids
+        peopleFilter = nil
         showingPlaces = false
         section = .photos
         openDay = nil
+    }
+
+    func showPerson(_ cluster: PeopleCluster) {
+        peopleFilter = PeopleFocus(cluster)
+        placeIDs = nil
+        showingPeople = false
+        showingPlaces = false
+        section = .photos
+        openDay = nil
+        favoritesOnly = false
+    }
+
+    func closePerson() {
+        peopleFilter = nil
+        showingPeople = true
+    }
+
+    func faceThumb(for focus: PeopleFocus) async -> CGImage? {
+        let libraryPath = libraryURL?.path ?? ""
+        if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty,
+           let cached = FaceThumbStore.read(dataRoot: root, libraryPath: libraryPath, clusterID: focus.id) {
+            return cached
+        }
+        let photo = catalog.photos.first { $0.id == focus.coverPath }
+            ?? catalog.photos.first { focus.members.contains($0.id) }
+        guard let photo else { return nil }
+        await thumbs.loadThumb(photo)
+        let source = thumbs.image(for: photo.id) ?? await thumbs.fullImage(photo)
+        guard let source else { return nil }
+        let box = FaceImageBox(source)
+        let cropX = focus.cropX
+        let cropY = focus.cropY
+        let cropW = focus.cropW
+        let cropH = focus.cropH
+        let cropped = await Task.detached(priority: .utility) {
+            FaceCrop.crop(box.image, x: cropX, y: cropY, width: cropW, height: cropH).map(FaceImageBox.init)
+        }.value
+        guard let cropped else { return source }
+        if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty {
+            let home = root
+            let library = libraryPath
+            let clusterID = focus.id
+            await Task.detached(priority: .utility) {
+                FaceThumbStore.write(cropped.image, dataRoot: home, libraryPath: library, clusterID: clusterID)
+            }.value
+        }
+        return cropped.image
     }
 
     func clearPlaceFilter() {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import CoreGraphics
 import Foundation
+import ImageIO
 
 /// One detected face or animal. The embedding is a feature print, not a photo.
 struct FaceEmbedding: Equatable, Sendable {
@@ -256,5 +258,158 @@ enum PeopleStore {
         if let number = value as? Double { return number }
         if let number = value as? NSNumber { return number.doubleValue }
         return 0
+    }
+}
+
+/// The person or pet currently open in the grid. The centroid stays in the index.
+struct PeopleFocus: Equatable, Sendable {
+    var id: String
+    var name: String
+    var coverPath: String
+    var cropX: Double
+    var cropY: Double
+    var cropW: Double
+    var cropH: Double
+    var members: Set<String>
+
+    init(_ cluster: PeopleCluster) {
+        id = cluster.id
+        name = cluster.name
+        coverPath = cluster.coverPath.isEmpty ? (cluster.members.first ?? "") : cluster.coverPath
+        cropX = cluster.cropX
+        cropY = cluster.cropY
+        cropW = cluster.cropW
+        cropH = cluster.cropH
+        members = Set(cluster.members)
+    }
+}
+
+final class FaceImageBox: @unchecked Sendable {
+    let image: CGImage
+    init(_ image: CGImage) { self.image = image }
+}
+
+/// Vision face boxes use a bottom-left origin. Pixels use a top-left origin.
+enum FaceCrop {
+    static func pixelRect(
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> CGRect {
+        guard imageWidth > 0, imageHeight > 0 else { return .zero }
+        if width <= 0 || height <= 0 {
+            return fallbackRect(imageWidth: imageWidth, imageHeight: imageHeight)
+        }
+        let pixelX = x * Double(imageWidth)
+        let pixelY = (1 - y - height) * Double(imageHeight)
+        let pixelW = width * Double(imageWidth)
+        let pixelH = height * Double(imageHeight)
+        return clamped(
+            CGRect(x: pixelX, y: pixelY, width: pixelW, height: pixelH),
+            imageWidth: imageWidth,
+            imageHeight: imageHeight
+        )
+    }
+
+    /// A square from the upper middle when a cluster has photos but no box.
+    static func fallbackRect(imageWidth: Int, imageHeight: Int) -> CGRect {
+        guard imageWidth > 0, imageHeight > 0 else { return .zero }
+        let side = Double(min(imageWidth, imageHeight)) * 0.62
+        let originX = (Double(imageWidth) - side) / 2
+        let originY = Double(imageHeight) * 0.08
+        return clamped(
+            CGRect(x: originX, y: originY, width: side, height: side),
+            imageWidth: imageWidth,
+            imageHeight: imageHeight
+        )
+    }
+
+    static func crop(_ image: CGImage, x: Double, y: Double, width: Double, height: Double) -> CGImage? {
+        let rect = pixelRect(
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            imageWidth: image.width,
+            imageHeight: image.height
+        )
+        let integral = CGRect(
+            x: rect.origin.x.rounded(.down),
+            y: rect.origin.y.rounded(.down),
+            width: max(rect.width.rounded(.up), 1),
+            height: max(rect.height.rounded(.up), 1)
+        )
+        let fitted = clamped(
+            integral,
+            imageWidth: image.width,
+            imageHeight: image.height
+        )
+        return image.cropping(to: fitted)
+    }
+
+    private static func clamped(_ rect: CGRect, imageWidth: Int, imageHeight: Int) -> CGRect {
+        let bounds = CGRect(x: 0, y: 0, width: imageWidth, height: imageHeight)
+        let fitted = rect.intersection(bounds)
+        if fitted.width < 1 || fitted.height < 1 {
+            return CGRect(x: 0, y: 0, width: min(1, imageWidth), height: min(1, imageHeight))
+        }
+        return fitted
+    }
+}
+
+/// Face crops live next to the people index, never in the photo folder.
+enum FaceThumbStore {
+    static func file(dataRoot: URL, libraryPath: String, clusterID: String) -> URL {
+        dataRoot
+            .appendingPathComponent("vision", isDirectory: true)
+            .appendingPathComponent(LibraryIdentity.key(libraryPath), isDirectory: true)
+            .appendingPathComponent("thumbs", isDirectory: true)
+            .appendingPathComponent(safe(clusterID) + ".jpg")
+    }
+
+    static func read(dataRoot: URL, libraryPath: String, clusterID: String) -> CGImage? {
+        let url = file(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    static func write(
+        _ image: CGImage,
+        dataRoot: URL,
+        libraryPath: String,
+        clusterID: String
+    ) {
+        let dataPath = LibraryIdentity.canonical(dataRoot.path)
+        let library = LibraryIdentity.canonical(libraryPath)
+        if library.hasPrefix("/"), dataPath == library || dataPath.hasPrefix(library + "/") {
+            return
+        }
+        let destination = file(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID)
+        let directory = destination.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        guard let destinationStream = CGImageDestinationCreateWithURL(
+            destination as CFURL,
+            "public.jpeg" as CFString,
+            1,
+            nil
+        ) else { return }
+        CGImageDestinationAddImage(
+            destinationStream,
+            image,
+            [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary
+        )
+        CGImageDestinationFinalize(destinationStream)
+    }
+
+    private static func safe(_ clusterID: String) -> String {
+        let cleaned = clusterID.map { character -> Character in
+            if character.isLetter || character.isNumber || character == "-" { return character }
+            return "-"
+        }
+        let text = String(cleaned)
+        return text.isEmpty ? "cluster" : text
     }
 }

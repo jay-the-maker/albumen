@@ -70,6 +70,9 @@ struct LibraryScreen: View {
         } else {
             base = model.photos
         }
+        if let focus = model.peopleFilter {
+            return base.filter { focus.members.contains($0.id) }
+        }
         if let ids = model.placeIDs {
             return base.filter { ids.contains($0.id) }
         }
@@ -133,6 +136,13 @@ struct LibraryScreen: View {
             mediaCounts = MediaKind.counts(model.catalog.photos)
             mediaMixed = MediaKind.isMixed(model.catalog.photos)
         }
+        .onChange(of: model.peopleFilter?.id) { _, id in
+            guard id != nil else { return }
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.photos)
+            #endif
+        }
         .overlay {
             if model.viewingPaused {
                 VStack(spacing: 12) {
@@ -190,8 +200,13 @@ struct LibraryScreen: View {
                     }
                     .buttonStyle(.bordered)
                     Button(model.showingPeople ? "Photos" : "People") {
-                        model.showingPeople.toggle()
-                        model.showingPlaces = false
+                        if model.showingPeople {
+                            model.showingPeople = false
+                        } else {
+                            model.peopleFilter = nil
+                            model.showingPeople = true
+                            model.showingPlaces = false
+                        }
                     }
                     .buttonStyle(.bordered)
                     Spacer()
@@ -210,7 +225,9 @@ struct LibraryScreen: View {
             .navigationTitle(title)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if model.placeIDs != nil {
+                    if model.peopleFilter != nil {
+                        Button("People") { model.closePerson() }
+                    } else if model.placeIDs != nil {
                         Button("Map") {
                             model.clearPlaceFilter()
                             model.showingPlaces = true
@@ -343,6 +360,7 @@ struct LibraryScreen: View {
             model.showingPlaces = false
             model.showingPeople = false
             model.placeIDs = nil
+            model.peopleFilter = nil
             mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(section == .events ? .events : .photos)
@@ -372,6 +390,7 @@ struct LibraryScreen: View {
             model.placeIDs = nil
             model.openDay = nil
             model.showingPlaces = true
+            model.peopleFilter = nil
             mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.places)
@@ -401,6 +420,7 @@ struct LibraryScreen: View {
             model.showingPeople = true
             model.showingPlaces = false
             model.openDay = nil
+            model.peopleFilter = nil
             mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.people)
@@ -430,6 +450,7 @@ struct LibraryScreen: View {
             model.section = .photos
             model.openDay = nil
             model.favoritesOnly = true
+            model.peopleFilter = nil
             mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.favorites)
@@ -526,6 +547,7 @@ struct LibraryScreen: View {
             model.showingPlaces = false
             model.showingPeople = false
             model.placeIDs = nil
+            model.peopleFilter = nil
             #if os(macOS)
             sidebarSelection.select(.photos)
             #endif
@@ -598,7 +620,16 @@ struct LibraryScreen: View {
 
     private var titleBar: some View {
         HStack(spacing: 12) {
-            if model.placeIDs != nil {
+            if let focus = model.peopleFilter {
+                Button("People") {
+                    model.closePerson()
+                    #if os(macOS)
+                    sidebarSelection.select(.people)
+                    #endif
+                }
+                .buttonStyle(.bordered)
+                PersonAvatar(focus: focus, model: model, side: 36)
+            } else if model.placeIDs != nil {
                 Button("Map") {
                     model.clearPlaceFilter()
                     model.showingPlaces = true
@@ -627,13 +658,16 @@ struct LibraryScreen: View {
 
     private var showsEvents: Bool {
         #if os(macOS)
-        return mediaSlug == nil && sidebarSelection.item == .events && model.openDay == nil
+        return mediaSlug == nil && model.peopleFilter == nil && sidebarSelection.item == .events && model.openDay == nil
         #else
-        return mediaSlug == nil && model.section == .events && model.openDay == nil && !model.favoritesOnly
+        return mediaSlug == nil && model.peopleFilter == nil && model.section == .events && model.openDay == nil && !model.favoritesOnly
         #endif
     }
 
     private var title: String {
+        if let focus = model.peopleFilter {
+            return focus.name.isEmpty ? "Unnamed" : focus.name
+        }
         if let day = model.openDay {
             return day.isEmpty ? "No date" : day
         }
@@ -1268,6 +1302,36 @@ struct PlacePreview: View {
 }
 #endif
 
+struct PersonAvatar: View {
+    let focus: PeopleFocus
+    @ObservedObject var model: LibraryModel
+    var side: CGFloat = 72
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                PlatformImage.view(image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Circle()
+                    .fill(AlbumenTheme.line)
+                    .overlay(
+                        Text(String((focus.name.isEmpty ? "?" : focus.name).prefix(1)))
+                            .font(.headline)
+                            .foregroundStyle(AlbumenTheme.ink)
+                    )
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(Circle())
+        .task(id: focus.id) {
+            image = await model.faceThumb(for: focus)
+        }
+    }
+}
+
 struct PeopleScreen: View {
     @ObservedObject var model: LibraryModel
     @State private var personID: String?
@@ -1306,24 +1370,23 @@ struct PeopleScreen: View {
                     .foregroundStyle(AlbumenTheme.mute)
             }
             ForEach(clusters) { cluster in
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 10) {
                     Button {
-                        model.show(place: Set(cluster.members))
-                        model.showingPeople = false
+                        model.showPerson(cluster)
                     } label: {
-                        HStack {
-                            Circle()
-                                .fill(AlbumenTheme.select)
-                                .frame(width: 44, height: 44)
-                                .overlay(Text(String(cluster.name.prefix(1))).foregroundStyle(.white))
-                            VStack(alignment: .leading) {
+                        HStack(spacing: 12) {
+                            PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 72)
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
+                                    .font(.headline)
                                     .foregroundStyle(AlbumenTheme.ink)
-                                Text("\(cluster.members.count) photos")
+                                Text("\(PhotoCountText.grouped(cluster.members.count)) photos")
                                     .font(.caption)
                                     .foregroundStyle(AlbumenTheme.mute)
                             }
+                            Spacer(minLength: 8)
                         }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     TextField("Name", text: Binding(
@@ -1344,7 +1407,8 @@ struct PeopleScreen: View {
                     }
                     .buttonStyle(.bordered)
                 }
-                .padding(8)
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .background(AlbumenTheme.sidebar)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
