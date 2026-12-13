@@ -1667,6 +1667,7 @@ struct DevicesRolesSheet: View {
     @State private var choosingArchive = false
     @State private var choosingSource = false
     @State private var automaticOnWifi = true
+    @State private var nameDrafts: [String: String] = [:]
 
     var body: some View {
         NavigationStack {
@@ -1758,21 +1759,33 @@ struct DevicesRolesSheet: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(profile.headline)
+                TextField("Name", text: nameDraft(profile))
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
+                    .textFieldStyle(.plain)
+                    .onSubmit { commitName(profile.id) }
                 Text(DeviceIdentity.label(profile.deviceType))
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
                     .foregroundStyle(AlbumenTheme.ink)
+                Spacer(minLength: 12)
+                if profile.id != "this" {
+                    Button("Remove") {
+                        Task { await remove(profile.id) }
+                    }
+                    .buttonStyle(.bordered)
+                }
             }
             DeviceRoleToggles(roles: binding(profile, changed: changed)) { _ in }
             if profile.roles.archive {
                 directoryRow(
                     title: "Archive directory",
-                    value: profile.archiveDirectory ?? "Not chosen yet",
+                    value: DeviceCardText.archiveDirectoryLabel(
+                        profile.archiveDirectory,
+                        library: profile.viewerLibrary
+                    ),
                     hint: "Originals are saved in year and day folders, YYYY/YYYY-MM-DD. Your browsed library stays read-only until you choose an archive directory.",
                     choose: archiveChooser(local: local)
                 )
@@ -1876,7 +1889,12 @@ struct DevicesRolesSheet: View {
             )
             if model.pairedDevice == nil {
                 host = stored
-                host.deviceName = DeviceIdentity.machineName
+                if host.deviceName.isEmpty {
+                    host.deviceName = DeviceIdentity.machineName
+                }
+                if let library = host.viewerLibrary, host.archiveDirectory == library {
+                    host.archiveDirectory = nil
+                }
                 host.deviceType = "mac"
             }
         }
@@ -1887,12 +1905,45 @@ struct DevicesRolesSheet: View {
               let directory = DeviceDirectory.parse(data)
         else { return }
         host = directory.host
+        if let library = host.viewerLibrary, host.archiveDirectory == library {
+            host.archiveDirectory = nil
+        }
         paired = directory.paired
-        if model.pairedDevice == nil {
+        if model.pairedDevice == nil && host.deviceName.isEmpty {
             host.deviceName = DeviceIdentity.machineName
             host.deviceType = "mac"
             await save(host)
         }
+    }
+
+    private func nameDraft(_ profile: DeviceProfile) -> Binding<String> {
+        Binding(
+            get: { nameDrafts[profile.id] ?? profile.deviceName },
+            set: { nameDrafts[profile.id] = $0 }
+        )
+    }
+
+    private func commitName(_ id: String) {
+        let name = (nameDrafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if id == "this" {
+            host.deviceName = name
+            Task { await save(host) }
+            return
+        }
+        guard let index = paired.firstIndex(where: { $0.id == id }) else { return }
+        paired[index].deviceName = name
+        let profile = paired[index]
+        Task { await save(profile) }
+    }
+
+    private func remove(_ id: String) async {
+        guard let (base, token) = credentials(),
+              let request = RemoteLibraryRequest.removeDevice(base: base, token: token, deviceID: id)
+        else { return }
+        _ = try? await URLSession.shared.data(for: request)
+        paired.removeAll { $0.id == id }
+        await reload()
     }
 
     private func save(_ profile: DeviceProfile) async {

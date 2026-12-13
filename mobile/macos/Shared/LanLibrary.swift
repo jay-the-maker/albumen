@@ -396,14 +396,15 @@ enum RemoteLibraryRequest {
         pairingToken: String,
         deviceName: String,
         roles: DeviceRoles? = nil,
-        deviceType: String? = nil
+        deviceType: String? = nil,
+        clientID: String? = nil
     ) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/pair") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 8
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if roles != nil || deviceType != nil {
+        if roles != nil || deviceType != nil || clientID != nil {
             var body: [String: Any] = [
                 "token": pairingToken,
                 "device_name": deviceName,
@@ -413,6 +414,9 @@ enum RemoteLibraryRequest {
             }
             if let deviceType {
                 body["device_type"] = deviceType
+            }
+            if let clientID {
+                body["client_id"] = clientID
             }
             request.httpBody = try? JSONSerialization.data(withJSONObject: body)
         } else {
@@ -461,6 +465,17 @@ enum RemoteLibraryRequest {
             body["source_directory"] = profile.sourceDirectory ?? NSNull()
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
+    static func removeDevice(base: String, token: String, deviceID: String) -> URLRequest? {
+        guard let url = endpoint(base: base, path: "/v1/devices/remove") else { return nil }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["device_id": deviceID])
         return request
     }
 

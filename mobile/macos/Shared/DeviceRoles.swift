@@ -2,6 +2,7 @@
 
 import Foundation
 #if os(iOS)
+import Darwin
 import UIKit
 #endif
 
@@ -117,7 +118,7 @@ struct DeviceProfile: Equatable, Identifiable {
     var viewerLibrary: String?
 
     var headline: String {
-        "\(deviceName) · \(DeviceIdentity.label(deviceType))"
+        DeviceCardText.title(name: deviceName)
     }
 
     func object() -> [String: Any] {
@@ -221,8 +222,7 @@ struct DeviceDirectory: Equatable {
 enum DeviceIdentity {
     static var machineName: String {
         #if os(iOS)
-        let name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "iPhone" : name
+        return preferredName(reported: UIDevice.current.name, machine: hardwareMachine())
         #elseif os(macOS)
         if let name = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !name.isEmpty {
@@ -270,6 +270,10 @@ enum DeviceIdentity {
         }
     }
 
+    static func preferredName(reported: String, machine: String) -> String {
+        DeviceModelName.preferredName(reported: reported, machine: machine)
+    }
+
     static func label(_ type: String) -> String {
         switch type {
         case "mac":
@@ -289,5 +293,107 @@ enum DeviceIdentity {
         default:
             return "Device"
         }
+    }
+
+    #if os(iOS)
+    private static func hardwareMachine() -> String {
+        var system = utsname()
+        uname(&system)
+        return withUnsafePointer(to: &system.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }
+    }
+    #endif
+}
+
+enum DeviceCardText {
+    static func title(name: String) -> String {
+        name
+    }
+
+    /// An archive directory the person chose. The browsed library is not one.
+    static func archiveDirectoryLabel(_ directory: String?, library: String?) -> String {
+        let value = directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if value.isEmpty {
+            return "Not set"
+        }
+        if let library {
+            let browsed = library.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !browsed.isEmpty && value == browsed {
+                return "Not set"
+            }
+        }
+        return value
+    }
+}
+
+enum DeviceModelName {
+    static func preferredName(reported: String, machine: String) -> String {
+        let trimmed = reported.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && !isGeneric(trimmed) {
+            return trimmed
+        }
+        return readable(machine: machine) ?? (trimmed.isEmpty ? "iPhone" : trimmed)
+    }
+
+    static func isGeneric(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "iphone" || lower == "ipad"
+    }
+
+    static func readable(machine: String) -> String? {
+        switch machine {
+        case "iPhone16,1":
+            return "iPhone 15 Pro"
+        case "iPhone16,2":
+            return "iPhone 15 Pro Max"
+        case "iPhone15,4":
+            return "iPhone 15"
+        case "iPhone15,5":
+            return "iPhone 15 Plus"
+        case "iPhone17,1":
+            return "iPhone 16 Pro"
+        case "iPhone17,2":
+            return "iPhone 16 Pro Max"
+        case "iPhone17,3":
+            return "iPhone 16"
+        case "iPhone17,4":
+            return "iPhone 16 Plus"
+        case "iPhone14,2":
+            return "iPhone 13 Pro"
+        case "iPhone14,3":
+            return "iPhone 13 Pro Max"
+        case "iPhone14,7":
+            return "iPhone 14"
+        case "iPhone14,8":
+            return "iPhone 14 Plus"
+        case "iPhone15,2":
+            return "iPhone 14 Pro"
+        case "iPhone15,3":
+            return "iPhone 14 Pro Max"
+        case "iPad14,3", "iPad14,4":
+            return "iPad Pro"
+        case "iPad13,18", "iPad13,19":
+            return "iPad"
+        default:
+            return nil
+        }
+    }
+}
+
+enum ClientIdentity {
+    static let defaultsKey = "albumen.client_id"
+
+    static func id(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: defaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let created = UUID().uuidString.lowercased()
+        defaults.set(created, forKey: defaultsKey)
+        return created
     }
 }

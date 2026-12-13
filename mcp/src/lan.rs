@@ -260,6 +260,8 @@ struct Device {
     device_type: String,
     archive_directory: Option<String>,
     source_directory: Option<String>,
+    client_id: Option<String>,
+    last_seen: String,
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<State>, shutdown: Arc<AtomicBool>) {
@@ -460,7 +462,7 @@ fn dispatch(
             }
             pair(body, state)
         }
-        "/v1/devices" | "/v1/devices/roles" => {
+        "/v1/devices" | "/v1/devices/roles" | "/v1/devices/remove" => {
             dispatch_devices(peer, route, method, headers, body, state)
         }
         "/v1/originals/check" => {
@@ -629,7 +631,14 @@ fn pair(body: &[u8], state: &State) -> Out {
     if now >= records.codes[index].expires {
         return fail(401, "pairing code expired");
     }
-    if records.devices.len() >= state.max_devices {
+    let client_id = client_id_of(&value);
+    let existing = client_id.as_ref().and_then(|id| {
+        records
+            .devices
+            .iter()
+            .position(|device| device.client_id.as_deref() == Some(id.as_str()))
+    });
+    if existing.is_none() && records.devices.len() >= state.max_devices {
         return fail(403, "remove a paired device on your Mac first");
     }
     let device_token = match random_bytes(32) {
@@ -654,29 +663,54 @@ fn pair(body: &[u8], state: &State) -> Out {
     {
         paired.source_directory = Some("Photos library".to_string());
     }
-    let device = Device {
-        id: hex(&random_bytes(16).unwrap_or_else(|_| uuid_fallback())),
-        name: paired.device_name.clone(),
-        created: rfc3339(now),
-        token_hash: sha256_hex(&device_token),
-        roles: paired.roles,
-        device_type: paired.device_type,
-        archive_directory: paired.archive_directory,
-        source_directory: paired.source_directory,
+    let device_roles = paired.roles;
+    let seen = rfc3339(now);
+    let device_id = if let Some(slot) = existing {
+        let previous = records.devices[slot].clone();
+        records.devices[slot].name = paired.device_name.clone();
+        records.devices[slot].token_hash = sha256_hex(&device_token);
+        records.devices[slot].roles = paired.roles;
+        records.devices[slot].device_type = paired.device_type.clone();
+        records.devices[slot].source_directory = paired.source_directory.clone();
+        records.devices[slot].client_id = client_id.clone();
+        records.devices[slot].last_seen = seen;
+        records.codes[index].used = true;
+        let device_id = records.devices[slot].id.clone();
+        if let Err(err) = save_codes(&state.home.join(CODES_FILE), &records.codes)
+            .and_then(|_| save_devices(&state.home.join(DEVICES_FILE), &records.devices))
+        {
+            records.devices[slot] = previous;
+            records.codes[index].used = false;
+            return fail(500, &err);
+        }
+        device_id
+    } else {
+        let device = Device {
+            id: hex(&random_bytes(16).unwrap_or_else(|_| uuid_fallback())),
+            name: paired.device_name.clone(),
+            created: seen.clone(),
+            token_hash: sha256_hex(&device_token),
+            roles: paired.roles,
+            device_type: paired.device_type,
+            archive_directory: paired.archive_directory,
+            source_directory: paired.source_directory,
+            client_id: client_id.clone(),
+            last_seen: seen,
+        };
+        // A failed random id still has to be unique. `uuid_fallback` is process-local
+        // and only used when the system random source is unavailable.
+        let device_id = device.id.clone();
+        records.codes[index].used = true;
+        records.devices.push(device);
+        if let Err(err) = save_codes(&state.home.join(CODES_FILE), &records.codes)
+            .and_then(|_| save_devices(&state.home.join(DEVICES_FILE), &records.devices))
+        {
+            records.devices.pop();
+            records.codes[index].used = false;
+            return fail(500, &err);
+        }
+        device_id
     };
-    // A failed random id still has to be unique. `uuid_fallback` is process-local
-    // and only used when the system random source is unavailable.
-    let device_id = device.id.clone();
-    let device_roles = device.roles;
-    records.codes[index].used = true;
-    records.devices.push(device);
-    if let Err(err) = save_codes(&state.home.join(CODES_FILE), &records.codes)
-        .and_then(|_| save_devices(&state.home.join(DEVICES_FILE), &records.devices))
-    {
-        records.devices.pop();
-        records.codes[index].used = false;
-        return fail(500, &err);
-    }
     let host = crate::roles::load_profile(&state.home);
     json_out(
         200,
@@ -1346,7 +1380,9 @@ fn dispatch_devices(
     match (route, method) {
         ("/v1/devices", "GET") => devices_get(state),
         ("/v1/devices/roles", "POST") => devices_roles_post(body, state),
+        ("/v1/devices/remove", "POST") => devices_remove(body, state),
         ("/v1/devices", _) => fail(405, "devices use GET"),
+        ("/v1/devices/remove", _) => fail(405, "removing a device uses POST"),
         _ => fail(405, "device roles use POST"),
     }
 }
@@ -1389,6 +1425,8 @@ fn device_json(device: &Device, library: &str) -> Value {
         "archive_directory": device.archive_directory,
         "source_directory": device.source_directory,
         "viewer_library": library,
+        "client_id": device.client_id,
+        "last_seen": device.last_seen,
     })
 }
 
@@ -1440,6 +1478,38 @@ fn devices_roles_post(body: &[u8], state: &State) -> Out {
     }
     drop(records);
     devices_get(state)
+}
+
+fn devices_remove(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "removing a device needs JSON"),
+    };
+    let id = value.get("device_id").and_then(Value::as_str).unwrap_or("");
+    if id.is_empty() || id == "this" {
+        return fail(400, "a paired device id is required");
+    }
+    let mut records = lock(&state.records);
+    let Some(index) = records.devices.iter().position(|device| device.id == id) else {
+        return fail(404, "that device is not paired");
+    };
+    let removed = records.devices.remove(index);
+    if let Err(err) = save_devices(&state.home.join(DEVICES_FILE), &records.devices) {
+        records.devices.insert(index, removed);
+        return fail(500, &err);
+    }
+    drop(records);
+    devices_get(state)
+}
+
+fn client_id_of(value: &Value) -> Option<String> {
+    let raw = value.get("client_id").and_then(Value::as_str)?;
+    let cleaned = crate::roles::clean_label(raw);
+    if cleaned.is_empty() || cleaned == "this" {
+        None
+    } else {
+        Some(cleaned)
+    }
 }
 
 fn thumb_status(err: &str) -> u16 {
@@ -1658,6 +1728,16 @@ fn load_devices(path: &Path) -> Result<Vec<Device>, String> {
             device_type: profile.device_type,
             archive_directory: profile.archive_directory,
             source_directory: profile.source_directory,
+            client_id: row
+                .get("client_id")
+                .and_then(Value::as_str)
+                .map(crate::roles::clean_label)
+                .filter(|text| !text.is_empty()),
+            last_seen: row
+                .get("last_seen")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
         });
     }
     Ok(devices)
@@ -1693,6 +1773,8 @@ fn save_devices(path: &Path, devices: &[Device]) -> Result<(), String> {
                 "roles": device.roles.to_json(),
                 "archive_directory": device.archive_directory,
                 "source_directory": device.source_directory,
+                "client_id": device.client_id,
+                "last_seen": device.last_seen,
             })
         })
         .collect();

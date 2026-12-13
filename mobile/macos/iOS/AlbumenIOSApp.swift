@@ -47,8 +47,8 @@ struct IOSRoot: View {
         .preferredColorScheme(.dark)
         .task { await restore() }
         .sheet(isPresented: $showConnect) {
-            ConnectMacSheet(message: $pairingMessage, scanGeneration: $scanGeneration) { code, roles in
-                Task { await submit(code, roles: roles) }
+            ConnectMacSheet(message: $pairingMessage, scanGeneration: $scanGeneration) { code, roles, name in
+                Task { await submit(code, roles: roles, deviceName: name) }
             }
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
@@ -157,7 +157,7 @@ struct IOSRoot: View {
         phase = .welcome
     }
 
-    private func submit(_ raw: String, roles: DeviceRoles) async {
+    private func submit(_ raw: String, roles: DeviceRoles, deviceName: String) async {
         guard let payload = PairingPayload.parse(raw) else {
             pairingMessage = "That code is not an Albumen pairing link."
             return
@@ -165,7 +165,12 @@ struct IOSRoot: View {
         pairingMessage = "Connecting…"
         var failure = PairingFailureNote.message(statusCode: nil, networkDescription: nil)
         for base in payload.urls {
-            let outcome = await model.exchangePairing(base: base, token: payload.token, roles: roles)
+            let outcome = await model.exchangePairing(
+                base: base,
+                token: payload.token,
+                roles: roles,
+                deviceName: deviceName
+            )
             if let saved = outcome.paired {
                 if let directory = try? AlbumenDataFolder.root() {
                     try? PairingStore.save(saved, directory: directory)
@@ -286,9 +291,10 @@ struct IOSRoot: View {
 struct ConnectMacSheet: View {
     @Binding var message: String
     @Binding var scanGeneration: Int
-    var submit: (String, DeviceRoles) -> Void
+    var submit: (String, DeviceRoles, String) -> Void
     @State private var paste = ""
     @State private var roles = DeviceRoles.pairedPhone
+    @State private var deviceName = DeviceIdentity.machineName
     @State private var scannerArmed = true
     @Environment(\.dismiss) private var dismiss
 
@@ -297,10 +303,12 @@ struct ConnectMacSheet: View {
             VStack(spacing: 16) {
                 QRScanner(armed: scannerArmed) { code in
                     scannerArmed = false
-                    submit(code, roles)
+                    submit(code, roles, deviceName)
                 }
                 .frame(height: 280)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
+                TextField("Name", text: $deviceName)
+                    .textFieldStyle(.roundedBorder)
                 DeviceRoleToggles(roles: $roles) { _ in }
                 Text("You can paste the pairing link from your Mac.")
                     .font(.caption)
@@ -316,7 +324,7 @@ struct ConnectMacSheet: View {
                         .multilineTextAlignment(.center)
                         .foregroundStyle(AlbumenTheme.ink)
                 }
-                Button("Pair") { submit(paste, roles) }
+                Button("Pair") { submit(paste, roles, deviceName) }
                     .buttonStyle(.borderedProminent)
                     .disabled(paste.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Spacer()

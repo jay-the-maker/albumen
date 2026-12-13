@@ -1442,3 +1442,88 @@ fn dated_jpeg() -> Vec<u8> {
     jpeg.extend_from_slice(&[0xFF, 0xD9]);
     jpeg
 }
+
+#[test]
+fn pairing_the_same_phone_updates_one_row_and_a_name_can_change() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let first_code = mint(&fix);
+    let first = post(
+        fix.server.port,
+        "/v1/pair",
+        None,
+        &json!({
+            "token": first_code["token"],
+            "device_name": "iPhone",
+            "device_type": "iphone",
+            "client_id": "phone-ada"
+        })
+        .to_string(),
+    );
+    assert_eq!(first.status, 200, "{}", first.text());
+    let device_id = first.json()["device_id"].as_str().unwrap().to_string();
+    let token = first.json()["token"].as_str().unwrap().to_string();
+
+    let second_code = mint(&fix);
+    let second = post(
+        fix.server.port,
+        "/v1/pair/claim",
+        None,
+        &json!({
+            "token": second_code["token"],
+            "device_name": "Ada's iPhone",
+            "device_type": "iphone",
+            "client_id": "phone-ada"
+        })
+        .to_string(),
+    );
+    assert_eq!(second.status, 200, "{}", second.text());
+    assert_eq!(second.json()["device_id"], device_id);
+
+    let listed = get(fix.server.port, "/v1/devices", Some(&token));
+    assert_eq!(listed.status, 401, "{}", listed.text());
+    let fresh = second.json()["token"].as_str().unwrap().to_string();
+    let listed = get(fix.server.port, "/v1/devices", Some(&fresh));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    let rows = listed.json()["devices"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["device_id"], device_id);
+    assert_eq!(rows[0]["device_name"], "Ada's iPhone");
+    assert_eq!(rows[0]["client_id"], "phone-ada");
+
+    let renamed = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fresh),
+        &json!({
+            "device_id": device_id,
+            "device_name": "Ada",
+            "roles": {"archive": false, "source": true, "viewer": true}
+        })
+        .to_string(),
+    );
+    assert_eq!(renamed.status, 200, "{}", renamed.text());
+    assert_eq!(renamed.json()["devices"][0]["device_name"], "Ada");
+
+    let host = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({
+            "device_id": "this",
+            "device_name": "Studio Mac",
+            "roles": {"archive": true, "source": false, "viewer": true}
+        })
+        .to_string(),
+    );
+    assert_eq!(host.status, 200, "{}", host.text());
+    assert_eq!(host.json()["device"]["device_name"], "Studio Mac");
+
+    let removed = post(
+        fix.server.port,
+        "/v1/devices/remove",
+        Some(&fix.server.admin_token),
+        &json!({"device_id": device_id}).to_string(),
+    );
+    assert_eq!(removed.status, 200, "{}", removed.text());
+    assert!(removed.json()["devices"].as_array().unwrap().is_empty());
+}

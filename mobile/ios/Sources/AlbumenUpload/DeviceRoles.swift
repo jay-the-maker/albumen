@@ -83,3 +83,66 @@ public enum DeviceRoleStore {
         }
     }
 }
+
+public enum DeviceCardText {
+    public static func title(name: String) -> String {
+        name
+    }
+
+    public static func archiveDirectoryLabel(_ directory: String?, library: String?) -> String {
+        let value = directory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if value.isEmpty {
+            return "Not set"
+        }
+        if let library {
+            let browsed = library.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !browsed.isEmpty && value == browsed {
+                return "Not set"
+            }
+        }
+        return value
+    }
+}
+
+public enum DeviceModelName {
+    public static func preferredName(reported: String, machine: String) -> String {
+        let trimmed = reported.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty && !isGeneric(trimmed) {
+            return trimmed
+        }
+        return readable(machine: machine) ?? (trimmed.isEmpty ? "iPhone" : trimmed)
+    }
+
+    public static func isGeneric(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "iphone" || lower == "ipad"
+    }
+
+    public static func readable(machine: String) -> String? {
+        switch machine {
+        case "iPhone16,2":
+            return "iPhone 15 Pro Max"
+        case "iPhone17,1":
+            return "iPhone 16 Pro"
+        case "iPhone17,2":
+            return "iPhone 16 Pro Max"
+        default:
+            return nil
+        }
+    }
+}
+
+public enum ClientIdentity {
+    public static let defaultsKey = "albumen.client_id"
+
+    public static func id(defaults: UserDefaults = .standard) -> String {
+        if let existing = defaults.string(forKey: defaultsKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !existing.isEmpty {
+            return existing
+        }
+        let created = UUID().uuidString.lowercased()
+        defaults.set(created, forKey: defaultsKey)
+        return created
+    }
+}

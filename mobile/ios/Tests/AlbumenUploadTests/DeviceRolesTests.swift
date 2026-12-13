@@ -46,6 +46,32 @@ final class DeviceRolesTests: XCTestCase {
         XCTAssertEqual(DeviceRoleStore.load(directory: directory, fallback: .pairedPhone), chosen)
         let again = try JSONDecoder().decode(DeviceRoles.self, from: JSONEncoder().encode(chosen))
         XCTAssertEqual(again, chosen)
+        XCTAssertEqual(DeviceCardText.title(name: "Ada's iPhone"), "Ada's iPhone")
+        XCTAssertFalse(DeviceCardText.title(name: "Ada's iPhone").contains("·"))
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel(nil, library: "/Volumes/Original Media target dir"),
+            "Not set"
+        )
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel(
+                "/Volumes/Original Media target dir",
+                library: "/Volumes/Original Media target dir"
+            ),
+            "Not set"
+        )
+        XCTAssertEqual(
+            DeviceModelName.preferredName(reported: "iPhone", machine: "iPhone16,2"),
+            "iPhone 15 Pro Max"
+        )
+        XCTAssertEqual(
+            DeviceModelName.preferredName(reported: "iPhone", machine: "iPhone17,1"),
+            "iPhone 16 Pro"
+        )
+        let defaults = UserDefaults(suiteName: "albumen-client-\(UUID().uuidString)")!
+        let first = ClientIdentity.id(defaults: defaults)
+        let second = ClientIdentity.id(defaults: defaults)
+        XCTAssertEqual(first, second)
+        XCTAssertFalse(first.isEmpty)
         try? FileManager.default.removeItem(at: directory)
     }
 }

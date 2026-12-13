@@ -378,7 +378,40 @@ final class NormieFlowTests: XCTestCase {
         let parsed = try XCTUnwrap(DeviceDirectory.parse(listed))
         XCTAssertEqual(parsed.host.deviceName, "Studio Mac")
         XCTAssertEqual(parsed.host.deviceType, "mac")
-        XCTAssertEqual(parsed.host.headline, "Studio Mac · Mac")
+        XCTAssertEqual(parsed.host.headline, "Studio Mac")
+        XCTAssertEqual(DeviceCardText.title(name: "Studio Mac"), "Studio Mac")
+        XCTAssertFalse(DeviceCardText.title(name: "Studio Mac").contains("·"))
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel(nil, library: "/Volumes/Original Media target dir"),
+            "Not set"
+        )
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel("", library: "/Volumes/Original Media target dir"),
+            "Not set"
+        )
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel(
+                "/Volumes/Original Media target dir",
+                library: "/Volumes/Original Media target dir"
+            ),
+            "Not set"
+        )
+        XCTAssertEqual(
+            DeviceCardText.archiveDirectoryLabel("/archives/photos", library: "/Volumes/Original Media target dir"),
+            "/archives/photos"
+        )
+        XCTAssertEqual(
+            DeviceModelName.preferredName(reported: "iPhone", machine: "iPhone16,2"),
+            "iPhone 15 Pro Max"
+        )
+        XCTAssertEqual(
+            DeviceModelName.preferredName(reported: "iPhone", machine: "iPhone17,1"),
+            "iPhone 16 Pro"
+        )
+        XCTAssertEqual(
+            DeviceModelName.preferredName(reported: "Ada's iPhone", machine: "iPhone16,2"),
+            "Ada's iPhone"
+        )
         XCTAssertEqual(parsed.host.roles, .macLibrary)
         XCTAssertEqual(parsed.host.archiveDirectory, "/archives/photos")
         XCTAssertNotEqual(parsed.host.deviceName, "Original Media")

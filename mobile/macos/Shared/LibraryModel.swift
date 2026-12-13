@@ -770,14 +770,16 @@ final class LibraryModel: ObservableObject {
     func exchangePairing(
         base: String,
         token: String,
-        roles: DeviceRoles = .pairedPhone
+        roles: DeviceRoles = .pairedPhone,
+        deviceName: String? = nil
     ) async -> (paired: PairedMac?, message: String) {
         guard let request = RemoteLibraryRequest.pair(
             base: base,
             pairingToken: token,
-            deviceName: DeviceIdentity.machineName,
+            deviceName: deviceName ?? DeviceIdentity.machineName,
             roles: roles,
-            deviceType: DeviceIdentity.machineType
+            deviceType: DeviceIdentity.machineType,
+            clientID: ClientIdentity.id()
         ) else {
             return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: nil))
         }
