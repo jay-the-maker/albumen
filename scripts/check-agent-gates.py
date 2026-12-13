@@ -495,6 +495,20 @@ def check_family_sync_claim(files: list[tuple[str, str]], sync_exists: bool) -> 
     return errors
 
 
+def check_family_key_claim(files: list[tuple[str, str]], keygen_exists: bool) -> list[str]:
+    if not keygen_exists:
+        return []
+    errors: list[str] = []
+    for name, text in files:
+        for number, line in enumerate(text.splitlines(), start=1):
+            if "Signing keys" in line and "are not built" in line:
+                errors.append(
+                    f"{name}:{number}: `albumen family keygen` writes the signing key. "
+                    "Fix: describe that local key file. Delete the claim that signing keys are not built."
+                )
+    return errors
+
+
 def check_feature_branch_checkout(files: list[tuple[str, str]]) -> list[str]:
     errors: list[str] = []
     for name, text in files:
@@ -570,6 +584,8 @@ def collect(root: Path) -> list[str]:
     family_text = family.read_text(encoding="utf-8") if family.is_file() else ""
     sync_exists = "Sync {" in family_text and "sync_family(" in family_text
     errors.extend(check_family_sync_claim(docs, sync_exists))
+    keygen_exists = "Command::Keygen" in family_text and "create_key(" in family_text
+    errors.extend(check_family_key_claim(docs, keygen_exists))
     return errors
 
 
@@ -778,6 +794,18 @@ def self_test() -> None:
         raise SystemExit("self-test: a present family sync command was rejected")
     if check_family_sync_claim([("docs/architecture.md", stale_sync)], False):
         raise SystemExit("self-test: a missing family sync command was still required")
+
+    stale_key = (
+        "Signing keys for a shared library are described in the family design and are not built.\n"
+    )
+    require(check_family_key_claim([("docs/architecture.md", stale_key)], True), "signing keys called unbuilt")
+    if check_family_key_claim(
+        [("docs/architecture.md", "`albumen family keygen` writes the signing key to a local file.\n")],
+        True,
+    ):
+        raise SystemExit("self-test: a present family keygen was rejected")
+    if check_family_key_claim([("docs/architecture.md", stale_key)], False):
+        raise SystemExit("self-test: a missing family keygen was still required")
 
     branch_doc = "git fetch origin cursor/apple-library-shell-159d\ngit switch cursor/apple-library-shell-159d\n"
     require(

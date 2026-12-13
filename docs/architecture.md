@@ -84,7 +84,7 @@ There is no vendor account. The library is plain files on storage the user alrea
 
 `cli/tests/offline_restore.rs` is the offline, no-account restore. It exports a synthetic library and runs `verify-manifest` with a cleared environment. On Linux the process runs with `connect()` blocked. The exported bytes match the library.
 
-Current gaps. Signing keys for a shared library are described in the family design and are not built. In that design the private key stays in a local file, and reading a stored file does not require it. An `s3://` export uses the user's own endpoint and keys. The offline test covers a directory. The files are a directory you can open without the app. `mobile/macos` is a read-only window on that same directory.
+Current gaps. `albumen family keygen` writes the signing key to a local file, and reading a stored file does not require it. An `s3://` export uses the user's own endpoint and keys. The offline test covers a directory. The files are a directory you can open without the app. `mobile/macos` is a read-only window on that same directory.
 
 ## Companions discovered today
 
