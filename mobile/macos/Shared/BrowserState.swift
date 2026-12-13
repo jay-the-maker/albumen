@@ -88,11 +88,56 @@ enum SidebarItem: String, Equatable, CaseIterable {
     case agents
     case diagnostics
 
-    /// Events, Photos, favorites, and pairing. These are the everyday library destinations.
-    static let librarySection: [SidebarItem] = [.events, .photos, .places, .people, .favorites, .pair]
+    /// The library views that stay in the sidebar.
+    static let librarySection: [SidebarItem] = [.events, .photos, .places, .people, .favorites]
 
-    /// Agent and diagnostic tools, kept out of the primary library group.
+    /// Agent and diagnostic tools, kept in Settings.
     static let advancedSection: [SidebarItem] = [.agents, .diagnostics]
+}
+
+/// The three pages inside Settings.
+enum SettingsTab: String, CaseIterable, Equatable {
+    case devices
+    case library
+    case advanced
+
+    static let order: [SettingsTab] = [.devices, .library, .advanced]
+
+    var title: String {
+        switch self {
+        case .devices:
+            return "Devices"
+        case .library:
+            return "Library"
+        case .advanced:
+            return "Advanced"
+        }
+    }
+}
+
+enum PhotoCountText {
+    static func line(_ count: Int) -> String {
+        let noun = count == 1 ? "photo" : "photos"
+        return "\(grouped(count)) \(noun)"
+    }
+
+    static func grouped(_ count: Int) -> String {
+        let digits = String(max(count, 0))
+        var out = ""
+        for (offset, character) in digits.reversed().enumerated() {
+            if offset > 0 && offset.isMultiple(of: 3) {
+                out.append(",")
+            }
+            out.append(character)
+        }
+        return String(out.reversed())
+    }
+}
+
+/// The Mac Settings command asks the library window to open Settings.
+final class SettingsRequest {
+    static let shared = SettingsRequest()
+    var open: () -> Void = {}
 }
 
 struct SidebarSelection: Equatable {

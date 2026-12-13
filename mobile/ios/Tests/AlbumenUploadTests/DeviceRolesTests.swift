@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import XCTest
+#if canImport(Security)
+import Security
+#endif
 @testable import AlbumenUpload
 
 final class DeviceRolesTests: XCTestCase {
@@ -72,6 +75,18 @@ final class DeviceRolesTests: XCTestCase {
         let second = ClientIdentity.id(defaults: defaults)
         XCTAssertEqual(first, second)
         XCTAssertFalse(first.isEmpty)
+        XCTAssertEqual(
+            DeviceFingerprint.shortID("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
+            "ID a1b2c3d4"
+        )
+        XCTAssertEqual(ClientIdentity.seed(vendor: "Vendor-UUID"), "vendor-uuid")
+        #if canImport(Security)
+        let attrs = ClientKeychain.attributes(account: "format-check")
+        XCTAssertEqual(
+            attrs[kSecAttrAccessible as String] as? String,
+            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
+        )
+        #endif
         try? FileManager.default.removeItem(at: directory)
     }
 }

@@ -1400,7 +1400,7 @@ fn devices_get(state: &State) -> Out {
         200,
         json!({
             "device": {
-                "device_id": "this",
+                "device_id": crate::roles::local_device_id(&state.home),
                 "name": host.device_name,
                 "device_name": host.device_name,
                 "device_type": host.device_type,
@@ -1446,7 +1446,8 @@ fn devices_roles_post(body: &[u8], state: &State) -> Out {
         .get("device_id")
         .and_then(Value::as_str)
         .unwrap_or("this");
-    if id.is_empty() || id == "this" {
+    let local_id = crate::roles::local_device_id(&state.home);
+    if id.is_empty() || id == "this" || id == local_id {
         let host = crate::roles::load_profile(&state.home);
         let profile = crate::roles::apply_profile(&host, &value);
         if let Err(err) = crate::roles::save_profile(&state.home, &profile) {
@@ -1486,7 +1487,8 @@ fn devices_remove(body: &[u8], state: &State) -> Out {
         Err(_) => return fail(400, "removing a device needs JSON"),
     };
     let id = value.get("device_id").and_then(Value::as_str).unwrap_or("");
-    if id.is_empty() || id == "this" {
+    let local_id = crate::roles::local_device_id(&state.home);
+    if id.is_empty() || id == "this" || id == local_id {
         return fail(400, "a paired device id is required");
     }
     let mut records = lock(&state.records);
@@ -1740,7 +1742,33 @@ fn load_devices(path: &Path) -> Result<Vec<Device>, String> {
                 .to_string(),
         });
     }
-    Ok(devices)
+    let listed: Vec<crate::roles::ListedDevice> = devices
+        .iter()
+        .map(|device| crate::roles::ListedDevice {
+            device_id: device.id.clone(),
+            client_id: device.client_id.clone(),
+            device_type: device.device_type.clone(),
+            device_name: device.name.clone(),
+            last_seen: device.last_seen.clone(),
+            created: device.created.clone(),
+        })
+        .collect();
+    let (collapsed, changed) = crate::roles::collapse_legacy(listed);
+    if !changed {
+        return Ok(devices);
+    }
+    let mut by_id: std::collections::HashMap<String, Device> = devices
+        .into_iter()
+        .map(|device| (device.id.clone(), device))
+        .collect();
+    let mut kept = Vec::new();
+    for item in collapsed {
+        if let Some(device) = by_id.remove(&item.device_id) {
+            kept.push(device);
+        }
+    }
+    let _ = save_devices(path, &kept);
+    Ok(kept)
 }
 
 fn save_codes(path: &Path, codes: &[PairCode]) -> Result<(), String> {

@@ -45,6 +45,7 @@ struct LibraryScreen: View {
     var unpairMac: (() -> Void)? = nil
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
+    @State private var showSettings = false
     #endif
     @State private var showDevices = false
     @State private var shownPhotos: [LibraryPhoto] = []
@@ -111,6 +112,14 @@ struct LibraryScreen: View {
         .sheet(isPresented: $showDevices) {
             DevicesRolesSheet(model: model)
         }
+        #if os(macOS)
+        .sheet(isPresented: $showSettings) {
+            LibrarySettingsSheet(model: model, chooseFolder: chooseFolder)
+        }
+        .onAppear {
+            SettingsRequest.shared.open = { showSettings = true }
+        }
+        #endif
         .overlay {
             if model.viewingPaused {
                 VStack(spacing: 12) {
@@ -242,37 +251,23 @@ struct LibraryScreen: View {
             placesButton()
             peopleButton()
             favoritesButton()
-            #if os(macOS)
-            macButton("Pair iPhone", system: "qrcode", item: .pair)
-            #endif
-            Button {
-                showDevices = true
-            } label: {
-                Label("Devices & Roles", systemImage: "person.2")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 12)
-                    .foregroundStyle(AlbumenTheme.ink)
-            }
-            .buttonStyle(.plain)
             Spacer()
             #if os(macOS)
-            Text("ADVANCED")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(AlbumenTheme.mute)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 4)
-            macButton("Agents", system: "terminal", item: .agents)
-            macButton("Diagnostics", system: "waveform.path.ecg", item: .diagnostics)
-            #endif
+            VStack(alignment: .leading, spacing: 8) {
+                Text(PhotoCountText.line(model.catalog.photos.count))
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                Button {
+                    showSettings = true
+                } label: {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+                .buttonStyle(.bordered)
+            }
+            #else
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
                     .buttonStyle(.bordered)
-                #if os(macOS)
-                Button("Rescan") { Task { await model.rescan() } }
-                    .buttonStyle(.bordered)
-                    .disabled(model.sourceLabel.isEmpty || model.busy)
-                #endif
                 if let chooseLibrary {
                     Button("Photos on this iPhone", action: chooseLibrary)
                         .buttonStyle(.bordered)
@@ -303,6 +298,7 @@ struct LibraryScreen: View {
                     .font(.caption2)
                     .foregroundStyle(AlbumenTheme.mute)
             }
+            #endif
             .padding(12)
         }
         .frame(minWidth: 200, idealWidth: 230, maxWidth: 260)
@@ -1650,6 +1646,86 @@ struct DeviceRoleToggles: View {
     }
 }
 
+#if os(macOS)
+struct LibrarySettingsSheet: View {
+    @ObservedObject var model: LibraryModel
+    var chooseFolder: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab = SettingsTab.devices
+    @State private var showPairing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Settings")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+            Picker("Settings", selection: $tab) {
+                ForEach(SettingsTab.order, id: \.self) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            switch tab {
+            case .devices:
+                VStack(alignment: .leading, spacing: 12) {
+                    Button("Pair device…") { showPairing = true }
+                        .buttonStyle(.borderedProminent)
+                    DevicesRolesSheet(model: model)
+                        .frame(minHeight: 420)
+                }
+            case .library:
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(model.sourceLabel.isEmpty ? "No folder chosen yet" : model.sourceLabel)
+                        .font(.body.monospaced())
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .textSelection(.enabled)
+                    Text("Read only")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text("Albumen keeps its own files in its data folder.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                    HStack {
+                        Button("Choose folder…", action: chooseFolder)
+                            .buttonStyle(.bordered)
+                        Button("Rescan") { Task { await model.rescan() } }
+                            .buttonStyle(.bordered)
+                            .disabled(model.sourceLabel.isEmpty || model.busy)
+                    }
+                }
+            case .advanced:
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Agents")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    AgentsPanel()
+                        .frame(minHeight: 180)
+                    Text("Diagnostics")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    DiagnosticsPanel()
+                        .frame(minHeight: 180)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(20)
+        .frame(minWidth: 640, minHeight: 560)
+        .background(AlbumenTheme.canvas)
+        .sheet(isPresented: $showPairing) {
+            PairingPanel()
+        }
+    }
+}
+#endif
+
 struct DevicesRolesSheet: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.dismiss) private var dismiss
@@ -1660,7 +1736,8 @@ struct DevicesRolesSheet: View {
         roles: .macLibrary,
         archiveDirectory: nil,
         sourceDirectory: nil,
-        viewerLibrary: nil
+        viewerLibrary: nil,
+        isLocal: true
     )
     @State private var paired: [DeviceProfile] = []
     @State private var backedUp = false
@@ -1763,7 +1840,7 @@ struct DevicesRolesSheet: View {
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
                     .textFieldStyle(.plain)
-                    .onSubmit { commitName(profile.id) }
+                    .onSubmit { commitName(profile) }
                 Text(DeviceIdentity.label(profile.deviceType))
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 8)
@@ -1771,12 +1848,17 @@ struct DevicesRolesSheet: View {
                     .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
                     .foregroundStyle(AlbumenTheme.ink)
                 Spacer(minLength: 12)
-                if profile.id != "this" {
+                if !profile.isLocal {
                     Button("Remove") {
                         Task { await remove(profile.id) }
                     }
                     .buttonStyle(.bordered)
                 }
+            }
+            if !DeviceFingerprint.shortID(profile.id).isEmpty {
+                Text(DeviceFingerprint.shortID(profile.id))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(AlbumenTheme.mute)
             }
             DeviceRoleToggles(roles: binding(profile, changed: changed)) { _ in }
             if profile.roles.archive {
@@ -1866,7 +1948,7 @@ struct DevicesRolesSheet: View {
     private func binding(_ profile: DeviceProfile, changed: @escaping (DeviceRoles) -> Void) -> Binding<DeviceRoles> {
         Binding(
             get: {
-                if profile.id == "this" {
+                if profile.isLocal {
                     return host.roles
                 }
                 return paired.first { $0.id == profile.id }?.roles ?? profile.roles
@@ -1923,18 +2005,19 @@ struct DevicesRolesSheet: View {
         )
     }
 
-    private func commitName(_ id: String) {
-        let name = (nameDrafts[id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    private func commitName(_ profile: DeviceProfile) {
+        let name = (nameDrafts[profile.id] ?? profile.deviceName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        if id == "this" {
+        if profile.isLocal {
             host.deviceName = name
             Task { await save(host) }
             return
         }
-        guard let index = paired.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = paired.firstIndex(where: { $0.id == profile.id }) else { return }
         paired[index].deviceName = name
-        let profile = paired[index]
-        Task { await save(profile) }
+        let updated = paired[index]
+        Task { await save(updated) }
     }
 
     private func remove(_ id: String) async {
@@ -1947,8 +2030,8 @@ struct DevicesRolesSheet: View {
     }
 
     private func save(_ profile: DeviceProfile) async {
-        let ownID = model.pairedDevice?.deviceID ?? "this"
-        if profile.id == ownID || (model.pairedDevice == nil && profile.id == "this") {
+        let ownID = model.pairedDevice?.deviceID ?? host.id
+        if profile.isLocal || profile.id == ownID {
             if let directory = try? AlbumenDataFolder.root() {
                 try? DeviceRoleStore.saveProfile(profile, directory: directory)
             }

@@ -84,8 +84,11 @@ final class BrowserStateTests: XCTestCase {
     }
 
     func testPairingSitsWithTheLibraryAndToolsSitInAdvanced() {
-        XCTAssertEqual(SidebarItem.librarySection, [.events, .photos, .places, .people, .favorites, .pair])
+        XCTAssertEqual(SidebarItem.librarySection, [.events, .photos, .places, .people, .favorites])
         XCTAssertEqual(SidebarItem.advancedSection, [.agents, .diagnostics])
+        XCTAssertEqual(SettingsTab.order.map(\.title), ["Devices", "Library", "Advanced"])
+        XCTAssertEqual(PhotoCountText.line(266_903), "266,903 photos")
+        XCTAssertEqual(PhotoCountText.line(1), "1 photo")
         var selection = SidebarSelection(item: .photos)
         selection.select(.pair)
         XCTAssertTrue(selection.isHighlighted(.pair))

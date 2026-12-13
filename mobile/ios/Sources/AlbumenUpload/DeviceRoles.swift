@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if canImport(Security)
+import Security
+#endif
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// What one device is allowed to do. The three choices combine.
 public struct DeviceRoles: Codable, Equatable, Sendable {
@@ -132,17 +138,82 @@ public enum DeviceModelName {
     }
 }
 
+public enum DeviceFingerprint {
+    public static func shortID(_ raw: String) -> String {
+        let hex = raw.lowercased().filter(\.isHexDigit)
+        let body = hex.isEmpty
+            ? String(raw.lowercased().filter { $0.isLetter || $0.isNumber })
+            : hex
+        let prefix = String(body.prefix(8))
+        guard !prefix.isEmpty else { return "" }
+        return "ID \(prefix)"
+    }
+}
+
 public enum ClientIdentity {
     public static let defaultsKey = "albumen.client_id"
 
+    public static func seed(vendor: String?) -> String {
+        let trimmed = vendor?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            return UUID().uuidString.lowercased()
+        }
+        return trimmed.lowercased()
+    }
+
     public static func id(defaults: UserDefaults = .standard) -> String {
+        #if os(iOS)
+        if let existing = ClientKeychain.load() {
+            return existing
+        }
+        let created = seed(vendor: UIDevice.current.identifierForVendor?.uuidString)
+        ClientKeychain.save(created)
+        return created
+        #else
         if let existing = defaults.string(forKey: defaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !existing.isEmpty {
             return existing
         }
-        let created = UUID().uuidString.lowercased()
+        let created = seed(vendor: nil)
         defaults.set(created, forKey: defaultsKey)
         return created
+        #endif
     }
 }
+
+#if canImport(Security)
+public enum ClientKeychain {
+    public static let service = "photos.albumen.client-id"
+
+    public static func attributes(account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+    }
+
+    public static func load() -> String? {
+        var query = attributes(account: "client")
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty
+        else { return nil }
+        return text
+    }
+
+    public static func save(_ id: String) {
+        let query = attributes(account: "client")
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = Data(id.utf8)
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
+#endif

@@ -116,6 +116,7 @@ struct DeviceProfile: Equatable, Identifiable {
     var archiveDirectory: String?
     var sourceDirectory: String?
     var viewerLibrary: String?
+    var isLocal: Bool = false
 
     var headline: String {
         DeviceCardText.title(name: deviceName)
@@ -168,13 +169,15 @@ struct DeviceDirectory: Equatable {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let host = object["device"] as? [String: Any]
         else { return nil }
-        let hostProfile = DeviceProfile.parse(
+        let hostID = text(host, "device_id").filter { $0 != "this" } ?? "this"
+        var hostProfile = DeviceProfile.parse(
             host,
-            id: "this",
+            id: hostID,
             fallbackType: "mac",
             fallbackName: "This Mac",
             fallbackRoles: .macLibrary
         )
+        hostProfile.isLocal = true
         var paired: [DeviceProfile] = []
         if let rows = object["devices"] as? [Any] {
             for row in rows {
@@ -308,6 +311,21 @@ enum DeviceIdentity {
     #endif
 }
 
+enum DeviceFingerprint {
+    /// `ID a1b2c3d4` from the first eight hex digits of a device id.
+    static func shortID(_ raw: String) -> String {
+        let hex = raw.lowercased().filter(\.isHexDigit)
+        let body = if hex.isEmpty {
+            String(raw.lowercased().filter { $0.isLetter || $0.isNumber })
+        } else {
+            hex
+        }
+        let prefix = String(body.prefix(8))
+        guard !prefix.isEmpty else { return "" }
+        return "ID \(prefix)"
+    }
+}
+
 enum DeviceCardText {
     static func title(name: String) -> String {
         name
@@ -387,6 +405,15 @@ enum ClientIdentity {
     static let defaultsKey = "albumen.client_id"
 
     static func id(defaults: UserDefaults = .standard) -> String {
+        #if os(iOS)
+        if let existing = ClientKeychain.load() {
+            return existing
+        }
+        let seeded = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+        let created = seeded.lowercased()
+        ClientKeychain.save(created)
+        return created
+        #else
         if let existing = defaults.string(forKey: defaultsKey)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !existing.isEmpty {
@@ -395,5 +422,50 @@ enum ClientIdentity {
         let created = UUID().uuidString.lowercased()
         defaults.set(created, forKey: defaultsKey)
         return created
+        #endif
+    }
+
+    static func seed(vendor: String?) -> String {
+        let trimmed = vendor?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            return UUID().uuidString.lowercased()
+        }
+        return trimmed.lowercased()
     }
 }
+
+#if os(iOS)
+enum ClientKeychain {
+    static let service = "photos.albumen.client-id"
+
+    static func attributes(account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+    }
+
+    static func load() -> String? {
+        var query = attributes(account: "client")
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data,
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty
+        else { return nil }
+        return text
+    }
+
+    static func save(_ id: String) {
+        let query = attributes(account: "client")
+        SecItemDelete(query as CFDictionary)
+        var add = query
+        add[kSecValueData as String] = Data(id.utf8)
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
+#endif

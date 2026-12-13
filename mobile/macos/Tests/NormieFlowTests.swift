@@ -412,6 +412,10 @@ final class NormieFlowTests: XCTestCase {
             DeviceModelName.preferredName(reported: "Ada's iPhone", machine: "iPhone16,2"),
             "Ada's iPhone"
         )
+        XCTAssertEqual(
+            DeviceFingerprint.shortID("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
+            "ID a1b2c3d4"
+        )
         XCTAssertEqual(parsed.host.roles, .macLibrary)
         XCTAssertEqual(parsed.host.archiveDirectory, "/archives/photos")
         XCTAssertNotEqual(parsed.host.deviceName, "Original Media")

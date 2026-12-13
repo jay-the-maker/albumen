@@ -317,6 +317,151 @@ fn flag(value: &Value, key: &str, fallback: bool) -> bool {
     value.get(key).and_then(Value::as_bool).unwrap_or(fallback)
 }
 
+const DEVICE_ID_FILE: &str = "device-id";
+
+/// A stable id for this computer. A saved value in the data folder wins, so
+/// the id does not change between launches.
+pub fn local_device_id(home: &Path) -> String {
+    let path = home.join(DEVICE_ID_FILE);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let saved = clean_label(text.trim());
+        if !saved.is_empty() {
+            return saved;
+        }
+    }
+    let id = hardware_device_id().unwrap_or_else(random_device_id);
+    let _ = write_atomic(&path, format!("{id}\n").as_bytes());
+    id
+}
+
+fn hardware_device_id() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(id) = platform_uuid_from_ioreg() {
+            return Some(id);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/etc/machine-id") {
+            let id = clean_label(text.trim());
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(id) = windows_machine_guid() {
+            return Some(id);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn platform_uuid_from_ioreg() -> Option<String> {
+    let output = std::process::Command::new("ioreg")
+        .args(["-rd1", "-c", "IOPlatformExpertDevice"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let marker = "IOPlatformUUID";
+    let start = text.find(marker)?;
+    let after = &text[start + marker.len()..];
+    let quoted = after.split('"').nth(1)?;
+    let id = clean_label(quoted);
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_machine_guid() -> Option<String> {
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let id = text
+        .split_whitespace()
+        .find(|part| part.contains('-') && part.len() >= 8)?;
+    let id = clean_label(id);
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+fn random_device_id() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// One paired device, used when older files listed the same phone twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListedDevice {
+    pub device_id: String,
+    pub client_id: Option<String>,
+    pub device_type: String,
+    pub device_name: String,
+    pub last_seen: String,
+    pub created: String,
+}
+
+/// Keep one row when older entries share a name and type and have no client id.
+/// The most recently seen row stays. Devices that already have a client id stay.
+pub fn collapse_legacy(devices: Vec<ListedDevice>) -> (Vec<ListedDevice>, bool) {
+    let mut kept: Vec<ListedDevice> = Vec::new();
+    let mut changed = false;
+    for device in devices {
+        if device.client_id.as_ref().is_some_and(|id| !id.is_empty()) {
+            kept.push(device);
+            continue;
+        }
+        if let Some(index) = kept.iter().position(|other| {
+            other
+                .client_id
+                .as_ref()
+                .map(|id| id.is_empty())
+                .unwrap_or(true)
+                && other.device_type == device.device_type
+                && other.device_name == device.device_name
+        }) {
+            changed = true;
+            if recency(&device) >= recency(&kept[index]) {
+                kept[index] = device;
+            }
+        } else {
+            kept.push(device);
+        }
+    }
+    (kept, changed)
+}
+
+fn recency(device: &ListedDevice) -> String {
+    if !device.last_seen.is_empty() {
+        device.last_seen.clone()
+    } else {
+        device.created.clone()
+    }
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -455,6 +600,60 @@ mod tests {
         assert_eq!(phone.device_name, "Ada's iPhone");
         assert_eq!(phone.device_type, "iphone");
         assert_eq!(phone.source_directory.as_deref(), Some("Photos library"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_computer_id_stays_put_and_duplicate_phones_collapse_to_the_newest() {
+        let home = std::env::temp_dir().join(format!(
+            "albumen-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let first = local_device_id(&home);
+        let second = local_device_id(&home);
+        assert_eq!(first, second);
+        assert!(!first.is_empty());
+        let stored = std::fs::read_to_string(home.join("device-id")).unwrap();
+        assert_eq!(stored.trim(), first);
+        assert!(home.join("device-id").starts_with(&home));
+
+        let rows = vec![
+            ListedDevice {
+                device_id: "old".into(),
+                client_id: None,
+                device_type: "iphone".into(),
+                device_name: "iPhone".into(),
+                last_seen: "2024-01-01T00:00:00Z".into(),
+                created: "2024-01-01T00:00:00Z".into(),
+            },
+            ListedDevice {
+                device_id: "named".into(),
+                client_id: Some("phone-ada".into()),
+                device_type: "iphone".into(),
+                device_name: "iPhone".into(),
+                last_seen: "2026-01-01T00:00:00Z".into(),
+                created: "2025-01-01T00:00:00Z".into(),
+            },
+            ListedDevice {
+                device_id: "new".into(),
+                client_id: None,
+                device_type: "iphone".into(),
+                device_name: "iPhone".into(),
+                last_seen: "2026-06-01T00:00:00Z".into(),
+                created: "2026-06-01T00:00:00Z".into(),
+            },
+        ];
+        let (kept, changed) = collapse_legacy(rows);
+        assert!(changed);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].device_id, "new");
+        assert_eq!(kept[1].device_id, "named");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

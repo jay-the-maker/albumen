@@ -31,6 +31,10 @@ struct AlbumenMacApp: App {
                     .keyboardShortcut("r", modifiers: [.command])
                     .disabled(model.sourceLabel.isEmpty || model.busy)
             }
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") { SettingsRequest.shared.open() }
+                    .keyboardShortcut(",", modifiers: [.command])
+            }
         }
     }
 

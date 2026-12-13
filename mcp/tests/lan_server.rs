@@ -1145,7 +1145,13 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
     let listed = get(fix.server.port, "/v1/devices", Some(&token));
     assert_eq!(listed.status, 200, "{}", listed.text());
     let listed_json = listed.json();
-    assert_eq!(listed_json["device"]["device_id"], "this");
+    let machine = albumen_mcp::roles::local_device_id(fix.home.path());
+    assert_eq!(listed_json["device"]["device_id"], machine);
+    assert_ne!(machine, "this");
+    assert_eq!(
+        albumen_mcp::roles::local_device_id(fix.home.path()),
+        machine
+    );
     assert_eq!(listed_json["device"]["roles"]["archive"], true);
     let folder = fix
         .library
@@ -1441,6 +1447,73 @@ fn dated_jpeg() -> Vec<u8> {
     jpeg.extend_from_slice(&app);
     jpeg.extend_from_slice(&[0xFF, 0xD9]);
     jpeg
+}
+
+#[test]
+fn legacy_duplicate_phones_collapse_to_the_newest_row() {
+    let library = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let body = json!({
+        "devices": [
+            {
+                "device_id": "old",
+                "name": "iPhone",
+                "device_name": "iPhone",
+                "device_type": "iphone",
+                "created": "2024-01-01T00:00:00Z",
+                "last_seen": "2024-01-01T00:00:00Z",
+                "token_hash": "old-hash",
+                "roles": {"archive": false, "source": true, "viewer": true}
+            },
+            {
+                "device_id": "kept",
+                "name": "iPhone",
+                "device_name": "iPhone",
+                "device_type": "iphone",
+                "created": "2025-01-01T00:00:00Z",
+                "last_seen": "2025-01-01T00:00:00Z",
+                "token_hash": "kept-hash",
+                "client_id": "phone-real",
+                "roles": {"archive": false, "source": true, "viewer": true}
+            },
+            {
+                "device_id": "new",
+                "name": "iPhone",
+                "device_name": "iPhone",
+                "device_type": "iphone",
+                "created": "2026-06-01T00:00:00Z",
+                "last_seen": "2026-06-01T00:00:00Z",
+                "token_hash": "new-hash",
+                "roles": {"archive": false, "source": true, "viewer": true}
+            }
+        ]
+    });
+    fs::write(
+        home.path().join("paired-devices.json"),
+        serde_json::to_vec_pretty(&body).unwrap(),
+    )
+    .unwrap();
+    let server =
+        albumen_mcp::lan::start(library.path(), home.path(), LanOptions::testing(vec![])).unwrap();
+    let listed = get(server.port, "/v1/devices", Some(&server.admin_token));
+    assert_eq!(listed.status, 200, "{}", listed.text());
+    let rows = listed.json()["devices"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 2, "{}", listed.text());
+    let ids: Vec<_> = rows
+        .iter()
+        .filter_map(|row| row["device_id"].as_str())
+        .collect();
+    assert!(ids.contains(&"new"), "{ids:?}");
+    assert!(ids.contains(&"kept"), "{ids:?}");
+    assert!(!ids.contains(&"old"), "{ids:?}");
+    let machine = albumen_mcp::roles::local_device_id(home.path());
+    assert_eq!(listed.json()["device"]["device_id"], machine);
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(home.path().join("paired-devices.json")).unwrap())
+            .unwrap();
+    assert_eq!(stored["devices"].as_array().unwrap().len(), 2);
+    assert!(home.path().join("device-id").starts_with(home.path()));
+    drop(server);
 }
 
 #[test]
