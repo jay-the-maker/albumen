@@ -40,7 +40,7 @@ enum FolderLibrary {
             guard resolved == rootPath || resolved.hasPrefix(rootPrefix) else { continue }
             let captured = captureDate(url: item) ?? values.creationDate ?? values.contentModificationDate
             let day = captured.map(CaptureDate.isoDay) ?? ""
-            let resolved = MediaKind.resolved(
+            let media = MediaKind.resolved(
                 name: item.lastPathComponent,
                 kind: "",
                 types: [],
@@ -56,8 +56,8 @@ enum FolderLibrary {
                     day: day,
                     fileURL: item,
                     assetLocalID: nil,
-                    kind: resolved.kind,
-                    mediaTypes: resolved.types
+                    kind: media.kind,
+                    mediaTypes: media.types
                 )
             )
         }
