@@ -243,7 +243,7 @@ enum VisionClusterer {
 }
 
 enum PeopleStore {
-    struct File: Equatable {
+    struct File: Equatable, Sendable {
         var processed: [String]
         var clusters: [PeopleCluster]
         var rejectedPairs: [String] = []
@@ -515,5 +515,291 @@ enum FaceThumbStore {
         }
         let text = String(cleaned)
         return text.isEmpty ? "cluster" : text
+    }
+}
+
+/// One rename, merge, or other people edit. The journal is the record that
+/// survives an indexer save.
+enum PeopleEdit: Equatable, Sendable {
+    case rename(id: String, name: String)
+    case hide(id: String, hidden: Bool)
+    case favorite(id: String, favorite: Bool)
+    case keyPhoto(id: String, path: String)
+    case removeMember(id: String, path: String)
+    case merge(source: String, into: String)
+    case dismiss(left: String, right: String)
+
+    var requestBody: [String: Any] {
+        switch self {
+        case let .rename(id, name):
+            return ["action": "rename", "id": id, "name": name]
+        case let .hide(id, hidden):
+            return ["action": "hide", "id": id, "hidden": hidden]
+        case let .favorite(id, favorite):
+            return ["action": "favorite", "id": id, "favorite": favorite]
+        case let .keyPhoto(id, path):
+            return ["action": "key_photo", "id": id, "path": path]
+        case let .removeMember(id, path):
+            return ["action": "remove_member", "id": id, "path": path]
+        case let .merge(source, into):
+            return ["action": "merge", "source": source, "into": into]
+        case let .dismiss(left, right):
+            return ["action": "dismiss_merge", "source": left, "into": right]
+        }
+    }
+}
+
+struct PeopleEditLog: Equatable, Sendable {
+    var edits: [PeopleEdit] = []
+
+    func apply(to file: PeopleStore.File) -> PeopleStore.File {
+        var file = file
+        for edit in edits {
+            file = applying(edit, to: file)
+        }
+        return file
+    }
+
+    private func applying(_ edit: PeopleEdit, to file: PeopleStore.File) -> PeopleStore.File {
+        var file = file
+        switch edit {
+        case let .rename(id, name):
+            file.clusters = VisionClusterer.rename(file.clusters, id: id, name: name)
+        case let .hide(id, hidden):
+            file.clusters = VisionClusterer.setHidden(file.clusters, id: id, hidden: hidden)
+        case let .favorite(id, favorite):
+            file.clusters = VisionClusterer.setFavorite(file.clusters, id: id, favorite: favorite)
+        case let .keyPhoto(id, path):
+            file.clusters = VisionClusterer.setKeyPhoto(file.clusters, id: id, path: path)
+        case let .removeMember(id, path):
+            file.clusters = VisionClusterer.removeMember(file.clusters, id: id, path: path)
+            if let cluster = file.clusters.first(where: { $0.id == id }), cluster.members.isEmpty {
+                file.clusters = VisionClusterer.setHidden(file.clusters, id: id, hidden: true)
+            }
+        case let .merge(source, into):
+            if let merged = VisionClusterer.merge(file.clusters, source: source, into: into) {
+                file.clusters = merged
+            }
+        case let .dismiss(left, right):
+            let key = VisionClusterer.pairKey(left, right)
+            if !file.rejectedPairs.contains(key) {
+                file.rejectedPairs.append(key)
+            }
+        }
+        return file
+    }
+}
+
+/// The journal lives beside `people-pets.json`, in the data folder.
+enum PeopleEditStore {
+    static func url(dataRoot: URL, libraryPath: String) -> URL {
+        PeopleStore.url(dataRoot: dataRoot, libraryPath: libraryPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("people-edits.json")
+    }
+
+    static func load(dataRoot: URL, libraryPath: String) -> PeopleEditLog {
+        let file = url(dataRoot: dataRoot, libraryPath: libraryPath)
+        guard let data = try? Data(contentsOf: file) else { return PeopleEditLog() }
+        return decode(data)
+    }
+
+    static func save(_ log: PeopleEditLog, dataRoot: URL, libraryPath: String) throws {
+        try refuseInsideLibrary(dataRoot: dataRoot, libraryPath: libraryPath)
+        let payload = encode(log)
+        let destination = url(dataRoot: dataRoot, libraryPath: libraryPath)
+        let directory = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temporary = directory.appendingPathComponent(".people-edits.\(UUID().uuidString).tmp")
+        try payload.write(to: temporary, options: .atomic)
+        if FileManager.default.fileExists(atPath: destination.path) {
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: destination)
+        }
+    }
+
+    static func decode(_ data: Data) -> PeopleEditLog {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["edits"] as? [Any]
+        else { return PeopleEditLog() }
+        var edits: [PeopleEdit] = []
+        for row in rows {
+            guard let item = row as? [String: Any], let op = item["op"] as? String else { continue }
+            switch op {
+            case "rename":
+                if let id = item["id"] as? String {
+                    edits.append(.rename(id: id, name: item["name"] as? String ?? ""))
+                }
+            case "hide":
+                if let id = item["id"] as? String, let hidden = item["hidden"] as? Bool {
+                    edits.append(.hide(id: id, hidden: hidden))
+                }
+            case "favorite":
+                if let id = item["id"] as? String, let favorite = item["favorite"] as? Bool {
+                    edits.append(.favorite(id: id, favorite: favorite))
+                }
+            case "key_photo":
+                if let id = item["id"] as? String, let path = item["path"] as? String {
+                    edits.append(.keyPhoto(id: id, path: path))
+                }
+            case "remove_member":
+                if let id = item["id"] as? String, let path = item["path"] as? String {
+                    edits.append(.removeMember(id: id, path: path))
+                }
+            case "merge":
+                if let source = item["source"] as? String, let into = item["into"] as? String {
+                    edits.append(.merge(source: source, into: into))
+                }
+            case "dismiss_merge":
+                if let left = item["source"] as? String, let right = item["into"] as? String {
+                    edits.append(.dismiss(left: left, right: right))
+                }
+            default:
+                continue
+            }
+        }
+        return PeopleEditLog(edits: edits)
+    }
+
+    static func encode(_ log: PeopleEditLog) -> Data {
+        let rows: [[String: Any]] = log.edits.map { edit in
+            switch edit {
+            case let .rename(id, name):
+                return ["op": "rename", "id": id, "name": name]
+            case let .hide(id, hidden):
+                return ["op": "hide", "id": id, "hidden": hidden]
+            case let .favorite(id, favorite):
+                return ["op": "favorite", "id": id, "favorite": favorite]
+            case let .keyPhoto(id, path):
+                return ["op": "key_photo", "id": id, "path": path]
+            case let .removeMember(id, path):
+                return ["op": "remove_member", "id": id, "path": path]
+            case let .merge(source, into):
+                return ["op": "merge", "source": source, "into": into]
+            case let .dismiss(left, right):
+                return ["op": "dismiss_merge", "source": left, "into": right]
+            }
+        }
+        let object: [String: Any] = ["version": 1, "edits": rows]
+        return (try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])) ?? Data()
+    }
+
+    private static func refuseInsideLibrary(dataRoot: URL, libraryPath: String) throws {
+        let dataPath = LibraryIdentity.canonical(dataRoot.path)
+        let library = LibraryIdentity.canonical(libraryPath)
+        if library.hasPrefix("/"), dataPath == library || dataPath.hasPrefix(library + "/") {
+            throw AnnotationError.insideLibrary
+        }
+    }
+}
+
+/// The only writer of the people file for one library. Indexing and edits
+/// take turns here, and every save replays the edit journal.
+actor PeopleCatalog {
+    struct Snapshot: Sendable {
+        var file: PeopleStore.File
+        var revision: Int
+    }
+
+    private let dataRoot: URL
+    private let libraryPath: String
+    private var file: PeopleStore.File
+    private var log: PeopleEditLog
+    private var revision = 0
+    private var lastSave = Date()
+    private let saveEvery: TimeInterval = 30
+
+    init(dataRoot: URL, libraryPath: String) {
+        self.dataRoot = dataRoot
+        self.libraryPath = libraryPath
+        let loadedLog = PeopleEditStore.load(dataRoot: dataRoot, libraryPath: libraryPath)
+        log = loadedLog
+        let raw = PeopleStore.load(dataRoot: dataRoot, libraryPath: libraryPath)
+        let resolved = loadedLog.apply(to: raw)
+        file = resolved
+        if resolved != raw {
+            try? PeopleStore.save(resolved, dataRoot: dataRoot, libraryPath: libraryPath)
+        }
+    }
+
+    func snapshot() -> Snapshot {
+        Snapshot(file: file, revision: revision)
+    }
+
+    func apply(_ edit: PeopleEdit) throws -> Snapshot {
+        var next = log
+        next.edits.append(edit)
+        try PeopleEditStore.save(next, dataRoot: dataRoot, libraryPath: libraryPath)
+        log = next
+        file = PeopleEditLog(edits: [edit]).apply(to: file)
+        revision += 1
+        if (try? PeopleStore.save(file, dataRoot: dataRoot, libraryPath: libraryPath)) != nil {
+            lastSave = Date()
+        }
+        return snapshot()
+    }
+
+    /// Adds detections to the clusters currently stored, after the journal.
+    func absorb(_ faces: [FaceEmbedding], batch: [String], forceSave: Bool) -> Snapshot {
+        file = log.apply(to: file)
+        file.clusters = VisionClusterer.assign(faces, to: file.clusters)
+        for id in batch where !file.processed.contains(id) {
+            file.processed.append(id)
+        }
+        // A face found in this batch follows a merge or removal recorded while
+        // the photo was being read.
+        file = log.apply(to: file)
+        revision += 1
+        saveIfDue(force: forceSave)
+        return snapshot()
+    }
+
+    func finish() -> Snapshot {
+        file = log.apply(to: file)
+        revision += 1
+        saveIfDue(force: true)
+        return snapshot()
+    }
+
+    /// A periodic save of the indexer's own cluster copy. The journal is
+    /// applied first, so a rename or merge made while that copy was in flight
+    /// is still in the stored file. Members that exist only on the live file
+    /// are kept.
+    func integrateWorkingCopy(_ working: PeopleStore.File, forceSave: Bool) -> Snapshot {
+        var merged = log.apply(to: working)
+        for id in file.processed where !merged.processed.contains(id) {
+            merged.processed.append(id)
+        }
+        for pair in file.rejectedPairs where !merged.rejectedPairs.contains(pair) {
+            merged.rejectedPairs.append(pair)
+        }
+        merged.clusters = unionMembers(live: file.clusters, onto: merged.clusters)
+        merged = log.apply(to: merged)
+        file = merged
+        revision += 1
+        saveIfDue(force: forceSave)
+        return snapshot()
+    }
+
+    private func saveIfDue(force: Bool) {
+        let due = force || Date().timeIntervalSince(lastSave) >= saveEvery
+        guard due else { return }
+        if (try? PeopleStore.save(file, dataRoot: dataRoot, libraryPath: libraryPath)) != nil {
+            lastSave = Date()
+        }
+    }
+
+    /// Adds live members onto clusters the journal kept. A cluster the journal
+    /// removed stays removed.
+    private func unionMembers(live: [PeopleCluster], onto resolved: [PeopleCluster]) -> [PeopleCluster] {
+        var resolved = resolved
+        for cluster in live {
+            guard let index = resolved.firstIndex(where: { $0.id == cluster.id }) else { continue }
+            for member in cluster.members where !resolved[index].members.contains(member) {
+                resolved[index].members.append(member)
+            }
+        }
+        return resolved
     }
 }

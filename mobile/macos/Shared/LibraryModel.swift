@@ -259,6 +259,12 @@ final class LibraryModel: ObservableObject {
         macNeedsPairing = false
         #if os(macOS)
         libraryURL = url
+        if switched {
+            peopleCatalog = nil
+            peopleCatalogPath = nil
+            peopleSeenRevision = -1
+            peopleEditsInFlight = 0
+        }
         LanHost.shared.start(library: url)
         if !switched {
             storeCatalog(.empty)
@@ -379,6 +385,10 @@ final class LibraryModel: ObservableObject {
     private var libraryURL: URL?
     private var scanGeneration = 0
     private var scanProcess: Process?
+    private var peopleCatalog: PeopleCatalog?
+    private var peopleCatalogPath: String?
+    private var peopleEditsInFlight = 0
+    private var peopleSeenRevision = -1
 
     private enum ImportEnd {
         case cached
@@ -529,29 +539,47 @@ final class LibraryModel: ObservableObject {
 
     /// Reads the saved people file off the main actor, then publishes the result.
     func reloadPeople() {
-        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
+        let path = libraryURL?.path
         Task {
-            let loaded = await Task.detached(priority: .utility) {
-                PeopleStore.load(dataRoot: root, libraryPath: path)
-            }.value
+            guard let people = await ensurePeopleCatalog() else { return }
+            let snapshot = await people.snapshot()
             guard libraryURL?.path == path else { return }
-            if loaded.clusters != peopleClusters {
-                peopleClusters = loaded.clusters
-                peopleRevision += 1
-            }
-            rejectedMergePairs = Set(loaded.rejectedPairs)
+            adoptPeople(snapshot, fromEdit: false)
         }
     }
 
     func beginPeopleIndex() {
         peopleGeneration += 1
         let generation = peopleGeneration
-        let libraryPath = libraryURL?.path ?? ""
+        let path = libraryURL?.path
         // The array is copy-on-write, so handing it over costs nothing.
         let photos = catalog.photos
         Task(priority: .background) {
-            await self.runPeopleIndex(photos, libraryPath: libraryPath, generation: generation)
+            guard let path, let people = await self.ensurePeopleCatalog(), self.libraryURL?.path == path else {
+                return
+            }
+            await self.runPeopleIndex(photos, generation: generation, people: people)
         }
+    }
+
+    private func ensurePeopleCatalog() async -> PeopleCatalog? {
+        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path, !path.isEmpty else {
+            return nil
+        }
+        if let peopleCatalog, peopleCatalogPath == path {
+            return peopleCatalog
+        }
+        let created = await Task.detached(priority: .utility) {
+            PeopleCatalog(dataRoot: root, libraryPath: path)
+        }.value
+        guard libraryURL?.path == path else { return nil }
+        if let peopleCatalog, peopleCatalogPath == path {
+            return peopleCatalog
+        }
+        peopleCatalog = created
+        peopleCatalogPath = path
+        peopleSeenRevision = -1
+        return created
     }
 
     private func isCurrentPeopleIndex(_ generation: Int) -> Bool {
@@ -566,32 +594,30 @@ final class LibraryModel: ObservableObject {
         return peopleGeneration == generation
     }
 
-    private func publishPeople(_ clusters: [PeopleCluster], processed: Int, generation: Int) {
+    private func publishPeople(_ snapshot: PeopleCatalog.Snapshot, generation: Int) {
         guard peopleGeneration == generation else { return }
-        if clusters != peopleClusters {
-            peopleClusters = clusters
-            peopleRevision += 1
-        }
-        peopleStatus = "Indexed \(processed) photos"
+        guard adoptPeople(snapshot, fromEdit: false) else { return }
+        peopleStatus = "Indexed \(snapshot.file.processed.count) photos"
     }
 
-    private func finishPeople(_ clusters: [PeopleCluster], generation: Int) {
+    private func finishPeople(_ snapshot: PeopleCatalog.Snapshot, generation: Int) {
         guard peopleGeneration == generation else { return }
-        if clusters != peopleClusters {
-            peopleClusters = clusters
-            peopleRevision += 1
+        if adoptPeople(snapshot, fromEdit: false) {
+            peopleStatus = snapshot.file.clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
+        } else if peopleEditsInFlight == 0 {
+            peopleStatus = peopleClusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
         }
-        peopleStatus = clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
     }
 
-    /// Reads and writes the people file, builds the pending list and clusters
+    /// Reads and writes the people file through `PeopleCatalog`, and clusters
     /// faces on a background task. The main actor only hears small, throttled
     /// results, so scrolling and clicking stay smooth on a very large library.
-    private func runPeopleIndex(_ photos: [LibraryPhoto], libraryPath: String, generation: Int) async {
-        guard let root = try? AlbumenDataFolder.root() else { return }
-        let state = await Task.detached(priority: .utility) {
-            PeopleIndexState(photos: photos, dataRoot: root, libraryPath: libraryPath)
-        }.value
+    private func runPeopleIndex(
+        _ photos: [LibraryPhoto],
+        generation: Int,
+        people: PeopleCatalog
+    ) async {
+        let state = await PeopleIndexState.make(photos: photos, catalog: people)
         let publishEvery: TimeInterval = 2
         var lastPublish = Date()
         var index = 0
@@ -614,17 +640,38 @@ final class LibraryModel: ObservableObject {
                 }
                 return all
             }
-            let step = await Task.detached(priority: .utility) {
-                state.absorb(faces, batch: batch.map(\.0))
-            }.value
+            if peopleGeneration != generation { return }
+            let step = await state.absorb(faces, batch: batch.map(\.0))
             if Date().timeIntervalSince(lastPublish) >= publishEvery {
                 lastPublish = Date()
-                publishPeople(step.clusters, processed: step.processed, generation: generation)
+                publishPeople(step, generation: generation)
             }
         }
-        if peopleGeneration != generation { return }
-        let final = await Task.detached(priority: .utility) { state.finish() }.value
+        let final = await state.finish()
         finishPeople(final, generation: generation)
+    }
+
+    /// Publishes a catalog snapshot. Index updates wait while a rename or merge
+    /// is being recorded, and an older snapshot never replaces a newer one.
+    @discardableResult
+    private func adoptPeople(_ snapshot: PeopleCatalog.Snapshot, fromEdit: Bool) -> Bool {
+        if snapshot.revision < peopleSeenRevision { return false }
+        if !fromEdit {
+            if peopleEditsInFlight > 0 { return false }
+            if snapshot.revision == peopleSeenRevision { return false }
+        }
+        peopleSeenRevision = max(peopleSeenRevision, snapshot.revision)
+        if snapshot.file.clusters != peopleClusters {
+            peopleClusters = snapshot.file.clusters
+            peopleRevision += 1
+        }
+        rejectedMergePairs = Set(snapshot.file.rejectedPairs)
+        if let focus = peopleFilter,
+           let cluster = snapshot.file.clusters.first(where: { $0.id == focus.id })
+        {
+            peopleFilter = PeopleFocus(cluster)
+        }
+        return true
     }
 
     private struct McpLaunch {
@@ -744,7 +791,7 @@ final class LibraryModel: ObservableObject {
         if peopleFilter?.id == id {
             peopleFilter?.name = trimmed
         }
-        rememberPeople(["action": "rename", "id": id, "name": trimmed])
+        rememberPeople(.rename(id: id, name: trimmed))
     }
 
     func hidePerson(_ id: String, hidden: Bool) {
@@ -752,7 +799,7 @@ final class LibraryModel: ObservableObject {
         if hidden, peopleFilter?.id == id {
             closePerson()
         }
-        rememberPeople(["action": "hide", "id": id, "hidden": hidden])
+        rememberPeople(.hide(id: id, hidden: hidden))
     }
 
     func favoritePerson(_ id: String, favorite: Bool) {
@@ -760,7 +807,7 @@ final class LibraryModel: ObservableObject {
         if peopleFilter?.id == id {
             peopleFilter?.favorite = favorite
         }
-        rememberPeople(["action": "favorite", "id": id, "favorite": favorite])
+        rememberPeople(.favorite(id: id, favorite: favorite))
     }
 
     func setKeyPhoto(_ id: String, path: String) {
@@ -776,7 +823,7 @@ final class LibraryModel: ObservableObject {
         if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty {
             FaceThumbStore.remove(dataRoot: root, libraryPath: libraryPath, clusterID: id)
         }
-        rememberPeople(["action": "key_photo", "id": id, "path": path])
+        rememberPeople(.keyPhoto(id: id, path: path))
     }
 
     func removePhoto(_ path: String, from id: String) {
@@ -791,7 +838,7 @@ final class LibraryModel: ObservableObject {
                 peopleFilter = PeopleFocus(cluster)
             }
         }
-        rememberPeople(["action": "remove_member", "id": id, "path": path])
+        rememberPeople(.removeMember(id: id, path: path))
     }
 
     func mergePerson(_ source: String, into target: String) {
@@ -801,27 +848,40 @@ final class LibraryModel: ObservableObject {
            let cluster = merged.first(where: { $0.id == target }) {
             peopleFilter = PeopleFocus(cluster)
         }
-        rememberPeople(["action": "merge", "source": source, "into": target])
+        rememberPeople(.merge(source: source, into: target))
     }
 
     func dismissMerge(_ left: String, _ right: String) {
         rejectedMergePairs.insert(VisionClusterer.pairKey(left, right))
-        rememberPeople(["action": "dismiss_merge", "source": left, "into": right])
+        rememberPeople(.dismiss(left: left, right: right))
     }
 
-    private func rememberPeople(_ body: [String: Any]) {
+    private func rememberPeople(_ edit: PeopleEdit) {
         peopleRevision += 1
         #if os(macOS)
-        guard let root = try? AlbumenDataFolder.root(), let path = libraryURL?.path else { return }
-        let clusters = peopleClusters
-        let rejected = rejectedMergePairs.sorted()
-        Task.detached(priority: .utility) {
-            var file = PeopleStore.load(dataRoot: root, libraryPath: path)
-            file.clusters = clusters
-            file.rejectedPairs = rejected
-            try? PeopleStore.save(file, dataRoot: root, libraryPath: path)
+        peopleEditsInFlight += 1
+        let path = libraryURL?.path
+        Task {
+            defer { peopleEditsInFlight -= 1 }
+            guard let path, let root = try? AlbumenDataFolder.root() else { return }
+            let people: PeopleCatalog
+            if let peopleCatalog, peopleCatalogPath == path {
+                people = peopleCatalog
+            } else {
+                people = await Task.detached(priority: .utility) {
+                    PeopleCatalog(dataRoot: root, libraryPath: path)
+                }.value
+                if libraryURL?.path == path {
+                    peopleCatalog = people
+                    peopleCatalogPath = path
+                }
+            }
+            guard let snapshot = try? await people.apply(edit) else { return }
+            guard libraryURL?.path == path else { return }
+            adoptPeople(snapshot, fromEdit: true)
         }
         #else
+        let body = edit.requestBody
         Task { await postPeople(body) }
         #endif
     }
@@ -1772,54 +1832,43 @@ enum HeldProcesses {
 }
 #endif
 
-/// The people index's working state. Only one background step touches it at a
-/// time, so it needs no lock. It lives off the main actor on purpose: the saved
-/// file for a big library lists every photo already indexed.
-final class PeopleIndexState: @unchecked Sendable {
-    struct Step: Sendable {
-        let clusters: [PeopleCluster]
-        let processed: Int
-    }
-
+/// Photos still to read for people and pets. Cluster changes go through
+/// `PeopleCatalog`, so a rename or merge is applied on the same serial turn
+/// as a batch save.
+final class PeopleIndexState: Sendable {
     let pending: [(String, URL)]
-    private var file: PeopleStore.File
-    private let dataRoot: URL
-    private let libraryPath: String
-    private var lastSave = Date()
-    private let saveEvery: TimeInterval = 30
+    private let catalog: PeopleCatalog
 
-    init(photos: [LibraryPhoto], dataRoot: URL, libraryPath: String) {
-        self.dataRoot = dataRoot
-        self.libraryPath = libraryPath
-        let loaded = PeopleStore.load(dataRoot: dataRoot, libraryPath: libraryPath)
-        // Saved ids come back as bridged strings, which hash and compare slowly.
-        // Copy them into native Swift strings once.
-        var done = Set<String>(minimumCapacity: loaded.processed.count)
-        for id in loaded.processed {
-            done.insert(String(decoding: id.utf8, as: UTF8.self))
-        }
-        var pending: [(String, URL)] = []
-        for photo in photos where !done.contains(photo.id) {
-            if let url = photo.fileURL {
-                pending.append((photo.id, url))
-            }
-        }
+    private init(pending: [(String, URL)], catalog: PeopleCatalog) {
         self.pending = pending
-        self.file = loaded
+        self.catalog = catalog
     }
 
-    func absorb(_ faces: [FaceEmbedding], batch: [String]) -> Step {
-        file.clusters = VisionClusterer.assign(faces, to: file.clusters)
-        file.processed.append(contentsOf: batch)
-        if Date().timeIntervalSince(lastSave) >= saveEvery {
-            lastSave = Date()
-            try? PeopleStore.save(file, dataRoot: dataRoot, libraryPath: libraryPath)
-        }
-        return Step(clusters: file.clusters, processed: file.processed.count)
+    static func make(photos: [LibraryPhoto], catalog: PeopleCatalog) async -> PeopleIndexState {
+        let processed = await catalog.snapshot().file.processed
+        let pending = await Task.detached(priority: .utility) { () -> [(String, URL)] in
+            // Saved ids come back as bridged strings, which hash and compare slowly.
+            // Copy them into native Swift strings once.
+            var done = Set<String>(minimumCapacity: processed.count)
+            for id in processed {
+                done.insert(String(decoding: id.utf8, as: UTF8.self))
+            }
+            var pending: [(String, URL)] = []
+            for photo in photos where !done.contains(photo.id) {
+                if let url = photo.fileURL {
+                    pending.append((photo.id, url))
+                }
+            }
+            return pending
+        }.value
+        return PeopleIndexState(pending: pending, catalog: catalog)
     }
 
-    func finish() -> [PeopleCluster] {
-        try? PeopleStore.save(file, dataRoot: dataRoot, libraryPath: libraryPath)
-        return file.clusters
+    func absorb(_ faces: [FaceEmbedding], batch: [String]) async -> PeopleCatalog.Snapshot {
+        await catalog.absorb(faces, batch: batch, forceSave: false)
+    }
+
+    func finish() async -> PeopleCatalog.Snapshot {
+        await catalog.finish()
     }
 }
