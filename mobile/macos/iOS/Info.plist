@@ -29,6 +29,10 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Albumen uses the camera to scan the pairing QR code on your Mac.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_albumen._tcp</string>
+	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Albumen connects to your Mac over your local network to show your photo library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>

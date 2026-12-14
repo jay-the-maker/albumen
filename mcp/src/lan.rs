@@ -20,8 +20,11 @@
 //! - A thumbnail served here is at most 480 pixels on the long edge.
 //!
 //! `ALBUMEN_LAN_PORT` pins the port. Otherwise the port in `lan-port.txt` is
-//! tried, then an ephemeral port. `ALBUMEN_LAN_ADVERTISE` is a comma-separated
-//! list of IPv4 addresses to publish instead of the machine's own interfaces.
+//! tried, then the preferred port 47821. A busy port falls back to another
+//! one, and the port that actually bound is written back to `lan-port.txt`
+//! and published over Bonjour as `_albumen._tcp` with this Mac's device id.
+//! `ALBUMEN_LAN_ADVERTISE` is a comma-separated list of IPv4 addresses to
+//! publish instead of the machine's own interfaces.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -52,6 +55,8 @@ const DEFAULT_CONNECTIONS: usize = 64;
 
 const STATUS_FILE: &str = "lan-server.json";
 const PORT_FILE: &str = "lan-port.txt";
+/// The port a fresh data folder tries first. A saved port and `ALBUMEN_LAN_PORT` win.
+pub const PREFERRED_LAN_PORT: u16 = 47821;
 const DEVICES_FILE: &str = "paired-devices.json";
 const CODES_FILE: &str = "pairing-codes.json";
 
@@ -97,11 +102,10 @@ impl LanOptions {
             }
             _ => Advertise::Interfaces,
         };
-        let port = std::env::var("ALBUMEN_LAN_PORT")
+        let explicit = std::env::var("ALBUMEN_LAN_PORT")
             .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .filter(|port: &u16| *port != 0)
-            .or_else(|| saved_port(home));
+            .and_then(|text| text.trim().parse().ok());
+        let port = choose_listen_port(explicit, saved_port(home));
         Self {
             advertise,
             pair_ttl_secs: env_u64("ALBUMEN_PAIR_TTL_SECS", DEFAULT_TTL).min(MAX_TTL),
@@ -170,11 +174,16 @@ pub struct RunningLan {
     home: PathBuf,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    bonjour: Option<std::process::Child>,
 }
 
 impl RunningLan {
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        if let Some(mut bonjour) = self.bonjour.take() {
+            let _ = bonjour.kill();
+            let _ = bonjour.wait();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -226,8 +235,23 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     } else {
         "0.0.0.0"
     };
-    write_status(home, port, &urls, &admin_token, &state.library_name, bind)?;
+    let library_name = state.library_name.clone();
+    let device_id = crate::roles::local_device_id(home);
+    write_status(
+        home,
+        port,
+        &urls,
+        &admin_token,
+        &library_name,
+        bind,
+        &device_id,
+    )?;
     let _ = write_private(&home.join(PORT_FILE), format!("{port}\n").as_bytes());
+    let bonjour = if options.loopback {
+        None
+    } else {
+        start_bonjour(&bonjour_instance(&library_name), port, &device_id)
+    };
     if options.browser {
         eprintln!("albumen browse: listening on 127.0.0.1:{port}");
     } else {
@@ -260,7 +284,72 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         home: home.to_path_buf(),
         shutdown,
         thread: Some(thread),
+        bonjour,
     })
+}
+
+/// `ALBUMEN_LAN_PORT`, then the saved port, then [`PREFERRED_LAN_PORT`].
+/// `0` is not a pin.
+pub fn choose_listen_port(explicit: Option<u16>, saved: Option<u16>) -> Option<u16> {
+    if let Some(port) = explicit.filter(|port| *port != 0) {
+        return Some(port);
+    }
+    if let Some(port) = saved.filter(|port| *port != 0) {
+        return Some(port);
+    }
+    Some(PREFERRED_LAN_PORT)
+}
+
+/// `dns-sd -R` arguments that publish `_albumen._tcp` with this Mac's device id.
+pub fn bonjour_register_command(instance: &str, port: u16, device_id: &str) -> Vec<String> {
+    vec![
+        "dns-sd".to_string(),
+        "-R".to_string(),
+        instance.to_string(),
+        "_albumen._tcp".to_string(),
+        "local".to_string(),
+        port.to_string(),
+        format!("id={device_id}"),
+        "txtvers=1".to_string(),
+    ]
+}
+
+pub fn bonjour_instance(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == ' ' || ch == '-' {
+            out.push(ch);
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "Albumen".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn start_bonjour(instance: &str, port: u16, device_id: &str) -> Option<std::process::Child> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut args = bonjour_register_command(instance, port, device_id);
+        let program = args.remove(0);
+        return std::process::Command::new(program)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (instance, port, device_id);
+        None
+    }
 }
 
 /// `albumen://pair?v=1&n=...&t=...&u=...` with one `u` per base URL.
@@ -919,6 +1008,7 @@ fn pair(body: &[u8], state: &State) -> Out {
             "device_type": device_type_of(&records.devices, &device_id),
             "host_name": host.device_name,
             "host_type": host.device_type,
+            "host_id": crate::roles::local_device_id(&state.home),
         }),
     )
 }
@@ -952,6 +1042,7 @@ fn library_info(state: &State) -> Out {
             "scanning": scanning,
             "seen": view.seen,
             "complete": view.complete,
+            "host_id": crate::roles::local_device_id(&state.home),
         }),
     )
 }
@@ -2858,6 +2949,7 @@ fn write_status(
     admin_token: &str,
     library_name: &str,
     bind: &str,
+    device_id: &str,
 ) -> Result<(), String> {
     let body = json!({
         "status": "running",
@@ -2866,6 +2958,7 @@ fn write_status(
         "bind": bind,
         "urls": urls,
         "library_name": library_name,
+        "device_id": device_id,
         "admin_token": admin_token,
         "started_at": rfc3339(now_secs()),
     });

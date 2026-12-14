@@ -31,6 +31,7 @@ let package = Package(
                 "MediaKind.swift",
                 "MediaPlayback.swift",
                 "FileThumbnail.swift",
+                "OfflineLibrary.swift",
                 "PeoplePetsIndexer.swift",
                 "PlaceCluster.swift",
                 "VisionCluster.swift",

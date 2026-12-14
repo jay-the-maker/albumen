@@ -10,7 +10,7 @@ struct AlbumenMacApp: App {
     @StateObject private var model = LibraryModel()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "library") {
             LibraryScreen(model: model, chooseFolder: chooseFolder, chooseLibrary: nil)
                 .frame(minWidth: 960, minHeight: 640)
                 .task {
@@ -36,6 +36,12 @@ struct AlbumenMacApp: App {
                     .keyboardShortcut(",", modifiers: [.command])
             }
         }
+
+        MenuBarExtra {
+            MenuBarLibraryMenu()
+        } label: {
+            Image(systemName: "photo.on.rectangle")
+        }
     }
 
     private func chooseFolder() {
@@ -60,9 +66,22 @@ struct AlbumenMacApp: App {
     }
 }
 
+struct MenuBarLibraryMenu: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let stay = (try? AlbumenDataFolder.root()).map { LanAvailability.stayAvailable(in: $0) } ?? true
+        Button("Open Albumen") { openWindow(id: "library") }
+        Text(LanAvailability.menuLine(stayAvailable: stay))
+        Divider()
+        Button("Quit Albumen") { NSApp.terminate(nil) }
+    }
+}
+
 final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        true
+        let stay = (try? AlbumenDataFolder.root()).map { LanAvailability.stayAvailable(in: $0) } ?? true
+        return WindowClose.terminatesApp(stayAvailable: stay)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -190,7 +209,8 @@ final class AgentHost {
 }
 
 /// Serves the open folder to a paired iPhone. The process stops when the
-/// folder changes and when the app quits.
+/// folder changes and when the app quits. Closing the window leaves it
+/// running while the library connection is set to stay available.
 @MainActor
 final class LanHost {
     static let shared = LanHost()

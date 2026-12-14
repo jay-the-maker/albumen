@@ -4,6 +4,9 @@ package photos.albumen.host
 
 import android.Manifest
 import android.graphics.BitmapFactory
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkRequest
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -56,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,19 +85,29 @@ import androidx.media3.ui.PlayerView
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import photos.albumen.backup.CameraRoll
+import photos.albumen.host.lan.ByteCountText
+import photos.albumen.host.lan.ConnectionCopy
 import photos.albumen.host.lan.DeviceBoard
 import photos.albumen.host.lan.LanCodec
+import photos.albumen.host.lan.LanDiscovery
 import photos.albumen.host.lan.LibraryPhoto
+import photos.albumen.host.lan.LibraryPresence
+import photos.albumen.host.lan.LibrarySessionStore
+import photos.albumen.host.lan.LibrarySnapshotStore
+import photos.albumen.host.lan.LibrarySync
 import photos.albumen.host.lan.MacLibrary
+import photos.albumen.host.lan.NsdAlbumen
 import photos.albumen.host.lan.PairOffer
 import photos.albumen.host.lan.PairedLibrary
 import photos.albumen.host.lan.PersonAlbum
 import photos.albumen.host.lan.PhoneIdentity
 import photos.albumen.host.lan.PlaceGroup
-import photos.albumen.host.lan.LibrarySessionStore
+import photos.albumen.host.lan.ReconnectMachine
+import photos.albumen.host.lan.ThumbnailDiskCache
 import java.io.File
 
 class AlbumenActivity : ComponentActivity() {
@@ -127,8 +141,10 @@ private fun AlbumenApp() {
                 session = paired
             })
         } else {
-            LibraryShell(session = session!!, onUnpair = {
+            LibraryShell(session = session!!, onSession = { session = it }, onUnpair = {
                 LibrarySessionStore.clear(context)
+                LibrarySnapshotStore.remove(context.filesDir)
+                photos.albumen.host.lan.OfflineEditQueue.remove(context.filesDir)
                 session = null
             })
         }
@@ -143,7 +159,7 @@ private fun PairScreen(onPaired: (PairedLibrary) -> Unit) {
     var port by remember { mutableStateOf("8080") }
     var code by remember { mutableStateOf("") }
     var name by remember { mutableStateOf(PhoneIdentity.deviceName(context)) }
-    var message by remember { mutableStateOf("Scan the code on your Mac, or enter the host and pairing code.") }
+    var message by remember { mutableStateOf("Scan the code on your Mac when Albumen is open there, or enter the address.") }
     val scan = rememberLauncherForActivityResult(ScanContract()) { result ->
         val text = result.contents ?: return@rememberLauncherForActivityResult
         val offer = LanCodec.parsePairLink(text)
@@ -163,7 +179,7 @@ private fun PairScreen(onPaired: (PairedLibrary) -> Unit) {
         }
     }
     Column(Modifier.fillMaxSize().background(Canvas).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("Pair with your Mac", color = Ink, style = MaterialTheme.typography.headlineSmall)
+        Text(ConnectionCopy.connectAffordance, color = Ink, style = MaterialTheme.typography.headlineSmall)
         Text(message, color = Mute)
         Button(onClick = { camera.launch(Manifest.permission.CAMERA) }) {
             Icon(Icons.Default.QrCodeScanner, contentDescription = null)
@@ -199,8 +215,10 @@ private suspend fun pair(context: android.content.Context, offer: PairOffer, nam
 }
 
 @Composable
-private fun LibraryShell(session: PairedLibrary, onUnpair: () -> Unit) {
+private fun LibraryShell(session: PairedLibrary, onSession: (PairedLibrary) -> Unit, onUnpair: () -> Unit) {
     var section by remember { mutableStateOf(Section.Photos) }
+    var showDetail by remember { mutableStateOf(false) }
+    val reach = MacReach(session, onSession)
     BoxWithConstraints(Modifier.fillMaxSize().background(Canvas)) {
         val wide = maxWidth >= 700.dp
         if (wide) {
@@ -215,7 +233,10 @@ private fun LibraryShell(session: PairedLibrary, onUnpair: () -> Unit) {
                         )
                     }
                 }
-                SectionPage(session, section, onUnpair, Modifier.weight(1f))
+                Column(Modifier.weight(1f)) {
+                    ReachPill(reach, { showDetail = true })
+                    SectionPage(session, section, onUnpair, reach.offline, Modifier.weight(1f))
+                }
             }
         } else {
             Scaffold(
@@ -233,16 +254,29 @@ private fun LibraryShell(session: PairedLibrary, onUnpair: () -> Unit) {
                     }
                 },
             ) { padding ->
-                SectionPage(session, section, onUnpair, Modifier.padding(padding))
+                Column(Modifier.padding(padding)) {
+                    ReachPill(reach, { showDetail = true })
+                    SectionPage(session, section, onUnpair, reach.offline, Modifier.weight(1f))
+                }
+            }
+        }
+        if (showDetail) {
+            Dialog(onDismissRequest = { showDetail = false }) {
+                Column(Modifier.background(Color(0xFF1E2228)).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(reach.pill.ifEmpty { ConnectionCopy.connectAffordance }, color = Ink, style = MaterialTheme.typography.titleMedium)
+                    Text(ConnectionCopy.detail, color = Mute)
+                    Text("${ConnectionCopy.cacheSizeTitle} · ${ByteCountText.line(reach.previewBytes)}", color = Ink)
+                    TextButton(onClick = { showDetail = false }) { Text("Close") }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SectionPage(session: PairedLibrary, section: Section, onUnpair: () -> Unit, modifier: Modifier) {
+private fun SectionPage(session: PairedLibrary, section: Section, onUnpair: () -> Unit, offline: Boolean, modifier: Modifier) {
     when (section) {
-        Section.Photos -> PhotosPage(session, modifier)
+        Section.Photos -> PhotosPage(session, offline, modifier)
         Section.Events -> EventsPage(session, modifier)
         Section.Places -> PlacesPage(session, modifier)
         Section.People -> PeoplePage(session, modifier)
@@ -252,21 +286,24 @@ private fun SectionPage(session: PairedLibrary, section: Section, onUnpair: () -
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotosPage(session: PairedLibrary, modifier: Modifier) {
+private fun PhotosPage(session: PairedLibrary, offline: Boolean, modifier: Modifier) {
+    val context = LocalContext.current
     val library = remember(session) { MacLibrary(session) }
     var query by remember { mutableStateOf("") }
     var favorites by remember { mutableStateOf(false) }
     var favoritePaths by remember { mutableStateOf(emptySet<String>()) }
     var media by remember { mutableStateOf<String?>(null) }
     var open by remember { mutableStateOf<LibraryPhoto?>(null) }
-    val photos by produceState(emptyList<LibraryPhoto>(), session, media) {
-        value = withContext(Dispatchers.IO) {
+    val cached = remember(session.baseUrl) { LibrarySnapshotStore.load(context.filesDir)?.photos().orEmpty() }
+    val photos by produceState(cached, session, media) {
+        val fetched = withContext(Dispatchers.IO) {
             try {
                 if (media == null) library.catalog() else library.photos(media!!)
             } catch (_: Exception) {
-                emptyList()
+                null
             }
         }
+        if (fetched != null) value = fetched
     }
     val counts by produceState(emptyMap<String, Int>(), session) {
         value = withContext(Dispatchers.IO) {
@@ -294,18 +331,29 @@ private fun PhotosPage(session: PairedLibrary, modifier: Modifier) {
         }
         LazyVerticalGrid(GridCells.Adaptive(120.dp), Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(shown, key = { it.path }) { photo ->
-                RemoteThumb(library, photo.path, Modifier.size(120.dp).clip(RoundedCornerShape(6.dp)).clickable { open = photo })
+                Box {
+                    RemoteThumb(library, photo.path, Modifier.size(120.dp).clip(RoundedCornerShape(6.dp)).clickable { open = photo })
+                    val missingFull = remember(photo.path, offline) {
+                        offline && !ThumbnailDiskCache.load(File(context.cacheDir, "albumen-thumbs")).originalIds().contains(photo.path)
+                    }
+                    if (missingFull) {
+                        Box(Modifier.align(Alignment.BottomEnd).padding(6.dp).size(7.dp).background(Mute, CircleShape))
+                    }
+                }
             }
         }
     }
-    open?.let { photo -> PhotoDetail(library, photo) { open = null } }
+    open?.let { photo -> PhotoDetail(library, photo, offline) { open = null } }
 }
 
 @Composable
 private fun EventsPage(session: PairedLibrary, modifier: Modifier) {
+    val context = LocalContext.current
     val library = remember(session) { MacLibrary(session) }
-    val photos by produceState(emptyList<LibraryPhoto>(), session) {
-        value = withContext(Dispatchers.IO) { try { library.catalog() } catch (_: Exception) { emptyList() } }
+    val cached = remember(session.baseUrl) { LibrarySnapshotStore.load(context.filesDir)?.photos().orEmpty() }
+    val photos by produceState(cached, session) {
+        val fetched = withContext(Dispatchers.IO) { try { library.catalog() } catch (_: Exception) { null } }
+        if (fetched != null) value = fetched
     }
     val days = photos.groupBy { it.day.ifEmpty { "No date" } }.toSortedMap(compareByDescending { it })
     LazyColumn(modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -320,9 +368,12 @@ private fun EventsPage(session: PairedLibrary, modifier: Modifier) {
 
 @Composable
 private fun PlacesPage(session: PairedLibrary, modifier: Modifier) {
+    val context = LocalContext.current
     val library = remember(session) { MacLibrary(session) }
-    val places by produceState(emptyList<PlaceGroup>(), session) {
-        value = withContext(Dispatchers.IO) { try { library.places() } catch (_: Exception) { emptyList() } }
+    val cached = remember(session.baseUrl) { LibrarySnapshotStore.load(context.filesDir)?.placeGroups().orEmpty() }
+    val places by produceState(cached, session) {
+        val fetched = withContext(Dispatchers.IO) { try { library.places() } catch (_: Exception) { null } }
+        if (fetched != null) value = fetched
     }
     LazyColumn(modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(places) { place ->
@@ -333,19 +384,22 @@ private fun PlacesPage(session: PairedLibrary, modifier: Modifier) {
 
 @Composable
 private fun PeoplePage(session: PairedLibrary, modifier: Modifier) {
+    val context = LocalContext.current
     val library = remember(session) { MacLibrary(session) }
     val scope = rememberCoroutineScope()
     var albums by remember { mutableStateOf(emptyList<photos.albumen.host.lan.PersonAlbum>()) }
     var rejected by remember { mutableStateOf(emptySet<String>()) }
     var open by remember { mutableStateOf<PersonAlbum?>(null) }
     var draft by remember { mutableStateOf("") }
+    val cachedPeople = remember(session.baseUrl) { LibrarySnapshotStore.load(context.filesDir)?.personAlbums().orEmpty() }
     LaunchedEffect(session) {
+        if (cachedPeople.isNotEmpty()) albums = cachedPeople
         withContext(Dispatchers.IO) {
             try {
                 albums = library.people()
                 rejected = library.rejectedPairs()
             } catch (_: Exception) {
-                albums = emptyList()
+                if (albums.isEmpty()) albums = cachedPeople
             }
         }
     }
@@ -407,6 +461,10 @@ private fun DevicesPage(session: PairedLibrary, onUnpair: () -> Unit, modifier: 
     }
     Column(modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(session.libraryName, color = Ink, style = MaterialTheme.typography.titleLarge)
+        Text(
+            "${ConnectionCopy.cacheSizeTitle} · ${ByteCountText.line(ThumbnailDiskCache.load(File(context.cacheDir, "albumen-thumbs")).totalBytes)}",
+            color = Mute,
+        )
         Text(PhoneIdentity.deviceName(context), color = Mute)
         RoleRow("Archive", archive) { archive = it }
         RoleRow("Source", source) { source = it }
@@ -447,7 +505,8 @@ private fun RoleRow(title: String, on: Boolean, change: (Boolean) -> Unit) {
 }
 
 @Composable
-private fun PhotoDetail(library: MacLibrary, photo: LibraryPhoto, onClose: () -> Unit) {
+private fun PhotoDetail(library: MacLibrary, photo: LibraryPhoto, offline: Boolean, onClose: () -> Unit) {
+    val context = LocalContext.current
     var info by remember { mutableStateOf(false) }
     var sidecars by remember { mutableStateOf("") }
     var rating by remember { mutableStateOf(0) }
@@ -465,7 +524,11 @@ private fun PhotoDetail(library: MacLibrary, photo: LibraryPhoto, onClose: () ->
                 Spacer(Modifier.weight(1f))
                 Icon(Icons.Default.FavoriteBorder, contentDescription = "Favorite", tint = Ink, modifier = Modifier.clickable {
                     kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                        try { library.annotate(photo.path, true, null) } catch (_: Exception) {}
+                        try {
+                            library.annotate(photo.path, true, null)
+                        } catch (_: Exception) {
+                            LibrarySync.enqueueAnnotation(context.filesDir, photo.path, true, null)
+                        }
                     }
                 })
             }
@@ -483,13 +546,23 @@ private fun PhotoDetail(library: MacLibrary, photo: LibraryPhoto, onClose: () ->
                         modifier = Modifier.clickable {
                             rating = star
                             kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                                try { library.annotate(photo.path, null, star) } catch (_: Exception) {}
+                                try {
+                                    library.annotate(photo.path, null, star)
+                                } catch (_: Exception) {
+                                    LibrarySync.enqueueAnnotation(context.filesDir, photo.path, null, star)
+                                }
                             }
                         },
                     )
                 }
             }
             Text(photo.name, color = Ink)
+            val fullHere = remember(photo.path) {
+                ThumbnailDiskCache.load(File(context.cacheDir, "albumen-thumbs")).originalIds().contains(photo.path)
+            }
+            if (offline && !fullHere) {
+                Text(ConnectionCopy.originalInline, color = Mute)
+            }
             if (info) {
                 Text(sidecars.ifEmpty { "Reading sidecars…" }, color = Mute, modifier = Modifier.height(160.dp))
             }
@@ -516,13 +589,23 @@ private fun VideoPane(library: MacLibrary, photo: LibraryPhoto) {
 
 @Composable
 private fun RemoteThumb(library: MacLibrary, path: String, modifier: Modifier, thumb: Boolean = true) {
+    val context = LocalContext.current
     val bitmap by produceState<android.graphics.Bitmap?>(null, path, thumb) {
         value = withContext(Dispatchers.IO) {
-            try {
-                val bytes = library.bytes(path, thumb)
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            } catch (_: Exception) {
-                null
+            val directory = File(context.cacheDir, "albumen-thumbs")
+            val cache = ThumbnailDiskCache.load(directory)
+            val id = if (thumb) path else ThumbnailDiskCache.FULL_PREFIX + path
+            val cached = cache.read(id, System.currentTimeMillis(), directory)
+            if (cached != null) {
+                BitmapFactory.decodeByteArray(cached, 0, cached.size)
+            } else {
+                try {
+                    val bytes = library.bytes(path, thumb)
+                    cache.store(id, bytes, System.currentTimeMillis(), directory)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                } catch (_: Exception) {
+                    null
+                }
             }
         }
     }
@@ -555,4 +638,85 @@ private suspend fun backupNow(context: android.content.Context, library: MacLibr
             error.message ?: "Albumen could not back up from this phone."
         }
     }
+}
+
+private data class ReachUi(val pill: String, val offline: Boolean, val previewBytes: Int)
+
+@Composable
+private fun ReachPill(reach: ReachUi, onClick: () -> Unit) {
+    if (reach.pill.isEmpty()) return
+    Text(
+        reach.pill,
+        color = Ink,
+        modifier = Modifier
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color(0xFF2A3038))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    )
+}
+
+@Composable
+private fun MacReach(session: PairedLibrary, onSession: (PairedLibrary) -> Unit): ReachUi {
+    val context = LocalContext.current
+    val machine = remember(session.deviceId) { ReconnectMachine() }
+    var pill by remember { mutableStateOf("") }
+    var offline by remember { mutableStateOf(false) }
+    var previewBytes by remember { mutableStateOf(0) }
+    DisposableEffect(session.hostId, session.baseUrl) {
+        val nsd = NsdAlbumen(context) { host, port, deviceId ->
+            if (!LanDiscovery.accept(deviceId, session.hostId)) return@NsdAlbumen
+            val base = LanDiscovery.baseUrl(host, port)
+            if (base.isEmpty() || base == session.baseUrl) return@NsdAlbumen
+            val next = session.copy(baseUrl = base, hostId = deviceId)
+            LibrarySessionStore.save(context, next)
+            android.os.Handler(android.os.Looper.getMainLooper()).post { onSession(next) }
+        }
+        nsd.start()
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                machine.wake()
+            }
+        }
+        try {
+            connectivity?.registerNetworkCallback(NetworkRequest.Builder().build(), callback)
+        } catch (_: Exception) {
+        }
+        onDispose {
+            nsd.stop()
+            try {
+                connectivity?.unregisterNetworkCallback(callback)
+            } catch (_: Exception) {
+            }
+        }
+    }
+    LaunchedEffect(session.baseUrl, session.token) {
+        val directory = context.filesDir
+        val snapshot = LibrarySnapshotStore.load(directory)
+        var step = machine.launch(true, snapshot != null)
+        pill = step.pill
+        offline = step.presence != LibraryPresence.Online
+        while (true) {
+            val host = withContext(Dispatchers.IO) {
+                try {
+                    LibrarySync.refresh(MacLibrary(session), session, directory)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (!host.isNullOrEmpty() && host != session.hostId) {
+                val next = session.copy(hostId = host)
+                LibrarySessionStore.save(context, next)
+                onSession(next)
+            }
+            step = if (host != null) machine.reached() else machine.unreachable()
+            pill = step.pill
+            offline = step.presence != LibraryPresence.Online
+            previewBytes = ThumbnailDiskCache.load(File(context.cacheDir, "albumen-thumbs")).totalBytes
+            delay((maxOf(step.delaySeconds, 0.2) * 1000).toLong())
+        }
+    }
+    return ReachUi(pill, offline, previewBytes)
 }

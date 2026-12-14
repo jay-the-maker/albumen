@@ -162,18 +162,30 @@ struct PairedMac: Equatable {
     var libraryName: String
     var token: String
     var deviceID: String
+    var hostID: String
+
+    init(baseURL: String, libraryName: String, token: String, deviceID: String, hostID: String = "") {
+        self.baseURL = baseURL
+        self.libraryName = libraryName
+        self.token = token
+        self.deviceID = deviceID
+        self.hostID = hostID
+    }
 }
 
 enum PairingStore {
     static let fileName = "paired-mac.json"
 
     static func save(_ paired: PairedMac, directory: URL) throws {
-        let object: [String: String] = [
+        var object: [String: String] = [
             "base_url": paired.baseURL,
             "library_name": paired.libraryName,
             "token": paired.token,
             "device_id": paired.deviceID,
         ]
+        if !paired.hostID.isEmpty {
+            object["host_id"] = paired.hostID
+        }
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         let file = directory.appendingPathComponent(fileName)
         #if os(iOS)
@@ -193,7 +205,8 @@ enum PairingStore {
         let device = object["device_id"] as? String ?? ""
         guard !base.isEmpty, !token.isEmpty, !device.isEmpty else { return nil }
         let name = (object["library_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Library"
-        return PairedMac(baseURL: base, libraryName: name, token: token, deviceID: device)
+        let host = object["host_id"] as? String ?? ""
+        return PairedMac(baseURL: base, libraryName: name, token: token, deviceID: device, hostID: host)
     }
 
     static func unpair(directory: URL) {
@@ -212,6 +225,25 @@ struct LanServerStatus: Equatable {
     var libraryName: String
     var status: String
     var pid: Int
+    var deviceID: String
+
+    init(
+        port: Int,
+        urls: [String],
+        adminToken: String,
+        libraryName: String,
+        status: String,
+        pid: Int,
+        deviceID: String = ""
+    ) {
+        self.port = port
+        self.urls = urls
+        self.adminToken = adminToken
+        self.libraryName = libraryName
+        self.status = status
+        self.pid = pid
+        self.deviceID = deviceID
+    }
 
     var loopbackBase: String { "http://127.0.0.1:\(port)" }
 
@@ -243,7 +275,8 @@ struct LanServerStatus: Equatable {
             adminToken: admin,
             libraryName: name,
             status: object["status"] as? String ?? "",
-            pid: intField(object, "pid") ?? 0
+            pid: intField(object, "pid") ?? 0,
+            deviceID: object["device_id"] as? String ?? ""
         )
     }
 
@@ -540,7 +573,8 @@ enum RemoteLibraryRequest {
         let token = object["token"] as? String ?? ""
         guard !device.isEmpty, !token.isEmpty else { return nil }
         let name = (object["library_name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Library"
-        return PairedMac(baseURL: baseURL, libraryName: name, token: token, deviceID: device)
+        let host = object["host_id"] as? String ?? ""
+        return PairedMac(baseURL: baseURL, libraryName: name, token: token, deviceID: device, hostID: host)
     }
 
     static func endpoint(base: String, path: String, query: [(String, String)] = []) -> URL? {
@@ -601,6 +635,23 @@ struct RemoteLibraryInfo: Equatable {
     var seen: Int
     var catalogStatus: String
     var complete: Bool
+    var hostID: String
+
+    init(
+        photoCount: Int,
+        scanning: Bool,
+        seen: Int,
+        catalogStatus: String,
+        complete: Bool,
+        hostID: String = ""
+    ) {
+        self.photoCount = photoCount
+        self.scanning = scanning
+        self.seen = seen
+        self.catalogStatus = catalogStatus
+        self.complete = complete
+        self.hostID = hostID
+    }
 
     static func parse(_ data: Data) -> RemoteLibraryInfo? {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
@@ -613,7 +664,8 @@ struct RemoteLibraryInfo: Equatable {
             scanning: scanning,
             seen: seen,
             catalogStatus: object["catalog_status"] as? String ?? "",
-            complete: complete
+            complete: complete,
+            hostID: object["host_id"] as? String ?? ""
         )
     }
 
@@ -636,6 +688,10 @@ enum MacLibraryStatus {
         }
         let noun = photoCount == 1 ? "photo" : "photos"
         return "\(photoCount) \(noun) on \(libraryName). Read only."
+    }
+
+    static func saved(libraryName: String, photoCount: Int) -> String {
+        MacLibrarySavedStatus.text(libraryName: libraryName, photoCount: photoCount)
     }
 }
 

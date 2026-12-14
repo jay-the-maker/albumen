@@ -10,6 +10,7 @@ object LibrarySessionStore {
     private const val TOKEN = "token"
     private const val DEVICE = "device"
     private const val NAME = "name"
+    private const val HOST = "host"
     private const val WIFI = "wifi_backup"
 
     fun load(context: Context): PairedLibrary? {
@@ -18,7 +19,14 @@ object LibrarySessionStore {
         val token = prefs.getString(TOKEN, "").orEmpty()
         val device = prefs.getString(DEVICE, "").orEmpty()
         if (base.isEmpty() || token.isEmpty() || device.isEmpty()) return null
-        return PairedLibrary(base, token, device, prefs.getString(NAME, "Library").orEmpty(), "android")
+        return PairedLibrary(
+            base,
+            token,
+            device,
+            prefs.getString(NAME, "Library").orEmpty(),
+            "android",
+            prefs.getString(HOST, "").orEmpty(),
+        )
     }
 
     fun save(context: Context, session: PairedLibrary) {
@@ -27,6 +35,7 @@ object LibrarySessionStore {
             .putString(TOKEN, session.token)
             .putString(DEVICE, session.deviceId)
             .putString(NAME, session.libraryName)
+            .putString(HOST, session.hostId)
             .apply()
     }
 

@@ -47,6 +47,12 @@ class MacLibrary(private val session: PairedLibrary) {
         post("/v1/annotations", LanCodec.annotationBody(path, favorite, rating))
     }
 
+    fun document(path: String): String = get(path)
+
+    fun postDocument(path: String, body: String) {
+        post(path, body)
+    }
+
     fun present(hashes: List<String>): Set<String> {
         val body = post("/v1/originals/check", LanCodec.originalsCheckBody(hashes))
         return LanCodec.presentHashes(body)

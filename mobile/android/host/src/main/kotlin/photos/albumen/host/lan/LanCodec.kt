@@ -18,6 +18,7 @@ data class PairedLibrary(
     val deviceId: String,
     val libraryName: String,
     val deviceType: String,
+    val hostId: String = "",
 )
 
 data class LibraryPhoto(
@@ -139,7 +140,7 @@ object LanCodec {
         if (token.isEmpty() || deviceId.isEmpty()) return null
         val name = root.optString("library_name").ifEmpty { "Library" }
         val type = root.optString("device_type").ifEmpty { "android" }
-        return PairedLibrary(baseUrl.trimEnd('/'), token, deviceId, name, type)
+        return PairedLibrary(baseUrl.trimEnd('/'), token, deviceId, name, type, root.optString("host_id"))
     }
 
     fun catalog(jsonl: String): List<LibraryPhoto> {
