@@ -2,11 +2,11 @@
 
 **First principle: metadata and original quality are never lost.**
 
-The library window, import destinations, compare-import, the Android host, and the Windows workspace job are in the tree. A section that says it is not built is still open. Nothing here is a date.
+The library window, import destinations, compare-import, the Android host, SMB copies through `RcloneStore`, the organize tools, and the Windows workspace job are in the tree. A section that says it is not built is still open. Nothing here is a date.
 
 ## Library window
 
-Shipped. `mobile/macos` opens a folder and shows the saved catalog from the data folder. Events start as capture days. Merge, split, rename, move, and reorder are an overlay in `events-overrides` and are replayed onto the next catalog. Albums live in `library-albums`. Flags are annotations in the data folder. Smart albums are rules in `smart-albums`. Places are photos with a location from EXIF GPS or a sidecar. People and pets stay in separate albums in `vision/<library-key>/people-pets.json`. Media types are videos, panoramas, slo-mo, Live Photos, 3D and spatial, RAW, screenshots, and animated images. The photo folder is only read.
+Shipped. `mobile/macos` opens a folder and shows the saved catalog from the data folder. Events start as capture days. Merge, split, rename, move, and reorder are an overlay in `events-overrides` and are replayed onto the next catalog. Albums live in `library-albums`. Flags are annotations in the data folder. Smart albums are rules in `smart-albums`. Places are photos with a location from EXIF GPS or a sidecar. People and pets stay in separate albums in `vision/<library-key>/people-pets.json`. Media types are videos, panoramas, slo-mo, Live Photos, 3D and spatial, RAW, screenshots, and animated images. The photo folder is only read. `albumen-mcp` reads those same records. Organizing writes stay off until `--enable-organize`, return a plan until `--apply` or `--execute`, and write the data folder.
 
 The library server asks for the pairing token on the library routes. `mobile/android/host` pairs with that server and browses Photos (with media-type chips), Events, Places, People & Pets, and Devices & Backup. The token stays in the app's private preferences. The host also backs up the camera roll. The debug APK is not published to a store.
 
@@ -88,7 +88,7 @@ On Android 14 and newer, choosing **Select photos** is recognized. The host says
 
 Storage adapters beyond the local directory and the S3 API that exist now:
 
-- rclone for SMB. SFTP, WebDAV, and Backblaze B2 already go through `RcloneStore`: the adapter calls `copy_verify`, and rclone is the transport. CI serves SFTP and WebDAV with rclone and uses MinIO as the B2 stand-in.
+- rclone for SMB, SFTP, WebDAV, and Backblaze B2. The adapter calls `copy_verify`, and rclone is the transport. CI serves SFTP and WebDAV with rclone and uses MinIO as the B2 stand-in. An SMB integration test runs when `ALBUMEN_SMB_HOST` is set. A mounted SMB share is a filesystem directory.
 - Camera-to-cloud: `albumen-receive` accepts WebDAV, SFTP, and FTP and stores each file with `copy_verify`. `--pair` adds a TLS WebDAV listener and a pairing QR pinned by certificate fingerprint. S3 upload from a camera, and tethered USB import, are still open. Described in [docs/architecture.md](docs/architecture.md).
 - Synced Google Drive and Dropbox folders stay a `LocalStore` root. Albumen reads and copies that folder as a filesystem, so the stored file is the file in the folder.
 

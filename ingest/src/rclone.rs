@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! rclone transport for SFTP, WebDAV, and Backblaze B2.
+//! rclone transport for SMB, SFTP, WebDAV, and Backblaze B2.
 //!
 //! Albumen does not vendor rclone. The binary is a separate process. Each
 //! `put_verified` uploads through rclone, reads the object back, and checks
-//! SHA-256. SFTP, WebDAV, and B2 do not keep nanosecond mtimes, so the exact
-//! source mtime and digest are stored in a sibling `.{name}.albumen-verify`
-//! object and restored on read. That sibling is transport metadata, not a
-//! camera sidecar. An existing object is not overwritten.
+//! SHA-256. SMB, SFTP, WebDAV, and B2 do not keep nanosecond mtimes, so the
+//! exact source mtime and digest are stored in a sibling
+//! `.{name}.albumen-verify` object and restored on read. That sibling is
+//! transport metadata, not a camera sidecar. An existing object is not
+//! overwritten. A mounted SMB share is a filesystem directory:
+//! [`crate::local::LocalStore`] copies that path.
 
 use crate::dest;
 use std::fs;
@@ -30,8 +32,8 @@ const VERIFY_SUFFIX: &str = ".albumen-verify";
 /// A remote reached by shelling out to rclone.
 pub struct RcloneStore {
     bin: PathBuf,
-    /// Remote path of the directory, with a trailing slash. `:sftp:` or
-    /// `:b2:bucket/prefix/`.
+    /// Remote path of the directory, with a trailing slash. `:sftp:`,
+    /// `:smb:share/`, or `:b2:bucket/prefix/`.
     root: String,
     flags: Vec<String>,
     secrets: Vec<String>,
@@ -106,6 +108,64 @@ impl RcloneStore {
             label: format!("webdav://{url}"),
             bin,
             contact: Some((host, port)),
+            contact_logged: AtomicBool::new(false),
+        })
+    }
+
+    /// An SMB share through rclone's `smb` backend.
+    ///
+    /// `share` is the share name on `host`. `domain` is the SMB domain, or
+    /// empty when the server does not use one. Port 445 is the usual port.
+    /// A share that is already mounted on this computer is a directory:
+    /// [`crate::local::LocalStore`] copies that path. This constructor is the
+    /// path for a share rclone dials itself. The copy is add-only. An object
+    /// that is already stored stays, and removing the source leaves that
+    /// object in place.
+    pub fn smb(
+        bin: impl Into<PathBuf>,
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        share: &str,
+        domain: &str,
+    ) -> Result<Self, IngestError> {
+        check_smb_host(host)?;
+        if port == 0 {
+            return Err(IngestError::store(
+                "smb",
+                host,
+                "SMB port must be between 1 and 65535",
+            ));
+        }
+        check_smb_user(user)?;
+        check_share(share)?;
+        if !domain.is_empty() {
+            check_smb_domain(domain)?;
+        }
+        let bin = bin.into();
+        let obscured = obscure(&bin, password)?;
+        let mut flags = vec![
+            "--smb-host".into(),
+            host.into(),
+            "--smb-port".into(),
+            port.to_string(),
+            "--smb-user".into(),
+            user.into(),
+            "--smb-pass".into(),
+            obscured.clone(),
+        ];
+        if !domain.is_empty() {
+            flags.push("--smb-domain".into());
+            flags.push(domain.into());
+        }
+        Ok(Self {
+            flags,
+            secrets: vec![obscured, password.to_string()],
+            root: format!(":smb:{share}/"),
+            label: format!("smb://{user}@{host}:{port}/{share}"),
+            bin,
+            contact: Some((host.to_string(), port)),
             contact_logged: AtomicBool::new(false),
         })
     }
@@ -519,6 +579,68 @@ fn is_missing(stderr: &str) -> bool {
         || text.contains("404")
 }
 
+fn check_smb_host(host: &str) -> Result<(), IngestError> {
+    let bad = host.is_empty()
+        || host.contains('/')
+        || host.contains('\\')
+        || host.contains('\0')
+        || host.chars().any(|ch| ch.is_whitespace() || ch.is_control());
+    if bad {
+        return Err(IngestError::store(
+            "smb",
+            host,
+            "SMB host must be a host name or address",
+        ));
+    }
+    Ok(())
+}
+
+fn check_smb_user(user: &str) -> Result<(), IngestError> {
+    if user.is_empty() || user.contains('\0') || user.chars().any(char::is_control) {
+        return Err(IngestError::store(
+            "smb",
+            "user",
+            "SMB user must be a plain name",
+        ));
+    }
+    Ok(())
+}
+
+fn check_smb_domain(domain: &str) -> Result<(), IngestError> {
+    let bad = domain.contains('/')
+        || domain.contains('\\')
+        || domain.contains('\0')
+        || domain
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control());
+    if bad {
+        return Err(IngestError::store(
+            "smb",
+            domain,
+            "SMB domain must be a plain name",
+        ));
+    }
+    Ok(())
+}
+
+fn check_share(share: &str) -> Result<(), IngestError> {
+    let bad = share.is_empty()
+        || share == "."
+        || share == ".."
+        || share.contains('/')
+        || share.contains('\\')
+        || share.contains('\0')
+        || share.chars().any(char::is_control);
+    if bad {
+        return Err(IngestError::store(
+            "share",
+            share,
+            "share name must be a single path segment",
+        ));
+    }
+    Ok(())
+}
+
 fn check_bucket(bucket: &str) -> Result<(), IngestError> {
     if bucket.is_empty() || bucket.contains('/') || bucket.contains(' ') || bucket.contains('\0') {
         return Err(IngestError::store(
@@ -623,4 +745,373 @@ mod tests {
         assert!(!shown.contains("key"));
         assert!(!shown.contains("account"));
     }
+
+    #[test]
+    fn smb_share_is_one_path_segment() {
+        let err = RcloneStore::smb("/bin/rclone", "nas", 445, "guest", "secret", "a/b", "")
+            .expect_err("slash");
+        let text = err.to_string();
+        assert!(text.contains("share"), "{text}");
+        assert!(!text.contains("secret"));
+        assert!(RcloneStore::smb("/bin/rclone", "", 445, "guest", "secret", "photos", "").is_err());
+        assert!(
+            RcloneStore::smb("/bin/rclone", "nas", 0, "guest", "secret", "photos", "").is_err()
+        );
+        assert!(RcloneStore::smb(
+            "/bin/rclone",
+            "nas",
+            445,
+            "guest",
+            "secret",
+            "photos",
+            "bad domain"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn smb_fake_rclone_verifies_and_leaves_existing_objects() {
+        let work = tempfile::tempdir().expect("work");
+        let home = work.path().join("home");
+        let anchor = work.path().join("anchor");
+        let source_dir = work.path().join("source");
+        let remote = work.path().join("remote");
+        let log_path = work.path().join("commands.jsonl");
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&anchor).unwrap();
+        fs::create_dir(&source_dir).unwrap();
+        fs::create_dir(&remote).unwrap();
+        std::env::set_var("ALBUMEN_HOME", &home);
+        std::env::set_var("ALBUMEN_FAKE_RCLONE_ROOT", &remote);
+        std::env::set_var("ALBUMEN_FAKE_RCLONE_LOG", &log_path);
+        std::env::remove_var("ALBUMEN_FAKE_RCLONE_CORRUPT");
+        crate::ledger::anchor(&anchor, "export");
+
+        let bin = compile_fake_rclone(work.path());
+        let kept = remote.join("kept.bin");
+        fs::write(&kept, b"already-stored").unwrap();
+
+        let store = RcloneStore::smb(
+            &bin,
+            "nas.example",
+            445,
+            "guest",
+            "smb-secret-value",
+            "photos",
+            "WORKGROUP",
+        )
+        .expect("smb store");
+        assert_eq!(store.root, ":smb:photos/");
+        assert_eq!(flag_after(&store.flags, "--smb-host"), "nas.example");
+        assert_eq!(flag_after(&store.flags, "--smb-port"), "445");
+        assert_eq!(flag_after(&store.flags, "--smb-user"), "guest");
+        assert_eq!(flag_after(&store.flags, "--smb-pass"), "obscured");
+        assert_eq!(flag_after(&store.flags, "--smb-domain"), "WORKGROUP");
+        let shown = format!("{store:?}");
+        assert!(!shown.contains("smb-secret-value"), "{shown}");
+        assert!(!shown.contains("obscured"), "{shown}");
+
+        let first = write_probe(&source_dir, "probe-a.bin", b"probe-a-bytes");
+        let stored = store.put_verified(&first, "probe-a.bin").expect("put");
+        assert_eq!(stored.sha256, crate::sha256_hex(&first).unwrap());
+        let restored = work.path().join("restored");
+        fs::create_dir(&restored).unwrap();
+        let back = store
+            .get_verified("probe-a.bin", &restored)
+            .expect("read back");
+        assert_eq!(back.sha256, stored.sha256);
+        assert_eq!(
+            fs::read(restored.join("probe-a.bin")).unwrap(),
+            b"probe-a-bytes"
+        );
+
+        fs::write(&first, b"different-bytes").unwrap();
+        let again = store
+            .put_verified(&first, "probe-a.bin")
+            .expect_err("existing object stays");
+        assert!(
+            matches!(again, IngestError::AlreadyExists { .. }),
+            "{again}"
+        );
+        assert_eq!(
+            fs::read(remote.join("probe-a.bin")).unwrap(),
+            b"probe-a-bytes"
+        );
+
+        fs::remove_file(&first).unwrap();
+        let after_source_gone = work.path().join("after-source");
+        fs::create_dir(&after_source_gone).unwrap();
+        store
+            .get_verified("probe-a.bin", &after_source_gone)
+            .expect("a source removal leaves the stored object");
+        assert_eq!(
+            fs::read(after_source_gone.join("probe-a.bin")).unwrap(),
+            b"probe-a-bytes"
+        );
+        let log_so_far = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            !log_so_far.contains("deletefile"),
+            "source removal must not delete the share: {log_so_far}"
+        );
+
+        let second = write_probe(&source_dir, "probe-b.bin", b"probe-b-bytes");
+        store.put_verified(&second, "probe-b.bin").expect("add");
+        assert_eq!(
+            fs::read(remote.join("probe-a.bin")).unwrap(),
+            b"probe-a-bytes"
+        );
+        assert_eq!(
+            fs::read(remote.join("probe-b.bin")).unwrap(),
+            b"probe-b-bytes"
+        );
+        assert_eq!(fs::read(&kept).unwrap(), b"already-stored");
+
+        std::env::set_var("ALBUMEN_FAKE_RCLONE_CORRUPT", "1");
+        let third = write_probe(&source_dir, "probe-c.bin", b"probe-c-bytes");
+        let mismatch = store
+            .put_verified(&third, "probe-c.bin")
+            .expect_err("corrupt read-back");
+        match mismatch {
+            IngestError::ChecksumMismatch {
+                removed,
+                expected_sha256,
+                actual_sha256,
+                ..
+            } => {
+                assert!(removed);
+                assert_ne!(expected_sha256, actual_sha256);
+            }
+            other => panic!("{other}"),
+        }
+        assert!(!remote.join("probe-c.bin").exists());
+        assert!(!remote.join(".probe-c.bin.albumen-verify").exists());
+        assert_eq!(
+            fs::read(remote.join("probe-a.bin")).unwrap(),
+            b"probe-a-bytes"
+        );
+        assert_eq!(
+            fs::read(remote.join("probe-b.bin")).unwrap(),
+            b"probe-b-bytes"
+        );
+        assert_eq!(fs::read(&kept).unwrap(), b"already-stored");
+        assert!(third.is_file());
+    }
+
+    fn write_probe(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 0)),
+        )
+        .unwrap();
+        path
+    }
+
+    fn compile_fake_rclone(dir: &Path) -> PathBuf {
+        let src = dir.join("fake_rclone.rs");
+        fs::write(&src, FAKE_RCLONE).unwrap();
+        let exe = dir.join(if cfg!(windows) {
+            "fake_rclone.exe"
+        } else {
+            "fake_rclone"
+        });
+        let output = std::process::Command::new("rustc")
+            .arg("--edition=2021")
+            .arg("-o")
+            .arg(&exe)
+            .arg(&src)
+            .output()
+            .expect("rustc");
+        assert!(
+            output.status.success(),
+            "fake rclone failed to build: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        exe
+    }
+
+    const FAKE_RCLONE: &str = r#"
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Ok(path) = env::var("ALBUMEN_FAKE_RCLONE_LOG") {
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{}", serde_line(&args));
+        }
+    }
+    let cmd = args.iter().find(|arg| {
+        matches!(
+            arg.as_str(),
+            "obscure" | "lsf" | "copyto" | "cat" | "deletefile" | "mkdir"
+        )
+    });
+    match cmd.map(String::as_str) {
+        Some("obscure") => {
+            println!("obscured");
+            ExitCode::SUCCESS
+        }
+        Some("mkdir") => ExitCode::SUCCESS,
+        Some("lsf") => list_files(),
+        Some("copyto") => copy_to(&args),
+        Some("cat") => cat_remote(&args),
+        Some("deletefile") => delete_remote(&args),
+        _ => {
+            let _ = writeln!(io::stderr(), "unknown rclone command");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn serde_line(args: &[String]) -> String {
+    let mut out = String::from("[");
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push('"');
+        for ch in arg.chars() {
+            if ch == '"' || ch == '\\' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    }
+    out.push(']');
+    out
+}
+
+fn root() -> PathBuf {
+    PathBuf::from(env::var("ALBUMEN_FAKE_RCLONE_ROOT").unwrap_or_default())
+}
+
+fn remote_name(token: &str) -> Option<String> {
+    let rest = token.strip_prefix(":smb:")?;
+    let (_, name) = rest.split_once('/')?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+fn list_files() -> ExitCode {
+    let root = root();
+    let Ok(entries) = fs::read_dir(&root) else {
+        return ExitCode::SUCCESS;
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().map(|kind| kind.is_file()).unwrap_or(false) {
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_string());
+            }
+        }
+    }
+    names.sort();
+    for name in names {
+        println!("{name}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn arg_after<'a>(args: &'a [String], cmd: &str) -> Option<&'a str> {
+    let index = args.iter().position(|arg| arg == cmd)?;
+    args.get(index + 1).map(String::as_str)
+}
+
+fn copy_to(args: &[String]) -> ExitCode {
+    let index = match args.iter().position(|arg| arg == "copyto") {
+        Some(index) => index,
+        None => return ExitCode::from(2),
+    };
+    let (Some(src), Some(dest)) = (args.get(index + 1), args.get(index + 2)) else {
+        return ExitCode::from(2);
+    };
+    match (remote_name(src), remote_name(dest)) {
+        (None, Some(name)) => upload(Path::new(src), &name),
+        (Some(name), None) => download(&name, Path::new(dest)),
+        _ => {
+            let _ = writeln!(io::stderr(), "copyto needs one local path and one smb path");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn upload(src: &Path, name: &str) -> ExitCode {
+    let dest = root().join(name);
+    if let Some(parent) = dest.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let corrupt = env::var("ALBUMEN_FAKE_RCLONE_CORRUPT").ok().as_deref() == Some("1")
+        && !name.contains("albumen-verify");
+    let result = if corrupt {
+        fs::write(&dest, b"corrupt-bytes")
+    } else {
+        fs::copy(src, &dest).map(|_| ())
+    };
+    match result {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "copy failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn download(name: &str, dest: &Path) -> ExitCode {
+    let src = root().join(name);
+    match fs::copy(&src, dest) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "not found: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cat_remote(args: &[String]) -> ExitCode {
+    let Some(token) = arg_after(args, "cat") else {
+        return ExitCode::from(2);
+    };
+    let Some(name) = remote_name(token) else {
+        let _ = writeln!(io::stderr(), "not found");
+        return ExitCode::from(1);
+    };
+    match fs::read(root().join(name)) {
+        Ok(bytes) => {
+            let _ = io::stdout().write_all(&bytes);
+            ExitCode::SUCCESS
+        }
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "not found");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn delete_remote(args: &[String]) -> ExitCode {
+    let Some(token) = arg_after(args, "deletefile") else {
+        return ExitCode::from(2);
+    };
+    let Some(name) = remote_name(token) else {
+        let _ = writeln!(io::stderr(), "not found");
+        return ExitCode::from(1);
+    };
+    match fs::remove_file(root().join(name)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "not found");
+            ExitCode::from(1)
+        }
+    }
+}
+"#;
 }

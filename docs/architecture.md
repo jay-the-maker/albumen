@@ -21,7 +21,7 @@ This is the outline of the system. The ingest crate, the export command, and the
 | Export-everything command (`albumen export`) | Here |
 | Google Takeout import (`albumen import-takeout`) | Here. Streams split zip and tgz parts read-only. See [importers/takeout.md](importers/takeout.md) |
 | iCloud Photos import (`albumen import-icloud`) | Here. Reads a download, export, or Photos library copy. See [importers/icloud.md](importers/icloud.md) |
-| rclone-backed SMB, SFTP, WebDAV, B2 | SFTP, WebDAV, and B2 write through `RcloneStore` and `copy_verify`. SMB is not started |
+| rclone-backed SMB, SFTP, WebDAV, B2 | SMB, SFTP, WebDAV, and B2 write through `RcloneStore` and `copy_verify`. A mounted SMB share is a `LocalStore` directory |
 | Family library | `albumen family` namespaces, signed manifest, invite, revoke, per-viewer hide, and `family export` on a local directory or S3. [design/family-sharing.md](design/family-sharing.md). Rotation and sealing are still design |
 
 ## Shape
@@ -104,7 +104,8 @@ Android motion photos and Ultra HDR gain maps are one file each. The motion phot
 
 `BlobStore` is the seam: `put_verified`, `get_verified`, `delete`.
 
-- `LocalStore` is a directory. Synced Google Drive and Dropbox folders are this store. Albumen does not talk to those vendors' APIs.
+- `LocalStore` is a directory. Synced Google Drive and Dropbox folders are this store, and so is a mounted SMB share. Albumen reads and copies that directory as files. Albumen does not talk to those vendors' APIs.
+- `RcloneStore::smb` reaches an SMB share that is not mounted here, through rclone's smb backend. The copy is SHA-256 verified and add-only. An object already stored stays. Removing the source leaves the stored object in place. The exact mtime is kept in a sibling `.{filename}.albumen-verify` object.
 - `S3Store` speaks the S3 API with path-style addressing, so MinIO, AWS S3, and other S3-compatible endpoints work. Checksums on the request are sent only when required, which is what MinIO accepts.
 
 S3 does not have a Unix mtime. `Last-Modified` is the upload instant and must not be shown as the time the photo was taken or the file was last modified. The original mtime is user metadata `albumen-mtime-ns` (signed Unix nanoseconds). The source SHA-256 is `albumen-sha256`. After `PUT`, the object is read back and hashed. If the metadata did not stick, or the body hash differs, the object is deleted and the call fails.
@@ -151,11 +152,13 @@ Both paths refuse to overwrite an existing original. Success is the verified des
 
 ## Agents
 
-The MCP server covers search, browse, ledger, export, and upload/ingest.
+The MCP server covers search, browse, ledger, the library views (events, albums, flags, smart albums, places, people and pets, media types), export, and upload/ingest.
 
-Read tools are the default: search files and sidecars by capture date, camera, lens, GPS box, keyword, and caption; browse by path; and read the ledger. The ledger lists every stored file with its path, SHA-256, size, and member, every ExifTool read and where it ran, and every destination recorded beside the library. It is built from the files and the logs on disk. It does not open a network connection. Export copies to a path the user chose. Export is `copy_verify` out of the library. It is not a move, and it is not a delete.
+Read tools are the default: search files and sidecars by capture date, camera, lens, GPS box, keyword, and caption; browse by path; and read the ledger. The ledger lists every stored file with its path, SHA-256, size, and member, every ExifTool read and where it ran, and every destination recorded beside the library. It is built from the files and the logs on disk. It does not open a network connection. `library_events` reads events with the saved overlay applied. `library_albums`, `library_flags`, `library_smart_albums`, `library_smart_matches`, `library_places`, `library_people`, and `library_media_types` read the same data folder the window uses. Export copies to a path the user chose. Export is `copy_verify` out of the library. It is not a move, and it is not a delete.
 
 Upload and ingest are write tools. They stay off until the user explicitly enables them. A write calls `copy_verify` and reports success only after the destination hash and mtime have been checked. It never overwrites an existing original, and it never recompresses one.
+
+Organizing writes (`organize_create_album`, `organize_add_photos`, `organize_drop_photos`, `organize_set_mark`, `organize_create_smart_album`, `organize_rename_event`) stay off until `--enable-organize`. With that flag they still return a plan until `--apply` or `--execute`. They write Albumen's data folder. The photo folder stays as it is.
 
 There is no delete tool in the default set or in the enabled write set. There is no tool that rewrites an original in place.
 

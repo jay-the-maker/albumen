@@ -48,7 +48,7 @@ A camera that cannot scan the pairing QR uses the WebDAV and FTP lines under `ca
 
 ### Sane defaults
 
-- `search` and `browse` are on. `export` and `upload` are off unless that process is started with `--enable-export` or `--enable-upload`.
+- `search` and `browse` are on. `export` and `upload` are off unless that process is started with `--enable-export` or `--enable-upload`. Organizing writes are off unless that process is started with `--enable-organize`.
 - There is no delete tool. The CLI has no move.
 - A backup that would strip GPS does not start, and the message says why.
 - The receiver does not listen until you pass `--webdav`, `--sftp`, or `--ftp`.
