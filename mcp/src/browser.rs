@@ -99,6 +99,24 @@ pub fn remembered(home: &Path) -> Option<PathBuf> {
     None
 }
 
+/// A path to show, send, or remember.
+///
+/// `\\?\C:\photos` becomes `C:\photos`. `\\?\UNC\server\share` becomes
+/// `\\server\share`. A volume path and every other string stay as they are.
+pub fn simplified_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\\?\") else {
+        return path.to_string();
+    };
+    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        return format!(r"\\{}", &rest[4..]);
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return rest.to_string();
+    }
+    path.to_string()
+}
+
 /// Remember `library` in the data folder. Refuses when the data folder is
 /// the photo folder or a directory inside it.
 pub fn prepare(home: &Path, library: &Path) -> Result<PathBuf, String> {
@@ -125,7 +143,8 @@ pub fn data_inside_photo_folder(library: &Path, home: &Path) -> bool {
 }
 
 fn canonical_library(library: &Path) -> PathBuf {
-    PathBuf::from(library_scan::library_identity(&normalize(library)))
+    let identity = library_scan::library_identity(&normalize(library));
+    PathBuf::from(simplified_path(&identity))
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -179,7 +198,7 @@ fn path_starts(child: &str, prefix: &str) -> bool {
 fn remember(home: &Path, library: &Path) -> Result<(), String> {
     dest::create_dir_all(home).map_err(|err| err.to_string())?;
     let path = home.join(LIBRARY_FILE);
-    let text = format!("{}\n", library.display());
+    let text = format!("{}\n", simplified_path(&library.display().to_string()));
     let tmp = path.with_file_name(format!(
         ".library-path.txt.{}.{}.tmp",
         std::process::id(),
@@ -313,6 +332,24 @@ fn output_with_timeout(cmd: &mut Command, limit: Duration) -> io::Result<std::pr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_verbatim_windows_path_is_shown_as_a_normal_path() {
+        assert_eq!(simplified_path(r"\\?\C:\path\lib"), r"C:\path\lib");
+        assert_eq!(simplified_path(r"\\?\c:\Photos"), r"c:\Photos");
+        assert_eq!(
+            simplified_path(r"\\?\UNC\server\share\lib"),
+            r"\\server\share\lib"
+        );
+        assert_eq!(simplified_path(r"\\?\unc\SERVER\share"), r"\\SERVER\share");
+        assert_eq!(simplified_path(r"C:\path\lib"), r"C:\path\lib");
+        assert_eq!(simplified_path(r"\\server\share"), r"\\server\share");
+        assert_eq!(simplified_path("/home/photos"), "/home/photos");
+        assert_eq!(
+            simplified_path(r"\\?\Volume{abc}\lib"),
+            r"\\?\Volume{abc}\lib"
+        );
+    }
 
     #[test]
     fn the_page_is_embedded_and_stays_on_this_machine() {

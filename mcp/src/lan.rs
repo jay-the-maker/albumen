@@ -202,7 +202,10 @@ pub fn serve(library: &Path) -> Result<(), String> {
 /// Bind the listener and serve until [`RunningLan::shutdown`].
 pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<RunningLan, String> {
     if !library.is_dir() {
-        return Err(format!("library is not a directory: {}", library.display()));
+        return Err(format!(
+            "library is not a directory: {}",
+            crate::browser::simplified_path(&library.display().to_string())
+        ));
     }
     ensure_outside(library, home)?;
     dest::create_dir_all(home).map_err(|err| err.to_string())?;
@@ -961,7 +964,9 @@ fn catalog(state: &State) -> Out {
     }
     let header = json!({
         "v": 1,
-        "library": crate::library_scan::library_identity(&state.library),
+        "library": crate::browser::simplified_path(&crate::library_scan::library_identity(
+            &state.library
+        )),
         "count": 0,
     });
     let mut text = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
@@ -2297,7 +2302,7 @@ fn dispatch_devices(
 
 fn devices_get(state: &State) -> Out {
     let host = crate::roles::load_profile(&state.home);
-    let library = state.library.display().to_string();
+    let library = crate::browser::simplified_path(&state.library.display().to_string());
     let records = lock(&state.records);
     let devices: Vec<Value> = records
         .devices

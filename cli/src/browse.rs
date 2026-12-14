@@ -58,7 +58,10 @@ fn announce(port: u16, library: Option<&Path>, open: bool) {
     let url = format!("http://127.0.0.1:{port}/");
     println!("albumen browse: {url}");
     if let Some(library) = library {
-        println!("  library: {}", library.display());
+        println!(
+            "  library: {}",
+            albumen_mcp::browser::simplified_path(&library.display().to_string())
+        );
     } else {
         println!("  library: waiting for a folder");
     }
@@ -208,10 +211,11 @@ fn asset(route: &str, token: &str) -> Option<(&'static str, Vec<u8>, bool)> {
 }
 
 fn write_choice(stream: &mut TcpStream, choice: &FolderChoice) {
+    let path = browser::simplified_path(&choice.path);
     write_json(
         stream,
         200,
-        &json!({"path": choice.path, "message": choice.message}),
+        &json!({"path": path, "message": choice.message}),
         "",
     );
 }
