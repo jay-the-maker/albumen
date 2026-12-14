@@ -13,6 +13,8 @@
 
 * { box-sizing: border-box; }
 
+[hidden] { display: none !important; }
+
 html, body.albumen-browse {
   margin: 0;
   height: 100%;

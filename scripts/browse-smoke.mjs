@@ -105,7 +105,11 @@ try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   await page.goto(url, { waitUntil: "domcontentloaded" });
   const cell = page.locator(".cell", { hasText: "frame-1.jpg" });
-  await cell.waitFor({ timeout: 20000 });
+  await page.waitForFunction(() => {
+    const images = Array.from(document.querySelectorAll(".cell img"));
+    return images.some((img) => img.complete && img.naturalWidth > 0);
+  }, null, { timeout: 20000 });
+  await page.locator("#status-line", { hasText: "photos" }).waitFor({ timeout: 20000 });
   await page.screenshot({ path: join(shots, "grid.png") });
   await cell.click();
   await page.locator("#detail").waitFor({ state: "visible" });
