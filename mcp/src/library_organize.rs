@@ -8,6 +8,7 @@
 //! `--apply` or `--execute`. The photo folder is only read, and only to
 //! confirm a path stays inside it.
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -634,9 +635,23 @@ fn matching_paths(
             });
         }
     }
+    let specs: Vec<(String, String)> = album
+        .rules
+        .iter()
+        .filter(|rule| rule.field == "semantic")
+        .map(|rule| (rule.value.clone(), rule.from.clone()))
+        .collect();
+    let mut semantic: HashMap<String, HashSet<String>> = HashMap::new();
+    for group in crate::semantic::groups_at(library, home, &specs) {
+        semantic.insert(
+            organize::semantic_key(&group.query, &group.threshold),
+            group.paths.into_iter().collect(),
+        );
+    }
     let items: Vec<SmartItem<'_>> = rows
         .iter()
         .map(|row| SmartItem {
+            path: &row.path,
             kind: &row.kind,
             media: &row.media,
             day: &row.day,
@@ -648,7 +663,7 @@ fn matching_paths(
             flagged: row.flagged,
         })
         .collect();
-    let mut matched = organize::eval_smart(&items, album)
+    let mut matched = organize::eval_smart_with(&items, album, &semantic)
         .into_iter()
         .map(|index| rows[index as usize].path.clone())
         .collect::<Vec<_>>();
