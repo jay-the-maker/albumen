@@ -189,6 +189,9 @@ struct LibraryScreen: View {
         }
         .onAppear {
             SettingsRequest.shared.open = { showSettings = true }
+            if let root = try? AlbumenDataFolder.root() {
+                WindowDismissal.save(dismissed: false, directory: root)
+            }
         }
         #endif
         .task(id: model.catalogRevision) {

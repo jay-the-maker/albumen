@@ -208,6 +208,48 @@ final class OfflineLibraryTests: XCTestCase {
         )
     }
 
+    func testLaunchStartsTheServerWithoutAWindowAndOpensTheWindowOnce() throws {
+        let cold = MacLaunchPlan.decide(hasLibrary: true, windowVisible: false, userClosedWindow: false)
+        XCTAssertTrue(cold.startServer)
+        XCTAssertTrue(cold.openWindow)
+
+        let visible = MacLaunchPlan.decide(hasLibrary: true, windowVisible: true, userClosedWindow: false)
+        XCTAssertTrue(visible.startServer)
+        XCTAssertFalse(visible.openWindow)
+
+        let dismissed = MacLaunchPlan.decide(hasLibrary: true, windowVisible: false, userClosedWindow: true)
+        XCTAssertTrue(dismissed.startServer)
+        XCTAssertFalse(dismissed.openWindow)
+
+        let dismissedWhileVisible = MacLaunchPlan.decide(hasLibrary: true, windowVisible: true, userClosedWindow: true)
+        XCTAssertTrue(dismissedWhileVisible.startServer)
+        XCTAssertFalse(dismissedWhileVisible.openWindow)
+
+        let noLibrary = MacLaunchPlan.decide(hasLibrary: false, windowVisible: false, userClosedWindow: false)
+        XCTAssertFalse(noLibrary.startServer)
+        XCTAssertTrue(noLibrary.openWindow)
+
+        let noLibraryDismissed = MacLaunchPlan.decide(hasLibrary: false, windowVisible: false, userClosedWindow: true)
+        XCTAssertFalse(noLibraryDismissed.startServer)
+        XCTAssertFalse(noLibraryDismissed.openWindow)
+
+        XCTAssertEqual(MacLaunchPlan.libraryArgument(["AlbumenMac", "--library", "/photos/library"]), "/photos/library")
+        XCTAssertNil(MacLaunchPlan.libraryArgument(["AlbumenMac"]))
+        XCTAssertNil(MacLaunchPlan.libraryArgument(["AlbumenMac", "--library"]))
+        XCTAssertNil(MacLaunchPlan.libraryArgument(["AlbumenMac", "--library", ""]))
+        XCTAssertNil(MacLaunchPlan.libraryArgument(["AlbumenMac", "--library", "--scan"]))
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-window-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        XCTAssertFalse(WindowDismissal.isDismissed(in: directory))
+        WindowDismissal.save(dismissed: true, directory: directory)
+        XCTAssertTrue(WindowDismissal.isDismissed(in: directory))
+        WindowDismissal.save(dismissed: false, directory: directory)
+        XCTAssertFalse(WindowDismissal.isDismissed(in: directory))
+    }
+
     private static func intField(_ value: Any?) -> Int? {
         if let number = value as? Int { return number }
         if let number = value as? NSNumber, !(value is Bool) { return number.intValue }

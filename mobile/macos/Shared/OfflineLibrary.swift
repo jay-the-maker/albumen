@@ -599,6 +599,53 @@ enum WindowClose {
     }
 }
 
+/// Whether this launch serves the library and whether it shows the window.
+/// A saved library starts the server even when no window is open. The window
+/// opens when none is on screen, and stays closed when the person closed it
+/// while the library connection stays available.
+struct MacLaunchDecision: Equatable {
+    var startServer: Bool
+    var openWindow: Bool
+}
+
+enum MacLaunchPlan {
+    static func decide(hasLibrary: Bool, windowVisible: Bool, userClosedWindow: Bool) -> MacLaunchDecision {
+        MacLaunchDecision(
+            startServer: hasLibrary,
+            openWindow: !windowVisible && !userClosedWindow
+        )
+    }
+
+    /// `--library <path>` from launch or from an agent. An empty value is ignored.
+    static func libraryArgument(_ arguments: [String]) -> String? {
+        guard let index = arguments.firstIndex(of: "--library"), index + 1 < arguments.count else { return nil }
+        let path = arguments[index + 1]
+        guard !path.isEmpty, !path.hasPrefix("-") else { return nil }
+        return path
+    }
+}
+
+/// The person closed the library window while the phone connection stays up.
+/// The next launch leaves that window closed and still starts the server.
+enum WindowDismissal {
+    static let fileName = "window-dismissed"
+
+    static func isDismissed(in directory: URL) -> Bool {
+        FileManager.default.fileExists(atPath: directory.appendingPathComponent(fileName).path)
+    }
+
+    static func save(dismissed: Bool, directory: URL) {
+        let file = directory.appendingPathComponent(fileName)
+        if dismissed {
+            try? Data("1\n".utf8).write(to: file, options: .atomic)
+            return
+        }
+        if FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+}
+
 enum MacLibrarySavedStatus {
     static func text(libraryName: String, photoCount: Int) -> String {
         if photoCount == 0 {
