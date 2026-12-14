@@ -1709,6 +1709,16 @@ mod tests {
         assert_eq!(again["embedded"], 0);
         assert_eq!(again["kept"], 2);
         jpeg(&library.join("red.jpg"), [10, 220, 10]);
+        // Two writes in one second can share an mtime. The index treats that
+        // as the same photo, so this check moves the clock forward.
+        fs::File::options()
+            .write(true)
+            .open(library.join("red.jpg"))
+            .unwrap()
+            .set_modified(
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
+            )
+            .unwrap();
         let changed = index_with(&library, &home, &mut embedder, None, true).unwrap();
         assert_eq!(changed["embedded"], 1);
         assert_eq!(changed["kept"], 1);
