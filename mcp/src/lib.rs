@@ -35,6 +35,7 @@ mod places;
 pub mod roles;
 mod scan_lock;
 pub mod selection;
+pub mod semantic;
 pub mod sidecars;
 mod smart;
 pub mod thumbnail;

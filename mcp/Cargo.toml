@@ -32,6 +32,9 @@ rustix = { version = "1.1.5", default-features = false, features = ["std", "fs",
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1.1.5", default-features = false, features = ["std", "fs", "event", "process"] }
+# Core ML is registered first and the CPU provider stays in the session, so a
+# Mac uses the GPU or Neural Engine when this runtime can run the graph there.
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs", "api-31", "tls-rustls", "coreml"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Pipes"] }

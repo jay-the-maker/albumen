@@ -23,7 +23,7 @@
 //! tried, then an ephemeral port. `ALBUMEN_LAN_ADVERTISE` is a comma-separated
 //! list of IPv4 addresses to publish instead of the machine's own interfaces.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -305,6 +305,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         session_token: options.session_token.clone(),
         browser: options.browser,
         browse_cache: Mutex::new(BrowseCache::empty()),
+        semantic_cache: Mutex::new(None),
     }))
 }
 
@@ -350,6 +351,7 @@ struct State {
     session_token: String,
     browser: bool,
     browse_cache: Mutex<BrowseCache>,
+    semantic_cache: Mutex<Option<(SemanticQueryKey, Arc<Vec<u8>>)>>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -359,6 +361,15 @@ struct SmartMatchKey {
     annotations: crate::organize::OrganizeStamp,
     people: crate::organize::OrganizeStamp,
     smart: crate::organize::OrganizeStamp,
+    semantic: crate::semantic::SemanticStamp,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SemanticQueryKey {
+    stamp: crate::semantic::SemanticStamp,
+    query: String,
+    limit: u64,
+    threshold: String,
 }
 
 struct Records {
@@ -633,7 +644,9 @@ fn dispatch(
         | "/v1/events"
         | "/v1/albums"
         | "/v1/smart-albums"
-        | "/v1/smart-albums/matches" => {
+        | "/v1/smart-albums/matches"
+        | "/v1/semantic/search"
+        | "/v1/semantic/index" => {
             let authed = if state.browser {
                 Some(inject_access_token(headers, query))
             } else {
@@ -690,6 +703,8 @@ fn dispatch_library(
         ("/v1/smart-albums", "GET") => smart_get(state),
         ("/v1/smart-albums", "POST") => smart_post(body, state),
         ("/v1/smart-albums/matches", "GET") => smart_matches(query, state),
+        ("/v1/semantic/search", "GET") => semantic_search(query, state),
+        ("/v1/semantic/index", "POST") => semantic_index(body, state),
         ("/v1/places", "GET") => places_get(state),
         ("/v1/places", "POST") => places_backfill(body, state),
         ("/v1/people", "GET") => people_get(state),
@@ -704,6 +719,8 @@ fn dispatch_library(
         ("/v1/albums", _) => fail(405, "albums use GET or POST"),
         ("/v1/smart-albums", _) => fail(405, "smart albums use GET or POST"),
         ("/v1/smart-albums/matches", _) => fail(405, "smart album matches use GET"),
+        ("/v1/semantic/search", _) => fail(405, "visual search uses GET"),
+        ("/v1/semantic/index", _) => fail(405, "a visual index uses POST"),
         ("/v1/places", _) => fail(405, "places use GET or POST"),
         ("/v1/people", _) => fail(405, "people use GET or POST"),
         _ => fail(405, "this library route uses GET"),
@@ -1715,6 +1732,7 @@ fn smart_matches(query: &str, state: &State) -> Out {
         annotations: crate::organize::file_stamp(&annotations),
         people: crate::organize::file_stamp(&people),
         smart: crate::organize::file_stamp(&smart_file),
+        semantic: crate::semantic::stamp(&state.home, &state.library),
     };
     {
         let cache = state
@@ -1787,6 +1805,19 @@ fn catalog_store(home: &Path, library: &Path) -> PathBuf {
 }
 
 fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> Vec<String> {
+    let specs: Vec<(String, String)> = album
+        .rules
+        .iter()
+        .filter(|rule| rule.field == "semantic")
+        .map(|rule| (rule.value.clone(), rule.from.clone()))
+        .collect();
+    let mut semantic = HashMap::new();
+    for group in crate::semantic::groups_at(&state.library, &state.home, &specs) {
+        semantic.insert(
+            crate::organize::semantic_key(&group.query, &group.threshold),
+            group.paths.into_iter().collect::<HashSet<_>>(),
+        );
+    }
     let marks = annotation_marks(&state.home, &state.library);
     let people = people_names(&state.home, &state.library);
     let path = catalog_store(&state.home, &state.library);
@@ -1819,6 +1850,7 @@ fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> V
         let (favorite, rating, flagged) = marks.get(photo).copied().unwrap_or((false, 0, false));
         let people_line = people.get(photo).map(String::as_str).unwrap_or("");
         let item = crate::organize::SmartItem {
+            path: photo,
             kind,
             media: &media,
             day,
@@ -1829,7 +1861,8 @@ fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> V
             favorite,
             flagged,
         };
-        if !crate::organize::eval_smart(std::slice::from_ref(&item), album).is_empty() {
+        if !crate::organize::eval_smart_with(std::slice::from_ref(&item), album, &semantic).is_empty()
+        {
             matches.push(photo.to_string());
         }
     }
@@ -1916,6 +1949,99 @@ fn people_names(home: &Path, library: &Path) -> HashMap<String, String> {
         }
     }
     names
+}
+
+fn semantic_search(query: &str, state: &State) -> Out {
+    let pairs = match parse_query(query) {
+        Ok(pairs) => pairs,
+        Err(()) => return fail(400, "a visual search needs a query"),
+    };
+    let text = pairs
+        .iter()
+        .find(|(key, _)| key == "q")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    if text.is_empty() {
+        return fail(400, "a visual search needs a query");
+    }
+    let limit = pairs
+        .iter()
+        .find(|(key, _)| key == "limit")
+        .and_then(|(_, value)| value.parse::<u64>().ok())
+        .unwrap_or(20);
+    let threshold = pairs
+        .iter()
+        .find(|(key, _)| key == "threshold")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let threshold_value = if threshold.is_empty() {
+        None
+    } else {
+        match crate::semantic::parse_threshold(&threshold) {
+            Ok(value) => Some(value),
+            Err(err) => return fail(400, &err),
+        }
+    };
+    let key = SemanticQueryKey {
+        stamp: crate::semantic::stamp(&state.home, &state.library),
+        query: text.clone(),
+        limit,
+        threshold: threshold.clone(),
+    };
+    {
+        let cache = state
+            .semantic_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((cached, bytes)) = cache.as_ref() {
+            if *cached == key {
+                return plain(200, "application/json", bytes.as_ref().clone());
+            }
+        }
+    }
+    let value = match crate::semantic::search_at(
+        &state.library,
+        &state.home,
+        &text,
+        usize::try_from(limit).unwrap_or(usize::MAX),
+        threshold_value,
+    ) {
+        Ok(value) => value,
+        Err(err) => return fail(400, &err),
+    };
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = state
+            .semantic_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *cache = Some((key, shared));
+    }
+    plain(200, "application/json", bytes)
+}
+
+fn semantic_index(body: &[u8], state: &State) -> Out {
+    let value: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(_) => return fail(400, "a visual index needs JSON"),
+        }
+    };
+    let download = value
+        .get("download")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = value
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|number| usize::try_from(number).ok());
+    match crate::semantic::index_at(&state.library, &state.home, download, limit, true) {
+        Ok(report) => json_out(200, report),
+        Err(err) => fail(400, &err),
+    }
 }
 
 fn places_get(state: &State) -> Out {
@@ -2038,6 +2164,7 @@ fn wants_viewer(route: &str, method: &str) -> bool {
             | ("/v1/media", "GET" | "HEAD")
             | ("/v1/sidecars", "GET")
             | ("/v1/places", "GET")
+            | ("/v1/semantic/search", "GET")
             | ("/v1/people", "GET")
             | ("/v1/media-types", "GET")
             | ("/v1/photos", "GET")

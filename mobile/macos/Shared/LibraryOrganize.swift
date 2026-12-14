@@ -617,6 +617,8 @@ struct SmartRule: Equatable, Sendable {
             return "Person is \(value)"
         case "text":
             return "Text contains \(value)"
+        case "semantic":
+            return "Looks like \(value)"
         default:
             return field
         }
@@ -638,6 +640,7 @@ struct SmartBook: Equatable, Sendable {
 }
 
 struct SmartFact: Sendable {
+    var id: String
     var kind: String
     var media: String
     var day: String
@@ -647,6 +650,30 @@ struct SmartFact: Sendable {
     var rating: Int
     var favorite: Bool
     var flagged: Bool
+
+    init(
+        id: String = "",
+        kind: String,
+        media: String,
+        day: String,
+        place: String,
+        people: String,
+        text: String,
+        rating: Int,
+        favorite: Bool,
+        flagged: Bool
+    ) {
+        self.id = id
+        self.kind = kind
+        self.media = media
+        self.day = day
+        self.place = place
+        self.people = people
+        self.text = text
+        self.rating = rating
+        self.favorite = favorite
+        self.flagged = flagged
+    }
 }
 
 enum SmartRules {
@@ -678,22 +705,30 @@ enum SmartRules {
         book.albums.removeAll { $0.id == id }
     }
 
-    static func matching(_ items: [SmartFact], album: SmartAlbum) -> [Int] {
+    static func matching(
+        _ items: [SmartFact],
+        album: SmartAlbum,
+        semantic: [String: Set<String>] = [:]
+    ) -> [Int] {
         let checks = album.rules.map(compile)
         if checks.isEmpty { return [] }
         var hits: [Int] = []
         hits.reserveCapacity(min(items.count, 4_096))
         let count = items.count
         if album.matchAll {
-            for index in 0..<count where passesAll(checks, items[index]) {
+            for index in 0..<count where passesAll(checks, items[index], semantic) {
                 hits.append(index)
             }
         } else {
-            for index in 0..<count where passesAny(checks, items[index]) {
+            for index in 0..<count where passesAny(checks, items[index], semantic) {
                 hits.append(index)
             }
         }
         return hits
+    }
+
+    static func semanticKey(_ rule: SmartRule) -> String {
+        "\(rule.value)\u{0}\(rule.from)"
     }
 
     static func valid(_ rule: SmartRule) -> Bool {
@@ -711,6 +746,10 @@ enum SmartRules {
             return !trimmed.isEmpty && trimmed.count <= 200
         case ("date", "range"):
             return day(rule.from) && day(rule.to) && rule.from <= rule.to
+        case ("semantic", "gte"):
+            let trimmed = rule.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.count <= 200, let number = Double(rule.from) else { return false }
+            return number >= 0 && number <= 1
         default:
             return false
         }
@@ -730,6 +769,7 @@ enum SmartRules {
         case personEq([UInt8])
         case textContains([UInt8])
         case textEq([UInt8])
+        case semantic(String)
         case never
     }
 
@@ -761,6 +801,8 @@ enum SmartRules {
             return .textEq(folded(rule.value))
         case ("text", _):
             return .textContains(folded(rule.value))
+        case ("semantic", "gte"):
+            return .semantic(semanticKey(rule))
         default:
             return .never
         }
@@ -777,23 +819,35 @@ enum SmartRules {
     }
 
     @inline(__always)
-    private static func passesAll(_ checks: [Check], _ item: SmartFact) -> Bool {
-        for check in checks where !eval(check, item) {
+    private static func passesAll(
+        _ checks: [Check],
+        _ item: SmartFact,
+        _ semantic: [String: Set<String>]
+    ) -> Bool {
+        for check in checks where !eval(check, item, semantic) {
             return false
         }
         return true
     }
 
     @inline(__always)
-    private static func passesAny(_ checks: [Check], _ item: SmartFact) -> Bool {
-        for check in checks where eval(check, item) {
+    private static func passesAny(
+        _ checks: [Check],
+        _ item: SmartFact,
+        _ semantic: [String: Set<String>]
+    ) -> Bool {
+        for check in checks where eval(check, item, semantic) {
             return true
         }
         return false
     }
 
     @inline(__always)
-    private static func eval(_ check: Check, _ item: SmartFact) -> Bool {
+    private static func eval(
+        _ check: Check,
+        _ item: SmartFact,
+        _ semantic: [String: Set<String>]
+    ) -> Bool {
         switch check {
         case let .ratingGte(number):
             return item.rating >= number
@@ -819,6 +873,9 @@ enum SmartRules {
             return textContains(item.text, needle)
         case let .textEq(needle):
             return textEquals(item.text, needle)
+        case let .semantic(key):
+            guard !item.id.isEmpty, let paths = semantic[key] else { return false }
+            return paths.contains(item.id)
         case .never:
             return false
         }
@@ -950,6 +1007,64 @@ enum SmartRules {
             if byte < UInt8(ascii: "0") || byte > UInt8(ascii: "9") { return false }
         }
         return true
+    }
+}
+
+enum SemanticQuery {
+    /// Paths for each visual rule, keyed the same way as `SmartRules.semanticKey`.
+    /// On a Mac this asks the bundled `albumen-mcp` off the caller's thread.
+    /// The photo folder is not written.
+    static func groups(
+        binary: String?,
+        libraryPath: String,
+        home: String?,
+        rules: [SmartRule]
+    ) -> [String: Set<String>] {
+        let specs = rules.filter { $0.field == "semantic" }
+        if specs.isEmpty { return [:] }
+        #if os(macOS)
+        guard let binary, !libraryPath.isEmpty else { return [:] }
+        let payload: [[String: String]] = specs.map { rule in
+            ["query": rule.value, "threshold": rule.from]
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8)
+        else { return [:] }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["--library", libraryPath, "--semantic-hits", text]
+        var env = ProcessInfo.processInfo.environment
+        if let home, !home.isEmpty {
+            env["ALBUMEN_HOME"] = home
+        }
+        process.environment = env
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return [:]
+        }
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let object = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+              let rows = object["groups"] as? [[String: Any]]
+        else { return [:] }
+        var map: [String: Set<String>] = [:]
+        for row in rows {
+            guard let query = row["query"] as? String,
+                  let threshold = row["threshold"] as? String,
+                  let paths = row["paths"] as? [String]
+            else { continue }
+            map["\(query)\u{0}\(threshold)"] = Set(paths)
+        }
+        return map
+        #else
+        _ = (binary, libraryPath, home)
+        return [:]
+        #endif
     }
 }
 

@@ -916,6 +916,11 @@ struct LibraryScreen: View {
                         ForEach(Array(smart.rules.enumerated()), id: \.offset) { _, rule in
                             Text(rule.summary)
                         }
+                        #if os(iOS)
+                        if smart.rules.contains(where: { $0.field == "semantic" }) {
+                            Text("Looks like… is shown as it was saved.")
+                        }
+                        #endif
                     }
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
@@ -1151,6 +1156,13 @@ struct LibraryScreen: View {
                                 .font(.caption)
                                 .foregroundStyle(AlbumenTheme.mute)
                         }
+                        #if os(iOS)
+                        if album.rules.contains(where: { $0.field == "semantic" }) {
+                            Text("Looks like… is shown as it was saved.")
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                        }
+                        #endif
                     }
                 }
                 Button("New Smart Album") { showSmartEditor = true }
@@ -3425,6 +3437,10 @@ struct SmartAlbumSheet: View {
     @State private var fromDay = "2020-01-01"
     @State private var toDay = "2020-12-31"
     @State private var rules: [SmartRule] = []
+    #if os(macOS)
+    @State private var looksLike = ""
+    @State private var looksThreshold = "0.22"
+    #endif
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -3452,6 +3468,15 @@ struct SmartAlbumSheet: View {
             Button("Add Rule") {
                 if let rule = makeRule() { rules.append(rule) }
             }
+            #if os(macOS)
+            TextField("Looks like…", text: $looksLike)
+                .textFieldStyle(.roundedBorder)
+            TextField("Threshold", text: $looksThreshold)
+                .textFieldStyle(.roundedBorder)
+            Button("Add Look") {
+                if let rule = makeLook() { rules.append(rule) }
+            }
+            #endif
             ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
                 Text(rule.summary)
                     .font(.caption)
@@ -3461,13 +3486,28 @@ struct SmartAlbumSheet: View {
             Text("A smart album stores its rules. This iPhone shows them and can add a new one.")
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
+            if rules.contains(where: { $0.field == "semantic" }) {
+                Text("Looks like… is shown as it was saved.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
             #endif
             HStack {
                 Button("Cancel") { dismiss() }
                 Spacer()
                 Button("Create") {
                     var draft = rules
+                    #if os(macOS)
+                    if draft.isEmpty,
+                       !looksLike.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let look = makeLook() {
+                        draft = [look]
+                    } else if draft.isEmpty, let rule = makeRule() {
+                        draft = [rule]
+                    }
+                    #else
                     if draft.isEmpty, let rule = makeRule() { draft = [rule] }
+                    #endif
                     let albumName = name
                     let all = matchAll
                     Task {
@@ -3500,4 +3540,17 @@ struct SmartAlbumSheet: View {
         }
         return SmartRules.valid(rule) ? rule : nil
     }
+
+    #if os(macOS)
+    private func makeLook() -> SmartRule? {
+        let rule = SmartRule(
+            field: "semantic",
+            cmp: "gte",
+            value: looksLike,
+            from: looksThreshold.trimmingCharacters(in: .whitespacesAndNewlines),
+            to: ""
+        )
+        return SmartRules.valid(rule) ? rule : nil
+    }
+    #endif
 }

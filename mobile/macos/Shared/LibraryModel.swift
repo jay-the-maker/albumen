@@ -1506,9 +1506,31 @@ final class LibraryModel: ObservableObject {
             smartMatches = []
             return
         }
+        if let paired = pairedMac {
+            let albumID = album.id
+            Task {
+                let data = await Self.fetchBody(
+                    RemoteLibraryRequest.smartMatches(base: paired.baseURL, token: paired.token, id: albumID)
+                )
+                let hits = Self.matchIDs(data)
+                guard generation == self.smartGeneration else { return }
+                self.smartMatches = hits
+                self.collectionRevision += 1
+            }
+            return
+        }
         let photos = catalog.photos
         let marks = annotations
         let clusters = peopleClusters
+        #if os(macOS)
+        let binary = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp")?.path
+        let libraryPath = localLibraryPath()
+        let home = (try? AlbumenDataFolder.root())?.path
+        #else
+        let binary: String? = nil
+        let libraryPath = ""
+        let home: String? = nil
+        #endif
         Task.detached(priority: .userInitiated) {
             var people: [String: String] = [:]
             for cluster in clusters where !cluster.name.isEmpty {
@@ -1520,10 +1542,17 @@ final class LibraryModel: ObservableObject {
                     }
                 }
             }
+            let semantic = SemanticQuery.groups(
+                binary: binary,
+                libraryPath: libraryPath,
+                home: home,
+                rules: album.rules
+            )
             let facts = photos.map { photo in
                 let mark = marks[photo.id]
                 let media = photo.mediaTypes.joined(separator: " ")
                 return SmartFact(
+                    id: photo.id,
                     kind: photo.kind,
                     media: media,
                     day: photo.day,
@@ -1535,7 +1564,7 @@ final class LibraryModel: ObservableObject {
                     flagged: mark?.flagged == true
                 )
             }
-            let hits = SmartRules.matching(facts, album: album).map { photos[$0].id }
+            let hits = SmartRules.matching(facts, album: album, semantic: semantic).map { photos[$0].id }
             await MainActor.run {
                 guard generation == self.smartGeneration else { return }
                 self.smartMatches = hits
@@ -1632,6 +1661,14 @@ final class LibraryModel: ObservableObject {
         #endif
         if !session.libraryPath.isEmpty { return session.libraryPath }
         return ""
+    }
+
+    private static func matchIDs(_ data: Data?) -> [String] {
+        guard let data,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["matches"] as? [String]
+        else { return [] }
+        return rows
     }
 
     private static func fetchBody(_ request: URLRequest?) async -> Data? {

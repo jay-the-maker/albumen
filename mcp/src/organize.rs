@@ -14,7 +14,7 @@
 //! 100_000 operations, and a metadata.json read for an imported album stops
 //! at 256 KiB. These are not library-size ceilings.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -165,6 +165,7 @@ impl SmartBook {
 
 #[derive(Clone, Copy, Debug)]
 pub struct SmartItem<'a> {
+    pub path: &'a str,
     pub kind: &'a str,
     pub media: &'a str,
     pub day: &'a str,
@@ -1209,11 +1210,11 @@ fn parse_rule(value: &Value) -> Result<SmartRule, String> {
     let to = value.get("to").and_then(Value::as_str).unwrap_or("");
     let field_ok = matches!(
         field,
-        "rating" | "favorite" | "flagged" | "media" | "date" | "place" | "person" | "text"
+        "rating" | "favorite" | "flagged" | "media" | "date" | "place" | "person" | "text" | "semantic"
     );
     if !field_ok {
         return Err(
-            "a rule field is rating, favorite, flagged, media, date, place, person, or text"
+            "a rule field is rating, favorite, flagged, media, date, place, person, text, or semantic"
                 .to_string(),
         );
     }
@@ -1241,28 +1242,50 @@ fn parse_rule(value: &Value) -> Result<SmartRule, String> {
                 return Err("a date range uses two days".to_string());
             }
         }
+        ("semantic", "gte") => {
+            if raw.trim().is_empty() || raw.chars().count() > MAX_TITLE {
+                return Err("a visual query needs text".to_string());
+            }
+            crate::semantic::parse_threshold(from)?;
+        }
         _ => return Err("that rule comparison is not available".to_string()),
     }
     Ok(SmartRule {
         field: field.to_string(),
         cmp: cmp.to_string(),
         value: raw.to_string(),
-        from: from.to_string(),
+        from: from.trim().to_string(),
         to: to.to_string(),
     })
 }
 
 /// Indexes of items that match. This does not read the photo folder.
 pub fn eval_smart(items: &[SmartItem<'_>], album: &SmartAlbum) -> Vec<u32> {
+    eval_smart_with(items, album, &HashMap::new())
+}
+
+/// `semantic` maps `query + NUL + threshold` to the photo paths at or above
+/// that threshold. A visual rule matches when the photo's path is in that set.
+pub fn eval_smart_with(
+    items: &[SmartItem<'_>],
+    album: &SmartAlbum,
+    semantic: &HashMap<String, HashSet<String>>,
+) -> Vec<u32> {
     let mut hits = Vec::new();
     if album.rules.is_empty() {
         return hits;
     }
     for (index, item) in items.iter().enumerate() {
         let matched = if album.match_all {
-            album.rules.iter().all(|rule| rule_matches(rule, item))
+            album
+                .rules
+                .iter()
+                .all(|rule| rule_matches(rule, item, semantic))
         } else {
-            album.rules.iter().any(|rule| rule_matches(rule, item))
+            album
+                .rules
+                .iter()
+                .any(|rule| rule_matches(rule, item, semantic))
         };
         if matched {
             hits.push(index as u32);
@@ -1271,7 +1294,15 @@ pub fn eval_smart(items: &[SmartItem<'_>], album: &SmartAlbum) -> Vec<u32> {
     hits
 }
 
-fn rule_matches(rule: &SmartRule, item: &SmartItem<'_>) -> bool {
+pub fn semantic_key(query: &str, threshold: &str) -> String {
+    format!("{query}\0{threshold}")
+}
+
+fn rule_matches(
+    rule: &SmartRule,
+    item: &SmartItem<'_>,
+    semantic: &HashMap<String, HashSet<String>>,
+) -> bool {
     match rule.field.as_str() {
         "rating" => {
             let Ok(number) = rule.value.parse::<u8>() else {
@@ -1294,6 +1325,9 @@ fn rule_matches(rule: &SmartRule, item: &SmartItem<'_>) -> bool {
         "place" => contains_text(item.place, &rule.value, &rule.cmp),
         "person" => person_matches(item.people, &rule.value, &rule.cmp),
         "text" => contains_text(item.text, &rule.value, &rule.cmp),
+        "semantic" => semantic
+            .get(&semantic_key(&rule.value, &rule.from))
+            .is_some_and(|paths| paths.contains(item.path)),
         _ => false,
     }
 }
@@ -1840,6 +1874,7 @@ mod tests {
     fn smart_rules_match_all_and_any() {
         let items = [
             SmartItem {
+                path: "sunset.jpg",
                 kind: "photo",
                 media: "raw",
                 day: "2020-06-01",
@@ -1851,6 +1886,7 @@ mod tests {
                 flagged: true,
             },
             SmartItem {
+                path: "clip.mov",
                 kind: "video",
                 media: "videos",
                 day: "2019-01-01",
@@ -1986,6 +2022,7 @@ mod tests {
             .collect();
         for (index, photo) in photos.iter().enumerate() {
             smart_items.push(SmartItem {
+                path: photo.id,
                 kind: "photo",
                 media: "raw",
                 day: photo.day,
@@ -2034,5 +2071,39 @@ mod tests {
             elapsed.as_millis()
         );
         assert!(!hits.is_empty());
+
+        let mut semantic = HashMap::new();
+        semantic.insert(
+            semantic_key("snowy hikes", "0.22"),
+            HashSet::from([photo_path(0)]),
+        );
+        let visual = SmartAlbum {
+            id: "smart-3".to_string(),
+            name: "Snow".to_string(),
+            match_all: true,
+            rules: vec![
+                SmartRule {
+                    field: "semantic".into(),
+                    cmp: "gte".into(),
+                    value: "snowy hikes".into(),
+                    from: "0.22".into(),
+                    to: String::new(),
+                },
+                SmartRule {
+                    field: "rating".into(),
+                    cmp: "gte".into(),
+                    value: "4".into(),
+                    from: String::new(),
+                    to: String::new(),
+                },
+            ],
+        };
+        let visual_hits = eval_smart_with(&smart_items, &visual, &semantic);
+        assert!(visual_hits.contains(&0));
+        assert!(visual_hits.iter().all(|index| *index % 5 == 0));
+    }
+
+    fn photo_path(index: u32) -> String {
+        format!("p{index}.jpg")
     }
 }

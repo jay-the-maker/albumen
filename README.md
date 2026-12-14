@@ -208,6 +208,10 @@ albumen import-icloud --from ~/Pictures/Photos\ Library.photoslibrary --to ~/lib
 
 The design note is [docs/importers/icloud.md](docs/importers/icloud.md).
 
+## Visual search
+
+`albumen semantic index --library <dir>` reads photos and cached thumbnails and stores vectors in the data folder. The default build does not link ONNX Runtime. It can search an index already in the data folder. Building that index uses the `onnx` feature, then `--download` fetches the pinned CLIP model into that folder and checks its SHA-256. `--limit` embeds a batch and the same command continues the rest. `albumen semantic search "snowy hikes" --library <dir> --limit 20` prints the closest photos. A smart album can combine that wording with rating, favorite, flag, media, date, place, person, and text. The license and the pinned hashes are in [docs/THIRD_PARTY_MODELS.md](docs/THIRD_PARTY_MODELS.md).
+
 ## Read-only macOS trial
 
 `albumen scan <dir> --manifest <out>` walks a library without opening it for write and records path, size, mtime, SHA-256, pairs, sidecars, and key metadata in a JSONL manifest. If the size or mtime changes while a file is read, that line also records `drift` with the before and after values, and the source file is left as it is. The manifest has to resolve outside the library. Run the same command again to resume. `albumen verify-manifest` re-hashes a scan manifest and reports drift. The exact commands for a subset of a large volume are in [docs/trial-macos.md](docs/trial-macos.md).
