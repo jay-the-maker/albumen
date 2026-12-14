@@ -1426,7 +1426,7 @@ fn smart_album_put_def() -> Value {
 fn semantic_index_def() -> Value {
     json!({
         "name": "semantic_index",
-        "description": "Read photos in the library and store a visual index in the data folder. The index records the model id and version and can be deleted and built again. Originals and cached thumbnails are read only. download true fetches the pinned CLIP weights into the data folder after checking their SHA-256. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. limit embeds at most that many new photos; run the tool again to continue.",
+        "description": "Read photos in the library and store a visual index in the data folder. The index records the model id and version. It is a cache: clearing that cache leaves the library as it was, and the next index builds it again. Originals and cached thumbnails are read only. download true fetches the pinned CLIP weights into the data folder after checking their SHA-256. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. limit embeds at most that many new photos; run the tool again to continue.",
         "inputSchema": {
             "type": "object",
             "properties": {

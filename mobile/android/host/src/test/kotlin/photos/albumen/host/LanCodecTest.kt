@@ -138,6 +138,7 @@ class LanCodecTest {
         assertEquals("dev-contract", paired?.deviceId)
         assertEquals("bearer-contract", paired?.token)
         assertEquals("android", paired?.deviceType)
+        assertEquals("studio-mac", paired?.hostId)
 
         val board = LanCodec.devices(text("devices.response.json"))
         assertEquals("Studio", board?.host?.name)

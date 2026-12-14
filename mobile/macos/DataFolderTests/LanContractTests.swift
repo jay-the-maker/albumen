@@ -78,6 +78,7 @@ final class LanContractTests: XCTestCase {
         XCTAssertEqual(paired.libraryName, "Family")
         XCTAssertEqual(paired.deviceID, "dev-contract")
         XCTAssertEqual(paired.token, "bearer-contract")
+        XCTAssertEqual(paired.hostID, "studio-mac")
 
         let devices = try XCTUnwrap(DeviceDirectory.parse(data("devices.response.json")))
         XCTAssertEqual(devices.host.deviceName, "Studio")

@@ -15,5 +15,6 @@
   "device_name": "Pixel Fold",
   "device_type": "android",
   "host_name": "Studio",
-  "host_type": "mac"
+  "host_type": "mac",
+  "host_id": "studio-mac"
 }
