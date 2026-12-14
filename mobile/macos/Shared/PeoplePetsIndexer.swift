@@ -2,7 +2,6 @@
 
 import CoreGraphics
 import Foundation
-import ImageIO
 #if canImport(Vision)
 import Vision
 #endif
@@ -43,14 +42,7 @@ enum PeoplePetsIndexer {
 
     #if canImport(Vision)
     private static func downscale(_ url: URL) -> CGImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 480,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        FileThumbnail.make(url: url, maxPixelSize: 480)?.image
     }
 
     private static func feature(
