@@ -124,6 +124,30 @@ fn run() -> Result<(), String> {
                 ));
             }
         }
+        Mode::Semantic => {
+            let report = albumen_mcp::semantic::bench_search(300_000, 512, 10)?;
+            println!(
+                "{{\"rows\":{},\"dim\":{},\"limit\":{},\"millis\":{:.3},\"best_index\":{},\"best_score\":{}}}",
+                report.rows,
+                report.dim,
+                report.limit,
+                report.millis,
+                report.best_index,
+                report.best_score
+            );
+            if report.best_index != 0 || (report.best_score - 1.0).abs() > 0.0001 {
+                return Err(format!(
+                    "semantic search ranked {} at {}",
+                    report.best_index, report.best_score
+                ));
+            }
+            if report.millis >= 200.0 {
+                return Err(format!(
+                    "300k visual search took {:.1} ms, budget is 200 ms",
+                    report.millis
+                ));
+            }
+        }
         Mode::Throughput => {
             let files = env_u64("ALBUMEN_THROUGHPUT_FILES", DEFAULT_THROUGHPUT_FILES)?;
             let bytes = env_u64("ALBUMEN_THROUGHPUT_BYTES", DEFAULT_THROUGHPUT_BYTES)?;
@@ -265,6 +289,7 @@ enum Mode {
     Takeout,
     Icloud,
     Throughput,
+    Semantic,
 }
 
 struct Invocation {
@@ -284,6 +309,7 @@ fn parse(args: &[String]) -> Result<Invocation, String> {
             "--takeout" => set_mode(&mut mode, Mode::Takeout)?,
             "--icloud" => set_mode(&mut mode, Mode::Icloud)?,
             "--throughput" => set_mode(&mut mode, Mode::Throughput)?,
+            "--semantic" => set_mode(&mut mode, Mode::Semantic)?,
             "--baseline" => {
                 index += 1;
                 let path = args
@@ -304,7 +330,7 @@ fn parse(args: &[String]) -> Result<Invocation, String> {
 fn set_mode(slot: &mut Option<Mode>, mode: Mode) -> Result<(), String> {
     if slot.is_some() {
         return Err(
-            "pass only one of --check, --measure, --write-baseline, --takeout, --icloud, or --throughput"
+            "pass only one of --check, --measure, --write-baseline, --takeout, --icloud, --throughput, or --semantic"
                 .to_string(),
         );
     }

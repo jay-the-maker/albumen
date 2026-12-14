@@ -407,6 +407,16 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/smart-albums", token: token, timeout: 20)
     }
 
+    static func smartMatches(base: String, token: String, id: String) -> URLRequest? {
+        authorized(
+            base: base,
+            path: "/v1/smart-albums/matches",
+            token: token,
+            query: [("id", id)],
+            timeout: 60
+        )
+    }
+
     static func postJSON(base: String, token: String, path: String, body: [String: Any]) -> URLRequest? {
         guard let url = endpoint(base: base, path: path) else { return nil }
         var request = URLRequest(url: url)

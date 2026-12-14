@@ -190,6 +190,11 @@ enum Command {
         /// Shell to generate the script for.
         shell: Shell,
     },
+    /// Build or search the visual index kept in the data folder.
+    Semantic {
+        #[command(subcommand)]
+        action: SemanticCommand,
+    },
     /// Show the write gate. Calls `apply_check` and writes nothing in the library.
     ///
     /// Listens on 127.0.0.1. Without `--apply` or `--execute`, the page shows
@@ -211,6 +216,94 @@ enum Command {
         #[arg(long)]
         open: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SemanticCommand {
+    /// Read photos and store vectors in the data folder.
+    ///
+    /// Originals and cached thumbnails are read only. `--download` fetches the
+    /// pinned CLIP weights into the data folder and checks their SHA-256.
+    /// `--limit` embeds at most that many new photos; run the command again
+    /// to continue.
+    Index {
+        /// Library root. Files under it are not modified.
+        #[arg(long)]
+        library: PathBuf,
+        /// Download the pinned CLIP model into the data folder.
+        #[arg(long)]
+        download: bool,
+        /// Embed at most this many new photos, then stop.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Find photos whose picture is close to these words.
+    Search {
+        /// Words to compare with each indexed photo.
+        query: String,
+        /// Library root. The index is read from the data folder.
+        #[arg(long)]
+        library: PathBuf,
+        /// How many photos to print.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Keep scores at or above this cosine, from 0 to 1.
+        #[arg(long)]
+        threshold: Option<f32>,
+    },
+}
+
+fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
+    match action {
+        SemanticCommand::Index {
+            library,
+            download,
+            limit,
+        } => {
+            let value = albumen_mcp::semantic::index(&library, download, limit, true).map_err(
+                |err| IngestError::Store {
+                    operation: "semantic",
+                    filename: library.display().to_string(),
+                    message: err,
+                },
+            )?;
+            println!("visual index");
+            println!(
+                "  model: {} {}",
+                value["model_id"].as_str().unwrap_or(""),
+                value["model_version"].as_str().unwrap_or("")
+            );
+            println!("  embedded: {}", value["embedded"].as_u64().unwrap_or(0));
+            println!("  kept: {}", value["kept"].as_u64().unwrap_or(0));
+            println!("  remaining: {}", value["remaining"].as_u64().unwrap_or(0));
+            println!("  count: {}", value["count"].as_u64().unwrap_or(0));
+            Ok(())
+        }
+        SemanticCommand::Search {
+            query,
+            library,
+            limit,
+            threshold,
+        } => {
+            let value =
+                albumen_mcp::semantic::search(&library, &query, limit, threshold).map_err(|err| {
+                    IngestError::Store {
+                        operation: "semantic",
+                        filename: library.display().to_string(),
+                        message: err,
+                    }
+                })?;
+            let Some(rows) = value.get("matches").and_then(|matches| matches.as_array()) else {
+                return Ok(());
+            };
+            for row in rows {
+                let score = row.get("score").and_then(|score| score.as_f64()).unwrap_or(0.0);
+                let path = row.get("path").and_then(|path| path.as_str()).unwrap_or("");
+                println!("{score:.6}\t{path}");
+            }
+            Ok(())
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -408,6 +501,7 @@ fn run() -> Result<(), IngestError> {
             clap_complete::generate(shell, &mut cmd, "albumen", &mut std::io::stdout());
             Ok(())
         }
+        Command::Semantic { action } => semantic_command(action),
         Command::Gui {
             library,
             port,

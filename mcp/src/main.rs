@@ -65,12 +65,48 @@ struct Cli {
     /// This does not scan the library.
     #[arg(long)]
     serve_lan: bool,
+    /// Score these visual queries against the index in the data folder and exit.
+    /// The value is a JSON list of `{query, threshold}` objects. Prints one JSON
+    /// object and writes nothing in the photo folder.
+    #[arg(long)]
+    semantic_hits: Option<String>,
+}
+
+fn semantic_hits(library: &std::path::Path, specs: &str) -> Result<(), String> {
+    let value: Value = serde_json::from_str(specs).map_err(|_| "visual queries need JSON".to_string())?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "visual queries are a list".to_string())?;
+    let mut parsed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let query = row
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a visual query needs text".to_string())?;
+        let threshold = row
+            .get("threshold")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a visual query needs a threshold".to_string())?;
+        parsed.push((query.to_string(), threshold.to_string()));
+    }
+    let body = albumen_mcp::semantic::groups_for_library(library, &parsed)?;
+    println!("{body}");
+    Ok(())
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.serve_lan {
         return match albumen_mcp::lan::serve(&cli.library) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(specs) = cli.semantic_hits.as_deref() {
+        return match semantic_hits(&cli.library, specs) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("albumen-mcp: {err}");

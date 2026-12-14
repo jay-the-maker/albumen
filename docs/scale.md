@@ -14,6 +14,9 @@ The files and sidecars stay the source of truth. A process-local metadata cache 
 | Browse page | 200 | `limit`, or `ALBUMEN_BROWSE_PAGE` when `limit` is omitted | How many files one `browse` call returns. No maximum. |
 | ExifTool batch | 64 | `ALBUMEN_EXIFTOOL_BATCH` | Files per ExifTool process. Not a limit on the library. |
 | Metadata cache | 16384 records | `ALBUMEN_METADATA_CACHE_ITEMS` | Records kept in this process. `0` keeps every record read. A larger library is still searchable. |
+| Visual search page | 20 | `--limit` or `limit` | How many photos one visual search returns. No maximum. |
+| Visual search block | 2048 vectors | none | One block of the vector file is in memory during a scan. The block is not a limit on the library. |
+| Visual query | 2000 characters | `ALBUMEN_SEMANTIC_QUERY_CHARS` | One query. Not a limit on how many photos the index holds. |
 | S3 workers | one per CPU | `ALBUMEN_S3_WORKERS` | Tokio workers for the S3 client. The SDK still applies network backpressure. No maximum. |
 | Android backup page | 32 | `pageSize` on `CameraRollBackupWorker.enqueue` | MediaStore rows held for one pass. The walk continues at the next offset. No maximum. A value above `Int.MAX_VALUE` is asked as that platform argument's width, and the walk continues. |
 | Android backup pass | 4 minutes | `budgetMillis` on `CameraRollBackupWorker.enqueue` | How long one WorkManager run copies before it pauses and resumes. Not a limit on the camera roll. |

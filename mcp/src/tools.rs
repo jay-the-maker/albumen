@@ -185,6 +185,8 @@ impl Library {
             album_add_def(),
             smart_album_put_def(),
             smart_album_query_def(),
+            semantic_index_def(),
+            semantic_search_def(),
             places_def(),
             diagnostics_def(),
             faces_status_def(),
@@ -231,6 +233,8 @@ impl Library {
             "album_add" => self.album_add(arguments),
             "smart_album_put" => self.smart_album_put(arguments),
             "smart_album_query" => self.smart_album_query(arguments),
+            "semantic_index" => self.semantic_index(arguments),
+            "semantic_search" => self.semantic_search(arguments),
             "places" => self.places(arguments),
             "diagnostics" => self.diagnostics(arguments),
             "faces_status" => self.faces_status(arguments),
@@ -640,6 +644,65 @@ impl Library {
 
     fn smart_album_query(&self, arguments: &Value) -> Result<Value, String> {
         crate::smart::query(&self.root, arguments)
+    }
+
+    fn semantic_index(&self, arguments: &Value) -> Result<Value, String> {
+        let download = match arguments.get("download") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => return Err("download must be true or false".to_string()),
+        };
+        let limit = match arguments.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => Some(
+                usize::try_from(
+                    number
+                        .as_u64()
+                        .ok_or_else(|| "limit must be a non-negative integer".to_string())?,
+                )
+                .unwrap_or(usize::MAX),
+            ),
+            Some(_) => return Err("limit must be a non-negative integer".to_string()),
+        };
+        if let Some(map) = arguments.as_object() {
+            for key in map.keys() {
+                if key != "download" && key != "limit" {
+                    return Err(format!("unknown semantic_index field {key}"));
+                }
+            }
+        }
+        crate::semantic::index(&self.root, download, limit, self.apply)
+    }
+
+    fn semantic_search(&self, arguments: &Value) -> Result<Value, String> {
+        let text = required_string(arguments, "text")?;
+        let limit = match arguments.get("limit") {
+            None | Some(Value::Null) => 20usize,
+            Some(Value::Number(number)) => usize::try_from(
+                number
+                    .as_u64()
+                    .ok_or_else(|| "limit must be a non-negative integer".to_string())?,
+            )
+            .unwrap_or(usize::MAX),
+            Some(_) => return Err("limit must be a non-negative integer".to_string()),
+        };
+        let threshold = match arguments.get("threshold") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(number)) => Some(
+                number
+                    .as_f64()
+                    .ok_or_else(|| "threshold must be a number from 0 to 1".to_string())? as f32,
+            ),
+            Some(_) => return Err("threshold must be a number from 0 to 1".to_string()),
+        };
+        if let Some(map) = arguments.as_object() {
+            for key in map.keys() {
+                if key != "text" && key != "limit" && key != "threshold" {
+                    return Err(format!("unknown semantic_search field {key}"));
+                }
+            }
+        }
+        crate::semantic::search(&self.root, text, limit, threshold)
     }
 
     fn places(&self, arguments: &Value) -> Result<Value, String> {
@@ -1316,6 +1379,38 @@ fn smart_album_put_def() -> Value {
                 "rules": {"type": "object"}
             },
             "required": ["name", "rules"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn semantic_index_def() -> Value {
+    json!({
+        "name": "semantic_index",
+        "description": "Read photos in the library and store a visual index in the data folder. The index records the model id and version and can be deleted and built again. Originals and cached thumbnails are read only. download true fetches the pinned CLIP weights into the data folder after checking their SHA-256. Returns a plan and writes nothing unless albumen-mcp was started with --apply or --execute. limit embeds at most that many new photos; run the tool again to continue.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "download": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 0}
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+fn semantic_search_def() -> Value {
+    json!({
+        "name": "semantic_search",
+        "description": "Find photos whose picture is close to these words. Uses the visual index in the data folder. Writes nothing in the photo folder. The query vector is kept beside the index so the same words can be used again.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 0},
+                "threshold": {"type": "number", "minimum": 0, "maximum": 1}
+            },
+            "required": ["text"],
             "additionalProperties": false
         }
     })

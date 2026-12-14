@@ -1786,3 +1786,93 @@ fn organize_routes_require_a_token_and_round_trip_in_the_data_folder() {
     assert!(smart_file.is_file());
     assert_eq!(snapshot(fix.library.path()), before);
 }
+
+#[test]
+fn semantic_search_requires_a_token_and_keeps_vectors_in_the_data_folder() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    write_jpeg(&fix.library.path().join("red.jpg"), [220, 10, 10]);
+    write_jpeg(&fix.library.path().join("blue.jpg"), [10, 10, 220]);
+    let before = snapshot(fix.library.path());
+    let denied = get(fix.server.port, "/v1/semantic/search?q=red&limit=5", None);
+    assert_eq!(denied.status, 401, "{}", denied.text());
+    let blocked = post(fix.server.port, "/v1/semantic/index", None, "{}");
+    assert_eq!(blocked.status, 401, "{}", blocked.text());
+    let mut embedder = albumen_mcp::semantic::FakeEmbedder::new();
+    albumen_mcp::semantic::index_with(
+        fix.library.path(),
+        fix.home.path(),
+        &mut embedder,
+        None,
+        true,
+    )
+    .unwrap();
+    let cache = albumen_mcp::semantic::cache_dir(fix.home.path(), fix.library.path());
+    assert!(cache.starts_with(fix.home.path()));
+    assert!(cache.join("vectors.bin").is_file());
+    let token = device_token(&fix);
+    let first = get(
+        fix.server.port,
+        "/v1/semantic/search?q=red&limit=5",
+        Some(&token),
+    );
+    assert_eq!(first.status, 200, "{}", first.text());
+    assert_eq!(first.json()["matches"][0]["path"], "red.jpg");
+    let second = get(
+        fix.server.port,
+        "/v1/semantic/search?q=red&limit=5",
+        Some(&token),
+    );
+    assert_eq!(second.body, first.body);
+    let indexed = post(
+        fix.server.port,
+        "/v1/semantic/index",
+        Some(&token),
+        &json!({"download": false}).to_string(),
+    );
+    assert_eq!(indexed.status, 400, "{}", indexed.text());
+    assert_eq!(snapshot(fix.library.path()), before);
+
+    let key = albumen_mcp::library_scan::library_key(fix.library.path());
+    let catalog = fix.home.path().join("catalog").join(key);
+    fs::create_dir_all(&catalog).unwrap();
+    let mut lines = serde_json::to_string(&json!({"v": 1, "count": 2, "complete": true})).unwrap();
+    lines.push('\n');
+    for name in ["red.jpg", "blue.jpg"] {
+        lines.push_str(
+            &serde_json::to_string(&json!({"path": name, "name": name, "day": "2020-01-02"})).unwrap(),
+        );
+        lines.push('\n');
+    }
+    fs::write(catalog.join("photos.jsonl"), lines).unwrap();
+    let saved = post(
+        fix.server.port,
+        "/v1/smart-albums",
+        Some(&token),
+        &json!({
+            "op": "create",
+            "name": "Looks red",
+            "match": "all",
+            "rules": [{"field": "semantic", "cmp": "gte", "value": "red", "from": "0.5", "to": ""}]
+        })
+        .to_string(),
+    );
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let id = saved.json()["albums"][0]["id"].as_str().unwrap().to_string();
+    let matches = get(
+        fix.server.port,
+        &format!("/v1/smart-albums/matches?id={id}"),
+        Some(&token),
+    );
+    assert_eq!(matches.status, 200, "{}", matches.text());
+    assert_eq!(matches.json()["matches"], json!(["red.jpg"]));
+    assert_eq!(snapshot(fix.library.path()), before);
+}
+
+fn write_jpeg(path: &Path, color: [u8; 3]) {
+    let image = image::RgbImage::from_pixel(16, 16, image::Rgb(color));
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image)
+        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+        .unwrap();
+    fs::write(path, bytes).unwrap();
+}
