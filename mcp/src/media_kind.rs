@@ -198,6 +198,41 @@ pub fn collection(
     }))
 }
 
+/// One page of every catalog photo, or the photos `keep` accepts.
+///
+/// `limit` is capped at 2000, the same bound as [`collection`]. The response
+/// holds one page. The catalog file is the source of the page.
+pub fn catalog_page(
+    catalog: &Path,
+    cursor: usize,
+    limit: usize,
+    keep: impl Fn(&Value) -> bool,
+) -> Result<Value, String> {
+    let limit = limit.clamp(1, 2000);
+    let mut matched = 0usize;
+    let mut photos = Vec::new();
+    stream(catalog, |value| {
+        if !keep(value) {
+            return;
+        }
+        if matched >= cursor && photos.len() < limit {
+            let tags = tags_of(value);
+            photos.push(summary_of(value, &tags));
+        }
+        matched += 1;
+    })?;
+    Ok(json!({
+        "count": matched,
+        "cursor": cursor,
+        "photos": photos,
+    }))
+}
+
+/// Visit each catalog photo. Header lines and blank lines are skipped.
+pub fn visit_catalog(catalog: &Path, visit: impl FnMut(&Value)) -> Result<(), String> {
+    stream(catalog, visit)
+}
+
 /// One summary from a catalog line. Older lines have no kind and still load.
 pub fn summarize_line(line: &str) -> Option<Value> {
     let value: Value = serde_json::from_str(line).ok()?;
@@ -779,6 +814,16 @@ mod tests {
         let videos = collection(&catalog, "videos", 0, 50).unwrap();
         assert_eq!(videos["photos"][0]["kind"], "video");
         assert!(collection(&catalog, "nope", 0, 10).is_err());
+        let all = catalog_page(&catalog, 1, 2, |_| true).unwrap();
+        assert_eq!(all["count"], 4);
+        assert_eq!(all["cursor"], 1);
+        assert_eq!(all["photos"].as_array().unwrap().len(), 2);
+        assert_eq!(all["photos"][0]["path"], "clip.mov");
+        let day = catalog_page(&catalog, 0, 10, |value| {
+            value.get("day").and_then(Value::as_str) == Some("2020-05-21")
+        })
+        .unwrap();
+        assert_eq!(day["count"], 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

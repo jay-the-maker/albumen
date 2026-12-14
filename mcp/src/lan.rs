@@ -77,6 +77,12 @@ pub struct LanOptions {
     pub max_connections: usize,
     /// A finished older catalog is walked again so videos, RAW, and 3D join it.
     pub media_pass: bool,
+    /// `true` listens on 127.0.0.1. The desktop browser uses this.
+    pub loopback: bool,
+    /// Bearer accepted for this process only. Empty means the field is unused.
+    pub session_token: String,
+    /// Serve the embedded library browser on this listener.
+    pub browser: bool,
 }
 
 impl LanOptions {
@@ -107,6 +113,9 @@ impl LanOptions {
                 .ok()
                 .map(|text| text.trim() != "0")
                 .unwrap_or(true),
+            loopback: false,
+            session_token: String::new(),
+            browser: false,
         }
     }
 
@@ -120,8 +129,37 @@ impl LanOptions {
             max_pairing_codes: DEFAULT_CODES,
             max_connections: DEFAULT_CONNECTIONS,
             media_pass: false,
+            loopback: false,
+            session_token: String::new(),
+            browser: false,
         }
     }
+}
+
+/// Listen on 127.0.0.1 and serve the embedded library browser.
+///
+/// `session_token` is the bearer for this process. It is not written into
+/// the paired-device list. The photo folder is only read. The catalog, the
+/// remembered folder, and thumbnails stay in `home`.
+pub fn start_browser(
+    library: &Path,
+    home: &Path,
+    port: Option<u16>,
+    session_token: &str,
+) -> Result<RunningLan, String> {
+    let options = LanOptions {
+        advertise: Advertise::Only(Vec::new()),
+        pair_ttl_secs: DEFAULT_TTL,
+        port,
+        max_devices: DEFAULT_DEVICES,
+        max_pairing_codes: DEFAULT_CODES,
+        max_connections: DEFAULT_CONNECTIONS,
+        media_pass: false,
+        loopback: true,
+        session_token: session_token.to_string(),
+        browser: true,
+    };
+    start(library, home, options)
 }
 
 /// A running server. Dropping it stops the listener and removes `lan-server.json`.
@@ -164,23 +202,44 @@ pub fn serve(library: &Path) -> Result<(), String> {
 /// Bind the listener and serve until [`RunningLan::shutdown`].
 pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<RunningLan, String> {
     if !library.is_dir() {
-        return Err(format!("library is not a directory: {}", library.display()));
+        return Err(format!(
+            "library is not a directory: {}",
+            crate::browser::simplified_path(&library.display().to_string())
+        ));
     }
     ensure_outside(library, home)?;
     dest::create_dir_all(home).map_err(|err| err.to_string())?;
     let state = build_state(library, home, &options)?;
-    let listener = bind_listener(options.port)?;
+    let listener = bind_listener(options.port, options.loopback)?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();
     listener
         .set_nonblocking(true)
         .map_err(|err| err.to_string())?;
-    let urls = lan_urls(port, &options.advertise);
+    let urls = if options.loopback {
+        vec![format!("http://127.0.0.1:{port}")]
+    } else {
+        lan_urls(port, &options.advertise)
+    };
     let admin_token = state.admin_token.clone();
-    write_status(home, port, &urls, &admin_token, &state.library_name)?;
+    let bind = if options.loopback {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
+    };
+    write_status(home, port, &urls, &admin_token, &state.library_name, bind)?;
     let _ = write_private(&home.join(PORT_FILE), format!("{port}\n").as_bytes());
-    eprintln!("albumen-mcp: library server on port {port}");
+    if options.browser {
+        eprintln!("albumen browse: listening on 127.0.0.1:{port}");
+    } else {
+        eprintln!("albumen-mcp: library server on port {port}");
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&shutdown);
+    if options.browser {
+        let library = library.to_path_buf();
+        let catalog_flag = Arc::clone(&shutdown);
+        thread::spawn(move || browser_catalog_loop(library, catalog_flag));
+    }
     if geo_backfill_enabled() {
         let library = library.to_path_buf();
         let home = home.to_path_buf();
@@ -243,7 +302,30 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         albums_cache: Mutex::new(None),
         smart_cache: Mutex::new(None),
         smart_match_cache: Mutex::new(None),
+        session_token: options.session_token.clone(),
+        browser: options.browser,
+        browse_cache: Mutex::new(BrowseCache::empty()),
     }))
+}
+
+struct BrowseCache {
+    events_key: String,
+    events_body: Vec<u8>,
+    member_key: String,
+    member_id: String,
+    member_paths: Arc<Vec<String>>,
+}
+
+impl BrowseCache {
+    fn empty() -> Self {
+        Self {
+            events_key: String::new(),
+            events_body: Vec::new(),
+            member_key: String::new(),
+            member_id: String::new(),
+            member_paths: Arc::new(Vec::new()),
+        }
+    }
 }
 
 struct State {
@@ -265,6 +347,9 @@ struct State {
     albums_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
     smart_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
     smart_match_cache: Mutex<Option<(SmartMatchKey, Arc<Vec<u8>>)>>,
+    session_token: String,
+    browser: bool,
+    browse_cache: Mutex<BrowseCache>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -497,6 +582,14 @@ fn dispatch(
     }
     let route = path.trim_end_matches('/');
     let route = if route.is_empty() { "/" } else { route };
+    if state.browser {
+        if !is_loopback(peer) || !crate::browser::host_is_local(header_value(headers, "host")) {
+            return fail(403, "this browser listens on this computer");
+        }
+        if let Some(out) = browser_asset(method, route, headers, state) {
+            return out;
+        }
+    }
     match route {
         "/v1/admin/pairing" | "/v1/admin/devices" | "/v1/admin/revoke" => {
             if !is_loopback(peer) {
@@ -541,6 +634,12 @@ fn dispatch(
         | "/v1/albums"
         | "/v1/smart-albums"
         | "/v1/smart-albums/matches" => {
+            let authed = if state.browser {
+                Some(inject_access_token(headers, query))
+            } else {
+                None
+            };
+            let headers = authed.as_deref().unwrap_or(headers);
             let device = match require_device(headers, state) {
                 Ok(device) => device,
                 Err(()) => return unauthorized(),
@@ -584,7 +683,7 @@ fn dispatch_library(
         ("/v1/sidecars", "GET") => sidecars(query, state),
         ("/v1/annotations", "GET") => annotations_get(state),
         ("/v1/annotations", "POST") => annotations_post(body, state),
-        ("/v1/events", "GET") => events_get(state),
+        ("/v1/events", "GET") => events_get(query, state),
         ("/v1/events", "POST") => events_post(body, state),
         ("/v1/albums", "GET") => albums_get(state),
         ("/v1/albums", "POST") => albums_post(body, state),
@@ -865,7 +964,9 @@ fn catalog(state: &State) -> Out {
     }
     let header = json!({
         "v": 1,
-        "library": crate::library_scan::library_identity(&state.library),
+        "library": crate::browser::simplified_path(&crate::library_scan::library_identity(
+            &state.library
+        )),
         "count": 0,
     });
     let mut text = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
@@ -1116,33 +1217,315 @@ fn photos_get(query: &str, state: &State) -> Out {
         Ok(pairs) => pairs,
         Err(()) => return fail(400, "photos need a media_type"),
     };
-    let slug = pairs
-        .iter()
-        .find(|(key, _)| key == "media_type")
-        .map(|(_, value)| value.as_str())
-        .unwrap_or("");
-    if slug.is_empty() {
-        return fail(400, "photos need a media_type");
+    let slug = query_param(&pairs, "media_type").unwrap_or_default();
+    let cursor = query_usize(&pairs, "cursor").unwrap_or(0);
+    let limit = query_usize(&pairs, "limit").unwrap_or(200);
+    if !slug.is_empty() {
+        return match crate::media_kind::collection(
+            &catalog_path(&state.home, &state.library),
+            &slug,
+            cursor,
+            limit,
+        ) {
+            Ok(value) => json_out(200, value),
+            Err(err) => fail(400, &err),
+        };
     }
-    let cursor = pairs
-        .iter()
-        .find(|(key, _)| key == "cursor")
-        .and_then(|(_, value)| value.parse().ok())
-        .unwrap_or(0usize);
-    let limit = pairs
-        .iter()
-        .find(|(key, _)| key == "limit")
-        .and_then(|(_, value)| value.parse().ok())
-        .unwrap_or(200usize);
-    match crate::media_kind::collection(
-        &catalog_path(&state.home, &state.library),
-        slug,
-        cursor,
-        limit,
-    ) {
-        Ok(value) => json_out(200, value),
-        Err(err) => fail(400, &err),
+    if let Some(event) = query_param(&pairs, "event").filter(|id| !id.is_empty()) {
+        return event_page(state, &event, cursor, limit);
     }
+    let scope = query_param(&pairs, "scope").unwrap_or_default();
+    let day = query_param(&pairs, "day").unwrap_or_default();
+    if scope == "all" || !day.is_empty() {
+        let catalog = catalog_path(&state.home, &state.library);
+        return match crate::media_kind::catalog_page(&catalog, cursor, limit, |row| {
+            day.is_empty() || row.get("day").and_then(Value::as_str).unwrap_or("") == day
+        }) {
+            Ok(value) => json_out(200, value),
+            Err(err) => fail(400, &err),
+        };
+    }
+    fail(400, "photos need a media_type")
+}
+
+fn query_param(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+fn query_usize(pairs: &[(String, String)], key: &str) -> Option<usize> {
+    query_param(pairs, key).and_then(|value| value.parse().ok())
+}
+
+fn browser_asset(
+    method: &str,
+    route: &str,
+    headers: &[(String, String)],
+    state: &State,
+) -> Option<Out> {
+    if method != "GET" && method != "HEAD" {
+        return None;
+    }
+    if route == "/browse/status" {
+        if require_device(headers, state).is_err() {
+            return Some(unauthorized());
+        }
+        return Some(json_out(
+            200,
+            json!({
+                "ready": true,
+                "name": state.library_name,
+            }),
+        ));
+    }
+    if route == "/favicon.ico" {
+        return Some(Out {
+            status: 204,
+            content_type: "image/x-icon",
+            extra: Vec::new(),
+            omit_body: true,
+            body: OutBody::Bytes(Vec::new()),
+        });
+    }
+    let (content_type, body, cookie) = match route {
+        "/" | "/index.html" => (
+            "text/html; charset=utf-8",
+            crate::browser::page(&state.session_token),
+            true,
+        ),
+        "/browse.css" => (
+            "text/css; charset=utf-8",
+            crate::browser::STYLES.as_bytes().to_vec(),
+            false,
+        ),
+        "/browse.js" => (
+            "text/javascript; charset=utf-8",
+            crate::browser::SCRIPT.as_bytes().to_vec(),
+            false,
+        ),
+        _ => return None,
+    };
+    let mut extra = Vec::new();
+    if cookie && crate::browser::cookie_safe(&state.session_token) {
+        extra.push(crate::browser::cookie_header(&state.session_token));
+    }
+    Some(Out {
+        status: 200,
+        content_type,
+        extra,
+        omit_body: method == "HEAD",
+        body: OutBody::Bytes(body),
+    })
+}
+
+fn inject_access_token(headers: &[(String, String)], query: &str) -> Vec<(String, String)> {
+    if bearer_token(headers).is_some() || cookie_token(headers).is_some() {
+        return headers.to_vec();
+    }
+    let Ok(pairs) = parse_query(query) else {
+        return headers.to_vec();
+    };
+    let Some(token) = query_param(&pairs, "access_token") else {
+        return headers.to_vec();
+    };
+    if token.is_empty() || token.len() > TOKEN_LIMIT {
+        return headers.to_vec();
+    }
+    let mut headers = headers.to_vec();
+    headers.push(("authorization".to_string(), format!("Bearer {token}")));
+    headers
+}
+
+fn browser_catalog_loop(library: PathBuf, shutdown: Arc<AtomicBool>) {
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = crate::library_scan::scan(&library, None);
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let catalog = crate::library_scan::catalog_file(&library);
+    let _ = crate::media_kind::enrich(&library, &catalog, &shutdown);
+}
+
+fn events_layout(state: &State) -> Out {
+    let key = browse_cache_key(state);
+    {
+        let cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if cache.events_key == key && !cache.events_body.is_empty() {
+            return plain(200, "application/json", cache.events_body.clone());
+        }
+    }
+    let body = build_events_body(state);
+    {
+        let mut cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cache.events_key = key;
+        cache.events_body = body.clone();
+    }
+    plain(200, "application/json", body)
+}
+
+fn event_page(state: &State, id: &str, cursor: usize, limit: usize) -> Out {
+    let paths = match event_member_paths(state, id) {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return fail(404, "unknown event"),
+        Err(err) => return fail(400, &err),
+    };
+    let limit = limit.clamp(1, 2000);
+    let start = cursor.min(paths.len());
+    let end = start.saturating_add(limit).min(paths.len());
+    let photos: Vec<Value> = paths[start..end]
+        .iter()
+        .map(|path| {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+            json!({
+                "path": path,
+                "name": name,
+                "day": "",
+                "mtime": 0,
+                "kind": crate::media_kind::kind_for(name),
+                "media_types": [],
+            })
+        })
+        .collect();
+    json_out(
+        200,
+        json!({
+            "count": paths.len(),
+            "cursor": cursor,
+            "photos": photos,
+        }),
+    )
+}
+
+fn event_member_paths(state: &State, id: &str) -> Result<Option<Arc<Vec<String>>>, String> {
+    let key = browse_cache_key(state);
+    {
+        let cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if cache.member_key == key && cache.member_id == id {
+            return Ok(Some(Arc::clone(&cache.member_paths)));
+        }
+    }
+    let Some(paths) = laid_member_paths(state, id)? else {
+        return Ok(None);
+    };
+    let paths = Arc::new(paths);
+    {
+        let mut cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cache.member_key = key;
+        cache.member_id = id.to_string();
+        cache.member_paths = Arc::clone(&paths);
+    }
+    Ok(Some(paths))
+}
+
+fn laid_member_paths(state: &State, id: &str) -> Result<Option<Vec<String>>, String> {
+    let (rows, laid) = lay_events(state)?;
+    let Some(event) = laid.into_iter().find(|event| event.id == id) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        event
+            .photos
+            .iter()
+            .filter_map(|index| rows.get(*index as usize).map(|row| row.path.clone()))
+            .collect(),
+    ))
+}
+
+fn build_events_body(state: &State) -> Vec<u8> {
+    let Ok((rows, laid)) = lay_events(state) else {
+        return b"{\"events\":[]}".to_vec();
+    };
+    let events: Vec<Value> = laid
+        .iter()
+        .map(|event| {
+            let cover = event
+                .photos
+                .first()
+                .and_then(|index| rows.get(*index as usize))
+                .map(|row| row.path.clone())
+                .unwrap_or_default();
+            json!({
+                "id": event.id,
+                "day": event.day,
+                "title": event.title,
+                "count": event.photos.len(),
+                "cover": cover,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&json!({"events": events})).unwrap_or_else(|_| b"{\"events\":[]}".to_vec())
+}
+
+struct CatalogRow {
+    path: String,
+    day: String,
+    mtime: i64,
+}
+
+fn lay_events(state: &State) -> Result<(Vec<CatalogRow>, Vec<crate::organize::LaidEvent>), String> {
+    let doc = crate::organize::load_events(&state.home, &state.library)?;
+    let catalog = catalog_path(&state.home, &state.library);
+    let mut rows = Vec::new();
+    crate::media_kind::visit_catalog(&catalog, |value| {
+        let Some(path) = value.get("path").and_then(Value::as_str) else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        rows.push(CatalogRow {
+            path: path.to_string(),
+            day: value
+                .get("day")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            mtime: value.get("mtime").and_then(Value::as_i64).unwrap_or(0),
+        });
+    })?;
+    let seeds: Vec<crate::organize::PhotoSeed<'_>> = rows
+        .iter()
+        .map(|row| crate::organize::PhotoSeed {
+            id: &row.path,
+            day: &row.day,
+            sort_key: row.mtime,
+        })
+        .collect();
+    let laid = crate::organize::layout_events(&seeds, &doc);
+    Ok((rows, laid))
+}
+
+fn browse_cache_key(state: &State) -> String {
+    let catalog = catalog_path(&state.home, &state.library);
+    let events = crate::organize::events_path(&state.home, &state.library)
+        .unwrap_or_else(|_| PathBuf::new());
+    format!("{}|{}", stamp_token(&catalog), stamp_token(&events))
+}
+
+fn stamp_token(path: &Path) -> String {
+    let stamp = crate::organize::file_stamp(path);
+    let modified = stamp
+        .modified
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{modified}", stamp.len)
 }
 
 fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
@@ -1185,7 +1568,14 @@ const EMPTY_EVENTS: &[u8] = b"{\"version\":1,\"next\":1,\"ops\":[]}\n";
 const EMPTY_ALBUMS: &[u8] = b"{\"version\":1,\"next\":1,\"albums\":[]}\n";
 const EMPTY_SMART: &[u8] = b"{\"version\":1,\"next\":1,\"albums\":[]}\n";
 
-fn events_get(state: &State) -> Out {
+fn events_get(query: &str, state: &State) -> Out {
+    let layout = parse_query(query)
+        .ok()
+        .and_then(|pairs| query_param(&pairs, "layout"))
+        .is_some_and(|value| value == "1");
+    if layout {
+        return events_layout(state);
+    }
     let Ok(path) = crate::organize::events_path(&state.home, &state.library) else {
         return fail(
             400,
@@ -1624,9 +2014,12 @@ fn require_admin(headers: &[(String, String)], state: &State) -> Result<(), ()> 
 }
 
 fn require_device(headers: &[(String, String)], state: &State) -> Result<Device, ()> {
-    let Some(token) = bearer_token(headers) else {
+    let Some(token) = bearer_token(headers).or_else(|| cookie_token(headers)) else {
         return Err(());
     };
+    if state.browser && !state.session_token.is_empty() && const_eq(&state.session_token, &token) {
+        return Ok(session_viewer());
+    }
     let hash = sha256_hex(&token);
     let records = lock(&state.records);
     for device in &records.devices {
@@ -1909,7 +2302,7 @@ fn dispatch_devices(
 
 fn devices_get(state: &State) -> Out {
     let host = crate::roles::load_profile(&state.home);
-    let library = state.library.display().to_string();
+    let library = crate::browser::simplified_path(&state.library.display().to_string());
     let records = lock(&state.records);
     let devices: Vec<Value> = records
         .devices
@@ -2337,12 +2730,13 @@ fn write_status(
     urls: &[String],
     admin_token: &str,
     library_name: &str,
+    bind: &str,
 ) -> Result<(), String> {
     let body = json!({
         "status": "running",
         "pid": std::process::id(),
         "port": port,
-        "bind": "0.0.0.0",
+        "bind": bind,
         "urls": urls,
         "library_name": library_name,
         "admin_token": admin_token,
@@ -2372,9 +2766,14 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn bind_listener(port: Option<u16>) -> Result<TcpListener, String> {
+fn bind_listener(port: Option<u16>, loopback: bool) -> Result<TcpListener, String> {
+    let ip = if loopback {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
     if let Some(port) = port {
-        let addr = SocketAddr::from((Ipv4Addr::UNSPECIFIED, port));
+        let addr = SocketAddr::from((ip, port));
         // The previous listener can still own the port for a moment after it
         // closes. Wait briefly before choosing a new port, so a paired iPhone
         // keeps the address it already stored.
@@ -2389,7 +2788,7 @@ fn bind_listener(port: Option<u16>) -> Result<TcpListener, String> {
             }
         }
     }
-    TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))).map_err(|err| err.to_string())
+    TcpListener::bind(SocketAddr::from((ip, 0))).map_err(|err| err.to_string())
 }
 
 fn addr_in_use(err: &std::io::Error) -> bool {
@@ -2656,6 +3055,7 @@ fn write_head(
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         206 => "Partial Content",
         400 => "Bad Request",
         401 => "Unauthorized",
@@ -2696,6 +3096,40 @@ fn const_eq(left: &str, right: &str) -> bool {
         diff |= usize::from(left_byte ^ right_byte);
     }
     diff == 0
+}
+
+fn cookie_token(headers: &[(String, String)]) -> Option<String> {
+    let raw = header_value(headers, "cookie")?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        let Some(value) = part.strip_prefix("albumen_session=") else {
+            continue;
+        };
+        if value.is_empty() || value.len() > TOKEN_LIMIT {
+            return None;
+        }
+        return Some(value.to_string());
+    }
+    None
+}
+
+fn session_viewer() -> Device {
+    Device {
+        id: "local-browser".to_string(),
+        name: "This computer".to_string(),
+        created: String::new(),
+        token_hash: String::new(),
+        roles: crate::roles::DeviceRoles {
+            archive: false,
+            source: false,
+            viewer: true,
+        },
+        device_type: "desktop".to_string(),
+        archive_directory: None,
+        source_directory: None,
+        client_id: None,
+        last_seen: String::new(),
+    }
 }
 
 fn bearer_token(headers: &[(String, String)]) -> Option<String> {

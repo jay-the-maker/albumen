@@ -2,7 +2,7 @@
 
 //! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
 //! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, `albumen family`,
-//! and `albumen compare-import`.
+//! `albumen compare-import`, and `albumen browse`.
 //!
 //! Export is `copy_verify` across a library. It does not modify sources and
 //! it does not overwrite a destination that differs. Without `--apply` or
@@ -25,6 +25,7 @@ use albumen_ingest::{
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
+mod browse;
 mod family;
 mod gui;
 mod receive;
@@ -33,7 +34,7 @@ mod receive;
 #[command(
     name = "albumen",
     version,
-    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, and a read-only import comparison. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing."
+    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, a read-only import comparison, and a browser for the library on this computer. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing. browse listens on 127.0.0.1."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -234,6 +235,23 @@ enum Command {
         /// Open the page in a browser.
         #[arg(long)]
         open: bool,
+    },
+    /// Open the library in the browser on this computer.
+    ///
+    /// Listens on 127.0.0.1. A per-session token stays on this machine.
+    /// The page is embedded in this binary. Albumen writes its own files
+    /// in the data folder and leaves the photo folder as it is.
+    Browse {
+        /// Photo folder. When omitted, the folder remembered in the data
+        /// folder is used. When none is remembered, the page asks for one.
+        #[arg(long)]
+        library: Option<PathBuf>,
+        /// Port. 0 picks a free port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the address and leave the browser closed.
+        #[arg(long)]
+        no_open: bool,
     },
 }
 
@@ -446,6 +464,11 @@ fn run() -> Result<(), IngestError> {
             execute,
             open,
         } => gui::run(library, port, apply || execute, open),
+        Command::Browse {
+            library,
+            port,
+            no_open,
+        } => browse::run(library, port, !no_open),
     }
 }
 

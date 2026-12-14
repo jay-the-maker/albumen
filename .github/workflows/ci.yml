@@ -118,6 +118,11 @@ jobs:
         shell: bash
         run: cargo fmt --all -- --check
 
+      - name: Build the desktop library browser
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo build --locked -p albumen --bin albumen
+
       - name: Clippy
         shell: bash
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -911,3 +916,45 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'scripts\quickstart.ps1') | Tee-Object -FilePath $out
           if (-not (Select-String -Path $out -Pattern '^verified: ' -Quiet)) { throw 'SHA-256 verification did not print' }
           if (-not (Select-String -Path $out -Pattern '^source unchanged$' -Quiet)) { throw 'source was not reported unchanged' }
+
+  desktop-browser:
+    name: desktop library browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Build albumen
+        run: cargo build --locked -p albumen --bin albumen
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Playwright
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm init -y
+          npm install playwright@1.66.0
+          npx playwright install --with-deps chromium
+
+      - name: Open the library grid
+        env:
+          ALBUMEN_BIN: ${{ github.workspace }}/target/debug/albumen
+          SCREENSHOT_DIR: ${{ github.workspace }}/browse-screenshots
+        run: |
+          cp scripts/browse-smoke.mjs "$RUNNER_TEMP/browse-smoke.mjs"
+          cd "$RUNNER_TEMP"
+          node browse-smoke.mjs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-browser-screenshots
+          path: browse-screenshots/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -95,7 +95,10 @@ pub fn remember_library(library: &Path) -> Result<(), String> {
         return Err("library path is empty".to_string());
     }
     let data = import::data_folder(library)?;
-    let text = format!("{}\n", library.display());
+    let text = format!(
+        "{}\n",
+        crate::browser::simplified_path(&library.display().to_string())
+    );
     write_text(&data.join("library-path.txt"), &text)
 }
 
