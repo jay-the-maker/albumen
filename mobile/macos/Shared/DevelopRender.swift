@@ -551,7 +551,10 @@ private struct Bitmap {
         return Bitmap(width: image.width, height: image.height, rgba: rgba)
     }
 
-    /// Draws into a buffer whose first row is the top, matching `copy`.
+    /// Scales into a buffer whose first row is the top, matching `copy`.
+    /// The context origin is the bottom left, and drawing the image upright
+    /// puts its top row in the first bytes. A vertical flip would turn the
+    /// preview upside down.
     private static func draw(_ image: CGImage, width: Int, height: Int) -> Bitmap? {
         guard width > 0, height > 0 else { return nil }
         var rgba = [UInt8](repeating: 0, count: width * height * 4)
@@ -568,8 +571,6 @@ private struct Bitmap {
                   )
             else { return false }
             context.interpolationQuality = .none
-            context.translateBy(x: 0, y: CGFloat(height))
-            context.scaleBy(x: 1, y: -1)
             context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
