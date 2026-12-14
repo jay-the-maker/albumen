@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import CoreGraphics
-import CryptoKit
 import Foundation
 import ImageIO
-import UniformTypeIdentifiers
 
 /// At most four thumbnail decodes run at once. A second request for the same
 /// photo waits for the one already in flight.
@@ -201,14 +199,7 @@ final class ThumbnailStore: ObservableObject {
     }
 
     nonisolated private static func fileThumbnail(url: URL) -> CGImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 480,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        FileThumbnail.make(url: url)?.image
     }
 
     nonisolated private static func fileFull(url: URL) -> CGImage? {
@@ -216,28 +207,13 @@ final class ThumbnailStore: ObservableObject {
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
-    nonisolated private static func cacheURL(id: String) -> URL? {
-        guard let dir = try? AlbumenDataFolder.thumbs() else { return nil }
-        return dir.appendingPathComponent(key(id) + ".jpg")
-    }
-
     nonisolated private static func readCache(id: String) -> CGImage? {
-        guard let url = cacheURL(id: id),
-              let source = CGImageSourceCreateWithURL(url as CFURL, nil)
-        else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        guard let root = try? AlbumenDataFolder.root() else { return nil }
+        return ThumbDiskCache.read(dataRoot: root, id: id)
     }
 
     nonisolated private static func writeCache(id: String, image: CGImage) {
-        guard let url = cacheURL(id: id),
-              let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
-        else { return }
-        let props = [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
-        CGImageDestinationAddImage(dest, image, props)
-        CGImageDestinationFinalize(dest)
-    }
-
-    nonisolated private static func key(_ id: String) -> String {
-        SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        ThumbDiskCache.write(image, dataRoot: root, libraryPath: nil, id: id)
     }
 }

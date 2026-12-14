@@ -1670,6 +1670,8 @@ struct SpatialStage: View {
 struct PhotoViewer: View {
     @ObservedObject var model: LibraryModel
     @State private var full: CGImage?
+    @State private var edited: CGImage?
+    @State private var showOriginal = false
     @State private var showInfo = false
     @State private var report: SidecarReport?
 
@@ -1693,6 +1695,15 @@ struct PhotoViewer: View {
                         }
                         .buttonStyle(.bordered)
                         .help("Info")
+                        if edited != nil {
+                            Button(showOriginal ? "Show edit" : "Show original") {
+                                showOriginal.toggle()
+                            }
+                            .buttonStyle(.bordered)
+                            .help(showOriginal
+                                ? "Show the crop and rotation from the sidecar"
+                                : "Show the untouched original")
+                        }
                         markControls(current)
                     }
                     Spacer()
@@ -1707,6 +1718,13 @@ struct PhotoViewer: View {
                     Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
                         .font(.callout)
                         .foregroundStyle(AlbumenTheme.ink)
+                    if edited != nil {
+                        Text(showOriginal
+                            ? "Untouched original. The file was not changed."
+                            : "Edit from the sidecar. The original file is unchanged.")
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
                 }
             }
             .padding(16)
@@ -1732,6 +1750,8 @@ struct PhotoViewer: View {
         }
         .task(id: model.viewer?.id) {
             full = nil
+            edited = nil
+            showOriginal = false
             report = nil
             guard let current = model.viewer else { return }
             if MediaKind.kind(of: current) != "video", MediaKind.kind(of: current) != "model3d",
@@ -1739,6 +1759,9 @@ struct PhotoViewer: View {
                 full = await model.thumbs.fullImage(current)
             }
             report = await model.sidecarReport(for: current)
+            if let full, let report, model.viewer?.id == current.id {
+                edited = await model.renderedEdit(photo: current, report: report, original: full)
+            }
         }
         .sheet(isPresented: $showInfo) {
             if let current = model.viewer {
@@ -1757,8 +1780,8 @@ struct PhotoViewer: View {
             LibraryPlayer(source: source)
                 .id(current.id)
                 .padding(.horizontal, 24)
-        } else if let full {
-            PlatformImage.view(full)
+        } else if let displayImage {
+            PlatformImage.view(displayImage)
                 .resizable()
                 .scaledToFit()
                 .padding(.horizontal, 48)
@@ -1770,6 +1793,11 @@ struct PhotoViewer: View {
         } else {
             ProgressView()
         }
+    }
+
+    private var displayImage: CGImage? {
+        if showOriginal { return full }
+        return edited ?? full
     }
 
     private func markControls(_ photo: LibraryPhoto) -> some View {
@@ -2446,6 +2474,10 @@ struct PhotoInspector: View {
                     Text("Sidecars")
                         .font(.headline)
                         .foregroundStyle(AlbumenTheme.ink)
+                    if let report, DevelopAdjustments.combining(report.sidecars).reproducible {
+                        Text("A sidecar describes a crop or rotation. The viewer shows that edit and leaves the original unchanged.")
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
                     if let report, report.sidecars.isEmpty {
                         Text("No sidecar is beside this photo.")
                             .foregroundStyle(AlbumenTheme.mute)
@@ -2503,7 +2535,10 @@ struct PhotoInspector: View {
             Text("\(sidecar.kind) · \(sidecar.sizeBytes) bytes")
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
-            Text(sidecar.sha256)
+            Text("SHA-256")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            Text(sidecar.sha256.isEmpty ? "—" : sidecar.sha256)
                 .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(AlbumenTheme.ink)
                 .textSelection(.enabled)
