@@ -31,8 +31,10 @@ final class DevelopRenderTests: XCTestCase {
     }
 
     func testScaledPreviewKeepsTheTopRow() throws {
+        // Half the height, not one row. A 8-by-4 to 4-by-2 nearest sample
+        // reads source rows 1 and 3, so a single top row is skipped.
         let tall = image(width: 8, height: 4) { _, y in
-            y == 0 ? (220, 0, 0) : (0, 180, 0)
+            y < 2 ? (220, 0, 0) : (0, 220, 0)
         }
         let scaled = try XCTUnwrap(DevelopRender.image(tall, adjustments: DevelopAdjustments(), maxPixel: 4))
         XCTAssertEqual(scaled.width, 4)
