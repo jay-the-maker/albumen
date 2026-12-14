@@ -21,6 +21,7 @@ let package = Package(
                 "BrowserState.swift",
                 "CaptureDate.swift",
                 "DataFolder.swift",
+                "DevelopRender.swift",
                 "DeviceRoles.swift",
                 "LanLibrary.swift",
                 "LibraryCatalogBuilder.swift",

@@ -13,6 +13,7 @@
 		B20000000000000000000004 /* FolderLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* FolderLibrary.swift */; };
 		B20000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
 		B2000000000000000000001C /* FileThumbnail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001C /* FileThumbnail.swift */; };
+		B2000000000000000000001D /* DevelopRender.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001D /* DevelopRender.swift */; };
 		B20000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
 		B20000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
 		B2000000000000000000000D /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000D /* BrowserState.swift */; };
@@ -37,6 +38,7 @@
 		B30000000000000000000004 /* FolderLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* FolderLibrary.swift */; };
 		B30000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
 		B3000000000000000000001C /* FileThumbnail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001C /* FileThumbnail.swift */; };
+		B3000000000000000000001D /* DevelopRender.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001D /* DevelopRender.swift */; };
 		B30000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
 		B30000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
 		B3000000000000000000000D /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000D /* BrowserState.swift */; };
@@ -67,6 +69,7 @@
 		F10000000000000000000004 /* FolderLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderLibrary.swift; sourceTree = "<group>"; };
 		F10000000000000000000005 /* ThumbnailStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailStore.swift; sourceTree = "<group>"; };
 		F1000000000000000000001C /* FileThumbnail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileThumbnail.swift; sourceTree = "<group>"; };
+		F1000000000000000000001D /* DevelopRender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevelopRender.swift; sourceTree = "<group>"; };
 		F10000000000000000000006 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
 		F10000000000000000000007 /* LibraryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryViews.swift; sourceTree = "<group>"; };
 		F1000000000000000000000D /* BrowserState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserState.swift; sourceTree = "<group>"; };
@@ -142,6 +145,7 @@
 				F10000000000000000000004 /* FolderLibrary.swift */,
 				F10000000000000000000005 /* ThumbnailStore.swift */,
 				F1000000000000000000001C /* FileThumbnail.swift */,
+				F1000000000000000000001D /* DevelopRender.swift */,
 				F10000000000000000000006 /* LibraryModel.swift */,
 				F10000000000000000000007 /* LibraryViews.swift */,
 				F10000000000000000000008 /* PrivacyInfo.xcprivacy */,
@@ -295,6 +299,7 @@
 				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
 				B2000000000000000000001C /* FileThumbnail.swift in Sources */,
+				B2000000000000000000001D /* DevelopRender.swift in Sources */,
 				B20000000000000000000006 /* LibraryModel.swift in Sources */,
 				B20000000000000000000007 /* LibraryViews.swift in Sources */,
 				B20000000000000000000008 /* AlbumenMacApp.swift in Sources */,
@@ -325,6 +330,7 @@
 				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,
 				B3000000000000000000001C /* FileThumbnail.swift in Sources */,
+				B3000000000000000000001D /* DevelopRender.swift in Sources */,
 				B30000000000000000000006 /* LibraryModel.swift in Sources */,
 				B30000000000000000000007 /* LibraryViews.swift in Sources */,
 				B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */,

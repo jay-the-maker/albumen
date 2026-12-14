@@ -129,6 +129,45 @@ final class LibraryModel: ObservableObject {
         return SidecarReport.decode(data)
     }
 
+    /// A viewing render of a sidecar crop or rotation. The original and the
+    /// sidecar are only read. The JPEG cache stays in the data folder.
+    func renderedEdit(photo: LibraryPhoto, report: SidecarReport, original: CGImage) async -> CGImage? {
+        let adjustments = DevelopAdjustments.combining(report.sidecars)
+        guard adjustments.reproducible else { return nil }
+        let digest = DevelopAdjustments.digest(of: report.sidecars)
+        let photoID = photo.id
+        #if os(macOS)
+        let libraryPath = libraryURL?.path ?? ""
+        #else
+        let libraryPath = pairedMac?.libraryName ?? ""
+        #endif
+        let box = DevelopImageBox(original)
+        let rendered = await Task.detached(priority: .userInitiated) { () -> DevelopImageBox? in
+            if let root = try? AlbumenDataFolder.root(),
+               let cached = DevelopCache.read(
+                   dataRoot: root,
+                   libraryPath: libraryPath,
+                   photoID: photoID,
+                   digest: digest
+               )
+            {
+                return DevelopImageBox(cached)
+            }
+            guard let image = DevelopRender.image(box.image, adjustments: adjustments) else { return nil }
+            if let root = try? AlbumenDataFolder.root() {
+                DevelopCache.write(
+                    image,
+                    dataRoot: root,
+                    libraryPath: libraryPath,
+                    photoID: photoID,
+                    digest: digest
+                )
+            }
+            return DevelopImageBox(image)
+        }.value
+        return rendered?.image
+    }
+
     private func replaceMarks(_ loaded: [String: PhotoMark]) {
         guard loaded != annotations else { return }
         annotations = loaded
