@@ -50,6 +50,7 @@ final class LanContractTests: XCTestCase {
     func testAnnotationsOriginalsPairingAndDevices() throws {
         let marks = AnnotationStore.decodeItems(try data("annotations.response.json"))
         XCTAssertEqual(marks["2020/a.jpg"]?.favorite, true)
+        XCTAssertEqual(marks["2020/a.jpg"]?.flagged, false)
         XCTAssertEqual(marks["2020/a.jpg"]?.rating, 4)
         XCTAssertEqual(marks["2020/a.jpg"]?.updated, "2026-01-02T03:04:05Z")
 

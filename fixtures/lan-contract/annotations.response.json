@@ -2,6 +2,7 @@
   "items": {
     "2020/a.jpg": {
       "favorite": true,
+      "flagged": false,
       "rating": 4,
       "updated": "2026-01-02T03:04:05Z"
     }
