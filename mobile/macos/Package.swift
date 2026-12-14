@@ -29,6 +29,7 @@ let package = Package(
                 "LibrarySearch.swift",
                 "MediaKind.swift",
                 "MediaPlayback.swift",
+                "OfflineLibrary.swift",
                 "PeoplePetsIndexer.swift",
                 "PlaceCluster.swift",
                 "VisionCluster.swift",

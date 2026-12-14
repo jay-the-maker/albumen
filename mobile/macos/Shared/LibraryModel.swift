@@ -23,6 +23,11 @@ final class LibraryModel: ObservableObject {
     @Published var busy = false
     @Published var macUnreachable = false
     @Published var macNeedsPairing = false
+    @Published var connectionPill = ""
+    @Published var showConnectionDetail = false
+    @Published var linkState: LibraryPresence = .starting
+    @Published var savedPreviewBytes = 0
+    @Published var cachedOriginals: Set<String> = []
     @Published var viewingPaused = false
     @Published var searchText = ""
     @Published var favoritesOnly = false
@@ -55,8 +60,38 @@ final class LibraryModel: ObservableObject {
     let thumbs = ThumbnailStore()
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
+    private var remoteSeen = -1
+    private var latestCatalog = ""
+    private var reach = ReconnectMachine()
+    private var wakeRequested = false
+    private(set) var browsingPhonePhotos = false
     private var pairedMac: PairedMac?
     var pairedDevice: PairedMac? { pairedMac }
+
+    var savedPreviewLabel: String { ByteCountText.line(savedPreviewBytes) }
+
+    func previewOnly(_ photo: LibraryPhoto) -> Bool {
+        guard photo.fileURL == nil, photo.assetLocalID == nil else { return false }
+        guard linkState == .showingCache || linkState == .connecting else { return false }
+        return !cachedOriginals.contains(photo.id)
+    }
+
+    func bootReach(paired: Bool, hasCache: Bool) {
+        applyReach(reach.launch(paired: paired, hasCache: hasCache))
+    }
+
+    func wakeReach() {
+        wakeRequested = true
+        applyReach(reach.wake())
+    }
+
+    func consumeWake() -> Bool {
+        let value = wakeRequested
+        wakeRequested = false
+        return value
+    }
+
+    var reachDelay: Double { reach.delaySeconds }
 
     func isFavorite(_ photo: LibraryPhoto) -> Bool {
         annotations[photo.id]?.favorite == true
@@ -101,6 +136,7 @@ final class LibraryModel: ObservableObject {
               let http = response as? HTTPURLResponse, http.statusCode == 200
         else { return }
         replaceMarks(AnnotationDecoder.items(from: data))
+        reapplyQueuedAnnotations()
     }
 
     func sidecarReport(for photo: LibraryPhoto) async -> SidecarReport? {
@@ -144,23 +180,38 @@ final class LibraryModel: ObservableObject {
 
     private func writeMark(_ photo: LibraryPhoto, favorite: Bool?, rating: Int?, flagged: Bool?) async {
         if let paired = pairedMac, photo.fileURL == nil {
-            guard let request = RemoteLibraryRequest.updateAnnotation(
+            let edit = OfflineEdit.annotation(
+                path: photo.id,
+                favorite: favorite,
+                rating: rating,
+                flagged: flagged,
+                updatedAtMs: OfflineEditQueue.nowMs()
+            )
+            if linkState != .showingCache,
+               let request = RemoteLibraryRequest.updateAnnotation(
                 base: paired.baseURL,
                 token: paired.token,
                 path: photo.id,
                 favorite: favorite,
                 rating: rating,
                 flagged: flagged
-            ) else { return }
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  let record = AnnotationDecoder.record(from: data)
-            else {
-                status = "Albumen could not save that mark in its data folder."
+               ),
+               let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse, http.statusCode == 200,
+               let record = AnnotationDecoder.record(from: data)
+            {
+                annotations[record.path] = record.mark
+                marksRevision += 1
+                acknowledge(edit.id)
                 return
             }
-            annotations[record.path] = record.mark
-            marksRevision += 1
+            applyMarkLocal(path: photo.id, favorite: favorite, rating: rating, flagged: flagged)
+            enqueue(edit)
+            status = ConnectionCopy.editSaved
+            if linkState == .online || linkState == .connecting {
+                noteUnreachable()
+                status = ConnectionCopy.editSaved
+            }
             return
         }
         let libraryPath = markLibraryPath(for: photo)
@@ -251,6 +302,7 @@ final class LibraryModel: ObservableObject {
             viewer = nil
         }
         pairedMac = nil
+        browsingPhonePhotos = true
         _ = remember(url)
         sourceLabel = url.path
         remoteGeneration += 1
@@ -877,50 +929,61 @@ final class LibraryModel: ObservableObject {
     func connectMac(_ paired: PairedMac) async {
         remoteGeneration += 1
         let generation = remoteGeneration
+        browsingPhonePhotos = false
+        let keep = !catalog.photos.isEmpty
+        if paired.baseURL != pairedMac?.baseURL {
+            remoteSeen = -1
+        }
         pairedMac = paired
-        thumbs.useRemote(base: paired.baseURL, token: paired.token)
+        thumbs.useRemote(base: paired.baseURL, token: paired.token, resetMemory: !keep)
         sourceLabel = paired.libraryName
         macUnreachable = false
         macNeedsPairing = false
-        busy = true
-        status = "Opening \(paired.libraryName)…"
-        session.switchLibrary(to: paired.baseURL)
-        storeCatalog(.empty)
-        annotations = [:]
-        openDay = nil
-        viewer = nil
-        var lastSeen = -1
+        if keep {
+            session.switchLibrary(to: paired.baseURL)
+            if linkState != .online {
+                connectionPill = ConnectionCopy.connecting
+                linkState = .showingCache
+            }
+        } else {
+            busy = true
+            status = "Opening \(paired.libraryName)…"
+            connectionPill = ConnectionCopy.looking
+            linkState = .connecting
+            session.switchLibrary(to: paired.baseURL)
+            storeCatalog(.empty)
+            annotations = [:]
+            openDay = nil
+            viewer = nil
+        }
+        var lastSeen = remoteSeen
         while generation == remoteGeneration && !Task.isCancelled {
             let info = await Self.fetchLibrary(paired)
             guard generation == remoteGeneration else { return }
             switch info {
             case .unauthorized:
-                busy = false
-                macNeedsPairing = true
-                macUnreachable = false
-                status = "This iPhone is no longer paired. Scan the code on your Mac to connect again."
+                noteNeedsPairing()
                 return
             case .unreachable:
-                markUnreachable()
+                noteUnreachable()
                 return
             case let .ready(library):
+                rememberHost(library.hostID)
                 let scanning = library.scanning
                 if !scanning || library.seen != lastSeen || catalog.photos.isEmpty {
                     switch await Self.fetchCatalog(paired) {
                     case .unauthorized:
-                        busy = false
-                        macNeedsPairing = true
-                        macUnreachable = false
-                        status = "This iPhone is no longer paired. Scan the code on your Mac to connect again."
+                        noteNeedsPairing()
                         return
                     case .unreachable:
-                        markUnreachable()
+                        noteUnreachable()
                         return
                     case .notViewer:
                         showViewerOff()
                         return
                     case let .ready(data):
                         let text = String(data: data, encoding: .utf8) ?? ""
+                        latestCatalog = text
                         let snapshot = await Task.detached(priority: .userInitiated) {
                             LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text))
                         }.value
@@ -943,8 +1006,8 @@ final class LibraryModel: ObservableObject {
                 }
                 guard generation == remoteGeneration else { return }
                 let count = catalog.photos.count
-                        viewingPaused = false
-                        status = MacLibraryStatus.text(
+                viewingPaused = false
+                status = MacLibraryStatus.text(
                     libraryName: paired.libraryName,
                     photoCount: count,
                     scanning: scanning,
@@ -952,14 +1015,72 @@ final class LibraryModel: ObservableObject {
                 )
                 busy = scanning
                 lastSeen = library.seen
+                remoteSeen = library.seen
                 if !scanning {
+                    await flushQueuedEdits()
+                    guard generation == remoteGeneration else { return }
                     await reloadMarks()
                     await loadRemotePlaces(paired)
                     await loadRemotePeople(paired)
+                    await reloadOrganize()
+                    await archiveLibrary(paired)
+                    applyReach(reach.reached())
+                    refreshPreviewCacheSize()
                     return
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
             }
+        }
+    }
+
+    func showSaved(_ snapshot: SavedLibrarySnapshot, paired: PairedMac) {
+        pairedMac = paired
+        latestCatalog = snapshot.catalog
+        thumbs.useRemote(base: paired.baseURL, token: paired.token, resetMemory: false)
+        sourceLabel = snapshot.libraryName.isEmpty ? paired.libraryName : snapshot.libraryName
+        let photos = RemoteCatalog.photos(from: snapshot.catalog)
+        storeCatalog(LibraryCatalogBuilder.snapshot(of: photos))
+        eventDocument = OrganizeStore.decodeEvents(snapshot.events.data(using: .utf8))
+        albumBook = OrganizeStore.decodeAlbums(snapshot.albums.data(using: .utf8))
+        let smart = OrganizeStore.decodeSmart(snapshot.smartAlbums.data(using: .utf8))
+        if smart != smartBook {
+            smartBook = smart
+            scheduleSmart()
+        }
+        if let data = snapshot.places.data(using: .utf8) {
+            geoPoints = GeoPoint.places(from: data)
+        }
+        if let data = snapshot.people.data(using: .utf8) {
+            let file = PeopleStore.decode(data)
+            peopleClusters = file.clusters
+            rejectedMergePairs = Set(file.rejectedPairs)
+            peopleRevision += 1
+        }
+        if let data = snapshot.annotations.data(using: .utf8) {
+            replaceMarks(AnnotationDecoder.items(from: data))
+        }
+        session.switchLibrary(to: paired.baseURL)
+        session.showCached(catalog.photos.map(\.id))
+        macUnreachable = false
+        macNeedsPairing = false
+        busy = false
+        linkState = .showingCache
+        openDay = nil
+        viewer = nil
+        status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
+        scheduleArrange()
+        refreshPreviewCacheSize()
+    }
+
+    func retarget(baseURL: String) {
+        guard var current = pairedMac, current.baseURL != baseURL, !baseURL.isEmpty else { return }
+        current.baseURL = baseURL
+        pairedMac = current
+        remoteSeen = -1
+        remoteGeneration += 1
+        thumbs.useRemote(base: baseURL, token: current.token, resetMemory: false)
+        if let root = try? AlbumenDataFolder.root() {
+            try? PairingStore.save(current, directory: root)
         }
     }
 
@@ -1128,6 +1249,7 @@ final class LibraryModel: ObservableObject {
                     scheduleSmart()
                 }
             }
+            replayQueuedOrganize()
             return
         }
         let libraryPath = localLibraryPath()
@@ -1154,11 +1276,21 @@ final class LibraryModel: ObservableObject {
 
     func mergeEvents(_ ids: [String]) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/events", ["op": "merge", "sources": ids]) else {
-                status = "Albumen could not save that event edit in its data folder."
-                return
+            let key = "events:merge:" + ids.sorted().joined(separator: ",")
+            if let data = await deliverOrganize(
+                path: "/v1/events",
+                body: ["op": "merge", "sources": ids],
+                key: key,
+                applyLocal: {
+                    var document = self.eventDocument
+                    guard EventLayout.merge(&document, sources: ids) != nil else { return false }
+                    self.eventDocument = document
+                    self.scheduleArrange()
+                    return true
+                }
+            ) {
+                adoptEvents(data)
             }
-            adoptEvents(data)
             return
         }
         var document = eventDocument
@@ -1168,11 +1300,20 @@ final class LibraryModel: ObservableObject {
 
     func splitEvent(_ id: String, at path: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/events", ["op": "split", "from": id, "at": path]) else {
-                status = "Albumen could not save that event edit in its data folder."
-                return
+            if let data = await deliverOrganize(
+                path: "/v1/events",
+                body: ["op": "split", "from": id, "at": path],
+                key: "events:split:\(id):\(path)",
+                applyLocal: {
+                    var document = self.eventDocument
+                    guard EventLayout.split(&document, from: id, at: path) != nil else { return false }
+                    self.eventDocument = document
+                    self.scheduleArrange()
+                    return true
+                }
+            ) {
+                adoptEvents(data)
             }
-            adoptEvents(data)
             return
         }
         var document = eventDocument
@@ -1182,11 +1323,20 @@ final class LibraryModel: ObservableObject {
 
     func renameEvent(_ id: String, title: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/events", ["op": "rename", "id": id, "title": title]) else {
-                status = "Albumen could not save that event edit in its data folder."
-                return
+            if let data = await deliverOrganize(
+                path: "/v1/events",
+                body: ["op": "rename", "id": id, "title": title],
+                key: "events:rename:\(id)",
+                applyLocal: {
+                    var document = self.eventDocument
+                    guard EventLayout.rename(&document, id: id, title: title) else { return false }
+                    self.eventDocument = document
+                    self.scheduleArrange()
+                    return true
+                }
+            ) {
+                adoptEvents(data)
             }
-            adoptEvents(data)
             return
         }
         var document = eventDocument
@@ -1196,11 +1346,20 @@ final class LibraryModel: ObservableObject {
 
     func movePhotos(_ paths: [String], to eventID: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/events", ["op": "move", "paths": paths, "to": eventID]) else {
-                status = "Albumen could not save that event edit in its data folder."
-                return
+            if let data = await deliverOrganize(
+                path: "/v1/events",
+                body: ["op": "move", "paths": paths, "to": eventID],
+                key: "events:move:" + paths.sorted().joined(separator: ","),
+                applyLocal: {
+                    var document = self.eventDocument
+                    guard EventLayout.move(&document, paths: paths, to: eventID) else { return false }
+                    self.eventDocument = document
+                    self.scheduleArrange()
+                    return true
+                }
+            ) {
+                adoptEvents(data)
             }
-            adoptEvents(data)
             return
         }
         var document = eventDocument
@@ -1210,11 +1369,20 @@ final class LibraryModel: ObservableObject {
 
     func reorderEvents(_ ids: [String]) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/events", ["op": "order", "ids": ids]) else {
-                status = "Albumen could not save that event edit in its data folder."
-                return
+            if let data = await deliverOrganize(
+                path: "/v1/events",
+                body: ["op": "order", "ids": ids],
+                key: "events:order",
+                applyLocal: {
+                    var document = self.eventDocument
+                    guard EventLayout.order(&document, ids: ids) else { return false }
+                    self.eventDocument = document
+                    self.scheduleArrange()
+                    return true
+                }
+            ) {
+                adoptEvents(data)
             }
-            adoptEvents(data)
             return
         }
         var document = eventDocument
@@ -1224,8 +1392,21 @@ final class LibraryModel: ObservableObject {
 
     func undoOrganize() async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/events", ["op": "undo"]) else { return }
-            adoptEvents(data)
+            let stamp = OfflineEditQueue.nowMs()
+            if let data = await deliverOrganize(
+                path: "/v1/events",
+                body: ["op": "undo"],
+                key: "events:undo:\(stamp)",
+                applyLocal: {
+                    var document = self.eventDocument
+                    guard EventLayout.undo(&document) else { return false }
+                    self.eventDocument = document
+                    self.scheduleArrange()
+                    return true
+                }
+            ) {
+                adoptEvents(data)
+            }
             return
         }
         var document = eventDocument
@@ -1235,12 +1416,24 @@ final class LibraryModel: ObservableObject {
 
     func createAlbum(named name: String) async -> String? {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/albums", ["op": "create", "name": name]) else {
-                status = "Albumen could not save that album in its data folder."
-                return nil
+            let stamp = OfflineEditQueue.nowMs()
+            var created: String?
+            if let data = await deliverOrganize(
+                path: "/v1/albums",
+                body: ["op": "create", "name": name],
+                key: "albums:create:\(stamp):\(name)",
+                applyLocal: {
+                    var book = self.albumBook
+                    guard let id = AlbumEdits.create(&book, name: name) else { return false }
+                    self.albumBook = book
+                    created = id
+                    return true
+                }
+            ) {
+                albumBook = OrganizeStore.decodeAlbums(data)
+                return albumBook.albums.last?.id
             }
-            albumBook = OrganizeStore.decodeAlbums(data)
-            return albumBook.albums.last?.id
+            return created
         }
         var book = albumBook
         guard let id = AlbumEdits.create(&book, name: name) else { return nil }
@@ -1250,8 +1443,19 @@ final class LibraryModel: ObservableObject {
 
     func renameAlbum(_ id: String, name: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/albums", ["op": "rename", "id": id, "name": name]) else { return }
-            albumBook = OrganizeStore.decodeAlbums(data)
+            if let data = await deliverOrganize(
+                path: "/v1/albums",
+                body: ["op": "rename", "id": id, "name": name],
+                key: "albums:rename:\(id)",
+                applyLocal: {
+                    var book = self.albumBook
+                    guard AlbumEdits.rename(&book, id: id, name: name) else { return false }
+                    self.albumBook = book
+                    return true
+                }
+            ) {
+                albumBook = OrganizeStore.decodeAlbums(data)
+            }
             return
         }
         var book = albumBook
@@ -1261,9 +1465,21 @@ final class LibraryModel: ObservableObject {
 
     func deleteAlbum(_ id: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/albums", ["op": "delete", "id": id]) else { return }
-            albumBook = OrganizeStore.decodeAlbums(data)
-            if albumID == id { albumID = nil }
+            if let data = await deliverOrganize(
+                path: "/v1/albums",
+                body: ["op": "delete", "id": id],
+                key: "albums:delete:\(id)",
+                applyLocal: {
+                    var book = self.albumBook
+                    AlbumEdits.delete(&book, id: id)
+                    self.albumBook = book
+                    if self.albumID == id { self.albumID = nil }
+                    return true
+                }
+            ) {
+                albumBook = OrganizeStore.decodeAlbums(data)
+                if albumID == id { albumID = nil }
+            }
             return
         }
         var book = albumBook
@@ -1273,8 +1489,19 @@ final class LibraryModel: ObservableObject {
 
     func addToAlbum(_ id: String, paths: [String]) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/albums", ["op": "add", "id": id, "paths": paths]) else { return }
-            albumBook = OrganizeStore.decodeAlbums(data)
+            if let data = await deliverOrganize(
+                path: "/v1/albums",
+                body: ["op": "add", "id": id, "paths": paths],
+                key: "albums:add:\(id)",
+                applyLocal: {
+                    var book = self.albumBook
+                    guard AlbumEdits.add(&book, id: id, paths: paths) else { return false }
+                    self.albumBook = book
+                    return true
+                }
+            ) {
+                albumBook = OrganizeStore.decodeAlbums(data)
+            }
             return
         }
         var book = albumBook
@@ -1284,8 +1511,19 @@ final class LibraryModel: ObservableObject {
 
     func removeFromAlbum(_ id: String, paths: [String]) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/albums", ["op": "remove", "id": id, "paths": paths]) else { return }
-            albumBook = OrganizeStore.decodeAlbums(data)
+            if let data = await deliverOrganize(
+                path: "/v1/albums",
+                body: ["op": "remove", "id": id, "paths": paths],
+                key: "albums:remove:\(id)",
+                applyLocal: {
+                    var book = self.albumBook
+                    guard AlbumEdits.remove(&book, id: id, paths: paths) else { return false }
+                    self.albumBook = book
+                    return true
+                }
+            ) {
+                albumBook = OrganizeStore.decodeAlbums(data)
+            }
             return
         }
         var book = albumBook
@@ -1295,8 +1533,19 @@ final class LibraryModel: ObservableObject {
 
     func setAlbumCover(_ id: String, path: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/albums", ["op": "cover", "id": id, "path": path]) else { return }
-            albumBook = OrganizeStore.decodeAlbums(data)
+            if let data = await deliverOrganize(
+                path: "/v1/albums",
+                body: ["op": "cover", "id": id, "path": path],
+                key: "albums:cover:\(id)",
+                applyLocal: {
+                    var book = self.albumBook
+                    guard AlbumEdits.cover(&book, id: id, path: path) else { return false }
+                    self.albumBook = book
+                    return true
+                }
+            ) {
+                albumBook = OrganizeStore.decodeAlbums(data)
+            }
             return
         }
         var book = albumBook
@@ -1354,12 +1603,22 @@ final class LibraryModel: ObservableObject {
             },
         ]
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/smart-albums", payload) else {
-                status = "Albumen could not save that smart album in its data folder."
-                return
+            let stamp = OfflineEditQueue.nowMs()
+            if let data = await deliverOrganize(
+                path: "/v1/smart-albums",
+                body: payload,
+                key: "smart:create:\(stamp)",
+                applyLocal: {
+                    var book = self.smartBook
+                    guard let id = SmartRules.create(&book, name: name, matchAll: matchAll, rules: rules) else { return false }
+                    self.smartBook = book
+                    self.showSmartAlbum(id)
+                    return true
+                }
+            ) {
+                smartBook = OrganizeStore.decodeSmart(data)
+                if let id = smartBook.albums.last?.id { showSmartAlbum(id) }
             }
-            smartBook = OrganizeStore.decodeSmart(data)
-            if let id = smartBook.albums.last?.id { showSmartAlbum(id) }
             return
         }
         var book = smartBook
@@ -1369,9 +1628,21 @@ final class LibraryModel: ObservableObject {
 
     func deleteSmartAlbum(_ id: String) async {
         if pairedMac != nil {
-            guard let data = await postOrganize("/v1/smart-albums", ["op": "delete", "id": id]) else { return }
-            smartBook = OrganizeStore.decodeSmart(data)
-            if smartAlbumID == id { smartAlbumID = nil }
+            if let data = await deliverOrganize(
+                path: "/v1/smart-albums",
+                body: ["op": "delete", "id": id],
+                key: "smart:delete:\(id)",
+                applyLocal: {
+                    var book = self.smartBook
+                    SmartRules.delete(&book, id: id)
+                    self.smartBook = book
+                    if self.smartAlbumID == id { self.smartAlbumID = nil }
+                    return true
+                }
+            ) {
+                smartBook = OrganizeStore.decodeSmart(data)
+                if smartAlbumID == id { smartAlbumID = nil }
+            }
             return
         }
         var book = smartBook
@@ -1546,6 +1817,8 @@ final class LibraryModel: ObservableObject {
     func disconnectMac() {
         remoteGeneration += 1
         pairedMac = nil
+        remoteSeen = -1
+        latestCatalog = ""
         thumbs.clearRemote()
         storeCatalog(.empty)
         annotations = [:]
@@ -1558,11 +1831,18 @@ final class LibraryModel: ObservableObject {
         sourceLabel = ""
         macUnreachable = false
         macNeedsPairing = false
+        connectionPill = ""
+        linkState = .localPhotos
+        browsingPhonePhotos = true
         viewingPaused = false
         openDay = nil
         viewer = nil
         busy = false
         session = LibrarySession(libraryPath: "")
+        if let root = try? AlbumenDataFolder.root() {
+            LibrarySnapshotStore.remove(directory: root)
+            OfflineEditQueue.remove(directory: root)
+        }
         status = "Choose a folder of photos. Albumen only reads it."
     }
 
@@ -1574,12 +1854,25 @@ final class LibraryModel: ObservableObject {
         status = RoleGate.viewerOff
     }
 
-    private func markUnreachable() {
+    private func noteUnreachable() {
         busy = false
-        macUnreachable = true
         macNeedsPairing = false
         viewingPaused = false
-        status = "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac"
+        let step = reach.unreachable()
+        applyReach(step)
+        if catalog.photos.isEmpty {
+            status = ConnectionCopy.looking
+        } else {
+            status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
+        }
+    }
+
+    private func noteNeedsPairing() {
+        busy = false
+        macNeedsPairing = true
+        viewingPaused = false
+        applyReach(reach.unauthorized())
+        status = ConnectionCopy.pairing
     }
 
     func show(assets: [LibraryPhoto], label: String) {
@@ -1588,6 +1881,9 @@ final class LibraryModel: ObservableObject {
         thumbs.clearRemote()
         macUnreachable = false
         macNeedsPairing = false
+        connectionPill = ""
+        linkState = .localPhotos
+        browsingPhonePhotos = true
         storeCatalog(LibraryCatalogBuilder.snapshot(of: assets))
         sourceLabel = label
         let count = catalog.photos.count
@@ -1595,6 +1891,279 @@ final class LibraryModel: ObservableObject {
         status = count == 0 ? "No photos to show." : "\(count) \(noun). Read only."
         openDay = nil
         viewer = nil
+    }
+
+    func refreshPreviewCacheSize() {
+        guard let directory = try? AlbumenDataFolder.cachesDirectory() else { return }
+        let cache = ThumbnailDiskCache.load(directory: directory)
+        savedPreviewBytes = cache.totalBytes
+        cachedOriginals = cache.originalIDs()
+    }
+
+    private func applyReach(_ step: ReconnectStep) {
+        linkState = step.presence
+        connectionPill = step.pill
+        macUnreachable = step.showsBlockingError
+    }
+
+    private func rememberHost(_ hostID: String) {
+        guard var current = pairedMac, !hostID.isEmpty, current.hostID != hostID else { return }
+        current.hostID = hostID
+        pairedMac = current
+        if let root = try? AlbumenDataFolder.root() {
+            try? PairingStore.save(current, directory: root)
+        }
+    }
+
+    private func applyMarkLocal(path: String, favorite: Bool?, rating: Int?, flagged: Bool?) {
+        var mark = annotations[path] ?? .empty
+        if let favorite { mark.favorite = favorite }
+        if let rating { mark.rating = rating }
+        if let flagged { mark.flagged = flagged }
+        annotations[path] = mark
+        marksRevision += 1
+    }
+
+    private func editsDirectory() -> URL? {
+        try? AlbumenDataFolder.root()
+    }
+
+    private func loadQueue() -> OfflineEditQueue {
+        guard let root = editsDirectory() else { return OfflineEditQueue() }
+        return OfflineEditQueue.load(directory: root)
+    }
+
+    private func storeQueue(_ queue: OfflineEditQueue) {
+        guard let root = editsDirectory() else { return }
+        try? queue.save(directory: root)
+    }
+
+    private func enqueue(_ edit: OfflineEdit) {
+        var queue = loadQueue()
+        queue.enqueue(edit)
+        storeQueue(queue)
+    }
+
+    private func acknowledge(_ id: String) {
+        var queue = loadQueue()
+        queue.acknowledge(id)
+        storeQueue(queue)
+    }
+
+    private func kind(for path: String) -> String {
+        if path.contains("smart") { return "smart-albums" }
+        if path.contains("album") { return "albums" }
+        if path.contains("annotation") { return "annotation" }
+        return "events"
+    }
+
+    private func deliverOrganize(
+        path: String,
+        body: [String: Any],
+        key: String,
+        applyLocal: () -> Bool
+    ) async -> Data? {
+        let kind = kind(for: path)
+        if linkState != .showingCache, let data = await postOrganize(path, body) {
+            acknowledge(OfflineEdit(kind: kind, key: key, route: path, body: "", updatedAtMs: 0).id)
+            return data
+        }
+        enqueue(
+            OfflineEdit(
+                kind: kind,
+                key: key,
+                route: path,
+                body: OfflineEdit.jsonText(body),
+                updatedAtMs: OfflineEditQueue.nowMs()
+            )
+        )
+        _ = applyLocal()
+        if linkState == .online || linkState == .connecting {
+            noteUnreachable()
+        }
+        status = ConnectionCopy.editSaved
+        return nil
+    }
+
+    private func flushQueuedEdits() async {
+        guard let paired = pairedMac else { return }
+        var queue = loadQueue()
+        var remote: [String: Int64] = [:]
+        for (path, mark) in annotations {
+            if let ms = OfflineEditQueue.millis(fromISO: mark.updated) {
+                remote[path] = ms
+            }
+        }
+        let plan = queue.plan(remoteUpdatedMs: remote)
+        for id in plan.dropIDs {
+            queue.acknowledge(id)
+        }
+        for edit in plan.send {
+            let sent = await send(edit, paired: paired)
+            if sent {
+                queue.acknowledge(edit.id)
+            }
+        }
+        storeQueue(queue)
+    }
+
+    private func send(_ edit: OfflineEdit, paired: PairedMac) async -> Bool {
+        let object = OfflineEdit.object(from: edit.body)
+        guard let request = RemoteLibraryRequest.postJSON(
+            base: paired.baseURL,
+            token: paired.token,
+            path: edit.route,
+            body: object
+        ) else { return false }
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return false }
+        return true
+    }
+
+    private func reapplyQueuedAnnotations() {
+        for edit in loadQueue().pending() where edit.kind == "annotation" {
+            let remote = annotations[edit.key].flatMap { OfflineEditQueue.millis(fromISO: $0.updated) }
+            if let remote, edit.updatedAtMs < remote { continue }
+            let object = OfflineEdit.object(from: edit.body)
+            applyMarkLocal(
+                path: edit.key,
+                favorite: object["favorite"] as? Bool,
+                rating: intValue(object["rating"]),
+                flagged: object["flagged"] as? Bool
+            )
+        }
+    }
+
+    private func replayQueuedOrganize() {
+        for edit in loadQueue().pending() where edit.kind != "annotation" {
+            replay(edit)
+        }
+    }
+
+    private func replay(_ edit: OfflineEdit) {
+        let body = OfflineEdit.object(from: edit.body)
+        let op = body["op"] as? String ?? ""
+        if edit.route == "/v1/events" {
+            var document = eventDocument
+            switch op {
+            case "merge":
+                let ids = stringList(body["sources"])
+                _ = EventLayout.merge(&document, sources: ids)
+            case "split":
+                _ = EventLayout.split(&document, from: body["from"] as? String ?? "", at: body["at"] as? String ?? "")
+            case "rename":
+                _ = EventLayout.rename(&document, id: body["id"] as? String ?? "", title: body["title"] as? String ?? "")
+            case "move":
+                _ = EventLayout.move(&document, paths: stringList(body["paths"]), to: body["to"] as? String ?? "")
+            case "order":
+                _ = EventLayout.order(&document, ids: stringList(body["ids"]))
+            case "undo":
+                _ = EventLayout.undo(&document)
+            default:
+                return
+            }
+            eventDocument = document
+            scheduleArrange()
+            return
+        }
+        if edit.route == "/v1/albums" {
+            var book = albumBook
+            switch op {
+            case "create":
+                _ = AlbumEdits.create(&book, name: body["name"] as? String ?? "")
+            case "rename":
+                _ = AlbumEdits.rename(&book, id: body["id"] as? String ?? "", name: body["name"] as? String ?? "")
+            case "delete":
+                AlbumEdits.delete(&book, id: body["id"] as? String ?? "")
+            case "add":
+                _ = AlbumEdits.add(&book, id: body["id"] as? String ?? "", paths: stringList(body["paths"]))
+            case "remove":
+                _ = AlbumEdits.remove(&book, id: body["id"] as? String ?? "", paths: stringList(body["paths"]))
+            case "cover":
+                _ = AlbumEdits.cover(&book, id: body["id"] as? String ?? "", path: body["path"] as? String ?? "")
+            default:
+                return
+            }
+            albumBook = book
+            return
+        }
+        if edit.route == "/v1/smart-albums" {
+            var book = smartBook
+            if op == "delete" {
+                SmartRules.delete(&book, id: body["id"] as? String ?? "")
+            } else if op == "create" {
+                let matchAll = (body["match"] as? String) != "any"
+                _ = SmartRules.create(
+                    &book,
+                    name: body["name"] as? String ?? "",
+                    matchAll: matchAll,
+                    rules: ruleList(body["rules"])
+                )
+            } else {
+                return
+            }
+            smartBook = book
+            scheduleSmart()
+        }
+    }
+
+    private func ruleList(_ value: Any?) -> [SmartRule] {
+        guard let rows = value as? [Any] else { return [] }
+        return rows.compactMap { row in
+            guard let item = row as? [String: Any] else { return nil }
+            return SmartRule(
+                field: item["field"] as? String ?? "",
+                cmp: item["cmp"] as? String ?? "",
+                value: item["value"] as? String ?? "",
+                from: item["from"] as? String ?? "",
+                to: item["to"] as? String ?? ""
+            )
+        }
+    }
+
+    private func archiveLibrary(_ paired: PairedMac) async {
+        guard !latestCatalog.isEmpty, let root = try? AlbumenDataFolder.root() else { return }
+        async let events = Self.fetchBody(RemoteLibraryRequest.events(base: paired.baseURL, token: paired.token))
+        async let albums = Self.fetchBody(RemoteLibraryRequest.albums(base: paired.baseURL, token: paired.token))
+        async let smart = Self.fetchBody(RemoteLibraryRequest.smartAlbums(base: paired.baseURL, token: paired.token))
+        async let places = Self.fetchBody(RemoteLibraryRequest.places(base: paired.baseURL, token: paired.token))
+        async let people = Self.fetchBody(RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token))
+        async let marks = Self.fetchBody(RemoteLibraryRequest.annotations(base: paired.baseURL, token: paired.token))
+        let loaded = await (events, albums, smart, places, people, marks)
+        let current = pairedMac ?? paired
+        let snapshot = SavedLibrarySnapshot(
+            savedAtMs: OfflineEditQueue.nowMs(),
+            libraryName: current.libraryName,
+            deviceID: current.deviceID,
+            hostID: current.hostID,
+            baseURL: current.baseURL,
+            catalog: latestCatalog,
+            events: Self.text(loaded.0),
+            albums: Self.text(loaded.1),
+            smartAlbums: Self.text(loaded.2),
+            places: Self.text(loaded.3),
+            people: Self.text(loaded.4),
+            annotations: Self.text(loaded.5)
+        )
+        try? LibrarySnapshotStore.save(snapshot, directory: root)
+    }
+
+    private static func text(_ data: Data?) -> String {
+        guard let data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func intValue(_ value: Any?) -> Int? {
+        if let number = value as? Int { return number }
+        if let number = value as? NSNumber, !(value is Bool) { return number.intValue }
+        return nil
+    }
+
+    private func stringList(_ value: Any?) -> [String] {
+        if let list = value as? [String] { return list }
+        if let list = value as? [Any] { return list.compactMap { $0 as? String } }
+        return []
     }
 }
 
@@ -1626,7 +2195,8 @@ enum ProcessStop {
     }
 }
 
-/// The MCP server and the scan child. Quit and the last window close stop both.
+/// The MCP server and the scan child. Quit stops them. The last window
+/// closes the app only when the library connection is set to stop with it.
 enum HeldProcesses {
     private static let gate = NSLock()
     private static var server: HeldProcess?

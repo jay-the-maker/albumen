@@ -80,11 +80,14 @@ final class ThumbnailStore: ObservableObject {
     private var remoteBase: String?
     private var remoteToken: String?
 
-    func useRemote(base: String, token: String) {
+    func useRemote(base: String, token: String, resetMemory: Bool = true) {
+        let same = remoteBase == base && remoteToken == token
         remoteBase = base
         remoteToken = token
-        images = [:]
-        order = []
+        if resetMemory && !same {
+            images = [:]
+            order = []
+        }
     }
 
     func clearRemote() {
@@ -173,11 +176,20 @@ final class ThumbnailStore: ObservableObject {
     }
 
     nonisolated private static func fetchRemoteFull(base: String, token: String, path: String) async -> CGImage? {
+        let cacheID = "\(ThumbnailDiskCache.fullPrefix)\(path)"
+        #if os(iOS)
+        if let cached = readPhoneCache(id: cacheID) {
+            return cached
+        }
+        #endif
         guard let request = RemoteLibraryRequest.media(base: base, token: token, path: path),
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let source = CGImageSourceCreateWithData(data as CFData, nil)
         else { return nil }
+        #if os(iOS)
+        writePhoneBytes(id: cacheID, data: data)
+        #endif
         return CGImageSourceCreateImageAtIndex(source, 0, nil)
     }
 
@@ -222,6 +234,11 @@ final class ThumbnailStore: ObservableObject {
     }
 
     nonisolated private static func readCache(id: String) -> CGImage? {
+        #if os(iOS)
+        if id.hasPrefix("lan:") {
+            return readPhoneCache(id: id)
+        }
+        #endif
         guard let url = cacheURL(id: id),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil)
         else { return nil }
@@ -229,6 +246,12 @@ final class ThumbnailStore: ObservableObject {
     }
 
     nonisolated private static func writeCache(id: String, image: CGImage) {
+        #if os(iOS)
+        if id.hasPrefix("lan:") {
+            writePhoneImage(id: id, image: image)
+            return
+        }
+        #endif
         guard let url = cacheURL(id: id),
               let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)
         else { return }
@@ -236,6 +259,34 @@ final class ThumbnailStore: ObservableObject {
         CGImageDestinationAddImage(dest, image, props)
         CGImageDestinationFinalize(dest)
     }
+
+    #if os(iOS)
+    nonisolated private static func readPhoneCache(id: String) -> CGImage? {
+        guard let directory = try? AlbumenDataFolder.cachesDirectory() else { return nil }
+        var cache = ThumbnailDiskCache.load(directory: directory)
+        let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        guard let data = cache.read(id: id, nowMs: now, directory: directory),
+              let source = CGImageSourceCreateWithData(data as CFData, nil)
+        else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    nonisolated private static func writePhoneImage(id: String, image: CGImage) {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        let props = [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
+        CGImageDestinationAddImage(dest, image, props)
+        guard CGImageDestinationFinalize(dest) else { return }
+        writePhoneBytes(id: id, data: data as Data)
+    }
+
+    nonisolated private static func writePhoneBytes(id: String, data: Data) {
+        guard let directory = try? AlbumenDataFolder.cachesDirectory() else { return }
+        var cache = ThumbnailDiskCache.load(directory: directory)
+        let now = Int64((Date().timeIntervalSince1970 * 1000).rounded())
+        cache.store(id: id, data: data, nowMs: now, directory: directory)
+    }
+    #endif
 
     nonisolated private static func key(_ id: String) -> String {
         SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()

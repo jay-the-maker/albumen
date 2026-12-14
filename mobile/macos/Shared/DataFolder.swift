@@ -64,6 +64,19 @@ enum AlbumenDataFolder {
         return dir
     }
 
+    /// Previews the phone keeps in its cache directory, outside the photo folder.
+    static func cachesDirectory() throws -> URL {
+        let base = try FileManager.default.url(
+            for: .cachesDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dir = base.appendingPathComponent("albumen-thumbs", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
     static func thumbs() throws -> URL {
         let dir = try browserRoot().appendingPathComponent("thumbs", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

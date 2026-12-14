@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import AVFoundation
+import Network
 import Photos
 import SwiftUI
 import UIKit
@@ -24,6 +25,8 @@ struct IOSRoot: View {
     @State private var showConnect = false
     @State private var pairingMessage = ""
     @State private var scanGeneration = 0
+    @State private var browser = LanServiceBrowser()
+    @State private var paths = PathWatch()
 
     private enum PhonePhase {
         case starting
@@ -45,7 +48,10 @@ struct IOSRoot: View {
             }
         }
         .preferredColorScheme(.dark)
-        .task { await restore() }
+        .task { await restoreAndWatch() }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            model.wakeReach()
+        }
         .sheet(isPresented: $showConnect) {
             ConnectMacSheet(message: $pairingMessage, scanGeneration: $scanGeneration) { code, roles, name in
                 Task { await submit(code, roles: roles, deviceName: name) }
@@ -99,52 +105,42 @@ struct IOSRoot: View {
                 chooseFolder: { picking = true },
                 chooseLibrary: showLibrary,
                 openMac: paired == nil ? nil : { Task { await reopenMac() } },
-                reconnectMac: paired == nil ? nil : { Task { await reopenMac() } },
-                unpairMac: paired == nil ? nil : unpair
-            )
-            if model.macUnreachable {
-                notice(
-                    "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac",
-                    primary: "Retry"
-                ) {
-                    Task { await reopenMac() }
-                }
-            } else if model.macNeedsPairing {
-                notice(
-                    "This iPhone is no longer paired. Scan the code on your Mac to connect again.",
-                    primary: "Scan again"
-                ) {
+                connectMac: paired == nil || model.linkState == .needsPairing ? {
                     pairingMessage = ""
                     showConnect = true
-                }
-            }
+                } : nil,
+                unpairMac: paired == nil ? nil : unpair
+            )
         }
     }
 
-    private func notice(_ title: String, primary: String, action: @escaping () -> Void) -> some View {
-        VStack(spacing: 16) {
-            Text(title)
-                .font(.title3.weight(.semibold))
-                .multilineTextAlignment(.center)
-                .foregroundStyle(AlbumenTheme.ink)
-            Button(primary, action: action)
-                .buttonStyle(.borderedProminent)
-            Button("Photos on this iPhone", action: showLibrary)
-                .buttonStyle(.bordered)
-            Button("Unpair", action: unpair)
-                .buttonStyle(.bordered)
+    private func restoreAndWatch() async {
+        await restore()
+        let library = model
+        browser.onFound = { base, hostID in
+            Task { @MainActor in
+                guard let saved = library.pairedDevice else { return }
+                guard LanDiscovery.accept(advertisedHostID: hostID, savedHostID: saved.hostID) else { return }
+                guard saved.baseURL != base else { return }
+                library.retarget(baseURL: base)
+                library.wakeReach()
+            }
         }
-        .padding(28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(AlbumenTheme.canvas)
+        browser.start()
+        paths.start(library)
+        await watchMac()
     }
 
     private func restore() async {
-        if let directory = try? AlbumenDataFolder.root(),
-           let saved = PairingStore.load(directory: directory)
-        {
+        let directory = try? AlbumenDataFolder.root()
+        let saved = directory.flatMap { PairingStore.load(directory: $0) }
+        let snapshot = directory.flatMap { LibrarySnapshotStore.load(directory: $0) }
+        if let saved {
             paired = saved
-            await model.connectMac(saved)
+            if let snapshot {
+                model.showSaved(snapshot, paired: saved)
+            }
+            model.bootReach(paired: true, hasCache: snapshot != nil)
             phase = .library
             return
         }
@@ -154,7 +150,32 @@ struct IOSRoot: View {
             phase = .library
             return
         }
-        phase = .welcome
+        model.bootReach(paired: false, hasCache: false)
+        phase = .library
+        showLibrary()
+    }
+
+    private func watchMac() async {
+        while !Task.isCancelled {
+            _ = model.consumeWake()
+            if model.browsingPhonePhotos || (model.pairedDevice == nil && paired == nil) {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
+            if let current = model.pairedDevice ?? paired {
+                await model.connectMac(current)
+                if let fresh = model.pairedDevice {
+                    paired = fresh
+                }
+            }
+            let delay = max(model.reachDelay, 0.2)
+            let slice: UInt64 = 200_000_000
+            var waited: Double = 0
+            while waited < delay, !Task.isCancelled, !model.consumeWake() {
+                try? await Task.sleep(nanoseconds: slice)
+                waited += 0.2
+            }
+        }
     }
 
     private func submit(_ raw: String, roles: DeviceRoles, deviceName: String) async {
@@ -205,7 +226,8 @@ struct IOSRoot: View {
         }
         paired = nil
         model.disconnectMac()
-        phase = .welcome
+        phase = .library
+        showLibrary()
     }
 
     private func showLibrary() {
@@ -285,6 +307,66 @@ struct IOSRoot: View {
                 continuation.resume(returning: image?.cgImage)
             }
         }
+    }
+}
+
+final class PathWatch: @unchecked Sendable {
+    private let monitor = NWPathMonitor()
+    private var library: LibraryModel?
+
+    func start(_ library: LibraryModel) {
+        self.library = library
+        monitor.pathUpdateHandler = { [weak self] _ in
+            guard let library = self?.library else { return }
+            Task { @MainActor in
+                library.wakeReach()
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "albumen.path"))
+    }
+
+    func cancel() {
+        monitor.cancel()
+    }
+}
+
+final class LanServiceBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+    var onFound: ((String, String) -> Void)?
+    private let browser = NetServiceBrowser()
+    private var resolving: [NetService] = []
+
+    func start() {
+        browser.delegate = self
+        browser.searchForServices(ofType: LanDiscovery.serviceType, inDomain: "local.")
+    }
+
+    func stop() {
+        browser.stop()
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool) {
+        service.delegate = self
+        resolving.append(service)
+        service.resolve(withTimeout: 5)
+    }
+
+    func netServiceBrowser(_ browser: NetServiceBrowser, didRemove service: NetService, moreComing: Bool) {
+        resolving.removeAll { $0 === service }
+    }
+
+    func netServiceDidResolveAddress(_ sender: NetService) {
+        guard sender.port > 0 else { return }
+        let host = sender.hostName ?? ""
+        let base = LanDiscovery.baseURL(host: host, port: sender.port)
+        guard !base.isEmpty else { return }
+        let record = NetService.dictionary(fromTXTRecord: sender.txtRecordData() ?? Data())
+        let hostID = String(data: record["id"] ?? Data(), encoding: .utf8) ?? ""
+        onFound?(base, hostID)
+        resolving.removeAll { $0 === sender }
+    }
+
+    func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
+        resolving.removeAll { $0 === sender }
     }
 }
 

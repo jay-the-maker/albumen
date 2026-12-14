@@ -44,6 +44,7 @@ struct LibraryScreen: View {
     var chooseLibrary: (() -> Void)?
     var openMac: (() -> Void)? = nil
     var reconnectMac: (() -> Void)? = nil
+    var connectMac: (() -> Void)? = nil
     var unpairMac: (() -> Void)? = nil
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
@@ -65,6 +66,7 @@ struct LibraryScreen: View {
     @State private var showSmartEditor = false
     @State private var showAlbumList = false
     @State private var newAlbumName = ""
+    @State private var showPhoneSettings = false
 
     private var filterQuery: LibrarySearch.Query {
         LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
@@ -128,6 +130,29 @@ struct LibraryScreen: View {
             if model.viewer != nil {
                 PhotoViewer(model: model)
             }
+        }
+        .safeAreaInset(edge: .top) {
+            if !model.connectionPill.isEmpty {
+                Button {
+                    model.showConnectionDetail = true
+                    model.refreshPreviewCacheSize()
+                } label: {
+                    Text(model.connectionPill)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(AlbumenTheme.line.opacity(0.85), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 8)
+            }
+        }
+        .sheet(isPresented: $model.showConnectionDetail) {
+            ConnectionDetailSheet(model: model, connectMac: connectMac)
+        }
+        .sheet(isPresented: $showPhoneSettings) {
+            ConnectionDetailSheet(model: model, connectMac: connectMac)
         }
         .task(id: filterToken) {
             await applyFilter()
@@ -262,6 +287,10 @@ struct LibraryScreen: View {
                         showAlbumList.toggle()
                     }
                     .buttonStyle(.bordered)
+                    if let connectMac {
+                        Button(ConnectionCopy.connectAffordance, action: connectMac)
+                            .buttonStyle(.bordered)
+                    }
                     Button(model.showingPeople ? "Photos" : "People") {
                         if model.showingPeople {
                             model.showingPeople = false
@@ -337,6 +366,9 @@ struct LibraryScreen: View {
                         if let openMac {
                             Button("Photos on your Mac", action: openMac)
                         }
+                        if let connectMac {
+                            Button(ConnectionCopy.connectAffordance, action: connectMac)
+                        }
                         if let reconnectMac {
                             Button("Retry", action: reconnectMac)
                         }
@@ -404,10 +436,22 @@ struct LibraryScreen: View {
                     Button("Photos on your Mac", action: openMac)
                         .buttonStyle(.bordered)
                 }
+                if let connectMac {
+                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                        .buttonStyle(.bordered)
+                }
                 if let reconnectMac {
                     Button("Retry", action: reconnectMac)
                         .buttonStyle(.bordered)
                 }
+                Button("Settings") {
+                    model.refreshPreviewCacheSize()
+                    showPhoneSettings = true
+                }
+                .buttonStyle(.bordered)
+                Text("\(ConnectionCopy.cacheSizeTitle) · \(model.savedPreviewLabel)")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
                 if let unpairMac {
                     Button("Unpair", action: unpairMac)
                         .buttonStyle(.bordered)
@@ -958,6 +1002,7 @@ struct LibraryScreen: View {
                     thumbs: model.thumbs,
                     favoriteIDs: favoriteIDs,
                     flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
+                    previewOnlyIDs: Set(gridPhotos.filter { model.previewOnly($0) }.map(\.id)),
                     selected: selectedPhotos,
                     emptyText: model.busy && gridPhotos.isEmpty
                         ? "Loading photos…"
@@ -1454,6 +1499,7 @@ struct PhotoGrid: View {
     let thumbs: ThumbnailStore
     var favoriteIDs: Set<String> = []
     var flaggedIDs: Set<String> = []
+    var previewOnlyIDs: Set<String> = []
     var selected: Set<String> = []
     var emptyText = "No photos to show."
     var setKeyPhoto: ((LibraryPhoto) -> Void)?
@@ -1479,6 +1525,7 @@ struct PhotoGrid: View {
                                 thumbs: thumbs,
                                 favorite: favoriteIDs.contains(photo.id),
                                 flagged: flaggedIDs.contains(photo.id),
+                                previewOnly: previewOnlyIDs.contains(photo.id),
                                 selected: selected.contains(photo.id)
                             )
                         }
@@ -1518,6 +1565,7 @@ struct PhotoTile: View {
     @ObservedObject var thumbs: ThumbnailStore
     var favorite = false
     var flagged = false
+    var previewOnly = false
     var selected = false
 
     var body: some View {
@@ -1564,6 +1612,13 @@ struct PhotoTile: View {
                     }
                 }
                 .padding(6)
+                if previewOnly {
+                    Circle()
+                        .fill(AlbumenTheme.mute.opacity(0.9))
+                        .frame(width: 7, height: 7)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                }
             }
             Text(photo.stamp)
                 .font(.caption)
@@ -1707,6 +1762,12 @@ struct PhotoViewer: View {
                     Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
                         .font(.callout)
                         .foregroundStyle(AlbumenTheme.ink)
+                    if full == nil, model.previewOnly(current) {
+                        Text(ConnectionCopy.originalInline)
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .multilineTextAlignment(.center)
+                    }
                 }
             }
             .padding(16)
@@ -2858,6 +2919,35 @@ struct PairingPanel: View {
 }
 #endif
 
+struct ConnectionDetailSheet: View {
+    @ObservedObject var model: LibraryModel
+    var connectMac: (() -> Void)?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance : model.connectionPill)
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            Text(ConnectionCopy.detail)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+            Text("\(ConnectionCopy.cacheSizeTitle) · \(model.savedPreviewLabel)")
+                .foregroundStyle(AlbumenTheme.ink)
+            if let connectMac {
+                Button(ConnectionCopy.connectAffordance, action: connectMac)
+                    .buttonStyle(.borderedProminent)
+            }
+            Button("Close") { dismiss() }
+                .buttonStyle(.bordered)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(AlbumenTheme.canvas)
+        .onAppear { model.refreshPreviewCacheSize() }
+    }
+}
+
 struct DeviceRoleToggles: View {
     @Binding var roles: DeviceRoles
     var changed: (DeviceRoles) -> Void
@@ -2899,6 +2989,28 @@ struct DeviceRoleToggles: View {
 }
 
 #if os(macOS)
+struct LanStayAvailableToggle: View {
+    @State private var stayAvailable = true
+
+    var body: some View {
+        Toggle("Keep the library available when the window is closed", isOn: $stayAvailable)
+            .foregroundStyle(AlbumenTheme.ink)
+            .onAppear { stayAvailable = current() }
+            .onChange(of: stayAvailable) { _, value in
+                guard let root = try? AlbumenDataFolder.root() else { return }
+                try? LanAvailability.save(stayAvailable: value, directory: root)
+            }
+        Text(LanAvailability.menuLine(stayAvailable: stayAvailable))
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.mute)
+    }
+
+    private func current() -> Bool {
+        guard let root = try? AlbumenDataFolder.root() else { return true }
+        return LanAvailability.stayAvailable(in: root)
+    }
+}
+
 struct LibrarySettingsSheet: View {
     @ObservedObject var model: LibraryModel
     var chooseFolder: () -> Void
@@ -2957,6 +3069,7 @@ struct LibrarySettingsSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     Text("Albumen keeps its own files in its data folder.")
                         .foregroundStyle(AlbumenTheme.mute)
+                    LanStayAvailableToggle()
                     HStack {
                         Button("Choose folder…", action: chooseFolder)
                             .buttonStyle(.bordered)

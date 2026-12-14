@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -593,6 +593,60 @@ fn a_live_scan_reports_the_photos_found_so_far() {
     let after = get(fix.server.port, "/v1/library", Some(&token));
     assert_eq!(after.json()["scanning"], false, "{}", after.text());
     assert_eq!(after.json()["catalog_status"], "ready");
+}
+
+#[test]
+fn a_fresh_library_prefers_the_saved_port_and_falls_back_when_it_is_busy() {
+    assert_eq!(
+        albumen_mcp::lan::choose_listen_port(None, None),
+        Some(albumen_mcp::lan::PREFERRED_LAN_PORT)
+    );
+    assert_eq!(
+        albumen_mcp::lan::choose_listen_port(Some(9), Some(8)),
+        Some(9)
+    );
+    assert_eq!(albumen_mcp::lan::choose_listen_port(None, Some(9)), Some(9));
+    assert_eq!(
+        albumen_mcp::lan::choose_listen_port(Some(0), Some(9)),
+        Some(9)
+    );
+    assert_eq!(
+        albumen_mcp::lan::choose_listen_port(Some(0), None),
+        Some(albumen_mcp::lan::PREFERRED_LAN_PORT)
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    let held = TcpListener::bind("0.0.0.0:0").unwrap();
+    let busy = held.local_addr().unwrap().port();
+    let mut options = LanOptions::testing(vec![]);
+    options.port = Some(busy);
+    let running =
+        albumen_mcp::lan::start(library.path(), home.path(), options).unwrap();
+    assert_ne!(running.port, busy);
+    assert_eq!(
+        fs::read_to_string(home.path().join("lan-port.txt"))
+            .unwrap()
+            .trim()
+            .parse::<u16>()
+            .unwrap(),
+        running.port
+    );
+    let status: Value =
+        serde_json::from_str(&fs::read_to_string(home.path().join("lan-server.json")).unwrap())
+            .unwrap();
+    assert_eq!(status["port"].as_u64().unwrap(), u64::from(running.port));
+    let device = fs::read_to_string(home.path().join("device-id")).unwrap();
+    assert_eq!(status["device_id"].as_str().unwrap(), device.trim());
+    assert!(!device.trim().is_empty());
+
+    let command = albumen_mcp::lan::bonjour_register_command("Family", running.port, device.trim());
+    assert_eq!(command[0], "dns-sd");
+    assert_eq!(command[3], "_albumen._tcp");
+    assert!(command.iter().any(|arg| arg == &format!("id={}", device.trim())));
+    assert!(command.iter().any(|arg| arg == &running.port.to_string()));
+    assert_eq!(albumen_mcp::lan::bonjour_instance("Family Photos"), "Family Photos");
+    assert_eq!(albumen_mcp::lan::bonjour_instance("***"), "Albumen");
 }
 
 #[test]
