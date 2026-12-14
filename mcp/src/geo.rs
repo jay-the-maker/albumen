@@ -902,10 +902,14 @@ mod stamp_and_memo_tests {
         let catalog = catalog_path(&home, &library);
         fs::create_dir_all(catalog.parent().unwrap()).unwrap();
         let catalog_content = concat!(
-            r#"{"v":1,"count":3,"complete":true}"#, "\n",
-            r#"{"path":"roll/p0.txt","name":"p0.txt"}"#, "\n",
-            r#"{"path":"roll/p1.txt","name":"p1.txt"}"#, "\n",
-            r#"{"path":"roll/p2.txt","name":"p2.txt"}"#, "\n",
+            r#"{"v":1,"count":3,"complete":true}"#,
+            "\n",
+            r#"{"path":"roll/p0.txt","name":"p0.txt"}"#,
+            "\n",
+            r#"{"path":"roll/p1.txt","name":"p1.txt"}"#,
+            "\n",
+            r#"{"path":"roll/p2.txt","name":"p2.txt"}"#,
+            "\n",
         );
         fs::write(&catalog, catalog_content).unwrap();
 

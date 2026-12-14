@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="albumen-token" content="__ALBUMEN_TOKEN__">
+  <title>Albumen</title>
+  <link rel="stylesheet" href="/browse.css">
+</head>
+<body class="albumen-browse">
+  <div id="shell">
+    <aside id="sidebar">
+      <p class="brand">Albumen</p>
+      <p id="library-name" class="library-name"></p>
+      <p class="group">LIBRARY</p>
+      <button type="button" class="nav" data-nav="events">Events</button>
+      <button type="button" class="nav on" data-nav="photos">Photos</button>
+      <button type="button" class="nav" data-nav="places">Places</button>
+      <button type="button" class="nav" data-nav="people">People &amp; Pets</button>
+      <button type="button" class="nav" data-nav="favorites">Favorites</button>
+      <button type="button" class="nav" data-nav="flagged">Flagged</button>
+      <p class="group">MEDIA TYPES</p>
+      <div id="media-list" class="sub"></div>
+      <p class="group">ALBUMS</p>
+      <form id="new-album" class="new-album">
+        <input id="album-name" type="text" maxlength="200" placeholder="New album" autocomplete="off" spellcheck="false">
+        <button type="submit">Add</button>
+      </form>
+      <div id="album-list" class="sub"></div>
+      <p id="library-count" class="library-count"></p>
+    </aside>
+    <div id="main">
+      <header id="topbar">
+        <button type="button" id="back" hidden>Back</button>
+        <h1 id="title">Photos</h1>
+        <p id="status-line">Opening the library…</p>
+      </header>
+      <div id="stage">
+        <form id="picker" hidden>
+          <h2>Choose the folder that holds the photos</h2>
+          <p class="hint">Albumen keeps its own files in its data folder. The photo folder stays as it is.</p>
+          <label for="folder-path">Folder</label>
+          <input id="folder-path" type="text" autocomplete="off" spellcheck="false">
+          <div class="picker-actions">
+            <button type="button" id="choose-folder">Choose Folder</button>
+            <button type="submit" id="open-folder">Open</button>
+          </div>
+          <p id="picker-note" class="hint"></p>
+        </form>
+        <canvas id="place-map" hidden></canvas>
+        <div id="scroller">
+          <div id="spacer">
+            <div id="window"></div>
+          </div>
+        </div>
+        <p id="empty" hidden></p>
+        <section id="detail" hidden>
+          <div id="viewer">
+            <img id="detail-image" alt="">
+            <video id="detail-video" controls preload="metadata"></video>
+          </div>
+          <div id="detail-bar">
+            <h2 id="detail-name"></h2>
+            <div class="controls">
+              <button type="button" id="favorite">Favorite</button>
+              <button type="button" id="flag">Flag</button>
+              <span id="stars" class="stars"></span>
+              <button type="button" id="info-toggle">Info</button>
+            </div>
+            <div id="info" hidden></div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+  <script src="/browse.js"></script>
+</body>
+</html>

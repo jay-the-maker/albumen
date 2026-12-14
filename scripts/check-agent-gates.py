@@ -74,6 +74,11 @@ BANNED_VENDOR_DIRS = {"immich", "ente", "minio", "rclone"}
 FACE_FORBIDDEN = re.compile(
     r"\b(?:reqwest|hyper::|attohttpc|isahc::|TcpStream|UdpSocket|ureq::(?!get\b))\b"
 )
+# The library server listens on this machine. Its sockets are not an upload.
+LOCAL_LISTENERS = {
+    "mcp/src/lan.rs",
+    "mcp/src/browser.rs",
+}
 
 
 def strip_comment(line: str) -> str:
@@ -226,8 +231,14 @@ def check_face_sources(files: list[tuple[str, str]]) -> list[str]:
     for name, text in files:
         if not name.startswith("mcp/src/") or not name.endswith(".rs"):
             continue
+        listener = name in LOCAL_LISTENERS
         for number, line in enumerate(text.splitlines(), start=1):
             code = line.split("//", 1)[0]
+            if listener and re.search(r"\b(TcpStream|UdpSocket)\b", code):
+                if not re.search(
+                    r"\b(?:reqwest|hyper::|attohttpc|isahc::|ureq::(?!get\b))\b", code
+                ):
+                    continue
             if FACE_FORBIDDEN.search(code):
                 errors.append(
                     f"{name}:{number}: HTTP client is not a model GET. "
@@ -445,6 +456,12 @@ def self_test() -> None:
             [("mcp/src/upload.rs", "TcpStream::connect(addr)\n")]
         ),
         "face socket",
+    )
+    if check_face_sources([("mcp/src/lan.rs", "let _stream: TcpStream;\n")]):
+        raise SystemExit("self-test: the library listener was rejected")
+    require(
+        check_face_sources([("mcp/src/lan.rs", "ureq::post(url)\n")]),
+        "listener POST",
     )
 
     require(check_vendored(["third_party/minio"]), "vendored minio")
