@@ -2,7 +2,7 @@
 
 **First principle: metadata and original quality are never lost.**
 
-Albumen is early. This list is the work that is not in the tree yet, plus the importers that close the gap between a read-only archive and a storage backend. Nothing here is a date.
+Albumen is early. This list is the work that is not in the tree yet, plus the importers that close the gap between a read-only archive and a storage backend. Dates appear only in the iOS App Store section, and they are the proposal recorded there.
 
 ## Safety and read-only sources
 
@@ -81,3 +81,84 @@ Storage adapters beyond the local directory and the S3 API that exist now:
 - Synced Google Drive and Dropbox folders stay a `LocalStore` root. Albumen reads and copies that folder as a filesystem, so the stored file is the file in the folder.
 
 Each connector refuses to overwrite, preserves the filename and mtime, and reports done only after the SHA-256 check.
+
+## iOS App Store: photo storage you own
+
+Jay approved this goal on 2026-12-14. The feeling at launch is: "I installed it, paired it in a minute, my first photos were verified, and it told me the truth when something failed." That is enough to deserve the slot. The measures are reliability, fidelity, respect, and control.
+
+The listing says photo storage you own. It is an archive of originals the user keeps. A cleaner and a vault are outside this version. v1 has no rating prompt and no ads. App Store metadata carries no comparison with another service (App Review guideline 2.3.7).
+
+The headline pillars, in order, are Open source, Free forever, Archival-grade, Robust, and Self-healing. Open source is Apache-2.0, the license in this repository. Jay added it as a headline pillar on 2026-12-14. The subtitle is "Archival-grade, free forever". Archival-grade means the stored file is the original, bit-exact, and SHA-256 verified. Free forever means the backup, the original, and export stay available with no purchase. The v1 listing names Open source, Free forever, Archival-grade, and Robust. Self-healing is the fifth pillar. It is added to the listing only once the scrub-and-repair work below ships.
+
+### Decisions on 2026-12-14
+
+AC0 is green. Jay decided D1, D2, and D3 on 2026-12-14.
+
+D1 is verify, then tell. A Verified months view shows the total GB verified and marks a month ready only when 100% of its items are SHA-256 verified on the receiver. The user deletes in Photos themselves. Albumen never deletes. The iOS app never calls a PhotoKit change request: no `PHAssetChangeRequest`, no `performChanges`, and no `deleteAssets`.
+
+D2 is no Apple Developer Program enrollment yet. AC1 to AC6 pass on Jay's own iPhone with Xcode's free personal-team signing first. Enrollment waits for that result and for Jay's own yes.
+
+D3 is the positioning in this section, including the pillar order and the subtitle. Open source (Apache-2.0) is part of that positioning.
+
+### What the first listing includes
+
+The iOS app has one purpose: back up originals, including Live Photo pairs and adjustment data, to a paired receiver, and verify the copy. Setup is a QR pair. The backup continues in the background. A status screen and a failure notification tell the truth when something fails. The Verified months ledger is the space view from D1.
+
+The first listing has no account, no ads, no analytics, no purchase, and no rating prompt.
+
+The Mac library window, browsing, smart albums, people and pets, and sidecar viewing stay in their own sections of this roadmap. They are not required for the first verified copy. The Android host stays a debug APK and is outside this listing. Delete, move, and clean-up stay out. The bytes stay on the receiver the user pairs. There is no telemetry in the app. Activation is read from App Store Connect and from GitHub.
+
+### Self-healing and robust
+
+Self-healing does not exist yet. The work is a scheduled re-verify, a scrub, of stored files against the ledger SHA-256. On a mismatch or a missing file, Albumen re-copies from the device original or from a second destination, and logs that repair in the status line and the activity log. The bad copy moves to a quarantine folder in Albumen's own state or destination area. The user's sources stay read-only. Nothing is overwritten, and nothing is destroyed.
+
+Robust means an interrupted transfer resumes, no failure is silent, and the status line names what was verified and what failed.
+
+These two are gates AC9a and AC9b. They sit after AC9 so the original AC numbers stay stable.
+
+### Cleartext
+
+`NSAllowsArbitraryLoads` is set to true in these files:
+
+- `mobile/ios/App/Info.plist` (the host app)
+- `mobile/ios/BackgroundUpload/Info.plist` (the upload extension)
+- `mobile/ios/SimulatorHost/Info.plist` (the simulator host; this file also sets `NSAllowsLocalNetworking`)
+
+The plan is to remove `NSAllowsArbitraryLoads` from those three files. Pinned-TLS pairing (`albumen-receive --pair`) is the default path. Cleartext is allowed only for local networking, through `NSAllowsLocalNetworking`, when a local receiver needs it, with `NSLocalNetworkUsageDescription` when the OS asks for that string. This section records the plan. The plists are unchanged here. That removal is gate AC6.
+
+### Ordered acceptance gates
+
+Gates run in order. A later gate starts when the earlier one is green. AC9a (self-healing) and AC9b (robust) are new. They sit after AC9 and before AC10, because both extend the failure contract AC9 already requires: a repair is logged where a failure is already visible, and the status line names what was verified and what failed. AC0 to AC9 and AC10 to AC14 keep their numbers. AC10 starts when AC9b is green. A row that needs Jay's account, his money, his phone, or his name is marked Jay.
+
+| # | Criterion | Measurable gate | Who |
+| --- | --- | --- | --- |
+| AC0 | Decisions D1 to D3 recorded. Jay decided them on 2026-12-14. D1 is verify, then tell. D2 is no enrollment until AC1 to AC6 pass on his iPhone with Xcode's free personal team. D3 is the positioning in this section, including Open source (Apache-2.0). This gate is green. | The decisions are written in this section, dated 2026-12-14. | Jay |
+| AC1 | The build runs on a physical iPhone and completes a real backup. | A 1,000-item library (synthetic plus Jay's own phone; no real photos leave the machine): 0 SHA-256 mismatches; kill and relaunch resumes; 99.9% of items verified within 24 h (the budget in [docs/performance-budgets.md](docs/performance-budgets.md)). The first try uses Xcode's free personal team. The project's app-group and keychain-group entitlements may need the paid program; test that and report it. | Jay |
+| AC2 | The background path the simulator cannot prove. | On device, with logs: a background `URLSession` finishes after the app is suspended; `BGProcessingTask` `photos.albumen.backup.refresh` runs; the upload extension launches. Two devices or two iOS versions. | Jay |
+| AC3 | Setup is short and fast. | At most 4 steps ([mobile/ios/SimulatorTests/phone-friction-steps.txt](mobile/ios/SimulatorTests/phone-friction-steps.txt); CI fails above 5). The first verified copy is at most 5 minutes from setup, measured on device. | Software Lead |
+| AC4 | A photo stays in Photos until the user removes it there. | `SourcePolicyTests` is green, and a scan of the release binary shows no reference to `deleteAssets`, `performChanges`, or `PHAssetChangeRequest`. | Software Lead |
+| AC5 | The privacy label is true. | No third-party package (true today: `mobile/ios/Package.swift` declares none). A network capture of a full backup shows traffic only to the paired receiver. The privacy policy page is live. `PrivacyInfo.xcprivacy` is present and complete against Apple's current required-reason API list. The label reads Data Not Collected. | Software Lead; Jay hosts the policy page |
+| AC6 | Cleartext is limited to local networking. | `NSAllowsArbitraryLoads` is removed from `mobile/ios/App/Info.plist`, `mobile/ios/BackgroundUpload/Info.plist`, and `mobile/ios/SimulatorHost/Info.plist`. Pinned-TLS pairing (`albumen-receive --pair`) is the default path. Cleartext is only for local networking. `NSLocalNetworkUsageDescription` is present if the OS needs it (verify). | Software Lead |
+| AC7 | A reviewer finishes the first verified copy from the Notes for Review. | The notes name the receiver. A demo receiver is reachable during review, or an Apple-approved demo mode covers guideline 2.1(a). A person who did not write the notes completes the first verified copy from the notes alone in 10 minutes or less. | Jay |
+| AC8 | The Verified months ledger is exact. | On a synthetic 1,000-item library with mixed sizes and Live Photos: ledger bytes equal the receiver's stored bytes for the same SHA-256 set, to the byte. Derivative-only assets are never counted. A month shows ready only at 100%. A deliberately corrupted receiver file drops that month. This needs a way to re-ask the receiver for a stored file's hash. Whether the receiver offers that today is unknown; Software Lead confirms it. | Software Lead |
+| AC9 | Failures are never silent. | Injected faults (receiver down, SHA-256 mismatch, Photos denied, derivative-only) each produce a non-blank status line and a notification on the device, not only in the simulator. | Software Lead |
+| AC9a | Stored files are scrubbed and repaired. Self-healing does not exist yet. The Self-healing pillar is listed only after this gate is green. | A scheduled scrub re-hashes stored files against the ledger SHA-256. A mismatched file and a missing file are each re-copied from the device original or from a second destination. The bad copy moves to a quarantine folder in Albumen's own state or destination area. The user's sources stay unchanged. The status line and the activity log name the repair. | Software Lead |
+| AC9b | An interrupted transfer resumes, and the status line names the result. | Kill and relaunch resumes the transfer. The status line names what was verified and what failed. No failure is silent. | Software Lead |
+| AC10 | The backup leaves the phone usable. | Average backup CPU is at most 25% of one core. Screen-off backup is at most 5% battery per hour (the targets in [docs/performance-budgets.md](docs/performance-budgets.md)). Resolve the battery-default contradiction first. That budget says backup does not run on battery by default, and it also sets the screen-off drain target. The iOS refresh task does not require power ([docs/mobile-ios-backup.md](docs/mobile-ios-backup.md)). | Software Lead |
+| AC11 | The listing is complete and true. | Name, subtitle, keywords, and promo text pass App Store Connect's character limits (section 7 of the 2026-12-14 plan). Three screenshots come from a real build and use generated images. Support URL and privacy URL are set. The age rating is answered. Product Lead checks the claims ledger line by line. The subtitle is "Archival-grade, free forever". The v1 pillars are Open source, Free forever, Archival-grade, and Robust. Self-healing is added when AC9a is green. Metadata carries no comparison with another service (App Review guideline 2.3.7). | Product Lead; Jay |
+| AC12 | A signed build is on TestFlight. | A documented script builds a signed archive. No key is in the repo. An internal TestFlight build installs. | Jay |
+| AC13 | Docs match what shipped. | The README sentence that calls `mobile/ios` a PhotoKit library, not an app, is fixed. This roadmap and [docs/mobile-ios-backup.md](docs/mobile-ios-backup.md) say what is on the Store. The philosophy check passes. | Software Lead; Jay merges |
+| AC14 | Submit. | AC0 to AC13, including AC9a and AC9b, are green, with the evidence in one folder. | Jay |
+
+### What stays with Jay
+
+Jay's own yes covers the Apple Developer Program ($99 USD per membership year, per [developer.apple.com/programs/enroll](https://developer.apple.com/programs/enroll); enrolling as an individual puts his legal name on the Store as seller, same page), signing certificates, the App Store Connect app record and name reservation, hosting the privacy policy and any demo receiver, recruiting any outside testers, and pressing Submit. Enrollment happens only after his own yes. An agent's say-so is not approval.
+
+### Proposed timeline
+
+Software Lead sizes the work. This is the proposal recorded with the 2026-12-14 decisions.
+
+- 2026-12-14: Jay decided D1, D2, and D3. AC0 is green. The proposal had asked for those answers by 2026-12-18.
+- By 2027-01-15: Software Lead sizes AC1 to AC10, including AC9a and AC9b, and reports what the free personal team can and cannot do. No enrollment.
+- 2027-01-31: gate review of AC1 to AC6 on device. When those are green, D2 asks Jay whether to enroll.
+- Around 2027-02-20: the submission decision, after the baby arrives. Until then, the remaining ask is a few minutes with his phone.
