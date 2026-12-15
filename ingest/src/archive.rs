@@ -1,4 +1,1075 @@
-[... earlier output omitted: 1072 lines, 33201 characters dropped from the start ...]
+// SPDX-License-Identifier: Apache-2.0
+
+//! Copy a read-only source tree into an archive layout.
+//!
+//! The default preset stores originals at `YYYY/YYYY-MM-DD/<name>`. Identical
+//! bytes are kept once. Every source path for that hash is written beside the
+//! manifest. Dot-files, AppleDouble names, zero-byte files, and partial or
+//! temp names are skipped and listed with a reason. A group that shares a
+//! folder and a stem takes its date from one primary file. Sidecars and a
+//! Live Photo movie follow that date.
+//!
+//! `--preset chronoframe` is the legacy layout
+//! `YYYY/YYYYMMDD/{category}/<name>`, with same-name dedupe inside a folder.
+//!
+//! The source is opened read-only. Destination writes go through [`crate::dest`].
+//! The journal lives in Albumen's data folder, never in the source.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+
+use crate::checksum::{copy_hashed, sha256_file, sha256_hex, to_hex};
+use crate::dest;
+use crate::discover::check_filename;
+use crate::error::IngestError;
+use crate::export::{check_relative, ExportDest};
+use crate::import_dest::{
+    render_layout_with, resolve_capture_day, CaptureClocksSource, CaptureResolution, CivilDay,
+    ExifToolClocks,
+};
+use crate::mtime::{mtime_of, representable_mtime};
+use crate::source::SourceRoot;
+
+/// Photo extensions. Compared in lowercase, without the dot.
+pub const PHOTO_EXT: &[&str] = &[
+    "jpg", "jpeg", "heic", "heif", "png", "tif", "tiff", "gif", "webp", "avif", "bmp",
+];
+/// Camera raw extensions.
+pub const RAW_EXT: &[&str] = &[
+    "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2", "srw", "pef",
+];
+/// Video extensions.
+pub const VIDEO_EXT: &[&str] = &[
+    "mov", "mp4", "m4v", "mts", "m2ts", "avi", "3gp", "mkv", "webm", "wmv", "insv",
+];
+/// Audio extensions.
+pub const AUDIO_EXT: &[&str] = &["m4a", "wav", "mp3", "aac"];
+/// Sidecars that follow the primary file's date.
+pub const SIDECAR_EXT: &[&str] = &["aae", "xmp", "thm"];
+/// Partial and temp extensions the default preset skips.
+pub const PARTIAL_EXT: &[&str] = &[
+    "part",
+    "crdownload",
+    "tmp",
+    "temp",
+    "download",
+    "filepart",
+    "partial",
+    "incomplete",
+];
+
+const MANIFEST: &str = "SHA256SUMS";
+const SOURCES: &str = "SHA256SUMS.sources.jsonl";
+const DUPLICATES: &str = "duplicates.jsonl";
+const LOG: &str = "archive.jsonl";
+const JOURNAL: &str = "archive-journal.jsonl";
+
+/// How identical bytes are treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DedupeScope {
+    /// One copy for the whole destination. Other names are logged.
+    Content,
+    /// Skip only when the same name in that folder already has these bytes.
+    SameName,
+    /// Do not look across names. An existing identical path is still left as it is.
+    None,
+}
+
+/// What to do with a zero-byte file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroByte {
+    Skip,
+    Copy,
+}
+
+/// How a name that already holds different bytes is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionStyle {
+    /// `name__2.ext`, then `name__3.ext`.
+    Albumen,
+    /// `name_1.ext`, then `name_2.ext`.
+    Chrono,
+}
+
+/// Where a capture day comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatePolicy {
+    /// DateTimeOriginal, then CreateDate, then a date in the filename.
+    /// File mtime is not a capture day. A missing day uses the undated folder.
+    Metadata,
+    /// The metadata order, then a birth time that is not 1970, then mtime.
+    Legacy,
+}
+
+/// Named rule set. Flags can replace any field after the preset is chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveRules {
+    pub layout: String,
+    pub dedupe: DedupeScope,
+    pub zero_byte: ZeroByte,
+    pub collision: CollisionStyle,
+    pub date_policy: DatePolicy,
+    pub skip_dotfiles: bool,
+    pub skip_partials: bool,
+    pub media_only: bool,
+    pub undated_folder: String,
+}
+
+/// `default` or `chronoframe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Default,
+    Chronoframe,
+}
+
+impl ArchiveRules {
+    pub fn preset(preset: Preset) -> Self {
+        match preset {
+            Preset::Default => Self {
+                layout: "{YYYY}/{YYYY-MM-DD}".to_string(),
+                dedupe: DedupeScope::Content,
+                zero_byte: ZeroByte::Skip,
+                collision: CollisionStyle::Chrono,
+                date_policy: DatePolicy::Metadata,
+                skip_dotfiles: true,
+                skip_partials: true,
+                media_only: false,
+                undated_folder: "_undated".to_string(),
+            },
+            Preset::Chronoframe => Self {
+                layout: "{YYYY}/{YYYYMMDD}/{category}".to_string(),
+                dedupe: DedupeScope::SameName,
+                zero_byte: ZeroByte::Skip,
+                collision: CollisionStyle::Chrono,
+                date_policy: DatePolicy::Legacy,
+                skip_dotfiles: true,
+                skip_partials: true,
+                media_only: false,
+                undated_folder: "_undated".to_string(),
+            },
+        }
+    }
+}
+
+impl DedupeScope {
+    pub fn parse(text: &str) -> Result<Self, IngestError> {
+        match text {
+            "content" => Ok(Self::Content),
+            "same-name" => Ok(Self::SameName),
+            "none" => Ok(Self::None),
+            _ => Err(IngestError::store(
+                "archive",
+                text,
+                "dedupe is content, same-name, or none",
+            )),
+        }
+    }
+}
+
+impl ZeroByte {
+    pub fn parse(text: &str) -> Result<Self, IngestError> {
+        match text {
+            "skip" => Ok(Self::Skip),
+            "copy" => Ok(Self::Copy),
+            _ => Err(IngestError::store(
+                "archive",
+                text,
+                "zero-byte is skip or copy",
+            )),
+        }
+    }
+}
+
+impl CollisionStyle {
+    pub fn parse(text: &str) -> Result<Self, IngestError> {
+        match text {
+            "albumen" => Ok(Self::Albumen),
+            "chrono" => Ok(Self::Chrono),
+            _ => Err(IngestError::store(
+                "archive",
+                text,
+                "collision is albumen or chrono",
+            )),
+        }
+    }
+}
+
+impl ArchiveRules {
+    pub fn apply_flags(
+        mut self,
+        layout: Option<String>,
+        dedupe: Option<&str>,
+        zero_byte: Option<&str>,
+        collision: Option<&str>,
+    ) -> Result<Self, IngestError> {
+        if let Some(layout) = layout {
+            self.layout = layout;
+        }
+        if let Some(dedupe) = dedupe {
+            self.dedupe = DedupeScope::parse(dedupe)?;
+        }
+        if let Some(zero_byte) = zero_byte {
+            self.zero_byte = ZeroByte::parse(zero_byte)?;
+        }
+        if let Some(collision) = collision {
+            self.collision = CollisionStyle::parse(collision)?;
+        }
+        Ok(self)
+    }
+}
+
+impl Preset {
+    pub fn parse(text: &str) -> Result<Self, IngestError> {
+        match text {
+            "default" => Ok(Self::Default),
+            "chronoframe" => Ok(Self::Chronoframe),
+            _ => Err(IngestError::store(
+                "archive",
+                text,
+                "preset is default or chronoframe",
+            )),
+        }
+    }
+}
+
+/// One capture day for a source file. `None` means the undated folder.
+pub trait DateProbe {
+    fn day(&self, path: &Path, name: &str) -> Option<CivilDay>;
+}
+
+/// ExifTool when it is present, then the filename, then the legacy fallbacks.
+#[derive(Debug, Clone, Copy)]
+pub struct MetadataDates {
+    pub policy: DatePolicy,
+    /// Seconds east of UTC. `None` uses this computer's local offset.
+    pub zone_offset: Option<i32>,
+}
+
+impl DateProbe for MetadataDates {
+    fn day(&self, path: &Path, name: &str) -> Option<CivilDay> {
+        if let Some(day) = exif_day(path, self.zone_offset) {
+            return Some(day);
+        }
+        if let Some(day) = filename_day(name) {
+            return Some(day);
+        }
+        if self.policy == DatePolicy::Legacy {
+            if let Some(day) = birth_day(path) {
+                return Some(day);
+            }
+            if let Some(day) = mtime_day(path) {
+                return Some(day);
+            }
+        }
+        None
+    }
+}
+
+/// Dates supplied by the caller. A missing name is undated.
+#[derive(Debug, Default, Clone)]
+pub struct FixedDates {
+    pub by_name: HashMap<String, CivilDay>,
+}
+
+impl DateProbe for FixedDates {
+    fn day(&self, _path: &Path, name: &str) -> Option<CivilDay> {
+        self.by_name.get(name).copied()
+    }
+}
+
+/// Free bytes on the destination volume.
+pub trait FreeSpace {
+    fn available(&self, path: &Path) -> Result<u64, IngestError>;
+}
+
+/// The volume that holds `path`, via the platform call in `albumen-win`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct VolumeFree;
+
+impl FreeSpace for VolumeFree {
+    fn available(&self, path: &Path) -> Result<u64, IngestError> {
+        let probe = nearest_existing(path);
+        let space = albumen_win::volume_space(&probe).map_err(|err| {
+            IngestError::store(
+                "archive",
+                probe.display().to_string(),
+                format!("share not reachable: {err}"),
+            )
+        })?;
+        if space.read_only {
+            return Err(IngestError::store(
+                "archive",
+                probe.display().to_string(),
+                "share not reachable: destination is read-only",
+            ));
+        }
+        Ok(space.free_bytes)
+    }
+}
+
+/// Pause or stop between files. The Mac app and `albumen browse` can hold one.
+#[derive(Debug, Clone)]
+pub struct ArchiveControl {
+    pause: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Default for ArchiveControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArchiveControl {
+    pub fn new() -> Self {
+        Self {
+            pause: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn pause(&self) {
+        self.pause.store(true, Ordering::Relaxed);
+    }
+
+    pub fn resume_running(&self) {
+        self.pause.store(false, Ordering::Relaxed);
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn wait(&self) -> bool {
+        while self.pause.load(Ordering::Relaxed) {
+            if self.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        !self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// Progress the app can show. The CLI prints a line for each one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveEvent {
+    Skipped {
+        source: String,
+        reason: String,
+    },
+    Stored {
+        source: String,
+        stored: String,
+        sha256: String,
+    },
+    Duplicate {
+        source: String,
+        stored: String,
+        sha256: String,
+    },
+    Stopped,
+    /// Bytes copied so far against the dry-run total.
+    Progress {
+        mib_s: String,
+        eta: String,
+    },
+}
+
+/// Text summary for the CLI and a future backup screen.
+pub fn format_report(report: &ArchiveReport) -> String {
+    let mut lines = Vec::new();
+    if report.dry_run {
+        lines.push("dry-run: the source was only read".to_string());
+    }
+    lines.push(format!("seen: {}", report.seen));
+    lines.push(format!("copied: {}", report.copied));
+    lines.push(format!("stored: {}", report.stored_total));
+    lines.push(format!("duplicates: {}", report.duplicates));
+    lines.push(format!("unique bytes: {}", report.unique_bytes));
+    lines.push(format!("duplicate bytes: {}", report.duplicate_bytes));
+    lines.push(format!("mismatches: {}", report.mismatches));
+    for (reason, count) in &report.skipped {
+        lines.push(format!("skipped {reason}: {count}"));
+    }
+    for (year, (files, bytes)) in &report.by_year {
+        let undated = year == "undated";
+        if *bytes == 0 && !undated {
+            continue;
+        }
+        if undated && *files == 0 {
+            continue;
+        }
+        let label = if undated { "_undated" } else { year.as_str() };
+        lines.push(format!("year {label}: {files} files, {bytes} bytes"));
+    }
+    if let Some(rate) = &report.throughput_mib_s {
+        lines.push(format!("throughput: {rate} MiB/s"));
+    }
+    if let Some(eta) = &report.eta {
+        lines.push(format!("eta: {eta}"));
+    }
+    if report.stopped {
+        lines.push("stopped: run again with --resume".to_string());
+    }
+    if !report.dry_run {
+        if let Some(rate) = &report.throughput_mib_s {
+            lines.push(format!(
+                "summary: copied {} files, {} bytes, {rate} MiB/s",
+                report.copied, report.unique_bytes
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+/// Counts from one run. Dry-run fills the same fields and writes nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveReport {
+    pub dry_run: bool,
+    pub stopped: bool,
+    pub seen: u64,
+    pub skipped: BTreeMap<String, u64>,
+    pub stored_total: u64,
+    pub duplicates: u64,
+    pub copied: u64,
+    pub unique_bytes: u64,
+    pub duplicate_bytes: u64,
+    pub by_year: BTreeMap<String, (u64, u64)>,
+    pub mismatches: u64,
+    pub throughput_mib_s: Option<String>,
+    pub eta: Option<String>,
+}
+
+impl ArchiveReport {
+    fn new(dry_run: bool) -> Self {
+        Self {
+            dry_run,
+            stopped: false,
+            seen: 0,
+            skipped: BTreeMap::new(),
+            stored_total: 0,
+            duplicates: 0,
+            copied: 0,
+            unique_bytes: 0,
+            duplicate_bytes: 0,
+            by_year: BTreeMap::new(),
+            mismatches: 0,
+            throughput_mib_s: None,
+            eta: None,
+        }
+    }
+}
+
+/// Arguments for one archive run. Paths come from the caller.
+pub struct ArchiveOptions<'a> {
+    pub source: &'a Path,
+    pub dest: &'a str,
+    pub rules: ArchiveRules,
+    pub dry_run: bool,
+    pub resume: bool,
+    pub reserve_bytes: u64,
+    pub data_dir: &'a Path,
+    pub dates: &'a dyn DateProbe,
+    pub space: &'a dyn FreeSpace,
+    pub control: Option<&'a ArchiveControl>,
+    /// Copy one generated stream of this many bytes and print a rate.
+    pub synthetic_bytes: Option<u64>,
+    /// Extrapolate the measured rate to this many bytes.
+    pub eta_for: Option<u64>,
+}
+
+struct Item {
+    relative: String,
+    name: String,
+    len: u64,
+    parent: String,
+    stem: String,
+    force_skip: Option<&'static str>,
+}
+
+struct Planned {
+    item: Item,
+    day: Option<CivilDay>,
+    category: String,
+}
+
+#[derive(Clone)]
+struct Kept {
+    stored: String,
+    sha256: String,
+    bytes: u64,
+}
+
+enum Sink {
+    Dir(PathBuf),
+    S3(crate::s3::S3Store),
+    Smb(crate::rclone::RcloneStore),
+}
+
+/// `8M`, `50G`, `14.6T`, or a plain byte count. `K`, `M`, `G`, and `T` are powers of 1024.
+pub fn parse_size(text: &str) -> Result<u64, IngestError> {
+    let text = text.trim();
+    let (number, factor) = if let Some(rest) = text.strip_suffix(['T', 't']) {
+        (rest, 1024u64.pow(4))
+    } else if let Some(rest) = text.strip_suffix(['G', 'g']) {
+        (rest, 1024u64.pow(3))
+    } else if let Some(rest) = text.strip_suffix(['M', 'm']) {
+        (rest, 1024u64.pow(2))
+    } else if let Some(rest) = text.strip_suffix(['K', 'k']) {
+        (rest, 1024)
+    } else {
+        (text, 1)
+    };
+    let value: f64 = number.parse().map_err(|_| {
+        IngestError::store(
+            "archive",
+            text,
+            "size is a number with optional K, M, G, or T",
+        )
+    })?;
+    if !value.is_finite() || value < 0.0 {
+        return Err(IngestError::store("archive", text, "size is not negative"));
+    }
+    Ok((value * factor as f64).round() as u64)
+}
+
+/// Read `source` and copy originals into `dest`. Dry-run writes nothing.
+pub fn run_archive(
+    opts: &ArchiveOptions<'_>,
+    events: &mut dyn FnMut(ArchiveEvent),
+) -> Result<ArchiveReport, IngestError> {
+    if let Some(bytes) = opts.synthetic_bytes {
+        return run_throughput(opts, bytes);
+    }
+    let source = SourceRoot::open(opts.source)?;
+    refuse_dest_text(&source, opts.dest)?;
+    source.refuse_destination(opts.data_dir)?;
+    if opts.dry_run {
+        let items = collect(&source)?;
+        return plan_only(opts, &items);
+    }
+    let sink = open_sink(opts.dest)?;
+    if let Sink::Dir(ref root) = sink {
+        dest::create_dir_all(root).map_err(explain)?;
+        sweep_partials(root)?;
+    }
+    dest::create_dir_all(opts.data_dir)?;
+    let mut journal = load_journal(&opts.data_dir.join(JOURNAL))?;
+    let mut report = ArchiveReport::new(false);
+    let items = collect(&source)?;
+    let planned = arrange(opts, &source, &items);
+    let control = opts.control.cloned().unwrap_or_default();
+    let pace = pace_ms();
+    let started = Instant::now();
+    let mut last_print = Instant::now() - Duration::from_secs(2);
+    let mut plan_bytes: u64 = planned
+        .iter()
+        .filter(|file| skip_reason(&file.item, &opts.rules).is_none())
+        .map(|file| file.item.len)
+        .sum();
+    let mut copied_bytes = 0u64;
+    for file in planned {
+        if !control.wait() {
+            report.stopped = true;
+            events(ArchiveEvent::Stopped);
+            break;
+        }
+        if pace > 0 {
+            thread::sleep(Duration::from_millis(pace));
+        }
+        report.seen += 1;
+        if let Some(reason) = skip_reason(&file.item, &opts.rules) {
+            note_skip(
+                &mut report,
+                events,
+                opts,
+                &mut journal,
+                &file.item.relative,
+                reason,
+            )?;
+            continue;
+        }
+        let full = source.canonical().join(rel_path(&file.item.relative));
+        let sha = sha256_file(&full)?;
+        let sha_hex = to_hex(&sha);
+        if let Some(kept) = journal.by_source.get(&file.item.relative) {
+            if kept.sha256 == sha_hex && dest_has(&sink, &kept.stored, &sha_hex)? {
+                plan_bytes = plan_bytes.saturating_sub(file.item.len);
+                remember_year(&mut report, file.day, file.item.len, false);
+                continue;
+            }
+        }
+        if opts.rules.dedupe == DedupeScope::Content {
+            if let Some(kept) = journal.by_hash.get(&sha_hex) {
+                plan_bytes = plan_bytes.saturating_sub(file.item.len);
+                note_duplicate(&mut report, events, opts, &file, &sha_hex, kept)?;
+                continue;
+            }
+        }
+        let mut stored_rel = dest_relative(&opts.rules, file.day, &file.category, &file.item.name)?;
+        stored_rel = choose_name(&sink, &opts.rules, &stored_rel, &sha_hex, &journal)?;
+        if dest_has(&sink, &stored_rel, &sha_hex)? {
+            let kept = Kept {
+                stored: stored_rel,
+                sha256: sha_hex,
+                bytes: file.item.len,
+            };
+            if !journal.by_source.contains_key(&file.item.relative) {
+                record(&mut journal, &mut report, opts, &file, &kept, "stored")?;
+            }
+            plan_bytes = plan_bytes.saturating_sub(file.item.len);
+            remember_year(&mut report, file.day, file.item.len, false);
+            continue;
+        }
+        ensure_space(opts, &sink, file.item.len)?;
+        place_new(
+            &source,
+            &sink,
+            opts,
+            &full,
+            &stored_rel,
+            &sha,
+            &mut |file_done| {
+                note_progress(
+                    events,
+                    started,
+                    &mut last_print,
+                    copied_bytes + file_done,
+                    plan_bytes,
+                    false,
+                );
+            },
+        )?;
+        copied_bytes += file.item.len;
+        note_progress(
+            events,
+            started,
+            &mut last_print,
+            copied_bytes,
+            plan_bytes,
+            true,
+        );
+        let kept = Kept {
+            stored: stored_rel.clone(),
+            sha256: sha_hex.clone(),
+            bytes: file.item.len,
+        };
+        record(&mut journal, &mut report, opts, &file, &kept, "stored")?;
+        report.copied += 1;
+        report.stored_total += 1;
+        report.unique_bytes += file.item.len;
+        remember_year(&mut report, file.day, file.item.len, true);
+        events(ArchiveEvent::Stored {
+            source: file.item.relative.clone(),
+            stored: stored_rel,
+            sha256: sha_hex,
+        });
+    }
+    publish_remote_manifests(opts, &sink)?;
+    if copied_bytes > 0 {
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let mib = (copied_bytes as f64 / elapsed) / (1024.0 * 1024.0);
+        report.throughput_mib_s = Some(format!("{mib:.2}"));
+        let total = opts.eta_for.unwrap_or(plan_bytes.max(copied_bytes));
+        report.eta = Some(eta_text(elapsed, copied_bytes, total));
+    }
+    Ok(report)
+}
+
+fn note_progress(
+    events: &mut dyn FnMut(ArchiveEvent),
+    started: Instant,
+    last_print: &mut Instant,
+    done: u64,
+    total: u64,
+    force: bool,
+) {
+    if done == 0 || (!force && last_print.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    *last_print = Instant::now();
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let mib = (done as f64 / elapsed) / (1024.0 * 1024.0);
+    events(ArchiveEvent::Progress {
+        mib_s: format!("{mib:.2}"),
+        eta: eta_text(elapsed, done, total.max(done)),
+    });
+}
+
+fn run_throughput(opts: &ArchiveOptions<'_>, bytes: u64) -> Result<ArchiveReport, IngestError> {
+    if opts.dry_run {
+        let mut report = ArchiveReport::new(true);
+        report.unique_bytes = bytes;
+        report.eta = opts.eta_for.map(|total| eta_text(1.0, bytes, total));
+        return Ok(report);
+    }
+    let Sink::Dir(root) = open_sink(opts.dest)? else {
+        return Err(IngestError::store(
+            "archive",
+            opts.dest,
+            "the throughput stream writes to a directory or a mounted share",
+        ));
+    };
+    dest::create_dir_all(&root)?;
+    ensure_space(opts, &Sink::Dir(root.clone()), bytes)?;
+    let staging = opts.data_dir.join("staging");
+    dest::create_dir_all(&staging)?;
+    let source = staging.join("STREAM.bin");
+    write_sparse(&source, bytes)?;
+    let started = Instant::now();
+    let relative = "throughput/STREAM.bin";
+    let source_root = SourceRoot::open(&staging)?;
+    place_new(
+        &source_root,
+        &Sink::Dir(root.clone()),
+        opts,
+        &source,
+        relative,
+        &sha256_file(&source)?,
+        &mut |_| {},
+    )?;
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let mut report = ArchiveReport::new(false);
+    report.copied = 1;
+    report.stored_total = 1;
+    report.unique_bytes = bytes;
+    let mib_s = (bytes as f64 / elapsed) / (1024.0 * 1024.0);
+    report.throughput_mib_s = Some(format!("{mib_s:.2}"));
+    if let Some(total) = opts.eta_for {
+        report.eta = Some(eta_text(elapsed, bytes, total));
+    }
+    let _ = dest::remove_file(&source);
+    Ok(report)
+}
+
+fn eta_text(elapsed: f64, copied: u64, total: u64) -> String {
+    if copied == 0 {
+        return "unknown".to_string();
+    }
+    let secs = elapsed * (total as f64 / copied as f64);
+    let secs = secs.round() as u64;
+    let hours = secs / 3600;
+    let mins = (secs % 3600) / 60;
+    format!("{hours}h {mins}m")
+}
+
+fn plan_only(opts: &ArchiveOptions<'_>, items: &[Item]) -> Result<ArchiveReport, IngestError> {
+    let source = SourceRoot::open(opts.source)?;
+    let planned = arrange(opts, &source, items);
+    let mut report = ArchiveReport::new(true);
+    let mut seen_hash: HashMap<String, String> = HashMap::new();
+    for file in planned {
+        report.seen += 1;
+        if let Some(reason) = skip_reason(&file.item, &opts.rules) {
+            *report.skipped.entry(reason.to_string()).or_default() += 1;
+            continue;
+        }
+        let full = source.canonical().join(rel_path(&file.item.relative));
+        let sha_hex = sha256_hex(&full)?;
+        if opts.rules.dedupe == DedupeScope::Content && seen_hash.contains_key(&sha_hex) {
+            report.duplicates += 1;
+            report.duplicate_bytes += file.item.len;
+            remember_year(&mut report, file.day, file.item.len, false);
+            continue;
+        }
+        seen_hash.insert(sha_hex, file.item.relative.clone());
+        report.stored_total += 1;
+        report.unique_bytes += file.item.len;
+        remember_year(&mut report, file.day, file.item.len, true);
+    }
+    Ok(report)
+}
+
+fn arrange(opts: &ArchiveOptions<'_>, source: &SourceRoot, items: &[Item]) -> Vec<Planned> {
+    let mut groups: BTreeMap<(String, String), Vec<&Item>> = BTreeMap::new();
+    for item in items {
+        if skip_reason(item, &opts.rules).is_some() {
+            continue;
+        }
+        groups
+            .entry((item.parent.clone(), item.stem.clone()))
+            .or_default()
+            .push(item);
+    }
+    let mut out = Vec::new();
+    for item in items {
+        if skip_reason(item, &opts.rules).is_some() {
+            out.push(Planned {
+                day: None,
+                category: category_of(&item.name).to_string(),
+                item: item.clone_item(),
+            });
+        }
+    }
+    for ((_parent, _stem), group) in groups {
+        let primary = primary_of(&group);
+        let full = source.canonical().join(rel_path(&primary.relative));
+        let day = opts.dates.day(&full, &primary.name);
+        let category = live_category(&group, primary);
+        for item in group {
+            let cat = if follows_primary(&item.name, &category) {
+                category.clone()
+            } else {
+                category_of(&item.name).to_string()
+            };
+            out.push(Planned {
+                item: item.clone_item(),
+                day,
+                category: cat,
+            });
+        }
+    }
+    out.sort_by(|left, right| left.item.relative.cmp(&right.item.relative));
+    out
+}
+
+impl Item {
+    fn clone_item(&self) -> Item {
+        Item {
+            relative: self.relative.clone(),
+            name: self.name.clone(),
+            len: self.len,
+            parent: self.parent.clone(),
+            stem: self.stem.clone(),
+            force_skip: self.force_skip,
+        }
+    }
+}
+
+fn follows_primary(name: &str, primary_category: &str) -> bool {
+    let ext = extension(name);
+    if SIDECAR_EXT.contains(&ext.as_str()) {
+        return true;
+    }
+    ext == "mov" && primary_category == "Photo"
+}
+
+fn live_category(group: &[&Item], primary: &Item) -> String {
+    let cat = category_of(&primary.name).to_string();
+    let _ = group;
+    cat
+}
+
+fn primary_of<'a>(group: &[&'a Item]) -> &'a Item {
+    group
+        .iter()
+        .copied()
+        .min_by(|left, right| {
+            primary_rank(&left.name)
+                .cmp(&primary_rank(&right.name))
+                .then_with(|| left.name.cmp(&right.name))
+        })
+        .expect("group")
+}
+
+fn primary_rank(name: &str) -> (u8, u8) {
+    let edit = u8::from(is_edit(name));
+    (edit, kind_rank(name))
+}
+
+fn is_edit(name: &str) -> bool {
+    let stem = media_stem(name);
+    stem_is_marked(&stem, &["IMG_E", "img_E", "Img_E"])
+}
+
+fn kind_rank(name: &str) -> u8 {
+    let ext = extension(name);
+    if matches!(ext.as_str(), "heic" | "heif") {
+        0
+    } else if matches!(ext.as_str(), "jpg" | "jpeg") {
+        1
+    } else if RAW_EXT.contains(&ext.as_str()) {
+        2
+    } else if PHOTO_EXT.contains(&ext.as_str()) {
+        3
+    } else if VIDEO_EXT.contains(&ext.as_str()) {
+        4
+    } else if AUDIO_EXT.contains(&ext.as_str()) {
+        5
+    } else if SIDECAR_EXT.contains(&ext.as_str()) {
+        7
+    } else {
+        6
+    }
+}
+
+pub fn category_of(name: &str) -> &'static str {
+    let ext = extension(name);
+    if PHOTO_EXT.contains(&ext.as_str()) || RAW_EXT.contains(&ext.as_str()) {
+        "Photo"
+    } else if VIDEO_EXT.contains(&ext.as_str()) {
+        "Video"
+    } else if AUDIO_EXT.contains(&ext.as_str()) {
+        "Audio"
+    } else {
+        "Other"
+    }
+}
+
+fn skip_reason(item: &Item, rules: &ArchiveRules) -> Option<&'static str> {
+    if let Some(reason) = item.force_skip {
+        return Some(reason);
+    }
+    if rules.skip_dotfiles && item.name.starts_with("._") {
+        return Some("appledouble");
+    }
+    if rules.skip_dotfiles && item.name.starts_with('.') {
+        return Some("dotfile");
+    }
+    if rules.skip_partials && PARTIAL_EXT.contains(&extension(&item.name).as_str()) {
+        return Some("partial");
+    }
+    if rules.zero_byte == ZeroByte::Skip && item.len == 0 {
+        return Some("zero-byte");
+    }
+    if rules.media_only && !is_kept_type(&item.name) {
+        return Some("not-media");
+    }
+    None
+}
+
+fn is_kept_type(name: &str) -> bool {
+    let ext = extension(name);
+    PHOTO_EXT.contains(&ext.as_str())
+        || RAW_EXT.contains(&ext.as_str())
+        || VIDEO_EXT.contains(&ext.as_str())
+        || AUDIO_EXT.contains(&ext.as_str())
+        || SIDECAR_EXT.contains(&ext.as_str())
+}
+
+fn extension(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Stem used to keep a still, its movie, its sidecars, and an edit together.
+pub fn group_stem(name: &str) -> String {
+    normalize_pair(&media_stem(name))
+}
+
+fn media_stem(name: &str) -> String {
+    let mut stem = name.to_string();
+    if let Some(stripped) = strip_known_ext(&stem, SIDECAR_EXT) {
+        stem = stripped;
+    }
+    if let Some(stripped) = strip_known_ext(&stem, PHOTO_EXT)
+        .or_else(|| strip_known_ext(&stem, RAW_EXT))
+        .or_else(|| strip_known_ext(&stem, VIDEO_EXT))
+        .or_else(|| strip_known_ext(&stem, AUDIO_EXT))
+    {
+        stem = stripped;
+    }
+    stem
+}
+
+fn strip_known_ext(name: &str, exts: &[&str]) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if exts.contains(&ext.to_ascii_lowercase().as_str()) {
+        Some(stem.to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_pair(stem: &str) -> String {
+    if stem_is_marked(stem, &["IMG_E", "IMG_O", "img_e", "img_o"]) {
+        let rest = &stem[5..];
+        return format!("IMG_{rest}");
+    }
+    stem.to_string()
+}
+
+fn stem_is_marked(stem: &str, marks: &[&str]) -> bool {
+    for mark in marks {
+        if let Some(rest) = stem
+            .get(..mark.len())
+            .filter(|prefix| prefix.eq_ignore_ascii_case(mark))
+            .and(stem.get(mark.len()..))
+        {
+            if !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn collect(source: &SourceRoot) -> Result<Vec<Item>, IngestError> {
+    let mut out = Vec::new();
+    walk_collect(source, source.canonical(), "", &mut out)?;
+    out.sort_by(|left, right| left.relative.cmp(&right.relative));
+    Ok(out)
+}
+
+fn walk_collect(
+    source: &SourceRoot,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<Item>,
+) -> Result<(), IngestError> {
+    let read = source.read_dir(dir)?;
+    for entry in read {
+        let entry = entry.map_err(|err| IngestError::io(dir, err))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            out.push(Item {
+                relative: format!("{prefix}(non-utf8)"),
+                name: "non-utf8".to_string(),
+                len: 0,
+                parent: prefix.to_string(),
+                stem: "non-utf8".to_string(),
+                force_skip: Some("non-utf8"),
+            });
+            continue;
+        };
+        if check_filename(name).is_err() {
+            continue;
+        }
+        match source.metadata_nofollow(&path) {
+            Ok(meta) if meta.is_dir() => {
+                let relative = join_rel(prefix, name);
+                walk_collect(source, &path, &relative, out)?;
+            }
+            Ok(meta) if meta.is_file() => {
+                let relative = join_rel(prefix, name);
+                let parent = prefix.to_string();
+                out.push(Item {
+                    relative,
+                    stem: group_stem(name),
+                    name: name.to_string(),
+                    len: meta.len(),
+                    parent,
+                    force_skip: None,
+                });
+            }
+            Ok(_) => {}
+            Err(IngestError::Symlink(link)) => {
+                let relative = join_rel(prefix, name);
+                out.push(Item {
+                    relative,
+                    stem: name.to_string(),
+                    name: name.to_string(),
+                    len: 0,
+                    parent: prefix.to_string(),
+                    force_skip: Some("symlink"),
+                });
+                let _ = link;
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
