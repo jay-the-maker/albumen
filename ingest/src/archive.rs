@@ -31,7 +31,7 @@ use crate::error::IngestError;
 use crate::export::{check_relative, ExportDest};
 use crate::import_dest::{
     render_layout_with, resolve_capture_day, CaptureClocksSource, CaptureResolution, CivilDay,
-    ExifToolClocks, DEFAULT_UNDATED_FOLDER,
+    ExifToolClocks,
 };
 use crate::mtime::{mtime_of, representable_mtime};
 use crate::source::SourceRoot;
@@ -135,23 +135,23 @@ impl ArchiveRules {
                 layout: "{YYYY}/{YYYY-MM-DD}".to_string(),
                 dedupe: DedupeScope::Content,
                 zero_byte: ZeroByte::Skip,
-                collision: CollisionStyle::Albumen,
+                collision: CollisionStyle::Chrono,
                 date_policy: DatePolicy::Metadata,
                 skip_dotfiles: true,
                 skip_partials: true,
-                media_only: true,
-                undated_folder: DEFAULT_UNDATED_FOLDER.to_string(),
+                media_only: false,
+                undated_folder: "_undated".to_string(),
             },
             Preset::Chronoframe => Self {
                 layout: "{YYYY}/{YYYYMMDD}/{category}".to_string(),
                 dedupe: DedupeScope::SameName,
-                zero_byte: ZeroByte::Copy,
+                zero_byte: ZeroByte::Skip,
                 collision: CollisionStyle::Chrono,
                 date_policy: DatePolicy::Legacy,
                 skip_dotfiles: true,
-                skip_partials: false,
+                skip_partials: true,
                 media_only: false,
-                undated_folder: DEFAULT_UNDATED_FOLDER.to_string(),
+                undated_folder: "_undated".to_string(),
             },
         }
     }
@@ -1029,6 +1029,12 @@ fn slash_path(path: &Path) -> String {
         .join("/")
 }
 
+fn collision_key(name: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfc()
+        .normalize(name)
+        .to_lowercase()
+}
+
 fn choose_name(
     sink: &Sink,
     rules: &ArchiveRules,
@@ -1041,17 +1047,14 @@ fn choose_name(
         if n > 0 {
             candidate = suffix_relative(relative, n, rules.collision);
         }
-        if journal
-            .by_hash
-            .get(sha_hex)
-            .is_some_and(|kept| kept == &candidate)
-        {
+        if journal.by_hash.get(sha_hex).is_some_and(|kept| {
+            collision_key(file_of(kept)) == collision_key(file_of(&candidate))
+        }) {
             return Ok(candidate);
         }
-        match dest_hash(sink, &candidate)? {
-            None => return Ok(candidate),
-            Some(existing) if existing == sha_hex => return Ok(candidate),
-            Some(_) => continue,
+        match name_state(sink, &candidate, sha_hex)? {
+            NameState::Free | NameState::SameBytes => return Ok(candidate),
+            NameState::OtherBytes => continue,
         }
     }
     Err(IngestError::store(
@@ -1059,6 +1062,105 @@ fn choose_name(
         relative,
         "no free name for a different file",
     ))
+}
+
+enum NameState {
+    Free,
+    SameBytes,
+    OtherBytes,
+}
+
+fn name_state(sink: &Sink, relative: &str, sha_hex: &str) -> Result<NameState, IngestError> {
+    if let Some(existing) = dest_hash(sink, relative)? {
+        return Ok(if existing == sha_hex {
+            NameState::SameBytes
+        } else {
+            NameState::OtherBytes
+        });
+    }
+    let (folder, name) = split_rel(relative);
+    let wanted = collision_key(name);
+    for sibling in folder_names(sink, folder)? {
+        if sibling == name || collision_key(&sibling) != wanted {
+            continue;
+        }
+        let sibling_rel = join_folder(folder, &sibling);
+        if let Some(existing) = dest_hash(sink, &sibling_rel)? {
+            return Ok(if existing == sha_hex {
+                NameState::SameBytes
+            } else {
+                NameState::OtherBytes
+            });
+        }
+    }
+    Ok(NameState::Free)
+}
+
+fn file_of(relative: &str) -> &str {
+    relative.rsplit('/').next().unwrap_or(relative)
+}
+
+fn split_rel(relative: &str) -> (&str, &str) {
+    match relative.rsplit_once('/') {
+        Some((folder, name)) => (folder, name),
+        None => ("", relative),
+    }
+}
+
+fn join_folder(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+fn folder_names(sink: &Sink, folder: &str) -> Result<Vec<String>, IngestError> {
+    match sink {
+        Sink::Dir(root) => {
+            let dir = if folder.is_empty() {
+                root.clone()
+            } else {
+                push_rel(root, folder)
+            };
+            if !dir.is_dir() {
+                return Ok(Vec::new());
+            }
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(&dir).map_err(|err| IngestError::io(&dir, err))? {
+                let entry = entry.map_err(|err| IngestError::io(&dir, err))?;
+                if !entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str() {
+                    names.push(name.to_string());
+                }
+            }
+            Ok(names)
+        }
+        Sink::S3(store) => {
+            let prefix = if folder.is_empty() {
+                String::new()
+            } else {
+                format!("{folder}/")
+            };
+            let mut names = Vec::new();
+            for key in store.list()? {
+                let Some(rest) = key.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if !rest.is_empty() && !rest.contains('/') {
+                    names.push(rest.to_string());
+                }
+            }
+            Ok(names)
+        }
+        Sink::Smb(_) => Ok(Vec::new()),
+    }
 }
 
 fn suffix_relative(relative: &str, n: u32, style: CollisionStyle) -> String {

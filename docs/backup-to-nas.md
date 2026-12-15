@@ -4,7 +4,9 @@
 
 The default layout is `YYYY/YYYY-MM-DD/<original name>`. A still, its Live Photo movie, and its sidecars share the date of the primary file in that folder. Identical bytes are stored once. Every source path and original name for that hash is written to `SHA256SUMS.sources.jsonl` and `duplicates.jsonl`, so another name can be reconstructed. Dot-files, AppleDouble `._*` names, zero-byte files, and partial or temp names are skipped. Each skip is a line in `archive.jsonl` with a reason.
 
-A missing capture day uses the `unsorted` folder. The day comes from metadata, then from a `YYYY-MM-DD` or `YYYYMMDD` date in the file name. File mtime is not the capture day.
+A missing capture day uses the `_undated` folder. The day comes from metadata, then from a `YYYY-MM-DD` or `YYYYMMDD` date at the start of the file name. A video that stores UTC is shifted into the local zone. `--timezone -07:00` or `--timezone Z` sets that zone. File mtime is not the capture day.
+
+A text file is copied. Dot-files, AppleDouble names, zero-byte files, and partial names such as `.part` and `.crdownload` are skipped. A second file whose name matches an existing one aside from case or Unicode form, and whose bytes differ, is stored as `name_1.ext`.
 
 ## Dry run
 
@@ -63,7 +65,7 @@ sha256sum -c SHA256SUMS
 
 `--zero-byte skip` is the default. `--zero-byte copy` stores empty files.
 
-`--collision albumen` uses `name__2.ext`. `--collision chrono` uses `name_1.ext`. An existing file is never replaced.
+`--collision chrono` is the default and uses `name_1.ext`. `--collision albumen` uses `name__2.ext`. An existing file is never replaced.
 
 `--reserve 1G` is the free space left on a directory destination. The copy stops with `not enough space` rather than filling the volume. A destination that cannot be opened is `share not reachable`.
 

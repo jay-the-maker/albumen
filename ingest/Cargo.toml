@@ -16,6 +16,7 @@ aws-sdk-s3 = "1"
 ed25519-dalek = "2.1.1"
 flate2 = "1"
 getrandom = "0.2"
+icu_normalizer = "2.3"
 serde = { version = "1", features = ["derive"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"

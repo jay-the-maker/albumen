@@ -161,7 +161,7 @@ fn default_preset_dedupes_keeps_both_names_and_skips_errata() {
         "identical bytes stay one object\n{manifest}"
     );
     assert!(stored.iter().any(|path| path.ends_with("SAME.JPG")));
-    assert!(stored.iter().any(|path| path.contains("SAME__2.JPG")));
+    assert!(stored.iter().any(|path| path.contains("SAME_1.JPG")));
     assert!(stored
         .iter()
         .any(|path| path.contains("2020/2020-05-20/IMG_0002.HEIC")));
@@ -177,8 +177,11 @@ fn default_preset_dedupes_keeps_both_names_and_skips_errata() {
     assert!(stored
         .iter()
         .any(|path| path.contains("2019/2019-01-02/IMG_E1234.HEIC")));
-    assert!(dest.join(nfc).exists() || stored.iter().any(|path| path.ends_with(nfc)));
-    assert!(stored.iter().any(|path| path.ends_with(nfd)));
+    let cafe_lines = stored
+        .iter()
+        .filter(|path| path.contains("caf"))
+        .count();
+    assert_eq!(cafe_lines, 2, "both Unicode forms are kept\n{manifest}");
     for line in manifest.lines() {
         let (hash, rel) = line.split_once("  ").unwrap();
         let hashed = sha256_hex(&join(&dest, rel)).unwrap();
@@ -192,15 +195,14 @@ fn default_preset_dedupes_keeps_both_names_and_skips_errata() {
     let sources = fs::read_to_string(dest.join("SHA256SUMS.sources.jsonl")).unwrap();
     assert!(sources.contains("IMG_0001.JPG") && sources.contains("copy.JPG"));
     let log = fs::read_to_string(dest.join("archive.jsonl")).unwrap();
-    for reason in [
-        "dotfile",
-        "appledouble",
-        "zero-byte",
-        "partial",
-        "not-media",
-    ] {
+    for reason in ["dotfile", "appledouble", "zero-byte", "partial"] {
         assert!(log.contains(reason), "{reason} missing from {log}");
     }
+    assert!(
+        stored.iter().any(|path| path.ends_with("notes.txt")),
+        "a non-media file is kept\n{manifest}"
+    );
+    assert!(!log.contains("not-media"), "{log}");
     assert!(!dest.join(".DS_Store").exists());
     let lines = log.lines().count();
     run(
@@ -373,6 +375,8 @@ fn chronoframe_preset_uses_categories_and_keeps_same_bytes_under_two_names() {
     write_at(&source, "other.JPG", &jpeg());
     write_at(&source, "clip.MOV", b"synthetic-video");
     write_at(&source, "empty.JPG", b"");
+    write_at(&source, "clip.part", b"partial");
+    write_at(&source, "fetch.crdownload", b"partial");
     write_at(&source, ".DS_Store", b"store");
     let names = ["IMG_0001.JPG", "other.JPG", "clip.MOV", "empty.JPG"];
     let report = run(
@@ -389,8 +393,45 @@ fn chronoframe_preset_uses_categories_and_keeps_same_bytes_under_two_names() {
     assert!(dest.join("2020/20200520/Photo/IMG_0001.JPG").is_file());
     assert!(dest.join("2020/20200520/Photo/other.JPG").is_file());
     assert!(dest.join("2020/20200520/Video/clip.MOV").is_file());
-    assert!(dest.join("2020/20200520/Photo/empty.JPG").is_file());
+    assert!(!dest.join("2020/20200520/Photo/empty.JPG").exists());
+    assert!(!dest.join("2020/20200520/Other/clip.part").exists());
     assert!(!dest.join(".DS_Store").exists());
+    let log = fs::read_to_string(dest.join("archive.jsonl")).unwrap();
+    assert!(log.contains("zero-byte") && log.contains("partial"), "{log}");
+}
+
+#[test]
+fn collisions_ignore_case_and_unicode_form() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("src");
+    let dest = tmp.path().join("dest");
+    let data = tmp.path().join("data");
+    write_at(&source, "a/SAME.jpg", b"upper-name");
+    write_at(&source, "b/same.JPG", b"lower-name");
+    let nfc = "caf\u{00e9}.jpg";
+    let nfd = "cafe\u{0301}.jpg";
+    write_at(&source, &format!("c/{nfc}"), b"nfc-bytes");
+    write_at(&source, &format!("d/{nfd}"), b"nfd-bytes");
+    let fixed = dates(&["SAME.jpg", "same.JPG", nfc, nfd]);
+    run(
+        &source,
+        &dest,
+        &data,
+        ArchiveRules::preset(Preset::Default),
+        &fixed,
+        &WideOpen,
+        None,
+    )
+    .unwrap();
+    let manifest = fs::read_to_string(dest.join("SHA256SUMS")).unwrap();
+    assert!(manifest.contains("SAME.jpg"), "{manifest}");
+    assert!(manifest.contains("same_1.JPG"), "{manifest}");
+    assert!(
+        manifest.contains(nfc) && (manifest.contains("cafe\u{0301}_1.jpg") || manifest.contains("caf\u{00e9}_1.jpg")),
+        "{manifest}"
+    );
+    let _ = nfd;
+    let _ = fixed;
 }
 
 #[test]
