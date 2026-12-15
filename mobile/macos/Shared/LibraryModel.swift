@@ -1019,7 +1019,7 @@ final class LibraryModel: ObservableObject {
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
         else { return }
-        let points = GeoPoint.places(from: data)
+        let points = await Task.detached(priority: .utility) { GeoPoint.places(from: data) }.value
         if points != geoPoints {
             geoPoints = points
         }
@@ -1081,12 +1081,13 @@ final class LibraryModel: ObservableObject {
                         showViewerOff()
                         return
                     case let .ready(data):
-                        let text = String(data: data, encoding: .utf8) ?? ""
-                        latestCatalog = text
-                        let snapshot = await Task.detached(priority: .userInitiated) {
-                            LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text))
+                        let decoded = await Task.detached(priority: .userInitiated) { () -> (String, LibraryCatalogSnapshot) in
+                            let text = String(data: data, encoding: .utf8) ?? ""
+                            return (text, LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text)))
                         }.value
                         guard generation == remoteGeneration else { return }
+                        let snapshot = decoded.1
+                        latestCatalog = decoded.0
                         let previousDay = openDay
                         let previousViewer = viewer
                         storeCatalog(snapshot)
@@ -1132,38 +1133,63 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    func showSaved(_ snapshot: SavedLibrarySnapshot, paired: PairedMac) {
+    /// The first thing a paired phone does. It only sets names and the reconnect
+    /// state, so the first frame never waits on the saved library or the Mac.
+    func beginPaired(_ paired: PairedMac, hasSavedLibrary: Bool) {
         pairedMac = paired
-        latestCatalog = snapshot.catalog
         thumbs.useRemote(base: paired.baseURL, token: paired.token, resetMemory: false)
-        sourceLabel = snapshot.libraryName.isEmpty ? paired.libraryName : snapshot.libraryName
-        let photos = RemoteCatalog.photos(from: snapshot.catalog)
-        storeCatalog(LibraryCatalogBuilder.snapshot(of: photos))
-        eventDocument = OrganizeStore.decodeEvents(snapshot.events.data(using: .utf8))
-        albumBook = OrganizeStore.decodeAlbums(snapshot.albums.data(using: .utf8))
-        let smart = OrganizeStore.decodeSmart(snapshot.smartAlbums.data(using: .utf8))
-        if smart != smartBook {
-            smartBook = smart
+        sourceLabel = paired.libraryName
+        if hasSavedLibrary {
+            busy = true
+            status = "Opening your saved library…"
+        }
+        bootReach(paired: true, hasCache: hasSavedLibrary)
+    }
+
+    /// Reads and decodes the saved library off the main thread, then shows it
+    /// unless the Mac already answered with a fresher catalog.
+    func loadSavedLibrary() async {
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        let prepared = await Task.detached(priority: .userInitiated) {
+            PreparedSavedLibrary.load(directory: root)
+        }.value
+        guard let prepared else {
+            if catalog.photos.isEmpty, linkState == .showingCache {
+                bootReach(paired: pairedMac != nil, hasCache: false)
+            }
+            if linkState != .connecting { busy = false }
+            return
+        }
+        showSaved(prepared)
+    }
+
+    func showSaved(_ prepared: PreparedSavedLibrary) {
+        guard catalog.photos.isEmpty, linkState != .online, let paired = pairedMac else { return }
+        if latestCatalog.isEmpty {
+            latestCatalog = prepared.catalogText
+        }
+        if !prepared.libraryName.isEmpty {
+            sourceLabel = prepared.libraryName
+        }
+        storeCatalog(prepared.catalog)
+        eventDocument = prepared.events
+        albumBook = prepared.albums
+        if prepared.smart != smartBook {
+            smartBook = prepared.smart
             scheduleSmart()
         }
-        if let data = snapshot.places.data(using: .utf8) {
-            geoPoints = GeoPoint.places(from: data)
-        }
-        if let data = snapshot.people.data(using: .utf8) {
-            let file = PeopleStore.decode(data)
-            peopleClusters = file.clusters
-            rejectedMergePairs = Set(file.rejectedPairs)
-            peopleRevision += 1
-        }
-        if let data = snapshot.annotations.data(using: .utf8) {
-            replaceMarks(AnnotationDecoder.items(from: data))
-        }
+        geoPoints = prepared.places
+        peopleClusters = prepared.people.clusters
+        rejectedMergePairs = Set(prepared.people.rejectedPairs)
+        peopleRevision += 1
+        replaceMarks(prepared.marks)
         session.switchLibrary(to: paired.baseURL)
         session.showCached(catalog.photos.map(\.id))
-        macUnreachable = false
-        macNeedsPairing = false
         busy = false
-        linkState = .showingCache
+        if linkState == .connecting {
+            linkState = .showingCache
+            connectionPill = ConnectionCopy.connecting
+        }
         openDay = nil
         viewer = nil
         status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
@@ -2268,26 +2294,29 @@ final class LibraryModel: ObservableObject {
         async let marks = Self.fetchBody(RemoteLibraryRequest.annotations(base: paired.baseURL, token: paired.token))
         let loaded = await (events, albums, smart, places, people, marks)
         let current = pairedMac ?? paired
-        let snapshot = SavedLibrarySnapshot(
-            savedAtMs: OfflineEditQueue.nowMs(),
-            libraryName: current.libraryName,
-            deviceID: current.deviceID,
-            hostID: current.hostID,
-            baseURL: current.baseURL,
-            catalog: latestCatalog,
-            events: Self.text(loaded.0),
-            albums: Self.text(loaded.1),
-            smartAlbums: Self.text(loaded.2),
-            places: Self.text(loaded.3),
-            people: Self.text(loaded.4),
-            annotations: Self.text(loaded.5)
-        )
-        try? LibrarySnapshotStore.save(snapshot, directory: root)
-    }
-
-    private static func text(_ data: Data?) -> String {
-        guard let data else { return "" }
-        return String(data: data, encoding: .utf8) ?? ""
+        let catalogText = latestCatalog
+        let savedAtMs = OfflineEditQueue.nowMs()
+        await Task.detached(priority: .utility) {
+            func text(_ data: Data?) -> String {
+                guard let data else { return "" }
+                return String(data: data, encoding: .utf8) ?? ""
+            }
+            let snapshot = SavedLibrarySnapshot(
+                savedAtMs: savedAtMs,
+                libraryName: current.libraryName,
+                deviceID: current.deviceID,
+                hostID: current.hostID,
+                baseURL: current.baseURL,
+                catalog: catalogText,
+                events: text(loaded.0),
+                albums: text(loaded.1),
+                smartAlbums: text(loaded.2),
+                places: text(loaded.3),
+                people: text(loaded.4),
+                annotations: text(loaded.5)
+            )
+            try? LibrarySnapshotStore.save(snapshot, directory: root)
+        }.value
     }
 
     private func intValue(_ value: Any?) -> Int? {

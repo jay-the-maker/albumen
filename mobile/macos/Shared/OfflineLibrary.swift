@@ -59,7 +59,7 @@ enum LibrarySnapshotStore {
 
     static func load(directory: URL) -> SavedLibrarySnapshot? {
         let file = directory.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: file),
+        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         let catalog = object["catalog"] as? String ?? ""
@@ -82,6 +82,16 @@ enum LibrarySnapshotStore {
         )
     }
 
+    /// True when a saved library is on disk. Reads the file size only, never the
+    /// contents, so it is safe to ask before the first frame.
+    static func exists(directory: URL) -> Bool {
+        let path = directory.appendingPathComponent(fileName).path
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attributes[.size] as? NSNumber
+        else { return false }
+        return size.int64Value > 0
+    }
+
     static func remove(directory: URL) {
         let file = directory.appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: file.path) {
@@ -95,6 +105,81 @@ enum LibrarySnapshotStore {
         if let number = value as? NSNumber { return number.int64Value }
         if let text = value as? String, let number = Int64(text) { return number }
         return 0
+    }
+}
+
+/// What the phone decides at launch, before anything is drawn. It looks at two
+/// small things, the pairing file and the size of the saved library, and never
+/// waits on the network or parses the saved library.
+struct PhoneLaunchPlan: Equatable {
+    var paired: PairedMac?
+    var hasSavedLibrary: Bool
+
+    static func begin(directory: URL?) -> PhoneLaunchPlan {
+        guard let directory, let paired = PairingStore.load(directory: directory) else {
+            return PhoneLaunchPlan(paired: nil, hasSavedLibrary: false)
+        }
+        return PhoneLaunchPlan(
+            paired: paired,
+            hasSavedLibrary: LibrarySnapshotStore.exists(directory: directory)
+        )
+    }
+
+    /// The first thing the phone shows. A paired phone with a saved library shows
+    /// it at once with a small note, and a Mac that cannot be reached never covers it.
+    func firstStep() -> ReconnectStep {
+        var machine = ReconnectMachine()
+        return machine.launch(paired: paired != nil, hasCache: hasSavedLibrary)
+    }
+}
+
+/// A saved library decoded and ready to draw. Build it off the main thread; the
+/// catalog of a large library is hundreds of thousands of rows.
+struct PreparedSavedLibrary: @unchecked Sendable {
+    var libraryName: String
+    var catalogText: String
+    var catalog: LibraryCatalogSnapshot
+    var events: EventDocument
+    var albums: AlbumBook
+    var smart: SmartBook
+    var places: [GeoPoint]
+    var people: PeopleStore.File
+    var marks: [String: PhotoMark]
+
+    static func load(directory: URL) -> PreparedSavedLibrary? {
+        guard let snapshot = LibrarySnapshotStore.load(directory: directory) else { return nil }
+        return prepare(snapshot)
+    }
+
+    static func prepare(_ snapshot: SavedLibrarySnapshot) -> PreparedSavedLibrary {
+        let photos = RemoteCatalog.photos(from: snapshot.catalog)
+        return PreparedSavedLibrary(
+            libraryName: snapshot.libraryName,
+            catalogText: snapshot.catalog,
+            catalog: LibraryCatalogBuilder.snapshot(of: photos),
+            events: OrganizeStore.decodeEvents(snapshot.events.data(using: .utf8)),
+            albums: OrganizeStore.decodeAlbums(snapshot.albums.data(using: .utf8)),
+            smart: OrganizeStore.decodeSmart(snapshot.smartAlbums.data(using: .utf8)),
+            places: GeoPoint.places(from: snapshot.places.data(using: .utf8) ?? Data()),
+            people: PeopleStore.decode(snapshot.people.data(using: .utf8) ?? Data()),
+            marks: AnnotationDecoder.items(from: snapshot.annotations.data(using: .utf8) ?? Data())
+        )
+    }
+}
+
+/// Debug builds print how long each launch step took after the process started.
+enum LaunchTrace {
+    static func mark(_ name: String) {
+        #if DEBUG && canImport(Darwin)
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+        guard sysctl(&mib, 4, &info, &size, nil, 0) == 0 else { return }
+        let start = info.kp_proc.p_un.__p_starttime
+        let began = Double(start.tv_sec) + Double(start.tv_usec) / 1_000_000
+        let ms = Int((Date().timeIntervalSince1970 - began) * 1000)
+        FileHandle.standardError.write(Data("albumen-launch +\(ms)ms \(name)\n".utf8))
+        #endif
     }
 }
 

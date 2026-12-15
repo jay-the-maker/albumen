@@ -48,6 +48,7 @@ struct IOSRoot: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear { LaunchTrace.mark("first-frame") }
         .task { await restoreAndWatch() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             model.wakeReach()
@@ -132,22 +133,26 @@ struct IOSRoot: View {
     }
 
     private func restore() async {
+        LaunchTrace.mark("restore-begin")
         let directory = try? AlbumenDataFolder.root()
-        let saved = directory.flatMap { PairingStore.load(directory: $0) }
-        let snapshot = directory.flatMap { LibrarySnapshotStore.load(directory: $0) }
-        if let saved {
+        let plan = PhoneLaunchPlan.begin(directory: directory)
+        if let saved = plan.paired {
             paired = saved
-            if let snapshot {
-                model.showSaved(snapshot, paired: saved)
-            }
-            model.bootReach(paired: true, hasCache: snapshot != nil)
+            model.beginPaired(saved, hasSavedLibrary: plan.hasSavedLibrary)
             phase = .library
+            LaunchTrace.mark("library-shown saved=\(plan.hasSavedLibrary)")
+            if plan.hasSavedLibrary {
+                Task {
+                    await model.loadSavedLibrary()
+                    LaunchTrace.mark("saved-library-drawn photos=\(model.catalog.photos.count)")
+                }
+            }
             return
         }
         if let url = LibraryBookmark.restore() {
             heldFolder = url
-            await model.openFolder(url)
             phase = .library
+            await model.openFolder(url)
             return
         }
         model.bootReach(paired: false, hasCache: false)

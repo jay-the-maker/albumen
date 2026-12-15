@@ -361,8 +361,11 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/catalog", token: token, timeout: timeout)
     }
 
+    /// The first call to the Mac. A Mac that is not there is noticed in seconds.
+    static let probeTimeout: TimeInterval = 3
+
     static func library(base: String, token: String) -> URLRequest? {
-        authorized(base: base, path: "/v1/library", token: token, timeout: 8)
+        authorized(base: base, path: "/v1/library", token: token, timeout: probeTimeout)
     }
 
     static func thumb(base: String, token: String, path: String) -> URLRequest? {
