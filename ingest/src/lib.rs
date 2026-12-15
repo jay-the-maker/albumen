@@ -71,7 +71,7 @@ pub use local::{
 };
 pub use platform::{is_windows_reserved_component, platform_dirs};
 pub use rclone::RcloneStore;
-pub use s3::{S3Config, S3Store};
+pub use s3::{parse_addressing, path_style_from_env, S3Config, S3Store};
 pub use scan::{scan_tree, verify_scan_manifest, ScanDrift, ScanStats};
 pub use source::SourceRoot;
 pub use store::{

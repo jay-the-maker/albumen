@@ -39,6 +39,10 @@ pub struct S3Config {
     pub access_key: String,
     pub secret_key: String,
     pub prefix: String,
+    /// `true` puts the bucket in the path. That is the default, and it is what
+    /// a custom endpoint such as Garage expects. `ALBUMEN_S3_ADDRESSING=virtual`
+    /// uses virtual-hosted bucket names.
+    pub path_style: bool,
 }
 
 impl std::fmt::Debug for S3Config {
@@ -58,7 +62,8 @@ impl std::fmt::Debug for S3Config {
 impl S3Config {
     /// Read `ALBUMEN_S3_ENDPOINT`, `ALBUMEN_S3_BUCKET`, `ALBUMEN_S3_ACCESS_KEY`,
     /// and `ALBUMEN_S3_SECRET_KEY`. `ALBUMEN_S3_REGION` defaults to `us-east-1`.
-    /// `ALBUMEN_S3_PREFIX` defaults to empty.
+    /// `ALBUMEN_S3_PREFIX` defaults to empty. `ALBUMEN_S3_ADDRESSING` defaults
+    /// to path-style.
     pub fn from_env() -> Result<Self, IngestError> {
         Ok(Self {
             endpoint: env_required("ALBUMEN_S3_ENDPOINT")?,
@@ -67,7 +72,38 @@ impl S3Config {
             access_key: env_required("ALBUMEN_S3_ACCESS_KEY")?,
             secret_key: env_required("ALBUMEN_S3_SECRET_KEY")?,
             prefix: std::env::var("ALBUMEN_S3_PREFIX").unwrap_or_default(),
+            path_style: path_style_from_env()?,
         })
+    }
+}
+
+/// `path` (the default) or `virtual`. An empty value is path-style.
+pub fn path_style_from_env() -> Result<bool, IngestError> {
+    match std::env::var("ALBUMEN_S3_ADDRESSING") {
+        Err(_) => Ok(true),
+        Ok(value) => parse_addressing(&value),
+    }
+}
+
+pub fn parse_addressing(value: &str) -> Result<bool, IngestError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "path" => Ok(true),
+        "virtual" => Ok(false),
+        other => Err(IngestError::store(
+            "env",
+            "ALBUMEN_S3_ADDRESSING",
+            format!("use path or virtual, got {other}"),
+        )),
+    }
+}
+
+/// `us-east-1` omits the location constraint. Every other region, including a
+/// custom name such as a Garage region, is sent when the bucket is created.
+fn bucket_location_constraint(region: &str) -> Option<aws_sdk_s3::types::BucketLocationConstraint> {
+    if region.eq_ignore_ascii_case("us-east-1") {
+        None
+    } else {
+        Some(aws_sdk_s3::types::BucketLocationConstraint::from(region))
     }
 }
 
@@ -86,6 +122,7 @@ pub struct S3Store {
     bucket: String,
     endpoint: String,
     prefix: String,
+    region: String,
 }
 
 impl std::fmt::Debug for S3Store {
@@ -115,9 +152,9 @@ impl S3Store {
             .map_err(|err| IngestError::store("runtime", &config.bucket, err))?;
         let client_config = Builder::new()
             .behavior_version(BehaviorVersion::latest())
-            .region(Region::new(config.region))
+            .region(Region::new(config.region.clone()))
             .endpoint_url(config.endpoint.clone())
-            .force_path_style(true)
+            .force_path_style(config.path_style)
             .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
                 config.access_key,
                 config.secret_key,
@@ -137,6 +174,7 @@ impl S3Store {
             bucket: config.bucket,
             endpoint: config.endpoint,
             prefix: normalize_prefix(&config.prefix),
+            region: config.region,
         };
         store.block_on(store.ensure_bucket())?;
         Ok(store)
@@ -157,13 +195,15 @@ impl S3Store {
         if self.bucket_head_ok().await {
             return Ok(());
         }
-        match self
-            .client
-            .create_bucket()
-            .bucket(&self.bucket)
-            .send()
-            .await
-        {
+        let mut create = self.client.create_bucket().bucket(&self.bucket);
+        if let Some(constraint) = bucket_location_constraint(&self.region) {
+            create = create.create_bucket_configuration(
+                aws_sdk_s3::types::CreateBucketConfiguration::builder()
+                    .location_constraint(constraint)
+                    .build(),
+            );
+        }
+        match create.send().await {
             Ok(_) => Ok(()),
             Err(err) if sdk_already_exists(&err) => Ok(()),
             Err(err) => {
@@ -686,6 +726,7 @@ mod tests {
             access_key: "access-value-12345678".to_string(),
             secret_key: "secret-value-12345678".to_string(),
             prefix: String::new(),
+            path_style: true,
         }
     }
 
@@ -712,6 +753,23 @@ mod tests {
         assert!(!text.contains("secret-value-12345678"), "{text}");
         assert!(!text.contains("access-value-12345678"), "{text}");
         assert!(text.contains("must not embed credentials"), "{text}");
+    }
+
+    #[test]
+    fn addressing_defaults_to_path_and_names_virtual() {
+        assert!(parse_addressing("").unwrap());
+        assert!(parse_addressing("path").unwrap());
+        assert!(parse_addressing("PATH").unwrap());
+        assert!(!parse_addressing("virtual").unwrap());
+        assert!(parse_addressing("garage").is_err());
+    }
+
+    #[test]
+    fn a_custom_region_is_a_location_constraint_and_us_east_1_is_not() {
+        assert!(bucket_location_constraint("us-east-1").is_none());
+        assert!(bucket_location_constraint("US-EAST-1").is_none());
+        let garage = bucket_location_constraint("garage").unwrap();
+        assert_eq!(garage.as_str(), "garage");
     }
 
     #[test]

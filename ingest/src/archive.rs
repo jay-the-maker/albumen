@@ -678,11 +678,8 @@ pub fn run_archive(
         let elapsed = started.elapsed().as_secs_f64().max(0.001);
         let mib = (copied_bytes as f64 / elapsed) / (1024.0 * 1024.0);
         report.throughput_mib_s = Some(format!("{mib:.2}"));
-        report.eta = Some(eta_text(
-            elapsed,
-            copied_bytes,
-            plan_bytes.max(copied_bytes),
-        ));
+        let total = opts.eta_for.unwrap_or(plan_bytes.max(copied_bytes));
+        report.eta = Some(eta_text(elapsed, copied_bytes, total));
     }
     Ok(report)
 }

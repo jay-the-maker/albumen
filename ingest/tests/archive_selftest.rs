@@ -465,6 +465,7 @@ fn run_s3() -> Result<String, String> {
         access_key: access.clone(),
         secret_key: secret.clone(),
         prefix: prefix.clone(),
+        path_style: albumen_ingest::path_style_from_env().map_err(|err| err.to_string())?,
     };
     let store = S3Store::connect(config).map_err(|err| {
         format!(

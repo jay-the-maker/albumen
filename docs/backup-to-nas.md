@@ -34,8 +34,12 @@ The URL is the bucket and prefix. The endpoint and keys come from the environmen
 export ALBUMEN_S3_ENDPOINT=https://s3.example
 export ALBUMEN_S3_ACCESS_KEY=your-access-key
 export ALBUMEN_S3_SECRET_KEY=your-secret-key
+export ALBUMEN_S3_REGION=garage
+export ALBUMEN_S3_ADDRESSING=path
 albumen archive --source ~/Pictures --dest s3://bucket/library
 ```
+
+`ALBUMEN_S3_REGION` is the region used to sign requests. A region other than `us-east-1` is also sent when Albumen creates the bucket. `ALBUMEN_S3_ADDRESSING=path` is the default: the bucket is part of the path, which is how Garage and other custom endpoints expect it. `virtual` uses a virtual-hosted bucket name.
 
 ## An SMB share reached by rclone
 
@@ -71,4 +75,14 @@ sha256sum -c SHA256SUMS
 
 `--preset chronoframe` selects the legacy layout `YYYY/YYYYMMDD/{category}/<name>`.
 
-`--synthetic-size 50G --eta-for 14.6T` copies one generated stream and prints a rate and an extrapolated time. It is a measurement, not a library copy.
+`--synthetic-size 50G --eta-for 14.6T` copies one generated stream and prints a rate and an extrapolated time. It is a measurement, not a library copy. `--eta-for` on a real copy uses that total for the final ETA.
+
+## Readiness
+
+`scripts/atlas-readiness.sh` prints one line for each of eight checks: `PASS`, `FAIL`, or `NOT-RUN`, with the measured file count, mismatches, duplicates, errata skipped, MiB/s, ETA, and rerun copy count. It exits 0 when items 1–7 all pass. The destination is `--dest`, `ALBUMEN_DEST`, a mounted path in `ALBUMEN_TEST_SMB_PATH`, or `s3://` from `ALBUMEN_TEST_S3_ENDPOINT`, `ALBUMEN_TEST_S3_BUCKET`, `ALBUMEN_TEST_S3_ACCESS_KEY`, `ALBUMEN_TEST_S3_SECRET_KEY`, `ALBUMEN_S3_REGION`, and `ALBUMEN_S3_ADDRESSING`. Nothing in the script names a host, a share, or a bucket.
+
+```
+scripts/atlas-readiness.sh --dest /mnt/photos --results ./atlas-results
+```
+
+Item 1 runs when `ALBUMEN_PARITY_REFERENCE_CMD` is set. Item 8 runs when `--pilot --pilot-source <dir>` is set. `scripts/generate-archive-corpus.sh` writes the synthetic tree the coverage check reads.
