@@ -25,13 +25,35 @@ struct MapRegion: Equatable, Sendable {
     }
 }
 
-/// A pin. A broad zoom holds many photos in one pin.
+/// The edges of the photos in one pin, in degrees.
+struct PlaceBounds: Equatable, Sendable {
+    var minLat: Double
+    var maxLat: Double
+    var minLon: Double
+    var maxLon: Double
+}
+
+extension MapRegion {
+    /// The visible edges, kept inside the world.
+    var edges: PlaceBounds {
+        PlaceBounds(
+            minLat: max(latitude - latitudeDelta / 2, -90),
+            maxLat: min(latitude + latitudeDelta / 2, 90),
+            minLon: max(longitude - longitudeDelta / 2, -180),
+            maxLon: min(longitude + longitudeDelta / 2, 180)
+        )
+    }
+}
+
+/// A pin. A broad zoom holds many photos in one pin. A pin made on the Mac
+/// carries its edges and a count, and its photo ids are asked for when it opens.
 struct PlaceCluster: Identifiable, Equatable, Sendable {
     var id: String
     var latitude: Double
     var longitude: Double
     var count: Int
     var photoIDs: [String]
+    var bounds: PlaceBounds?
 
     var isSingle: Bool { count == 1 }
 }
@@ -80,7 +102,7 @@ enum PlaceSelection {
     static func handleClusterSelection(
         cluster: PlaceCluster,
         region: MapRegion,
-        points: [GeoPoint]
+        points: [GeoPoint] = []
     ) -> Action {
         guard PlaceClusterer.shouldZoom(cluster, region: region) else {
             return .openGrid
@@ -90,6 +112,19 @@ enum PlaceSelection {
 
     /// A region around the photos in the pin. A pin that still fills the map steps inward.
     private static func focus(cluster: PlaceCluster, points: [GeoPoint], region: MapRegion) -> MapRegion {
+        if let box = cluster.bounds {
+            let latDelta = max((box.maxLat - box.minLat) * 1.4, 0.02)
+            let lonDelta = max((box.maxLon - box.minLon) * 1.4, 0.02)
+            if latDelta > region.latitudeDelta * 0.85 {
+                return stepped(cluster: cluster, region: region)
+            }
+            return MapRegion(
+                latitude: (box.minLat + box.maxLat) / 2,
+                longitude: (box.minLon + box.maxLon) / 2,
+                latitudeDelta: latDelta,
+                longitudeDelta: lonDelta
+            )
+        }
         let ids = Set(cluster.photoIDs)
         let members = points.filter { ids.contains($0.id) }
         guard let minLat = members.map(\.latitude).min(),
@@ -178,6 +213,66 @@ enum GeoCache {
         }
         return points
     }
+}
+
+/// What the Mac answers for the pins in one region: a few pins, never every photo.
+struct PlacePage: Equatable, Sendable {
+    var clusters: [PlaceCluster]
+    var total: Int
+    var inView: Int
+
+    static func decode(_ data: Data) -> PlacePage? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["clusters"] as? [[String: Any]]
+        else { return nil }
+        func number(_ value: Any?) -> Double? {
+            (value as? NSNumber)?.doubleValue
+        }
+        var pins: [PlaceCluster] = []
+        for row in rows {
+            guard let id = row["id"] as? String,
+                  let latitude = number(row["latitude"]),
+                  let longitude = number(row["longitude"]),
+                  let count = (row["count"] as? NSNumber)?.intValue
+            else { continue }
+            var bounds: PlaceBounds?
+            if let minLat = number(row["min_lat"]), let maxLat = number(row["max_lat"]),
+               let minLon = number(row["min_lon"]), let maxLon = number(row["max_lon"]) {
+                bounds = PlaceBounds(minLat: minLat, maxLat: maxLat, minLon: minLon, maxLon: maxLon)
+            }
+            pins.append(PlaceCluster(
+                id: id,
+                latitude: latitude,
+                longitude: longitude,
+                count: count,
+                photoIDs: [],
+                bounds: bounds
+            ))
+        }
+        return PlacePage(
+            clusters: pins,
+            total: (object["total"] as? NSNumber)?.intValue ?? 0,
+            inView: (object["in_view"] as? NSNumber)?.intValue ?? 0
+        )
+    }
+
+    /// The photo ids a pin opens to.
+    static func ids(from data: Data) -> [String]? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let ids = object["ids"] as? [String]
+        else { return nil }
+        return ids
+    }
+}
+
+enum PlaceCopy {
+    static let macUnreachable = "Can't reach your Mac to show Places. Check that it is on and on the same network."
+    static let none = "No photos with a location yet."
+}
+
+enum PeopleCopy {
+    static let macUnreachable = "Can't reach your Mac to show People. Check that it is on and on the same network."
+    static let photosUnreachable = "Can't reach your Mac to load this person's photos."
 }
 
 extension GeoPoint {

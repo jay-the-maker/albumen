@@ -17,6 +17,35 @@ import Darwin
 import UIKit
 #endif
 
+extension View {
+    /// A Mac window needs a floor so its panels stay readable. A phone sheet must instead take exactly
+    /// the width of the screen, so this does nothing on iOS.
+    @ViewBuilder
+    func desktopMinSize(width: CGFloat? = nil, height: CGFloat? = nil) -> some View {
+        #if os(macOS)
+        frame(minWidth: width, minHeight: height)
+        #else
+        self
+        #endif
+    }
+}
+
+/// Reports the width the scrolling content really has, so tiles are sized from it without a GeometryReader around the scroll view.
+struct PhoneWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+struct PhoneWidthProbe: View {
+    var body: some View {
+        Color.clear
+            .frame(height: 0)
+            .background(GeometryReader { geo in
+                Color.clear.preference(key: PhoneWidthKey.self, value: geo.size.width)
+            })
+    }
+}
+
 enum AlbumenTheme {
     static let canvas = Color(red: 0.08, green: 0.09, blue: 0.11)
     static let sidebar = Color(red: 0.12, green: 0.13, blue: 0.15)
@@ -275,12 +304,248 @@ struct LibraryScreen: View {
         .padding(.bottom, 2)
     }
 
-    private var compactBody: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                if !model.connectionPill.isEmpty {
-                    connectionBanner
+    private var showsPhoneChrome: Bool {
+        model.openDay == nil && model.peopleFilter == nil && model.placeIDs == nil
+    }
+
+    private func openLibraryHome() {
+        model.showingPlaces = false
+        model.showingPeople = false
+        showAlbumList = false
+        model.placeIDs = nil
+        model.peopleFilter = nil
+    }
+
+    private func openPlaces() {
+        model.showingPlaces = true
+        model.showingPeople = false
+        showAlbumList = false
+    }
+
+    private func openPeople() {
+        model.peopleFilter = nil
+        model.showingPeople = true
+        model.showingPlaces = false
+        showAlbumList = false
+    }
+
+    private func openAlbums() {
+        showAlbumList = true
+        model.showingPlaces = false
+        model.showingPeople = false
+    }
+
+    private var phoneFilterIsActive: Bool {
+        mediaSlug != nil || model.backupFilter != nil || model.favoritesOnly || model.flaggedOnly
+    }
+
+    private func showPhotos() {
+        model.section = .photos
+        model.openDay = nil
+        model.showingPlaces = false
+        model.showingPeople = false
+        showAlbumList = false
+    }
+
+    private func clearPhoneFilters() {
+        mediaSlug = nil
+        model.backupFilter = nil
+        model.favoritesOnly = false
+        if model.flaggedOnly { model.clearCollection() }
+    }
+
+    /// One Filter menu holds favorites, media types and backup state, so the screen carries no chip rows.
+    private var phoneFilterMenu: some View {
+        let visible = MediaKind.order.filter { (mediaCounts[$0] ?? 0) > 0 }
+        let counts = model.backup.counts
+        let backupStates: [BackupStatus] = [.onlyOnPhone, .backedUp, .onMacOnly, .checking, .iCloudOnly]
+        return Menu {
+            Toggle(isOn: Binding(
+                get: { model.favoritesOnly },
+                set: { on in
+                    model.favoritesOnly = on
+                    if on { showPhotos() }
                 }
+            )) {
+                Label("Favorites", systemImage: "heart")
+            }
+            Toggle(isOn: Binding(
+                get: { model.flaggedOnly },
+                set: { on in
+                    if on {
+                        model.showFlagged()
+                        model.showingPlaces = false
+                        model.showingPeople = false
+                        showAlbumList = false
+                    } else {
+                        model.clearCollection()
+                        model.section = .photos
+                    }
+                }
+            )) {
+                Label("Flagged", systemImage: "flag")
+            }
+            if !visible.isEmpty {
+                Section("Type") {
+                    ForEach(visible, id: \.self) { slug in
+                        Toggle(isOn: Binding(
+                            get: { mediaSlug == slug },
+                            set: { on in
+                                mediaSlug = on ? slug : nil
+                                if on { showPhotos() }
+                            }
+                        )) {
+                            Label("\(MediaKind.title(slug)) · \(PhotoCountText.grouped(mediaCounts[slug] ?? 0))", systemImage: MediaKind.symbol(slug))
+                        }
+                    }
+                }
+            }
+            if model.backup.access == .allowed, counts.phoneTotal > 0 {
+                Section("Backup") {
+                    ForEach(backupStates, id: \.self) { status in
+                        if counts.count(status) > 0 || model.backupFilter == status {
+                            Toggle(isOn: Binding(
+                                get: { model.backupFilter == status },
+                                set: { _ in model.toggleBackupFilter(status) }
+                            )) {
+                                Label("\(status.chipTitle) · \(PhotoCountText.grouped(counts.count(status)))", systemImage: status.symbol)
+                            }
+                        }
+                    }
+                }
+            }
+            if phoneFilterIsActive {
+                Button("Clear filters", role: .destructive, action: clearPhoneFilters)
+            }
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .overlay(alignment: .topTrailing) {
+                    if phoneFilterIsActive {
+                        Circle()
+                            .fill(AlbumenTheme.select)
+                            .frame(width: 8, height: 8)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+        }
+        .accessibilityLabel(phoneFilterIsActive ? "Filter, on" : "Filter")
+    }
+
+    /// A single quiet row that appears only while a filter is on, so it is always clear how to turn it off.
+    @ViewBuilder
+    private var phoneActiveFilters: some View {
+        if phoneFilterIsActive {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if let slug = mediaSlug {
+                        phoneFilterPill(MediaKind.title(slug)) { mediaSlug = nil }
+                    }
+                    if let status = model.backupFilter {
+                        phoneFilterPill(status.chipTitle) { model.backupFilter = nil }
+                    }
+                    if model.favoritesOnly {
+                        phoneFilterPill("Favorites") { model.favoritesOnly = false }
+                    }
+                    if model.flaggedOnly {
+                        phoneFilterPill("Flagged") {
+                            model.clearCollection()
+                            model.section = .photos
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func phoneFilterPill(_ title: String, clear: @escaping () -> Void) -> some View {
+        Button(action: clear) {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: "xmark.circle.fill")
+            }
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(AlbumenTheme.line, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Remove filter \(title)")
+    }
+
+    /// Devices, Edit and Library live in one menu.
+    private var phoneMoreMenu: some View {
+        Menu {
+            Section {
+                Toggle(isOn: Binding(get: { !model.showingPlaces && !model.showingPeople && !showAlbumList }, set: { _ in openLibraryHome() })) {
+                    Label("Events & Photos", systemImage: "photo.on.rectangle")
+                }
+                Toggle(isOn: Binding(get: { model.showingPlaces }, set: { _ in openPlaces() })) {
+                    Label("Places", systemImage: "map")
+                }
+                Toggle(isOn: Binding(get: { model.showingPeople }, set: { _ in openPeople() })) {
+                    Label("People", systemImage: "person.2")
+                }
+                Toggle(isOn: Binding(get: { showAlbumList }, set: { _ in openAlbums() })) {
+                    Label("Albums", systemImage: "rectangle.stack")
+                }
+            }
+            Button("Devices", systemImage: "iphone.and.arrow.forward") { showDevices = true }
+            Menu("Edit", systemImage: "pencil") {
+                if selectedEvents.count >= 2 {
+                    Button("Merge Events") {
+                        let ids = selectedEvents.sorted()
+                        selectedEvents = []
+                        Task { await model.mergeEvents(ids) }
+                    }
+                }
+                if let open = model.openDay, selectedPhotos.count == 1, let photo = selectedPhotos.first {
+                    Button("Split at Photo") {
+                        Task { await model.splitEvent(open, at: photo) }
+                    }
+                }
+                if selectedEvents.count == 1, let id = selectedEvents.first {
+                    Button("Rename Event") {
+                        renameTarget = "event:\(id)"
+                        renameText = model.eventTitle(id)
+                    }
+                }
+                Button("Undo") { Task { await model.undoOrganize() } }
+                    .disabled(model.eventDocument.ops.isEmpty)
+            }
+            Menu("Library", systemImage: "photo.on.rectangle") {
+                Button("Choose folder", action: chooseFolder)
+                if let chooseLibrary {
+                    Button("Photos on this iPhone", action: chooseLibrary)
+                }
+                if let openMac {
+                    Button("Photos on your Mac", action: openMac)
+                }
+                if let connectMac {
+                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                }
+                if let reconnectMac {
+                    Button("Retry", action: reconnectMac)
+                }
+                if let unpairMac {
+                    Button("Unpair", action: unpairMac)
+                }
+            }
+            if model.backup.access == .askable, let ask = model.requestPhoneAccess {
+                Button("Show this iPhone's photos here", systemImage: "iphone", action: ask)
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("More")
+    }
+
+    /// Scrolls away with the grid, so the photos get the screen.
+    private var phoneHeader: some View {
+        VStack(spacing: 0) {
+            if showsPhoneChrome {
                 Picker("Show", selection: Binding(
                     get: { model.section },
                     set: { value in
@@ -290,6 +555,8 @@ struct LibraryScreen: View {
                         model.favoritesOnly = false
                         model.clearCollection()
                         model.showingPlaces = false
+                        model.showingPeople = false
+                        showAlbumList = false
                         mediaSlug = nil
                     }
                 )) {
@@ -298,57 +565,22 @@ struct LibraryScreen: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                mediaTypeChips
-                BackupSummaryBar(model: model, board: model.backup)
-                if let focus = model.peopleFilter {
-                    PersonHeader(focus: focus, model: model) {
-                        model.closePerson()
-                    }
+                .padding(.bottom, 8)
+                PhoneStatusLine(model: model, board: model.backup)
+            }
+            phoneActiveFilters
+            if let focus = model.peopleFilter {
+                PersonHeader(focus: focus, model: model, onBack: { model.closePerson() }, showsBack: false)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
-                    MergeSuggestionBanner(model: model, focus: focus)
-                }
-                HStack {
-                    Button(model.showingPlaces ? "Photos" : "Places") {
-                        model.showingPlaces.toggle()
-                        model.showingPeople = false
-                        if !model.showingPlaces {
-                            model.placeIDs = nil
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    Button(model.flaggedOnly ? "Photos" : "Flagged") {
-                        if model.flaggedOnly {
-                            model.clearCollection()
-                            model.section = .photos
-                        } else {
-                            model.showFlagged()
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    Button(showAlbumList ? "Photos" : "Albums") {
-                        showAlbumList.toggle()
-                    }
-                    .buttonStyle(.bordered)
-                    if let connectMac {
-                        Button(ConnectionCopy.connectAffordance, action: connectMac)
-                            .buttonStyle(.bordered)
-                    }
-                    Button(model.showingPeople ? "Photos" : "People") {
-                        if model.showingPeople {
-                            model.showingPeople = false
-                        } else {
-                            model.peopleFilter = nil
-                            model.showingPeople = true
-                            model.showingPlaces = false
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                searchRow
+                MergeSuggestionBanner(model: model, focus: focus)
+            }
+        }
+    }
+
+    private var compactBody: some View {
+        NavigationStack {
+            Group {
                 if model.showingPlaces {
                     placesScreen
                 } else if model.showingPeople {
@@ -360,7 +592,11 @@ struct LibraryScreen: View {
                 }
             }
             .background(AlbumenTheme.canvas)
-            .navigationTitle(model.peopleFilter == nil ? title : "People")
+            .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(showsPhoneChrome ? .large : .inline)
+            .searchable(text: $model.searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+            #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     if model.peopleFilter != nil {
@@ -375,69 +611,20 @@ struct LibraryScreen: View {
                     }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button("Devices") { showDevices = true }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu("Edit") {
-                        if selectedEvents.count >= 2 {
-                            Button("Merge Events") {
-                                let ids = selectedEvents.sorted()
-                                selectedEvents = []
-                                Task { await model.mergeEvents(ids) }
-                            }
-                        }
-                        if let open = model.openDay, selectedPhotos.count == 1, let photo = selectedPhotos.first {
-                            Button("Split at Photo") {
-                                Task { await model.splitEvent(open, at: photo) }
-                            }
-                        }
-                        if selectedEvents.count == 1, let id = selectedEvents.first {
-                            Button("Rename Event") {
-                                renameTarget = "event:\(id)"
-                                renameText = model.eventTitle(id)
-                            }
-                        }
-                        Button("Undo") { Task { await model.undoOrganize() } }
-                            .disabled(model.eventDocument.ops.isEmpty)
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu("Library") {
-                        Button("Choose folder", action: chooseFolder)
-                        if let chooseLibrary {
-                            Button("Photos on this iPhone", action: chooseLibrary)
-                        }
-                        if let openMac {
-                            Button("Photos on your Mac", action: openMac)
-                        }
-                        if let connectMac {
-                            Button(ConnectionCopy.connectAffordance, action: connectMac)
-                        }
-                        if let reconnectMac {
-                            Button("Retry", action: reconnectMac)
-                        }
-                        if let unpairMac {
-                            Button("Unpair", action: unpairMac)
-                        }
-                    }
-                }
-                ToolbarItem(placement: .automatic) {
                     if model.busy {
                         ProgressView()
                     }
                 }
-            }
-            .safeAreaInset(edge: .bottom) {
-                Text(model.status)
-                    .font(.caption)
-                    .foregroundStyle(AlbumenTheme.mute)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(AlbumenTheme.sidebar)
+                ToolbarItem(placement: .primaryAction) {
+                    phoneFilterMenu
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    phoneMoreMenu
+                }
             }
         }
     }
+
 
     private var sidebar: some View {
         ScrollView {
@@ -974,6 +1161,8 @@ struct LibraryScreen: View {
         if showsEvents {
             EventGrid(
                 events: gridEvents,
+                compact: sizeClass == .compact,
+                header: sizeClass == .compact ? AnyView(phoneHeader) : nil,
                 content: LibraryContent.decide(
                     itemCount: gridEvents.count,
                     needsFullCatalog: false,
@@ -1058,6 +1247,8 @@ struct LibraryScreen: View {
                 }
                 #endif
                 PhotoGrid(
+                    compact: sizeClass == .compact,
+                    header: sizeClass == .compact ? AnyView(phoneHeader) : nil,
                     photos: gridPhotos,
                     thumbs: model.thumbs,
                     board: model.backup,
@@ -1194,6 +1385,9 @@ struct LibraryScreen: View {
     }
 
     private var title: String {
+        if model.showingPlaces && model.placeIDs == nil { return "Places" }
+        if model.showingPeople && model.peopleFilter == nil { return "People" }
+        if showAlbumList { return "Albums" }
         if let focus = model.peopleFilter {
             return focus.name.isEmpty ? "Unnamed" : focus.name
         }
@@ -1325,7 +1519,7 @@ struct LibraryScreen: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 280)
+        .desktopMinSize(width: 280)
         .background(AlbumenTheme.canvas)
     }
 
@@ -1432,17 +1626,23 @@ struct LibraryScreen: View {
     }
 
     private var placesScreen: some View {
-        PlacesMap(points: model.geoPoints, focus: model.placeFocus) { cluster in
-            model.show(place: Set(cluster.photoIDs))
-            #if os(macOS)
-            sidebarSelection.select(.photos)
-            #endif
+        PlacesMap(pins: model.placePins, focus: model.placeFocus) { cluster in
+            Task {
+                await model.openPlace(cluster)
+                #if os(macOS)
+                sidebarSelection.select(.photos)
+                #endif
+            }
         }
         .task {
+            model.preparePlacePins()
             while !Task.isCancelled {
                 await model.refreshPlaces()
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
             }
+        }
+        .onChange(of: model.geoPoints.count) { _, _ in
+            model.placePins.refresh()
         }
     }
 }
@@ -1455,6 +1655,11 @@ struct MediaShown {
 
 struct EventGrid: View {
     let events: [LibraryEvent]
+    /// On a phone the grid uses fixed, measured tiles (see PhoneGridLayout).
+    var compact = false
+    /// Sits at the top of the scrolling content, so it scrolls away with the photos.
+    var header: AnyView? = nil
+    @State private var measured = PhoneGridLayout.referenceWidth
     var content: LibraryContent = .ready
     var loadingText = "Loading your library…"
     var emptyText = "No events yet."
@@ -1470,7 +1675,15 @@ struct EventGrid: View {
     private let columns = [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 16)]
 
     var body: some View {
+        eventScroll(compact ? PhoneGridLayout.events(width: measured) : nil)
+            .onPreferenceChange(PhoneWidthKey.self) { if compact, $0 > 0 { measured = $0 } }
+    }
+
+    private func eventScroll(_ metrics: PhoneGridLayout.Metrics?) -> some View {
         ScrollView {
+            VStack(spacing: 0) {
+            header
+            PhoneWidthProbe()
             if events.isEmpty {
                 if content == .loading {
                     HStack(spacing: 10) {
@@ -1487,7 +1700,10 @@ struct EventGrid: View {
                         .padding(24)
                 }
             } else {
-                LazyVGrid(columns: columns, spacing: 22) {
+                LazyVGrid(
+                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? columns,
+                    spacing: metrics?.rowSpacing ?? 22
+                ) {
                     ForEach(events) { event in
                         Button {
                             #if os(macOS)
@@ -1498,13 +1714,14 @@ struct EventGrid: View {
                             #endif
                             open(event)
                         } label: {
-                            EventTile(event: event, thumbs: thumbs)
+                            EventTile(event: event, thumbs: thumbs, metrics: metrics)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
                                         .stroke(selected.contains(event.id) ? AlbumenTheme.select : Color.clear, lineWidth: 3)
                                 )
                         }
                         .buttonStyle(.plain)
+        .accessibilityIdentifier("tile")
                         .contextMenu {
                             Button(selected.contains(event.id) ? "Deselect" : "Select") { toggle?(event) }
                         }
@@ -1530,7 +1747,8 @@ struct EventGrid: View {
                         #endif
                     }
                 }
-                .padding(20)
+                .padding(metrics == nil ? EdgeInsets(top: 20, leading: 20, bottom: 20, trailing: 20) : EdgeInsets(top: 8, leading: metrics!.inset, bottom: 24, trailing: metrics!.inset))
+            }
             }
         }
         .background(AlbumenTheme.canvas)
@@ -1540,47 +1758,79 @@ struct EventGrid: View {
 struct EventTile: View {
     let event: LibraryEvent
     @ObservedObject var thumbs: ThumbnailStore
+    /// Set on a phone: one measured square card, no stacked edge, so cards never overlap.
+    var metrics: PhoneGridLayout.Metrics? = nil
 
     var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
+        if let metrics {
+            VStack(alignment: .leading, spacing: metrics.captionGap) {
                 tileImage
-                    .offset(x: 8, y: -8)
-                    .opacity(0.55)
-                tileImage
+                    .frame(width: metrics.tile, height: metrics.tile)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(event.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .lineLimit(1)
+                    Text(event.countLabel)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .lineLimit(1)
+                }
+                .frame(width: metrics.tile, height: metrics.captionHeight, alignment: .topLeading)
             }
-            .frame(height: 140)
-            Text(event.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AlbumenTheme.ink)
-                .lineLimit(1)
-            Text(event.countLabel)
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-        }
-        .task(id: event.photos.first?.id) {
-            if let photo = event.photos.first {
-                await thumbs.loadThumb(photo)
+            .frame(width: metrics.tile, height: metrics.rowHeight, alignment: .topLeading)
+            .task(id: event.photos.first?.id) {
+                if let photo = event.photos.first {
+                    await thumbs.loadThumb(photo)
+                }
+            }
+        } else {
+            VStack(spacing: 8) {
+                ZStack {
+                    tileImage
+                        .frame(width: 168, height: 126)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .offset(x: 8, y: -8)
+                        .opacity(0.55)
+                    tileImage
+                        .frame(width: 168, height: 126)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .frame(height: 140)
+                Text(event.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .lineLimit(1)
+                Text(event.countLabel)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .task(id: event.photos.first?.id) {
+                if let photo = event.photos.first {
+                    await thumbs.loadThumb(photo)
+                }
             }
         }
     }
 
+    /// Fills whatever frame the caller gives it. It never sets its own size.
     private var tileImage: some View {
-        Group {
-            if let id = event.photos.first?.id, let image = thumbs.image(for: id) {
-                PlatformImage.view(image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                AlbumenTheme.line
+        Color(AlbumenTheme.line)
+            .overlay {
+                if let id = event.photos.first?.id, let image = thumbs.image(for: id) {
+                    PlatformImage.view(image)
+                        .resizable()
+                        .scaledToFill()
+                }
             }
-        }
-        .frame(width: 168, height: 126)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
     }
 }
 
 struct PhotoGrid: View {
+    var compact = false
+    var header: AnyView? = nil
+    @State private var measured = PhoneGridLayout.referenceWidth
     let photos: [LibraryPhoto]
     /// Passed through to each tile. The grid itself does not watch thumbnail
     /// updates, so a new preview does not diff the whole library.
@@ -1599,14 +1849,25 @@ struct PhotoGrid: View {
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
 
     var body: some View {
+        photoScroll(compact ? PhoneGridLayout.photos(width: measured) : nil)
+            .onPreferenceChange(PhoneWidthKey.self) { if compact, $0 > 0 { measured = $0 } }
+    }
+
+    private func photoScroll(_ metrics: PhoneGridLayout.Metrics?) -> some View {
         ScrollView {
+            VStack(spacing: 0) {
+            header
+            PhoneWidthProbe()
             if photos.isEmpty {
                 Text(emptyText)
                     .foregroundStyle(AlbumenTheme.mute)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
             } else {
-                LazyVGrid(columns: columns, spacing: 16) {
+                LazyVGrid(
+                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? columns,
+                    spacing: metrics?.rowSpacing ?? 16
+                ) {
                     ForEach(photos) { photo in
                         Button { open(photo) } label: {
                             PhotoTile(
@@ -1616,10 +1877,12 @@ struct PhotoGrid: View {
                                 favorite: favoriteIDs.contains(photo.id),
                                 flagged: flaggedIDs.contains(photo.id),
                                 previewOnly: previewOnlyIDs.contains(photo.id),
-                                selected: selected.contains(photo.id)
+                                selected: selected.contains(photo.id),
+                                side: metrics?.tile
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("tile")
                         #if os(macOS)
                         .draggable(photoDrag(photo))
                         #endif
@@ -1636,7 +1899,8 @@ struct PhotoGrid: View {
                         }
                     }
                 }
-                .padding(20)
+                .padding(metrics == nil ? EdgeInsets(top: 20, leading: 20, bottom: 20, trailing: 20) : EdgeInsets(top: 0, leading: 0, bottom: 24, trailing: 0))
+            }
             }
         }
         .background(AlbumenTheme.canvas)
@@ -1658,6 +1922,8 @@ struct PhotoTile: View {
     var flagged = false
     var previewOnly = false
     var selected = false
+    /// Set on a phone: the tile is a square of exactly this size with no caption.
+    var side: CGFloat? = nil
 
     var body: some View {
         VStack(spacing: 6) {
@@ -1684,9 +1950,10 @@ struct PhotoTile: View {
                         AlbumenTheme.line
                     }
                 }
-                .frame(height: 120)
-                .frame(maxWidth: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
+                .frame(width: side, height: side ?? 120)
+                .frame(maxWidth: side == nil ? .infinity : nil)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: side == nil ? 4 : 0))
                 MediaBadges(photo: photo)
                     .padding(6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
@@ -1716,11 +1983,14 @@ struct PhotoTile: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 }
             }
-            Text(photo.stamp)
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .lineLimit(1)
+            if side == nil {
+                Text(photo.stamp)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .lineLimit(1)
+            }
         }
+        .frame(width: side, height: side)
         .overlay(
             RoundedRectangle(cornerRadius: 4)
                 .stroke(selected ? AlbumenTheme.select : Color.clear, lineWidth: 2)
@@ -1732,6 +2002,51 @@ struct PhotoTile: View {
 }
 
 /// A small line on the Mac: how far the read-only fingerprint index of the library has come.
+
+/// One quiet line: the connection note, or how far the library check has come, or a short count.
+struct PhoneStatusLine: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var board: BackupBoard
+
+    var body: some View {
+        let percent: Int? = {
+            guard let index = board.index, !index.complete else { return nil }
+            return index.percent
+        }()
+        if let text = PhoneStatusText.line(
+            connection: model.connectionPill,
+            access: board.access,
+            indexPercent: percent,
+            counts: board.counts,
+            photoCount: model.photos.count
+        ) {
+            VStack(spacing: 4) {
+                Button {
+                    if !model.connectionPill.isEmpty {
+                        model.showConnectionDetail = true
+                        model.refreshPreviewCacheSize()
+                    }
+                } label: {
+                    Text(text)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                if let percent {
+                    ProgressView(value: Double(percent), total: 100)
+                        .tint(AlbumenTheme.mute)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
+
 struct FingerprintStatusLine: View {
     @ObservedObject var watch: FingerprintWatch
 
@@ -1751,7 +2066,7 @@ struct BackupBadge: View {
     let photo: LibraryPhoto
 
     var body: some View {
-        if let status = board.badge(for: photo) {
+        if let status = board.tileBadge(for: photo) {
             Image(systemName: status.symbol)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(BackupBadge.tint(status))
@@ -2091,16 +2406,24 @@ struct PhotoViewer: View {
         if let current = model.viewer, MediaKind.kind(of: current) == "model3d" {
             SpatialStage(photo: current, sha256: report?.sha256, fileURL: current.fileURL)
                 .padding(.horizontal, 24)
-        } else if let current = model.viewer, MediaPlayback.isVideo(name: current.name),
-           let source = model.thumbs.mediaSource(for: current) {
-            LibraryPlayer(source: source)
-                .id(current.id)
-                .padding(.horizontal, 24)
+        } else if let current = model.viewer,
+                  MediaPlayback.wantsPlayer(kind: MediaKind.kind(of: current), name: current.name) {
+            videoBody(current)
         } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
             #if os(iOS)
             ZoomableImage(image: image, zoomScale: $zoom.scale)
                 .id(current.id)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 24).onEnded { drag in
+                        let delta = PageSwipe.step(
+                            dx: drag.translation.width,
+                            dy: drag.translation.height,
+                            allowsPaging: zoom.allowsPaging
+                        )
+                        if delta != 0 { step(delta) }
+                    }
+                )
             #else
             PlatformImage.view(image)
                 .resizable()
@@ -2109,6 +2432,41 @@ struct PhotoViewer: View {
             #endif
         } else {
             ProgressView()
+        }
+    }
+
+    @ViewBuilder
+    private func videoBody(_ current: LibraryPhoto) -> some View {
+        if !MediaPlayback.canPlay(name: current.name) {
+            VStack(spacing: 12) {
+                if let still = model.thumbs.image(for: current.id) {
+                    PlatformImage.view(still)
+                        .resizable()
+                        .scaledToFit()
+                }
+                Text(VideoCopy.unsupported)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 24)
+        } else if let source = model.thumbs.mediaSource(for: current) {
+            #if os(iOS)
+            PhoneVideoView(source: source, poster: model.thumbs.image(for: current.id)) { delta in
+                step(delta)
+            }
+            .id(current.id)
+            #else
+            LibraryPlayer(source: source)
+                .id(current.id)
+                .padding(.horizontal, 24)
+            #endif
+        } else {
+            Text(current.assetLocalID == nil ? VideoCopy.macUnreachable : VideoCopy.phoneUnavailable)
+                .font(.callout)
+                .foregroundStyle(AlbumenTheme.ink)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
         }
     }
 
@@ -2312,6 +2670,8 @@ struct LibraryPlayer: View {
             let options: [String: Any] = [MediaPlayback.httpHeaderFieldsKey: headers]
             let asset = AVURLAsset(url: url, options: options)
             item = AVPlayerItem(asset: asset)
+        case .phoneAsset:
+            return
         }
         let player = AVPlayer(playerItem: item)
         self.player = player
@@ -2346,33 +2706,37 @@ struct MacPlayerView: NSViewRepresentable {
 
 #if canImport(MapKit)
 struct PlacesMap: View {
-    let points: [GeoPoint]
+    @ObservedObject var pins: PlacePins
     var focus: GeoPoint?
     let open: (PlaceCluster) -> Void
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var selectedClusterID: String?
     @State private var selectionGate = ClusterSelectionGate()
+    @State private var fitted = false
     @State private var region = MKCoordinateRegion(
         center: CLLocationCoordinate2D(latitude: 20, longitude: 0),
         span: MKCoordinateSpan(latitudeDelta: 80, longitudeDelta: 80)
     )
 
-    var body: some View {
-        let mapRegion = MapRegion(
+    private var mapRegion: MapRegion {
+        MapRegion(
             latitude: region.center.latitude,
             longitude: region.center.longitude,
             latitudeDelta: region.span.latitudeDelta,
             longitudeDelta: region.span.longitudeDelta
         )
-        let clusters = PlaceClusterer.cluster(points, region: mapRegion)
+    }
+
+    var body: some View {
+        let clusters = pins.clusters
         Map(position: $cameraPosition, selection: $selectedClusterID) {
             ForEach(clusters) { cluster in
                 Annotation(
-                    cluster.count == 1 ? "1 photo" : "\(cluster.count) photos",
+                    "",
                     coordinate: CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)
                 ) {
                     Button {
-                        handleClusterSelection(cluster, mapRegion: mapRegion)
+                        handleClusterSelection(cluster)
                     } label: {
                         Text(cluster.count == 1 ? "1" : "\(cluster.count)")
                             .font(.caption.weight(.semibold))
@@ -2386,15 +2750,34 @@ struct PlacesMap: View {
                 .tag(cluster.id)
             }
         }
+        .overlay(alignment: .top) {
+            if !pins.message.isEmpty {
+                Text(pins.message)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .multilineTextAlignment(.center)
+                    .padding(12)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding()
+            }
+        }
         .onChange(of: selectedClusterID) { _, id in
             guard let id, let cluster = clusters.first(where: { $0.id == id }) else { return }
-            handleClusterSelection(cluster, mapRegion: mapRegion)
+            handleClusterSelection(cluster)
         }
         .onMapCameraChange(frequency: .onEnd) { context in
             region = context.region
+            pins.update(mapRegion)
         }
-        .onAppear { fit() }
+        .onAppear {
+            fit()
+            pins.update(mapRegion)
+        }
         .onChange(of: focus?.id) { _, _ in fit() }
+        .onChange(of: pins.loaded) { _, loaded in
+            guard loaded, !fitted, focus == nil else { return }
+            fitToPins()
+        }
     }
 
     private func fit() {
@@ -2402,19 +2785,37 @@ struct PlacesMap: View {
             region.center = CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude)
             region.span = MKCoordinateSpan(latitudeDelta: 0.2, longitudeDelta: 0.2)
             cameraPosition = .region(region)
+            fitted = true
             return
         }
-        guard !points.isEmpty else {
-            cameraPosition = .region(region)
-            return
-        }
-        let lat = points.reduce(0.0) { $0 + $1.latitude } / Double(points.count)
-        let lon = points.reduce(0.0) { $0 + $1.longitude } / Double(points.count)
-        region.center = CLLocationCoordinate2D(latitude: lat, longitude: lon)
         cameraPosition = .region(region)
+        if pins.loaded {
+            fitToPins()
+        }
     }
 
-    private func handleClusterSelection(_ cluster: PlaceCluster, mapRegion: MapRegion) {
+    /// Frame the whole world of pins once, the first time they arrive.
+    private func fitToPins() {
+        let rows = pins.clusters
+        guard !rows.isEmpty else { return }
+        fitted = true
+        let lats = rows.map(\.latitude)
+        let lons = rows.map(\.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max()
+        else { return }
+        let next = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+            span: MKCoordinateSpan(
+                latitudeDelta: min(max((maxLat - minLat) * 1.4, 0.05), 160),
+                longitudeDelta: min(max((maxLon - minLon) * 1.4, 0.05), 340)
+            )
+        )
+        region = next
+        cameraPosition = .region(next)
+    }
+
+    private func handleClusterSelection(_ cluster: PlaceCluster) {
         if selectionGate.open {
             selectedClusterID = nil
             return
@@ -2424,7 +2825,7 @@ struct PlacesMap: View {
             selectionGate.open = false
             selectedClusterID = nil
         }
-        switch PlaceSelection.handleClusterSelection(cluster: cluster, region: mapRegion, points: points) {
+        switch PlaceSelection.handleClusterSelection(cluster: cluster, region: mapRegion) {
         case let .zoom(next):
             let nextRegion = MKCoordinateRegion(
                 center: CLLocationCoordinate2D(latitude: next.latitude, longitude: next.longitude),
@@ -2439,6 +2840,7 @@ struct PlacesMap: View {
         }
     }
 }
+
 
 /// Keeps a map selection and a badge tap from handling the same click twice.
 private final class ClusterSelectionGate {
@@ -2506,6 +2908,8 @@ struct PersonHeader: View {
     let focus: PeopleFocus
     @ObservedObject var model: LibraryModel
     var onBack: () -> Void
+    /// The phone has a back button in the navigation bar, so it hides this one.
+    var showsBack = true
     @State private var editing = false
     @State private var draft = ""
     @FocusState private var nameField: Bool
@@ -2518,8 +2922,10 @@ struct PersonHeader: View {
 
     var body: some View {
         HStack(spacing: 10) {
-            Button("People", action: onBack)
-                .buttonStyle(.bordered)
+            if showsBack {
+                Button("People", action: onBack)
+                    .buttonStyle(.bordered)
+            }
             PersonAvatar(focus: focus, model: model, side: 36)
             if editing {
                 TextField("Name", text: $draft)
@@ -2601,14 +3007,18 @@ struct MergeSuggestionBanner: View {
                             Text(other.name.isEmpty ? "Unnamed" : other.name)
                                 .foregroundStyle(AlbumenTheme.ink)
                                 .lineLimit(1)
-                            Text("\(other.members.count)")
+                            Text("\(other.photoCount)")
                                 .font(.caption)
                                 .foregroundStyle(AlbumenTheme.mute)
                             Spacer(minLength: 8)
                             Button("Merge") { model.mergePerson(other.id, into: focus.id) }
                                 .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Button("Not the same") { model.dismissMerge(focus.id, other.id) }
                                 .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
                     }
                 }
@@ -2622,7 +3032,11 @@ struct MergeSuggestionBanner: View {
 struct MergeSuggestionList: View {
     @ObservedObject var model: LibraryModel
     let suggestions: [MergeSuggestion]
+    #if os(iOS)
+    @State private var expanded = false
+    #else
     @State private var expanded = true
+    #endif
 
     var body: some View {
         DisclosureGroup(isExpanded: $expanded) {
@@ -2631,22 +3045,27 @@ struct MergeSuggestionList: View {
                     if let left = model.peopleClusters.first(where: { $0.id == suggestion.leftID }),
                        let right = model.peopleClusters.first(where: { $0.id == suggestion.rightID }) {
                         HStack(spacing: 8) {
-                            PersonAvatar(focus: PeopleFocus(left), model: model, side: 36)
-                            PersonAvatar(focus: PeopleFocus(right), model: model, side: 36)
+                            PersonAvatar(focus: PeopleFocus(left), model: model, side: 30)
+                            PersonAvatar(focus: PeopleFocus(right), model: model, side: 30)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(label(left))
                                     .foregroundStyle(AlbumenTheme.ink)
                                     .lineLimit(1)
-                                Text("\(left.members.count) and \(right.members.count) photos")
+                                Text("\(left.photoCount) and \(right.photoCount) photos")
                                     .font(.caption)
                                     .foregroundStyle(AlbumenTheme.mute)
                             }
                             Spacer(minLength: 8)
                             Button("Merge") { model.mergePerson(right.id, into: left.id) }
                                 .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             Button("Not the same") { model.dismissMerge(left.id, right.id) }
                                 .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         }
+                        .font(.subheadline)
                     }
                 }
             }
@@ -2681,7 +3100,7 @@ struct MergePickerSheet: View {
             let leftSuggested = suggested.contains(left.id)
             let rightSuggested = suggested.contains(right.id)
             if leftSuggested != rightSuggested { return leftSuggested }
-            return left.members.count > right.members.count
+            return left.photoCount > right.photoCount
         }
         NavigationStack {
             ScrollView {
@@ -2696,7 +3115,7 @@ struct MergePickerSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
                                         .foregroundStyle(AlbumenTheme.ink)
-                                    Text("\(PhotoCountText.grouped(cluster.members.count)) photos")
+                                    Text("\(PhotoCountText.grouped(cluster.photoCount)) photos")
                                         .font(.caption)
                                         .foregroundStyle(AlbumenTheme.mute)
                                 }
@@ -2722,7 +3141,7 @@ struct MergePickerSheet: View {
             #endif
             .toolbar { Button("Done") { dismiss() } }
         }
-        .frame(minWidth: 420, minHeight: 480)
+        .desktopMinSize(width: 420, height: 480)
     }
 }
 
@@ -2747,7 +3166,7 @@ struct MergeReviewSheet: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(other.name.isEmpty ? "Unnamed" : other.name)
                                         .foregroundStyle(AlbumenTheme.ink)
-                                    Text("\(other.members.count) photos")
+                                    Text("\(other.photoCount) photos")
                                         .font(.caption)
                                         .foregroundStyle(AlbumenTheme.mute)
                                 }
@@ -2773,7 +3192,7 @@ struct MergeReviewSheet: View {
             #endif
             .toolbar { Button("Done") { dismiss() } }
         }
-        .frame(minWidth: 480, minHeight: 420)
+        .desktopMinSize(width: 480, height: 420)
     }
 }
 
@@ -2812,12 +3231,13 @@ struct PeopleScreen: View {
             .padding(20)
         }
         .background(AlbumenTheme.canvas)
+        .task { await model.refreshPeople() }
     }
 
     private func ordered(_ clusters: [PeopleCluster]) -> [PeopleCluster] {
         clusters.sorted { left, right in
             if left.favorite != right.favorite { return left.favorite }
-            return left.members.count > right.members.count
+            return left.photoCount > right.photoCount
         }
     }
 
@@ -2848,7 +3268,7 @@ struct PeopleScreen: View {
                                             .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
                                     }
                                 }
-                                Text("\(PhotoCountText.grouped(cluster.members.count)) photos")
+                                Text("\(PhotoCountText.grouped(cluster.photoCount)) photos")
                                     .font(.caption)
                                     .foregroundStyle(AlbumenTheme.mute)
                                 if cluster.hidden {
@@ -2973,7 +3393,7 @@ struct PhotoInspector: View {
                 Button("Done") { dismiss() }
             }
         }
-        .frame(minWidth: 420, minHeight: 480)
+        .desktopMinSize(width: 420, height: 480)
     }
 
     private var keywords: String {
@@ -3483,7 +3903,7 @@ struct LibrarySettingsSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .padding(20)
-        .frame(minWidth: 720, minHeight: 640)
+        .desktopMinSize(width: 720, height: 640)
         .background(AlbumenTheme.canvas)
         .sheet(isPresented: $showPairing) {
             PairingPanel()
@@ -3590,7 +4010,7 @@ struct DevicesRolesSheet: View {
                             Button("Done") { dismiss() }
                         }
                 }
-                .frame(minWidth: 480, minHeight: 560)
+                .desktopMinSize(width: 480, height: 560)
             } else {
                 directoryList
             }
@@ -3601,11 +4021,6 @@ struct DevicesRolesSheet: View {
     private var directoryList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                if showsChrome {
-                    Text("Devices & Roles")
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(AlbumenTheme.ink)
-                }
                 deviceCard(profile: host, local: model.pairedDevice == nil) { updated in
                     host.roles = updated
                     Task { await save(host) }
@@ -4030,7 +4445,7 @@ struct SmartAlbumSheet: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 360)
+        .desktopMinSize(width: 360)
         .background(AlbumenTheme.canvas)
     }
 
@@ -4065,3 +4480,278 @@ struct SmartAlbumSheet: View {
     }
     #endif
 }
+
+#if os(iOS)
+import Photos
+
+/// Plays one movie on iPhone with its own controls: play and pause, a
+/// scrubber, the time, and sound. It starts paused on the first frame and
+/// plays with sound when the person taps play, even with the silent switch on,
+/// the way Photos does. A movie from the Mac streams with HTTP range requests,
+/// so the first frames show before the file has downloaded.
+@MainActor
+final class VideoController: ObservableObject {
+    @Published private(set) var player: AVPlayer?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var ready = false
+    @Published private(set) var position: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var failure: String?
+    @Published var scrubbing = false
+
+    private var timeObserver: Any?
+    private var statusObservation: NSKeyValueObservation?
+    private var rateObservation: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var watchdog: Task<Void, Never>?
+    private var failureText = VideoCopy.macUnreachable
+
+    func load(_ source: MediaSource) async {
+        failure = nil
+        ready = false
+        let item: AVPlayerItem?
+        switch source {
+        case let .file(url):
+            failureText = VideoCopy.phoneUnavailable
+            item = AVPlayerItem(url: url)
+        case let .remote(url, token):
+            failureText = VideoCopy.macUnreachable
+            let options: [String: Any] = [MediaPlayback.httpHeaderFieldsKey: MediaPlayback.assetHeaderFields(token: token)]
+            item = AVPlayerItem(asset: AVURLAsset(url: url, options: options))
+        case let .phoneAsset(localID):
+            failureText = VideoCopy.phoneUnavailable
+            item = await Self.phoneItem(localID)
+        }
+        guard let item else {
+            failure = failureText
+            return
+        }
+        attach(item)
+    }
+
+    private static func phoneItem(_ localID: String) async -> AVPlayerItem? {
+        let found = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+        guard let asset = found.firstObject else { return nil }
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic
+        return await withCheckedContinuation { continuation in
+            PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
+                continuation.resume(returning: item)
+            }
+        }
+    }
+
+    private func attach(_ item: AVPlayerItem) {
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
+        self.player = player
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.ready = true
+                    self.failure = nil
+                    let length = item.duration.seconds
+                    self.duration = length.isFinite ? length : 0
+                case .failed:
+                    self.failure = self.failureText
+                default:
+                    break
+                }
+            }
+        }
+        rateObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in
+                self?.isPlaying = player.timeControlStatus != .paused
+            }
+        }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            Task { @MainActor in
+                guard let self, !self.scrubbing else { return }
+                self.position = time.seconds.isFinite ? time.seconds : 0
+                if self.duration == 0, let length = self.player?.currentItem?.duration.seconds, length.isFinite {
+                    self.duration = length
+                }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.player?.seek(to: .zero)
+                self.position = 0
+                self.player?.pause()
+            }
+        }
+        // A Mac that is off or out of reach never answers. Say so plainly
+        // instead of leaving a spinner.
+        watchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, !self.ready, self.failure == nil else { return }
+            self.failure = self.failureText
+        }
+    }
+
+    func togglePlay() {
+        guard let player else { return }
+        if player.timeControlStatus == .paused {
+            Self.activateSound()
+            player.play()
+        } else {
+            player.pause()
+        }
+    }
+
+    func seek(toFraction fraction: Double) {
+        let target = MediaPlayback.seekTime(fraction: fraction, duration: duration)
+        position = target
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    /// Sound on with the silent switch on, the way Photos plays a movie.
+    private static func activateSound() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
+    }
+
+    func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        player?.pause()
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        statusObservation = nil
+        rateObservation = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        player = nil
+        isPlaying = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+final class PlayerLayerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+struct PlayerSurface: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerLayerView {
+        let view = PlayerLayerView()
+        view.backgroundColor = .black
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ view: PlayerLayerView, context: Context) {
+        if view.playerLayer.player !== player {
+            view.playerLayer.player = player
+        }
+    }
+}
+
+struct PhoneVideoView: View {
+    let source: MediaSource
+    var poster: CGImage?
+    var onSwipe: (Int) -> Void
+    @StateObject private var controller = VideoController()
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                if let player = controller.player {
+                    PlayerSurface(player: player)
+                } else if let poster {
+                    PlatformImage.view(poster)
+                        .resizable()
+                        .scaledToFit()
+                }
+                if controller.player == nil || !controller.ready, controller.failure == nil {
+                    ProgressView()
+                        .tint(.white)
+                }
+                if controller.ready, !controller.isPlaying, controller.failure == nil {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 64))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(radius: 6)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { controller.togglePlay() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24).onEnded { drag in
+                    let step = PageSwipe.step(
+                        dx: drag.translation.width,
+                        dy: drag.translation.height,
+                        allowsPaging: true
+                    )
+                    if step != 0 { onSwipe(step) }
+                }
+            )
+            if let failure = controller.failure {
+                Text(failure)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+            } else {
+                controls
+            }
+        }
+        .task(id: source) { await controller.load(source) }
+        .onDisappear { controller.stop() }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 12) {
+            Button {
+                controller.togglePlay()
+            } label: {
+                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.title3)
+                    .frame(width: 36, height: 36)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            .disabled(!controller.ready)
+            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+            Text(MediaPlayback.clock(controller.position))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(AlbumenTheme.mute)
+            Slider(
+                value: Binding(
+                    get: { MediaPlayback.fraction(position: controller.position, duration: controller.duration) },
+                    set: { controller.seek(toFraction: $0) }
+                ),
+                in: 0...1,
+                onEditingChanged: { editing in controller.scrubbing = editing }
+            )
+            .disabled(!controller.ready || controller.duration <= 0)
+            Text(MediaPlayback.clock(controller.duration))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(AlbumenTheme.mute)
+        }
+        .padding(.horizontal, 16)
+    }
+}
+#endif
+

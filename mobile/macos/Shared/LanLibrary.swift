@@ -173,8 +173,67 @@ struct PairedMac: Equatable {
     }
 }
 
+/// A second, durable copy of the pairing. The file in the data folder can be lost when the app is
+/// replaced or the phone is locked, so the iPhone also keeps the pairing in the Keychain and restores from it.
+protocol PairingBackup {
+    func read() -> Data?
+    func write(_ data: Data)
+    func clear()
+}
+
+#if os(iOS)
+import Security
+
+struct KeychainPairingBackup: PairingBackup {
+    private let service = "photos.albumen.pairing"
+    private let account = "paired-mac"
+
+    private var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    func read() -> Data? {
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess else { return nil }
+        return item as? Data
+    }
+
+    func write(_ data: Data) {
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        if SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecItemNotFound {
+            var add = query
+            add.merge(attributes) { _, new in new }
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    func clear() {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+#endif
+
 enum PairingStore {
     static let fileName = "paired-mac.json"
+
+    /// Where the durable copy lives. The iPhone uses the Keychain. Tests swap in their own.
+    nonisolated(unsafe) static var backup: PairingBackup? = {
+        #if os(iOS)
+        return KeychainPairingBackup()
+        #else
+        return nil
+        #endif
+    }()
 
     static func save(_ paired: PairedMac, directory: URL) throws {
         var object: [String: String] = [
@@ -188,6 +247,7 @@ enum PairingStore {
         }
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         let file = directory.appendingPathComponent(fileName)
+        backup?.write(data)
         #if os(iOS)
         try data.write(to: file, options: [.atomic, .completeFileProtection])
         #else
@@ -197,9 +257,17 @@ enum PairingStore {
 
     static func load(directory: URL) -> PairedMac? {
         let file = directory.appendingPathComponent(fileName)
-        guard let data = try? Data(contentsOf: file),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
+        if let data = try? Data(contentsOf: file), let paired = decode(data) {
+            return paired
+        }
+        guard let data = backup?.read(), let paired = decode(data) else { return nil }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: file, options: [.atomic])
+        return paired
+    }
+
+    private static func decode(_ data: Data) -> PairedMac? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let base = object["base_url"] as? String ?? ""
         let token = object["token"] as? String ?? ""
         let device = object["device_id"] as? String ?? ""
@@ -210,6 +278,7 @@ enum PairingStore {
     }
 
     static func unpair(directory: URL) {
+        backup?.clear()
         let file = directory.appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: file.path) {
             try? FileManager.default.removeItem(at: file)
@@ -380,8 +449,53 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/sidecars", token: token, query: [("path", path)], timeout: 20)
     }
 
-    static func people(base: String, token: String) -> URLRequest? {
-        authorized(base: base, path: "/v1/people", token: token, timeout: 30)
+    /// With summary, the Mac leaves out each album's photo list and sends only
+    /// its count, so a phone never downloads the whole index.
+    static func people(base: String, token: String, summary: Bool = false) -> URLRequest? {
+        authorized(
+            base: base,
+            path: "/v1/people",
+            token: token,
+            query: summary ? [("summary", "1")] : [],
+            timeout: 30
+        )
+    }
+
+    static func person(base: String, token: String, id: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/people", token: token, query: [("id", id)], timeout: 30)
+    }
+
+    static func faceThumb(base: String, token: String, id: String) -> URLRequest? {
+        authorized(base: base, path: "/v1/people/thumb", token: token, query: [("id", id)], timeout: 15)
+    }
+
+    static func placeClusters(base: String, token: String, region: PlaceBounds, columns: Int = 8) -> URLRequest? {
+        authorized(
+            base: base,
+            path: "/v1/places/clusters",
+            token: token,
+            query: boundsQuery(region) + [("columns", String(columns))],
+            timeout: 15
+        )
+    }
+
+    static func placePhotos(base: String, token: String, bounds: PlaceBounds, limit: Int = 20_000) -> URLRequest? {
+        authorized(
+            base: base,
+            path: "/v1/places/photos",
+            token: token,
+            query: boundsQuery(bounds) + [("limit", String(limit))],
+            timeout: 30
+        )
+    }
+
+    private static func boundsQuery(_ box: PlaceBounds) -> [(String, String)] {
+        [
+            ("min_lat", String(box.minLat)),
+            ("max_lat", String(box.maxLat)),
+            ("min_lon", String(box.minLon)),
+            ("max_lon", String(box.maxLon)),
+        ]
     }
 
     static func updatePeople(base: String, token: String, body: [String: Any]) -> URLRequest? {

@@ -449,6 +449,13 @@ struct PreparedSavedLibrary: @unchecked Sendable {
     var people: PeopleStore.File
     var marks: [String: PhotoMark]
 
+    /// An older snapshot kept every located photo and every album's photo list,
+    /// tens of megabytes of text. Reading that again on launch is what a phone
+    /// cannot afford, so such a copy is skipped and the next visit to the Mac
+    /// replaces it with the small one.
+    static let oversizedPlaces = 8_000_000
+    static let oversizedPeople = 8_000_000
+
     static func load(directory: URL) -> PreparedSavedLibrary? {
         guard let snapshot = LibrarySnapshotStore.load(directory: directory) else { return nil }
         return prepare(snapshot)
@@ -463,8 +470,12 @@ struct PreparedSavedLibrary: @unchecked Sendable {
             events: OrganizeStore.decodeEvents(snapshot.events.data(using: .utf8)),
             albums: OrganizeStore.decodeAlbums(snapshot.albums.data(using: .utf8)),
             smart: OrganizeStore.decodeSmart(snapshot.smartAlbums.data(using: .utf8)),
-            places: GeoPoint.places(from: snapshot.places.data(using: .utf8) ?? Data()),
-            people: PeopleStore.decode(snapshot.people.data(using: .utf8) ?? Data()),
+            places: snapshot.places.utf8.count > oversizedPlaces
+                ? []
+                : GeoPoint.places(from: snapshot.places.data(using: .utf8) ?? Data()),
+            people: snapshot.people.utf8.count > oversizedPeople
+                ? PeopleStore.File(processed: [], clusters: [])
+                : PeopleStore.decode(snapshot.people.data(using: .utf8) ?? Data()),
             marks: AnnotationDecoder.items(from: snapshot.annotations.data(using: .utf8) ?? Data())
         )
     }
@@ -489,6 +500,36 @@ enum LaunchTrace {
         #endif
     }
 }
+
+/// When ALBUMEN_STALL_LOG names a file, a background thread asks the main queue to run a tiny block
+/// every 50 ms and appends a line for each wait longer than 250 ms. It is how a hang is measured, not guessed.
+enum MainStallMonitor {
+    static func startIfRequested() {
+        guard let path = ProcessInfo.processInfo.environment["ALBUMEN_STALL_LOG"], !path.isEmpty else { return }
+        let thread = Thread {
+            while true {
+                let semaphore = DispatchSemaphore(value: 0)
+                let sent = DispatchTime.now().uptimeNanoseconds
+                DispatchQueue.main.async { semaphore.signal() }
+                semaphore.wait()
+                let ms = Int((DispatchTime.now().uptimeNanoseconds - sent) / 1_000_000)
+                if ms > 250, let data = "stall_ms=\(ms)\n".data(using: .utf8) {
+                    if let handle = FileHandle(forWritingAtPath: path) {
+                        handle.seekToEndOfFile()
+                        handle.write(data)
+                        try? handle.close()
+                    } else {
+                        FileManager.default.createFile(atPath: path, contents: data)
+                    }
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        thread.qualityOfService = .utility
+        thread.start()
+    }
+}
+
 
 /// One edit made while the Mac was away. Sending it again is the same edit.
 struct OfflineEdit: Equatable {

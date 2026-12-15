@@ -78,6 +78,11 @@ final class LibraryModel: ObservableObject {
     /// Where each photo sits in the catalog, built off the main thread.
     private var photoIndex: PhotoIndex?
     let thumbs = ThumbnailStore()
+    /// Place pins for the map. They are made off the main thread, and on a
+    /// phone by the Mac, so the map never holds every located photo.
+    let placePins = PlacePins()
+    @Published private(set) var peopleMembersLoading = false
+    @Published private(set) var peopleMessage = ""
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
     private var remoteSeen = -1
@@ -843,6 +848,50 @@ final class LibraryModel: ObservableObject {
 
     #endif
 
+    /// The pins for one map region.
+    func placePage(for region: MapRegion) async -> PlacePage? {
+        #if os(macOS)
+        let points = geoPoints
+        return await Task.detached(priority: .userInitiated) {
+            let clusters = PlaceClusterer.cluster(points, region: region)
+            return PlacePage(clusters: clusters, total: points.count, inView: clusters.reduce(0) { $0 + $1.count })
+        }.value
+        #else
+        guard let paired = pairedMac,
+              let request = RemoteLibraryRequest.placeClusters(base: paired.baseURL, token: paired.token, region: region.edges),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return nil }
+        return await Task.detached(priority: .utility) { PlacePage.decode(data) }.value
+        #endif
+    }
+
+    func preparePlacePins() {
+        placePins.provider = { [weak self] region in
+            await self?.placePage(for: region)
+        }
+    }
+
+    /// Opens the photos in one pin. A pin made on the Mac asks for its ids now.
+    func openPlace(_ cluster: PlaceCluster) async {
+        if !cluster.photoIDs.isEmpty {
+            show(place: Set(cluster.photoIDs))
+            return
+        }
+        #if !os(macOS)
+        guard let paired = pairedMac, let box = cluster.bounds,
+              let request = RemoteLibraryRequest.placePhotos(base: paired.baseURL, token: paired.token, bounds: box),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let ids = await Task.detached(priority: .utility, operation: { PlacePage.ids(from: data) }).value
+        else {
+            placePins.setMessage(PlaceCopy.macUnreachable)
+            return
+        }
+        show(place: Set(ids))
+        #endif
+    }
+
     func show(place ids: Set<String>) {
         placeIDs = ids
         peopleFilter = nil
@@ -853,6 +902,14 @@ final class LibraryModel: ObservableObject {
 
     func showPerson(_ cluster: PeopleCluster) {
         peopleFilter = PeopleFocus(cluster)
+        peopleMessage = ""
+        #if !os(macOS)
+        if cluster.members.isEmpty, cluster.memberCount > 0, let paired = pairedMac {
+            let id = cluster.id
+            peopleMembersLoading = true
+            Task { await loadPersonMembers(id: id, paired: paired) }
+        }
+        #endif
         placeIDs = nil
         showingPeople = false
         showingPlaces = false
@@ -860,6 +917,27 @@ final class LibraryModel: ObservableObject {
         openDay = nil
         favoritesOnly = false
     }
+
+    #if !os(macOS)
+    /// A phone holds only each album's count. The photo list for one person
+    /// comes from the Mac when that person is opened.
+    private func loadPersonMembers(id: String, paired: PairedMac) async {
+        defer { peopleMembersLoading = false }
+        guard let request = RemoteLibraryRequest.person(base: paired.baseURL, token: paired.token, id: id),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else {
+            peopleMessage = PeopleCopy.photosUnreachable
+            return
+        }
+        let loaded = await Task.detached(priority: .utility) { PeopleStore.decode(data) }.value
+        guard let cluster = loaded.clusters.first, peopleFilter?.id == id else { return }
+        peopleFilter?.members = Set(cluster.members)
+        if let index = peopleClusters.firstIndex(where: { $0.id == id }) {
+            peopleClusters[index].memberCount = cluster.members.count
+        }
+    }
+    #endif
 
     func closePerson() {
         peopleFilter = nil
@@ -897,6 +975,22 @@ final class LibraryModel: ObservableObject {
             }.value
             if let cached { return cached.image }
         }
+        #if !os(macOS)
+        if let paired = pairedMac {
+            if let saved = await thumbs.macFace(base: paired.baseURL, token: paired.token, id: focus.id) {
+                return saved
+            }
+            if let cover = await thumbs.coverThumb(path: focus.coverPath) {
+                let box = FaceImageBox(cover)
+                let cropped = await Task.detached(priority: .utility) {
+                    FaceCrop.crop(box.image, x: focus.cropX, y: focus.cropY, width: focus.cropW, height: focus.cropH)
+                        .map(FaceImageBox.init)
+                }.value
+                return cropped?.image ?? cover
+            }
+            return nil
+        }
+        #endif
         // Finding the cover used to scan the whole catalog on the main thread,
         // once per avatar, with slow string compares. The People screen shows
         // every avatar at once, so the window stopped responding.
@@ -1059,27 +1153,37 @@ final class LibraryModel: ObservableObject {
     #endif
 
     func loadRemotePeople(_ paired: PairedMac) async {
-        guard let request = RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token),
+        guard let request = RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token, summary: true),
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
-        else { return }
+        else {
+            if peopleClusters.isEmpty {
+                peopleStatus = PeopleCopy.macUnreachable
+            }
+            return
+        }
         let loaded = await Task.detached(priority: .utility) { PeopleStore.decode(data) }.value
         if loaded.clusters != peopleClusters {
             peopleClusters = loaded.clusters
             peopleRevision += 1
         }
         rejectedMergePairs = Set(loaded.rejectedPairs)
+        peopleStatus = loaded.clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
     }
 
-    func loadRemotePlaces(_ paired: PairedMac) async {
-        guard let request = RemoteLibraryRequest.places(base: paired.baseURL, token: paired.token),
-              let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200
-        else { return }
-        let points = await Task.detached(priority: .utility) { GeoPoint.places(from: data) }.value
-        if points != geoPoints {
-            geoPoints = points
+    /// The People screen asks again when it opens, so it never waits on a scan.
+    func refreshPeople() async {
+        #if !os(macOS)
+        if let paired = pairedMac {
+            await loadRemotePeople(paired)
         }
+        #endif
+    }
+
+    /// A phone never downloads every located photo. The pins come from the
+    /// Mac for the region on screen, so there is nothing to load up front.
+    func loadRemotePlaces(_ paired: PairedMac) async {
+        placePins.refresh()
     }
 
     func connectMac(_ paired: PairedMac) async {
@@ -2501,10 +2605,9 @@ final class LibraryModel: ObservableObject {
         async let events = Self.fetchBody(RemoteLibraryRequest.events(base: paired.baseURL, token: paired.token))
         async let albums = Self.fetchBody(RemoteLibraryRequest.albums(base: paired.baseURL, token: paired.token))
         async let smart = Self.fetchBody(RemoteLibraryRequest.smartAlbums(base: paired.baseURL, token: paired.token))
-        async let places = Self.fetchBody(RemoteLibraryRequest.places(base: paired.baseURL, token: paired.token))
-        async let people = Self.fetchBody(RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token))
+        async let people = Self.fetchBody(RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token, summary: true))
         async let marks = Self.fetchBody(RemoteLibraryRequest.annotations(base: paired.baseURL, token: paired.token))
-        let loaded = await (events, albums, smart, places, people, marks)
+        let loaded = await (events, albums, smart, Data?.none, people, marks)
         let current = pairedMac ?? paired
         let catalogText = latestCatalog
         let savedAtMs = OfflineEditQueue.nowMs()
@@ -2779,5 +2882,44 @@ enum SameText {
                 return memcmp(px, py, x.count) == 0
             }
         }
+    }
+}
+
+/// The pins on screen. A request for a new region replaces the one before it,
+/// waits a moment so a fling does not ask for every frame, and never blocks
+/// the main thread.
+@MainActor
+final class PlacePins: ObservableObject {
+    @Published private(set) var clusters: [PlaceCluster] = []
+    @Published private(set) var message = ""
+    @Published private(set) var loaded = false
+    var provider: ((MapRegion) async -> PlacePage?)?
+    private var pending: Task<Void, Never>?
+    private var last: MapRegion?
+
+    func update(_ region: MapRegion) {
+        last = region
+        pending?.cancel()
+        pending = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled, let self, let provider = self.provider else { return }
+            let page = await provider(region)
+            guard !Task.isCancelled else { return }
+            if let page {
+                self.clusters = page.clusters
+                self.message = page.total == 0 ? PlaceCopy.none : ""
+                self.loaded = true
+            } else {
+                self.message = PlaceCopy.macUnreachable
+            }
+        }
+    }
+
+    func refresh() {
+        if let last { update(last) }
+    }
+
+    func setMessage(_ text: String) {
+        message = text
     }
 }

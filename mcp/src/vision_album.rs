@@ -28,6 +28,90 @@ pub fn load(home: &Path, library: &Path) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|_| empty())
 }
 
+/// The size and modified time of the people file. Equal stamps mean the same answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+pub fn file_stamp(home: &Path, library: &Path) -> FileStamp {
+    let meta = fs::metadata(file(home, library)).ok();
+    FileStamp {
+        len: meta.as_ref().map_or(0, |meta| meta.len()),
+        modified: meta.and_then(|meta| meta.modified().ok()),
+    }
+}
+
+/// Every album with its name, cover, crop and size, but without the photo
+/// list, so a phone can show the people screen without the whole index.
+pub fn summary(home: &Path, library: &Path) -> Value {
+    let doc = load(home, library);
+    let clusters: Vec<Value> = doc
+        .get("clusters")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|row| {
+                    let mut row = row.clone();
+                    if let Some(object) = row.as_object_mut() {
+                        let count = object
+                            .remove("members")
+                            .and_then(|members| members.as_array().map(Vec::len))
+                            .unwrap_or(0);
+                        object.insert("member_count".to_string(), json!(count));
+                    }
+                    row
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "version": 1,
+        "summary": true,
+        "clusters": clusters,
+        "rejected_merge_pairs": doc.get("rejected_merge_pairs").cloned().unwrap_or_else(|| json!([])),
+    })
+}
+
+/// The saved face picture for one album, if the Mac has made it.
+pub fn face_thumb(home: &Path, library: &Path, id: &str) -> Option<Vec<u8>> {
+    let name: String = id
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    let path = home
+        .join("vision")
+        .join(library_key(library))
+        .join("thumbs")
+        .join(format!("{name}.jpg"));
+    fs::read(path).ok()
+}
+
+/// One album with its photo list and no embedding.
+pub fn one(home: &Path, library: &Path, id: &str) -> Option<Value> {
+    let doc = load(home, library);
+    let mut row = doc
+        .get("clusters")?
+        .as_array()?
+        .iter()
+        .find(|row| row.get("id").and_then(Value::as_str) == Some(id))?
+        .clone();
+    if let Some(object) = row.as_object_mut() {
+        object.remove("centroid");
+    }
+    Some(json!({"version": 1, "clusters": [row]}))
+}
+
 pub fn view(home: &Path, library: &Path) -> Value {
     let doc = load(home, library);
     let clusters = doc.get("clusters").cloned().unwrap_or_else(|| json!([]));

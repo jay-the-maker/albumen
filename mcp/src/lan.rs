@@ -411,6 +411,8 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         annotations: Mutex::new(()),
         places: Mutex::new(()),
         places_cache: Mutex::new(None),
+        place_points: Mutex::new(None),
+        people_summary: Mutex::new(None),
         organize: Mutex::new(()),
         events_cache: Mutex::new(None),
         albums_cache: Mutex::new(None),
@@ -461,6 +463,8 @@ struct State {
     annotations: Mutex<()>,
     places: Mutex<()>,
     places_cache: Mutex<Option<(crate::geo::PlacesStamp, Arc<Vec<u8>>)>>,
+    place_points: Mutex<Option<(crate::geo::PlacesStamp, Arc<Vec<crate::places_view::Point>>)>>,
+    people_summary: Mutex<Option<(crate::vision_album::FileStamp, Arc<Vec<u8>>)>>,
     organize: Mutex<()>,
     events_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
     albums_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
@@ -757,7 +761,10 @@ fn dispatch(
         | "/v1/sidecars"
         | "/v1/annotations"
         | "/v1/places"
+        | "/v1/places/clusters"
+        | "/v1/places/photos"
         | "/v1/people"
+        | "/v1/people/thumb"
         | "/v1/originals"
         | "/v1/media-types"
         | "/v1/photos"
@@ -826,8 +833,11 @@ fn dispatch_library(
         ("/v1/semantic/search", "GET") => semantic_search(query, state),
         ("/v1/semantic/index", "POST") => semantic_index(body, state),
         ("/v1/places", "GET") => places_get(state),
+        ("/v1/places/clusters", "GET") => places_clusters(query, state),
+        ("/v1/places/photos", "GET") => places_photos(query, state),
         ("/v1/places", "POST") => places_backfill(body, state),
-        ("/v1/people", "GET") => people_get(state),
+        ("/v1/people", "GET") => people_get(query, state),
+        ("/v1/people/thumb", "GET") => people_thumb(query, state),
         ("/v1/people", "POST") => people_post(body, state),
         ("/v1/media-types", "GET") => media_types_get(state),
         ("/v1/photos", "GET") => photos_get(query, state),
@@ -842,7 +852,9 @@ fn dispatch_library(
         ("/v1/semantic/search", _) => fail(405, "visual search uses GET"),
         ("/v1/semantic/index", _) => fail(405, "a visual index uses POST"),
         ("/v1/places", _) => fail(405, "places use GET or POST"),
+        ("/v1/places/clusters" | "/v1/places/photos", _) => fail(405, "place pins use GET"),
         ("/v1/people", _) => fail(405, "people use GET or POST"),
+        ("/v1/people/thumb", _) => fail(405, "a face thumbnail uses GET"),
         _ => fail(405, "this library route uses GET"),
     }
 }
@@ -1679,8 +1691,55 @@ fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>)
     }
 }
 
-fn people_get(state: &State) -> Out {
+fn people_get(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that people request is not valid");
+    };
+    if let Some(id) = query_param(&pairs, "id") {
+        return match crate::vision_album::one(&state.home, &state.library, &id) {
+            Some(value) => json_out(200, value),
+            None => fail(404, "that person is not in the library"),
+        };
+    }
+    if query_param(&pairs, "summary").is_some_and(|value| value == "1") {
+        let stamp = crate::vision_album::file_stamp(&state.home, &state.library);
+        let cached = {
+            let cache = state
+                .people_summary
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            match cache.as_ref() {
+                Some((cached_stamp, bytes)) if *cached_stamp == stamp => Some(Arc::clone(bytes)),
+                _ => None,
+            }
+        };
+        if let Some(bytes) = cached {
+            return plain(200, "application/json", bytes.as_ref().clone());
+        }
+        let value = crate::vision_album::summary(&state.home, &state.library);
+        let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        *state
+            .people_summary
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some((stamp, Arc::new(bytes.clone())));
+        return plain(200, "application/json", bytes);
+    }
     json_out(200, crate::vision_album::view(&state.home, &state.library))
+}
+
+/// The face picture the Mac already saved for one person or pet. It is read
+/// from the data folder and nothing is made or written here.
+fn people_thumb(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that people request is not valid");
+    };
+    let Some(id) = query_param(&pairs, "id") else {
+        return fail(400, "a face thumbnail needs an id");
+    };
+    match crate::vision_album::face_thumb(&state.home, &state.library, &id) {
+        Some(bytes) => plain(200, "image/jpeg", bytes),
+        None => fail(404, "no face picture is saved for that person yet"),
+    }
 }
 
 fn people_post(body: &[u8], state: &State) -> Out {
@@ -2210,6 +2269,78 @@ fn places_get(state: &State) -> Out {
     plain(200, "application/json", bytes)
 }
 
+fn place_points(state: &State) -> Arc<Vec<crate::places_view::Point>> {
+    let stamp = crate::geo::places_stamp(&state.home, &state.library);
+    {
+        let cache = state
+            .place_points
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((cached_stamp, points)) = cache.as_ref() {
+            if *cached_stamp == stamp {
+                return Arc::clone(points);
+            }
+        }
+    }
+    let points: Vec<crate::places_view::Point> = crate::geo::places(&state.home, &state.library)
+        .into_iter()
+        .filter(|hit| hit.latitude != 0.0 || hit.longitude != 0.0)
+        .map(|hit| crate::places_view::Point {
+            path: hit.path,
+            latitude: hit.latitude,
+            longitude: hit.longitude,
+        })
+        .collect();
+    let shared = Arc::new(points);
+    *state
+        .place_points
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some((stamp, Arc::clone(&shared)));
+    shared
+}
+
+fn place_bounds(pairs: &[(String, String)]) -> crate::places_view::Bounds {
+    let read = |key: &str, fallback: f64| {
+        query_param(pairs, key)
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(fallback)
+    };
+    let world = crate::places_view::WORLD;
+    crate::places_view::Bounds {
+        min_lat: read("min_lat", world.min_lat),
+        max_lat: read("max_lat", world.max_lat),
+        min_lon: read("min_lon", world.min_lon),
+        max_lon: read("max_lon", world.max_lon),
+    }
+}
+
+fn places_clusters(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that places request is not valid");
+    };
+    let columns =
+        query_usize(&pairs, "columns").unwrap_or(crate::places_view::DEFAULT_COLUMNS);
+    let points = place_points(state);
+    json_out(
+        200,
+        crate::places_view::clusters(&points, place_bounds(&pairs), columns),
+    )
+}
+
+fn places_photos(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that places request is not valid");
+    };
+    let limit = query_usize(&pairs, "limit")
+        .unwrap_or(20_000)
+        .clamp(1, 100_000);
+    let points = place_points(state);
+    json_out(
+        200,
+        crate::places_view::photo_ids(&points, place_bounds(&pairs), limit),
+    )
+}
+
 fn places_backfill(body: &[u8], state: &State) -> Out {
     let _guard = state.places.lock().unwrap_or_else(|err| err.into_inner());
     let value: Value = if body.is_empty() {
@@ -2287,8 +2418,11 @@ fn wants_viewer(route: &str, method: &str) -> bool {
             | ("/v1/media", "GET" | "HEAD")
             | ("/v1/sidecars", "GET")
             | ("/v1/places", "GET")
+            | ("/v1/places/clusters", "GET")
+            | ("/v1/places/photos", "GET")
             | ("/v1/semantic/search", "GET")
             | ("/v1/people", "GET")
+            | ("/v1/people/thumb", "GET")
             | ("/v1/media-types", "GET")
             | ("/v1/photos", "GET")
     )

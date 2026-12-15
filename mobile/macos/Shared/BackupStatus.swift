@@ -15,6 +15,9 @@ enum BackupStatus: String, Equatable, Sendable, CaseIterable {
     /// Photos lists it, but the original is not stored on this iPhone.
     case iCloudOnly
 
+    /// Whether a tile should say so. Everything else is the calm default and shows nothing.
+    var isException: Bool { self == .onlyOnPhone || self == .iCloudOnly }
+
     var title: String {
         switch self {
         case .backedUp: return "Backed up and verified"
@@ -484,6 +487,12 @@ final class BackupBoard: ObservableObject {
     /// The Mac's library index. Nil until the Mac has answered once.
     @Published private(set) var index: FingerprintProgress?
     private(set) var revision = 0
+
+    /// The small badge on a grid tile. Only exceptions get one: a photo that is not backed up yet, or whose original is in iCloud.
+    func tileBadge(for photo: LibraryPhoto) -> BackupStatus? {
+        guard let status = badge(for: photo), status.isException else { return nil }
+        return status
+    }
 
     func badge(for photo: LibraryPhoto) -> BackupStatus? {
         guard showsBadges else { return nil }

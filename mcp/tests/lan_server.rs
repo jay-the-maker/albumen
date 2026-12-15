@@ -621,8 +621,7 @@ fn a_fresh_library_prefers_the_saved_port_and_falls_back_when_it_is_busy() {
     let busy = held.local_addr().unwrap().port();
     let mut options = LanOptions::testing(vec![]);
     options.port = Some(busy);
-    let running =
-        albumen_mcp::lan::start(library.path(), home.path(), options).unwrap();
+    let running = albumen_mcp::lan::start(library.path(), home.path(), options).unwrap();
     assert_ne!(running.port, busy);
     assert_eq!(
         fs::read_to_string(home.path().join("lan-port.txt"))
@@ -643,9 +642,14 @@ fn a_fresh_library_prefers_the_saved_port_and_falls_back_when_it_is_busy() {
     let command = albumen_mcp::lan::bonjour_register_command("Family", running.port, device.trim());
     assert_eq!(command[0], "dns-sd");
     assert_eq!(command[3], "_albumen._tcp");
-    assert!(command.iter().any(|arg| arg == &format!("id={}", device.trim())));
+    assert!(command
+        .iter()
+        .any(|arg| arg == &format!("id={}", device.trim())));
     assert!(command.iter().any(|arg| arg == &running.port.to_string()));
-    assert_eq!(albumen_mcp::lan::bonjour_instance("Family Photos"), "Family Photos");
+    assert_eq!(
+        albumen_mcp::lan::bonjour_instance("Family Photos"),
+        "Family Photos"
+    );
     assert_eq!(albumen_mcp::lan::bonjour_instance("***"), "Albumen");
 }
 
@@ -2167,7 +2171,8 @@ fn semantic_search_requires_a_token_and_keeps_vectors_in_the_data_folder() {
     lines.push('\n');
     for name in ["red.jpg", "blue.jpg"] {
         lines.push_str(
-            &serde_json::to_string(&json!({"path": name, "name": name, "day": "2020-01-02"})).unwrap(),
+            &serde_json::to_string(&json!({"path": name, "name": name, "day": "2020-01-02"}))
+                .unwrap(),
         );
         lines.push('\n');
     }
@@ -2185,7 +2190,10 @@ fn semantic_search_requires_a_token_and_keeps_vectors_in_the_data_folder() {
         .to_string(),
     );
     assert_eq!(saved.status, 200, "{}", saved.text());
-    let id = saved.json()["albums"][0]["id"].as_str().unwrap().to_string();
+    let id = saved.json()["albums"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let matches = get(
         fix.server.port,
         &format!("/v1/smart-albums/matches?id={id}"),
@@ -2200,11 +2208,13 @@ fn write_jpeg(path: &Path, color: [u8; 3]) {
     let image = image::RgbImage::from_pixel(16, 16, image::Rgb(color));
     let mut bytes = Vec::new();
     image::DynamicImage::ImageRgb8(image)
-        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Jpeg,
+        )
         .unwrap();
     fs::write(path, bytes).unwrap();
 }
-
 
 #[test]
 fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
@@ -2247,15 +2257,23 @@ fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
     let mut options = LanOptions::testing(vec![]);
     options.fingerprint = true;
     let server = albumen_mcp::lan::start(library.path(), home.path(), options).unwrap();
-    let fix = Fixture { library, home, server };
+    let fix = Fixture {
+        library,
+        home,
+        server,
+    };
 
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        let status = fs::read_to_string(fix.home.path().join("fingerprints").join("status.json")).unwrap_or_default();
+        let status = fs::read_to_string(fix.home.path().join("fingerprints").join("status.json"))
+            .unwrap_or_default();
         if status.contains("\"complete\":true") {
             break;
         }
-        assert!(Instant::now() < deadline, "the index did not finish: {status}");
+        assert!(
+            Instant::now() < deadline,
+            "the index did not finish: {status}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 
@@ -2298,7 +2316,10 @@ fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
         .iter()
         .map(|value| value.as_str().unwrap().to_string())
         .collect();
-    assert_eq!(present, vec![wanted[0].clone(), wanted[1].clone(), wanted[2].clone()]);
+    assert_eq!(
+        present,
+        vec![wanted[0].clone(), wanted[1].clone(), wanted[2].clone()]
+    );
     assert_eq!(answer["sources"][&wanted[0]], json!(["index"]));
     assert_eq!(answer["sources"][&wanted[1]], json!(["ledger"]));
     assert_eq!(answer["sources"][&wanted[2]], json!(["ledger", "index"]));
@@ -2312,7 +2333,11 @@ fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
     assert_eq!(info.status, 200, "{}", info.text());
     assert_eq!(info.json()["fingerprints"]["complete"], json!(true));
 
-    assert_eq!(snapshot(fix.library.path()), before, "the library is unchanged");
+    assert_eq!(
+        snapshot(fix.library.path()),
+        before,
+        "the library is unchanged"
+    );
     assert!(fix.home.path().join("fingerprints").is_dir());
     assert!(
         files_under(archive.path()).is_empty(),
@@ -2320,3 +2345,136 @@ fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
     );
 }
 
+#[test]
+fn place_pins_and_their_photos_come_from_the_mac_in_small_answers() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let key = albumen_mcp::library_scan::library_key(fix.library.path());
+    let catalog_dir = fix.home.path().join("catalog").join(key);
+    fs::create_dir_all(&catalog_dir).unwrap();
+    let mut text = String::from("{\"v\":1,\"count\":600,\"complete\":true}\n");
+    for index in 0..500 {
+        text.push_str(&format!(
+            "{{\"path\":\"sf/{index}.jpg\",\"name\":\"{index}.jpg\",\"day\":\"2020-01-02\",\"mtime\":1,\"latitude\":{},\"longitude\":{}}}\n",
+            37.7 + (index % 10) as f64 * 0.0005,
+            -122.4 + (index % 7) as f64 * 0.0005,
+        ));
+    }
+    for index in 0..100 {
+        text.push_str(&format!(
+            "{{\"path\":\"paris/{index}.jpg\",\"name\":\"{index}.jpg\",\"day\":\"2020-01-03\",\"mtime\":1,\"latitude\":48.85,\"longitude\":2.35}}\n"
+        ));
+    }
+    fs::write(catalog_dir.join("photos.jsonl"), text).unwrap();
+    let before = snapshot(fix.library.path());
+    let token = device_token(&fix);
+
+    let world = get(
+        fix.server.port,
+        "/v1/places/clusters?columns=8",
+        Some(&token),
+    );
+    assert_eq!(world.status, 200, "{}", world.text());
+    let body = world.json();
+    assert_eq!(body["total"], 600);
+    assert_eq!(body["in_view"], 600);
+    let pins = body["clusters"].as_array().unwrap();
+    assert_eq!(pins.len(), 2, "{body}");
+    assert_eq!(
+        pins.iter()
+            .map(|pin| pin["count"].as_u64().unwrap())
+            .sum::<u64>(),
+        600
+    );
+    assert!(world.body.len() < 2_000, "{} bytes", world.body.len());
+
+    let sf = pins.iter().find(|pin| pin["count"] == 500).unwrap();
+    let path = format!(
+        "/v1/places/photos?min_lat={}&max_lat={}&min_lon={}&max_lon={}&limit=50",
+        sf["min_lat"], sf["max_lat"], sf["min_lon"], sf["max_lon"]
+    );
+    let opened = get(fix.server.port, &path, Some(&token));
+    assert_eq!(opened.status, 200, "{}", opened.text());
+    assert_eq!(opened.json()["count"], 500);
+    assert_eq!(opened.json()["truncated"], true);
+    assert_eq!(opened.json()["ids"].as_array().unwrap().len(), 50);
+
+    let zoomed = get(
+        fix.server.port,
+        "/v1/places/clusters?min_lat=48&max_lat=49&min_lon=2&max_lon=3&columns=8",
+        Some(&token),
+    );
+    assert_eq!(zoomed.json()["in_view"], 100);
+    assert_eq!(
+        get(fix.server.port, "/v1/places/clusters", None).status,
+        401
+    );
+    assert_eq!(snapshot(fix.library.path()), before);
+}
+
+#[test]
+fn the_people_summary_leaves_out_photo_lists_and_one_person_brings_theirs() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    fs::write(fix.library.path().join("a.jpg"), b"a").unwrap();
+    let key = albumen_mcp::library_scan::library_key(fix.library.path());
+    let dir = fix.home.path().join("vision").join(&key);
+    fs::create_dir_all(&dir).unwrap();
+    let doc = json!({
+        "version": 1,
+        "processed": ["a.jpg"],
+        "clusters": [
+            {"id":"p1","kind":"person","name":"Ada","hidden":false,"cover_path":"a.jpg","crop_x":0.1,"crop_y":0.2,"crop_w":0.3,"crop_h":0.3,"members":["a.jpg","b.jpg","c.jpg"],"centroid":[1.0,0.0]},
+            {"id":"pet","kind":"pet","species":"dog","name":"","hidden":false,"cover_path":"a.jpg","crop_x":0.0,"crop_y":0.0,"crop_w":0.2,"crop_h":0.2,"members":["d.jpg"],"centroid":[0.0,1.0]}
+        ]
+    });
+    fs::write(
+        dir.join("people-pets.json"),
+        serde_json::to_vec(&doc).unwrap(),
+    )
+    .unwrap();
+    let token = device_token(&fix);
+
+    let summary = get(fix.server.port, "/v1/people?summary=1", Some(&token));
+    assert_eq!(summary.status, 200, "{}", summary.text());
+    let body = summary.json();
+    let ada = &body["clusters"][0];
+    assert_eq!(ada["name"], "Ada");
+    assert_eq!(ada["member_count"], 3);
+    assert!(ada.get("members").is_none());
+    assert_eq!(ada["cover_path"], "a.jpg");
+    assert_eq!(ada["crop_w"], 0.3);
+
+    let one = get(fix.server.port, "/v1/people?id=p1", Some(&token));
+    assert_eq!(one.status, 200, "{}", one.text());
+    let row = &one.json()["clusters"][0];
+    assert_eq!(row["members"], json!(["a.jpg", "b.jpg", "c.jpg"]));
+    assert!(row.get("centroid").is_none());
+    assert_eq!(
+        get(fix.server.port, "/v1/people?id=nobody", Some(&token)).status,
+        404
+    );
+
+    assert_eq!(
+        get(fix.server.port, "/v1/people/thumb?id=p1", Some(&token)).status,
+        404
+    );
+    let faces = dir.join("thumbs");
+    fs::create_dir_all(&faces).unwrap();
+    fs::write(faces.join("p1.jpg"), b"face-bytes").unwrap();
+    let face = get(fix.server.port, "/v1/people/thumb?id=p1", Some(&token));
+    assert_eq!(face.status, 200, "{}", face.text());
+    assert_eq!(face.content_type, "image/jpeg");
+    assert_eq!(face.body, b"face-bytes");
+    assert_eq!(
+        get(fix.server.port, "/v1/people/thumb?id=..%2Fp1", Some(&token)).status,
+        404
+    );
+    let renamed = post(
+        fix.server.port,
+        "/v1/people",
+        Some(&token),
+        &json!({"action":"rename","id":"p1","name":"Ada L"}).to_string(),
+    );
+    assert_eq!(renamed.status, 200, "{}", renamed.text());
+    let again = get(fix.server.port, "/v1/people?summary=1", Some(&token));
+    assert_eq!(again.json()["clusters"][0]["name"], "Ada L");
+}

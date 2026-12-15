@@ -49,7 +49,10 @@ struct IOSRoot: View {
             }
         }
         .preferredColorScheme(.dark)
-        .onAppear { LaunchTrace.mark("first-frame") }
+        .onAppear {
+            LaunchTrace.mark("first-frame")
+            MainStallMonitor.startIfRequested()
+        }
         .task { await restoreAndWatch() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             model.wakeReach()

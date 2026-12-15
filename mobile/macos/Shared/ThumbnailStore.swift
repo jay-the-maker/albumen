@@ -97,6 +97,9 @@ final class ThumbnailStore: ObservableObject {
     }
 
     func mediaSource(for photo: LibraryPhoto) -> MediaSource? {
+        if let localID = photo.assetLocalID, photo.fileURL == nil {
+            return .phoneAsset(localID: localID)
+        }
         if let url = photo.fileURL {
             return .file(url)
         }
@@ -112,6 +115,48 @@ final class ThumbnailStore: ObservableObject {
 
     func image(for id: String) -> CGImage? {
         images[id]
+    }
+
+    /// The face picture the Mac already saved for one person, if it has one.
+    func macFace(base: String, token: String, id: String) async -> CGImage? {
+        await Task.detached(priority: .utility) {
+            await Self.fetchFace(base: base, token: token, id: id)?.image
+        }.value
+    }
+
+    /// A cover photo's preview by path, without looking it up in the catalog.
+    func coverThumb(path: String) async -> CGImage? {
+        if let cached = images[path] { return cached }
+        guard let base = remoteBase, let token = remoteToken, !path.isEmpty else { return nil }
+        let claim = await gate.claim(path)
+        if claim == .duplicate {
+            await gate.wait(path)
+            return images[path]
+        }
+        await gate.enter()
+        defer { Task { await gate.leave(path) } }
+        let box = await Task.detached(priority: .utility) {
+            await Self.fetchRemoteThumb(base: base, token: token, path: path)
+        }.value
+        if let box {
+            remember(path, box.image)
+        }
+        return box?.image
+    }
+
+    nonisolated private static func fetchFace(base: String, token: String, id: String) async -> ThumbImage? {
+        let cacheID = "face:\(base)\n\(id)"
+        if let cached = readCache(id: cacheID) {
+            return ThumbImage(cached)
+        }
+        guard let request = RemoteLibraryRequest.faceThumb(base: base, token: token, id: id),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        else { return nil }
+        writeCache(id: cacheID, image: image)
+        return ThumbImage(image)
     }
 
     func loadThumb(_ photo: LibraryPhoto) async {

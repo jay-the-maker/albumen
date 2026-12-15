@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import CoreGraphics
 import Foundation
 
 /// How a library folder is opened. A saved catalog fills the grid. A scan
@@ -342,3 +343,78 @@ struct ViewerZoom: Equatable {
         return min(max(readableFloor, fill), maxScale)
     }
 }
+
+
+/// Sizes for the iPhone browsing screens. The views lay themselves out with these exact numbers,
+/// so a test can prove that tiles never overlap and rows never run past the screen.
+enum PhoneGridLayout {
+    /// The width of a current iPhone, used until the real width is measured.
+    static let referenceWidth: CGFloat = 393
+
+    struct Metrics: Equatable {
+        var columns: Int
+        var tile: CGFloat
+        var spacing: CGFloat
+        var rowSpacing: CGFloat
+        var inset: CGFloat
+        /// Space under each tile for a title and a count. Zero when tiles have no caption.
+        var captionGap: CGFloat
+        var captionHeight: CGFloat
+
+        var rowHeight: CGFloat { tile + captionGap + captionHeight }
+    }
+
+    /// Photos mode: an even square grid, no captions.
+    static func photos(width: CGFloat) -> Metrics {
+        let columns = width >= 700 ? 5 : (width >= 500 ? 4 : 3)
+        return make(width: width, columns: columns, spacing: 2, rowSpacing: 2, inset: 0, captionGap: 0, captionHeight: 0)
+    }
+
+    /// Events mode: two cards across, each with a title and a count underneath.
+    static func events(width: CGFloat) -> Metrics {
+        let columns = width >= 700 ? 4 : (width >= 500 ? 3 : 2)
+        return make(width: width, columns: columns, spacing: 12, rowSpacing: 16, inset: 16, captionGap: 6, captionHeight: 38)
+    }
+
+    private static func make(width: CGFloat, columns: Int, spacing: CGFloat, rowSpacing: CGFloat, inset: CGFloat, captionGap: CGFloat, captionHeight: CGFloat) -> Metrics {
+        let usable = max(0, width - inset * 2 - spacing * CGFloat(columns - 1))
+        let tile = (usable / CGFloat(columns)).rounded(.down)
+        return Metrics(columns: columns, tile: tile, spacing: spacing, rowSpacing: rowSpacing, inset: inset, captionGap: captionGap, captionHeight: captionHeight)
+    }
+
+    /// Where each tile (image and caption) sits, row by row, for a screen of this width.
+    static func frames(count: Int, metrics: Metrics) -> [CGRect] {
+        guard count > 0, metrics.columns > 0 else { return [] }
+        return (0..<count).map { index in
+            let row = index / metrics.columns
+            let column = index % metrics.columns
+            return CGRect(
+                x: metrics.inset + CGFloat(column) * (metrics.tile + metrics.spacing),
+                y: CGFloat(row) * (metrics.rowHeight + metrics.rowSpacing),
+                width: metrics.tile,
+                height: metrics.rowHeight
+            )
+        }
+    }
+}
+
+/// The one quiet line under the title.
+enum PhoneStatusText {
+    static func line(
+        connection: String,
+        access: PhoneAccess,
+        indexPercent: Int?,
+        counts: BackupCounts,
+        photoCount: Int
+    ) -> String? {
+        if !connection.isEmpty { return connection }
+        if access == .denied {
+            return "Allow Photos access in Settings to see which photos on this iPhone are backed up."
+        }
+        if let indexPercent { return "Checking your library · \(indexPercent)%" }
+        if access == .allowed, counts.phoneTotal > 0 { return counts.summaryLine }
+        if photoCount > 0 { return "\(PhotoCountText.grouped(photoCount)) photos" }
+        return nil
+    }
+}
+

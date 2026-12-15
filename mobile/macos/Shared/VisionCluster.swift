@@ -31,6 +31,11 @@ struct PeopleCluster: Equatable, Identifiable, Sendable {
     var members: [String]
     var centroid: [Double]
     var favorite: Bool = false
+    /// How many photos, when the Mac sent the album without its photo list.
+    var memberCount: Int = 0
+
+    /// The photo count to show. A phone holds only the count until a person is opened.
+    var photoCount: Int { members.isEmpty ? memberCount : members.count }
 }
 
 struct MergeSuggestion: Equatable, Identifiable, Sendable {
@@ -310,7 +315,8 @@ enum PeopleStore {
                     cropH: number(item["crop_h"]),
                     members: item["members"] as? [String] ?? [],
                     centroid: centroid,
-                    favorite: item["favorite"] as? Bool ?? false
+                    favorite: item["favorite"] as? Bool ?? false,
+                    memberCount: (item["member_count"] as? NSNumber)?.intValue ?? 0
                 )
             )
         }

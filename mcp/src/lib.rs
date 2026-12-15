@@ -30,6 +30,7 @@ pub mod mount;
 mod notes;
 pub mod organize;
 pub mod page;
+pub mod places_view;
 mod paths;
 mod people;
 mod places;
