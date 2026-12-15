@@ -247,11 +247,13 @@ pub trait DateProbe {
 #[derive(Debug, Clone, Copy)]
 pub struct MetadataDates {
     pub policy: DatePolicy,
+    /// Seconds east of UTC. `None` uses this computer's local offset.
+    pub zone_offset: Option<i32>,
 }
 
 impl DateProbe for MetadataDates {
     fn day(&self, path: &Path, name: &str) -> Option<CivilDay> {
-        if let Some(day) = exif_day(path) {
+        if let Some(day) = exif_day(path, self.zone_offset) {
             return Some(day);
         }
         if let Some(day) = filename_day(name) {
@@ -1631,47 +1633,39 @@ fn nearest_existing(path: &Path) -> PathBuf {
     }
 }
 
-fn exif_day(path: &Path) -> Option<CivilDay> {
-    if !crate::exiftool::exiftool_present() {
-        return None;
-    }
-    let clocks = ExifToolClocks.clocks(path).ok()?;
-    match resolve_capture_day(&clocks, CivilDay::today_utc(), None) {
+/// A QuickTime video stores UTC. `zone` is seconds east of UTC. `None` leaves
+/// that video undated. A still's civil date is not shifted.
+pub(crate) fn day_from_clocks(
+    clocks: &crate::import_dest::CaptureClocks,
+    zone: Option<i32>,
+) -> Option<CivilDay> {
+    match resolve_capture_day(clocks, CivilDay::today_utc(), zone) {
         CaptureResolution::Day { day, .. } => Some(day),
         CaptureResolution::Undated { .. } => None,
     }
 }
 
-fn filename_day(name: &str) -> Option<CivilDay> {
-    let bytes = name.as_bytes();
-    let mut index = 0;
-    while index + 10 <= bytes.len() {
-        if bytes[index].is_ascii_digit()
-            && bytes.get(index + 4) == Some(&b'-')
-            && bytes.get(index + 7) == Some(&b'-')
-        {
-            if let Some(day) = parse_ymd(
-                &name[index..index + 4],
-                &name[index + 5..index + 7],
-                &name[index + 8..index + 10],
-            ) {
-                return Some(day);
-            }
-        }
-        index += 1;
+fn exif_day(path: &Path, zone: Option<i32>) -> Option<CivilDay> {
+    if !crate::exiftool::exiftool_present() {
+        return None;
     }
-    index = 0;
-    while index + 8 <= bytes.len() {
-        if bytes[index..index + 8].iter().all(u8::is_ascii_digit) {
-            if let Some(day) = parse_ymd(
-                &name[index..index + 4],
-                &name[index + 4..index + 6],
-                &name[index + 6..index + 8],
-            ) {
-                return Some(day);
-            }
-        }
-        index += 1;
+    let clocks = ExifToolClocks.clocks(path).ok()?;
+    day_from_clocks(&clocks, zone.or_else(local_zone_offset))
+}
+
+fn local_zone_offset() -> Option<i32> {
+    albumen_win::local_offset_seconds()
+}
+
+/// `YYYY-MM-DD` or `YYYYMMDD` at the start of the file name, before the extension.
+fn filename_day(name: &str) -> Option<CivilDay> {
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    let bytes = stem.as_bytes();
+    if bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+        return parse_ymd(&stem[0..4], &stem[5..7], &stem[8..10]);
+    }
+    if bytes.len() >= 8 && bytes[..8].iter().all(u8::is_ascii_digit) {
+        return parse_ymd(&stem[0..4], &stem[4..6], &stem[6..8]);
     }
     None
 }
@@ -1761,12 +1755,23 @@ mod tests {
     #[test]
     fn filename_dates_and_sizes_parse() {
         assert_eq!(
-            filename_day("trip-2021-08-09-view.jpg"),
+            filename_day("2021-08-09-view.jpg"),
             Some(CivilDay::new(2021, 8, 9))
         );
         assert_eq!(
-            filename_day("roll_20200809_view.jpg"),
+            filename_day("20200809_view.jpg"),
             Some(CivilDay::new(2020, 8, 9))
+        );
+        assert_eq!(filename_day("trip-2021-08-09-view.jpg"), None);
+        let utc = crate::import_dest::CaptureClocks {
+            date_time_original: None,
+            create_date: Some(crate::import_dest::ClockStamp::at_utc(2020, 1, 1, 3, 0, 0)),
+            video: true,
+        };
+        assert_eq!(day_from_clocks(&utc, None), None);
+        assert_eq!(
+            day_from_clocks(&utc, Some(-8 * 3600)),
+            Some(CivilDay::new(2019, 12, 31))
         );
         assert_eq!(parse_size("2K").unwrap(), 2048);
         assert_eq!(parse_size("1M").unwrap(), 1024 * 1024);

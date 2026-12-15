@@ -290,6 +290,10 @@ enum Command {
         /// Extrapolate the measured rate to this size, such as `14.6T`.
         #[arg(long)]
         eta_for: Option<String>,
+        /// Zone for a video that stores UTC. `local` is the default. A fixed
+        /// offset looks like `-07:00` or `Z`.
+        #[arg(long, default_value = "local")]
+        timezone: String,
     },
     /// Open the library in the browser on this computer.
     ///
@@ -630,6 +634,7 @@ fn run() -> Result<(), IngestError> {
             data_dir,
             synthetic_size,
             eta_for,
+            timezone,
         } => archive_command(
             source,
             dest,
@@ -644,8 +649,22 @@ fn run() -> Result<(), IngestError> {
             data_dir,
             synthetic_size,
             eta_for,
+            timezone,
         ),
     }
+}
+
+fn archive_zone(text: &str) -> Result<Option<i32>, IngestError> {
+    if text.eq_ignore_ascii_case("local") {
+        return Ok(None);
+    }
+    albumen_ingest::import_dest::parse_offset(text)
+        .map(Some)
+        .map_err(|err| IngestError::Store {
+            operation: "archive",
+            filename: text.to_string(),
+            message: err.to_string(),
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -663,6 +682,7 @@ fn archive_command(
     data_dir: Option<PathBuf>,
     synthetic_size: Option<String>,
     eta_for: Option<String>,
+    timezone: String,
 ) -> Result<(), IngestError> {
     use albumen_ingest::{
         format_report, parse_size, run_archive, ArchiveOptions, ArchiveRules, MetadataDates,
@@ -683,6 +703,7 @@ fn archive_command(
     };
     let dates = MetadataDates {
         policy: rules.date_policy,
+        zone_offset: archive_zone(&timezone)?,
     };
     let space = VolumeFree;
     let reserve_bytes = parse_size(&reserve)?;

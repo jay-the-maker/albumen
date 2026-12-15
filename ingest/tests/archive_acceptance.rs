@@ -466,9 +466,10 @@ fn filename_dates_fill_in_when_metadata_is_absent() {
     let source = tmp.path().join("src");
     let dest = tmp.path().join("dest");
     let data = tmp.path().join("data");
-    write_at(&source, "holiday-2021-08-09-view.jpg", b"\xff\xd8name-date");
+    write_at(&source, "2021-08-09-holiday-view.jpg", b"\xff\xd8name-date");
     let opts_dates = albumen_ingest::MetadataDates {
         policy: albumen_ingest::DatePolicy::Metadata,
+        zone_offset: Some(0),
     };
     let dest_text = dest.to_string_lossy().to_string();
     let opts = ArchiveOptions {
@@ -487,7 +488,7 @@ fn filename_dates_fill_in_when_metadata_is_absent() {
     };
     run_archive(&opts, &mut |_| {}).unwrap();
     assert!(
-        dest.join("2021/2021-08-09/holiday-2021-08-09-view.jpg")
+        dest.join("2021/2021-08-09/2021-08-09-holiday-view.jpg")
             .is_file(),
         "{}",
         list_files(&dest)
