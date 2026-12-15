@@ -12,6 +12,22 @@
 
 use std::path::Path;
 
+/// Plain `fsync(2)` on a file, for a destination that has no `F_FULLFSYNC`.
+///
+/// On macOS `File::sync_all` is `fcntl(F_FULLFSYNC)`, which an SMB share
+/// answers with "operation not supported". `albumen-ingest` forbids unsafe
+/// code, and rustix makes this call without any.
+#[cfg(unix)]
+pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
+    rustix::fs::fsync(file).map_err(std::io::Error::from)
+}
+
+/// Off Unix there is no second flush to fall back to, so this is `sync_all`.
+#[cfg(not(unix))]
+pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
 #[cfg(windows)]
 mod sys {
     use std::ffi::OsString;
