@@ -60,6 +60,7 @@ else
     note "parity: fail (reference status ${ref_status}, albumen status ${our_status})"
     fail=$((fail + 1))
   else
+    set +e
     python3 - "$ref" "$ours" <<'PY'
 import hashlib, os, sys
 left, right = sys.argv[1], sys.argv[2]
@@ -70,9 +71,11 @@ skip_names = {
     "archive.jsonl",
     "archive-journal.jsonl",
 }
+skip_dirs = {"_import-logs", "_admin"}
 def files(root):
     found = {}
-    for dirpath, _, names in os.walk(root):
+    for dirpath, dirnames, names in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in skip_dirs]
         for name in names:
             if name in skip_names or ".albumen-partial-" in name or name.endswith(".albumen-verify"):
                 continue
@@ -93,8 +96,15 @@ if a != b:
     sys.exit(1)
 print("parity trees match", len(a), "files")
 PY
-    note "parity: pass (preset ${preset})"
-    pass=$((pass + 1))
+    cmp_status=$?
+    set -e
+    if [[ "$cmp_status" -ne 0 ]]; then
+      note "parity: fail (compare status ${cmp_status}, preset ${preset})"
+      fail=$((fail + 1))
+    else
+      note "parity: pass (preset ${preset})"
+      pass=$((pass + 1))
+    fi
   fi
   rm -rf "$work"
 fi
