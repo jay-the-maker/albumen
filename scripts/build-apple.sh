@@ -100,7 +100,7 @@ if ! codesign --verify --strict "$MAC_APP"; then
   echo "The ad-hoc signature on $MAC_APP did not validate." >&2
   exit 1
 fi
-"$ROOT/scripts/check-mac-video-link.sh" "$MAC_APP"
+bash "$ROOT/scripts/check-mac-video-link.sh" "$MAC_APP"
 echo "Mac app: $MAC_APP"
 echo "  bundled: $MACOS_DIR/albumen-mcp"
 if [[ "${ALBUMEN_NO_OPEN:-}" != "1" ]]; then
