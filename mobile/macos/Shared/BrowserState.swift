@@ -301,3 +301,44 @@ enum DiagnosticsText {
         return String(format: "%.1f", number)
     }
 }
+
+/// How far the photo viewer is zoomed, and what that allows. Scale 1 is the
+/// whole photo fitted to the screen.
+struct ViewerZoom: Equatable {
+    static let fitScale: CGFloat = 1
+    static let zoomedThreshold: CGFloat = 1.01
+    static let readableFloor: CGFloat = 2.5
+
+    var scale: CGFloat = ViewerZoom.fitScale
+
+    var isZoomed: Bool { scale > ViewerZoom.zoomedThreshold }
+
+    /// Next and previous photo only while the whole photo is in view. A drag
+    /// while zoomed pans the photo.
+    var allowsPaging: Bool { !isZoomed }
+
+    /// The photo scaled to fit inside the view, never enlarged past the view.
+    static func fitSize(image: CGSize, in view: CGSize) -> CGSize {
+        guard image.width > 0, image.height > 0, view.width > 0, view.height > 0 else { return .zero }
+        let ratio = min(view.width / image.width, view.height / image.height)
+        return CGSize(width: image.width * ratio, height: image.height * ratio)
+    }
+
+    /// Far enough that one photo pixel is two screen pixels, so detail is
+    /// readable, and never below four times the fitted size.
+    static func maxScale(imagePixels: CGSize, fitSize: CGSize, screenScale: CGFloat) -> CGFloat {
+        guard fitSize.width > 0, screenScale > 0 else { return 4 }
+        let pixelsPerFittedPoint = imagePixels.width / fitSize.width
+        let native = pixelsPerFittedPoint / screenScale * 2
+        return min(max(native, 4), 40)
+    }
+
+    /// Double tap zooms in to fill the view with the photo's short side, or at
+    /// least 2.5 times, and a second double tap returns to the fitted photo.
+    static func doubleTapScale(current: CGFloat, fitSize: CGSize, viewSize: CGSize, maxScale: CGFloat) -> CGFloat {
+        if current > zoomedThreshold { return fitScale }
+        guard fitSize.width > 0, fitSize.height > 0 else { return readableFloor }
+        let fill = max(viewSize.width / fitSize.width, viewSize.height / fitSize.height)
+        return min(max(readableFloor, fill), maxScale)
+    }
+}

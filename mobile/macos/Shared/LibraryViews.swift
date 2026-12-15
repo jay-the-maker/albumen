@@ -126,11 +126,21 @@ struct LibraryScreen: View {
         }
         .background(AlbumenTheme.canvas)
         .preferredColorScheme(.dark)
+        #if os(iOS)
+        .fullScreenCover(isPresented: Binding(
+            get: { model.viewer != nil },
+            set: { if !$0 { model.viewer = nil } }
+        )) {
+            PhotoViewer(model: model)
+                .preferredColorScheme(.dark)
+        }
+        #else
         .overlay {
             if model.viewer != nil {
                 PhotoViewer(model: model)
             }
         }
+        #endif
         .safeAreaInset(edge: .top) {
             if !model.connectionPill.isEmpty {
                 Button {
@@ -1744,6 +1754,7 @@ struct PhotoViewer: View {
     @State private var showOriginal = false
     @State private var showInfo = false
     @State private var report: SidecarReport?
+    @State private var zoom = ViewerZoom()
 
     private var list: [LibraryPhoto] { model.viewerList }
 
@@ -1754,33 +1765,9 @@ struct PhotoViewer: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.96).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
             VStack(spacing: 12) {
-                HStack {
-                    if let current = model.viewer {
-                        Button {
-                            showInfo = true
-                        } label: {
-                            Image(systemName: "info.circle")
-                        }
-                        .buttonStyle(.bordered)
-                        .help("Info")
-                        if edited != nil {
-                            Button(showOriginal ? "Show edit" : "Show original") {
-                                showOriginal.toggle()
-                            }
-                            .buttonStyle(.bordered)
-                            .help(showOriginal
-                                ? "Show the crop and rotation from the sidecar"
-                                : "Show the untouched original")
-                        }
-                        markControls(current)
-                    }
-                    Spacer()
-                    Button("Close") { model.viewer = nil }
-                        .keyboardShortcut(.escape, modifiers: [])
-                        .buttonStyle(.bordered)
-                }
+                topControls
                 Spacer()
                 viewerBody
                 Spacer()
@@ -1804,27 +1791,12 @@ struct PhotoViewer: View {
                 }
             }
             .padding(16)
-            HStack {
-                Button { step(-1) } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.title)
-                        .padding()
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.leftArrow, modifiers: [])
-                Spacer()
-                Button { step(1) } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.title)
-                        .padding()
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.rightArrow, modifiers: [])
+            if zoom.allowsPaging {
+                pagingButtons
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 8)
         }
         .task(id: model.viewer?.id) {
+            zoom = ViewerZoom()
             full = nil
             edited = nil
             showOriginal = false
@@ -1846,6 +1818,73 @@ struct PhotoViewer: View {
         }
     }
 
+    private var pagingButtons: some View {
+        HStack {
+            Button { step(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.title)
+                    .padding()
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.leftArrow, modifiers: [])
+            Spacer()
+            Button { step(1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.title)
+                    .padding()
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.rightArrow, modifiers: [])
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+    }
+
+    private var topControls: some View {
+        ViewThatFits(in: .horizontal) {
+            controlsRow
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Spacer()
+                    closeButton
+                }
+                controlsRow
+            }
+        }
+    }
+
+    private var closeButton: some View {
+        Button("Close") { model.viewer = nil }
+            .keyboardShortcut(.escape, modifiers: [])
+            .buttonStyle(.bordered)
+    }
+
+    private var controlsRow: some View {
+        HStack {
+            if let current = model.viewer {
+                Button {
+                    showInfo = true
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.bordered)
+                .help("Info")
+                if edited != nil {
+                    Button(showOriginal ? "Show edit" : "Show original") {
+                        showOriginal.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .help(showOriginal
+                        ? "Show the crop and rotation from the sidecar"
+                        : "Show the untouched original")
+                }
+                markControls(current)
+            }
+            Spacer()
+            closeButton
+        }
+    }
+
     @ViewBuilder
     private var viewerBody: some View {
         if let current = model.viewer, MediaKind.kind(of: current) == "model3d" {
@@ -1856,16 +1895,17 @@ struct PhotoViewer: View {
             LibraryPlayer(source: source)
                 .id(current.id)
                 .padding(.horizontal, 24)
-        } else if let displayImage {
-            PlatformImage.view(displayImage)
+        } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
+            #if os(iOS)
+            ZoomableImage(image: image, zoomScale: $zoom.scale)
+                .id(current.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #else
+            PlatformImage.view(image)
                 .resizable()
                 .scaledToFit()
                 .padding(.horizontal, 48)
-        } else if let current = model.viewer, let thumb = model.thumbs.image(for: current.id) {
-            PlatformImage.view(thumb)
-                .resizable()
-                .scaledToFit()
-                .padding(.horizontal, 48)
+            #endif
         } else {
             ProgressView()
         }
@@ -1909,8 +1949,131 @@ struct PhotoViewer: View {
         model.viewer = list[next]
         full = nil
         report = nil
+        zoom = ViewerZoom()
     }
 }
+
+#if os(iOS)
+/// A photo in a UIScrollView: pinch to zoom, double tap to zoom in and back,
+/// drag to pan while zoomed. The image given is drawn at its own resolution,
+/// so zooming shows the pixels of the original when it has loaded.
+struct ZoomableImage: UIViewRepresentable {
+    let image: CGImage
+    @Binding var zoomScale: CGFloat
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> ZoomScrollView {
+        let view = ZoomScrollView()
+        view.delegate = context.coordinator
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
+        tap.numberOfTapsRequired = 2
+        view.addGestureRecognizer(tap)
+        view.show(image)
+        return view
+    }
+
+    func updateUIView(_ view: ZoomScrollView, context: Context) {
+        context.coordinator.parent = self
+        view.show(image)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var parent: ZoomableImage
+
+        init(_ parent: ZoomableImage) { self.parent = parent }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            (scrollView as? ZoomScrollView)?.imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            scrollView.setNeedsLayout()
+            let scale = scrollView.zoomScale
+            if parent.zoomScale != scale {
+                parent.zoomScale = scale
+            }
+        }
+
+        @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard let view = recognizer.view as? ZoomScrollView else { return }
+            let target = ViewerZoom.doubleTapScale(
+                current: view.zoomScale,
+                fitSize: view.fitSize,
+                viewSize: view.bounds.size,
+                maxScale: view.maximumZoomScale
+            )
+            if target <= ViewerZoom.fitScale {
+                view.setZoomScale(ViewerZoom.fitScale, animated: true)
+                return
+            }
+            let point = recognizer.location(in: view.imageView)
+            let size = CGSize(width: view.bounds.width / target, height: view.bounds.height / target)
+            view.zoom(
+                to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height),
+                animated: true
+            )
+        }
+    }
+}
+
+final class ZoomScrollView: UIScrollView {
+    let imageView = UIImageView()
+    private(set) var fitSize = CGSize.zero
+    private var shown: CGImage?
+    private var laidOut = CGSize.zero
+
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = .black
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        bouncesZoom = true
+        decelerationRate = .fast
+        minimumZoomScale = ViewerZoom.fitScale
+        imageView.contentMode = .scaleAspectFit
+        addSubview(imageView)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ image: CGImage) {
+        guard shown !== image else { return }
+        shown = image
+        imageView.image = UIImage(cgImage: image)
+        relayout(keepingZoom: laidOut != .zero)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != laidOut {
+            relayout(keepingZoom: false)
+        }
+        var frame = imageView.frame
+        frame.origin.x = frame.width < bounds.width ? (bounds.width - frame.width) / 2 : 0
+        frame.origin.y = frame.height < bounds.height ? (bounds.height - frame.height) / 2 : 0
+        imageView.frame = frame
+    }
+
+    private func relayout(keepingZoom: Bool) {
+        guard let shown, bounds.width > 0, bounds.height > 0 else { return }
+        let pixels = CGSize(width: shown.width, height: shown.height)
+        let keep = keepingZoom ? zoomScale : ViewerZoom.fitScale
+        zoomScale = ViewerZoom.fitScale
+        fitSize = ViewerZoom.fitSize(image: pixels, in: bounds.size)
+        imageView.frame = CGRect(origin: .zero, size: fitSize)
+        contentSize = fitSize
+        maximumZoomScale = ViewerZoom.maxScale(
+            imagePixels: pixels,
+            fitSize: fitSize,
+            screenScale: window?.screen.scale ?? UIScreen.main.scale
+        )
+        laidOut = bounds.size
+        zoomScale = min(max(keep, ViewerZoom.fitScale), maximumZoomScale)
+    }
+}
+#endif
 
 struct LibraryPlayer: View {
     let source: MediaSource
