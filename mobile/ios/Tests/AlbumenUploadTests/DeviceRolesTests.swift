@@ -52,15 +52,15 @@ final class DeviceRolesTests: XCTestCase {
         XCTAssertEqual(DeviceCardText.title(name: "Ada's iPhone"), "Ada's iPhone")
         XCTAssertFalse(DeviceCardText.title(name: "Ada's iPhone").contains("·"))
         XCTAssertEqual(
-            DeviceCardText.archiveDirectoryLabel(nil, library: "/Volumes/Original Media target dir"),
+            DeviceCardText.archiveDirectoryLabel(nil, library: "/Volumes/Photo Archive target dir"),
             "Not set"
         )
         XCTAssertEqual(
             DeviceCardText.archiveDirectoryLabel(
-                "/Volumes/Original Media target dir",
-                library: "/Volumes/Original Media target dir"
+                "/Volumes/Photo Archive target dir",
+                library: "/Volumes/Photo Archive target dir"
             ),
-            "/Volumes/Original Media target dir"
+            "/Volumes/Photo Archive target dir"
         )
         XCTAssertEqual(
             DeviceModelName.preferredName(reported: "iPhone", machine: "iPhone16,2"),

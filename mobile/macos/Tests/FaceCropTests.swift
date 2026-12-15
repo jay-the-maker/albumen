@@ -72,10 +72,10 @@ final class FaceCropTests: XCTestCase {
         XCTAssertEqual(cropped?.height, 1)
         XCTAssertTrue(isGreen(cropped))
         let root = URL(fileURLWithPath: "/tmp/albumen-data", isDirectory: true)
-        let file = FaceThumbStore.file(dataRoot: root, libraryPath: "/Volumes/Original Media target dir", clusterID: cluster.id)
+        let file = FaceThumbStore.file(dataRoot: root, libraryPath: "/Volumes/Photo Archive target dir", clusterID: cluster.id)
         XCTAssertTrue(file.path.contains("/vision/"))
         XCTAssertTrue(file.path.hasSuffix("/thumbs/c-person-1.jpg"))
-        XCTAssertFalse(file.path.contains("Original Media"))
+        XCTAssertFalse(file.path.contains("Photo Archive"))
     }
 
     private func topRowImage(width: Int, height: Int) -> CGImage {

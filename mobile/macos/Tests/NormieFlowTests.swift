@@ -373,7 +373,7 @@ final class NormieFlowTests: XCTestCase {
         try DeviceRoleStore.save(chosen, directory: directory)
         XCTAssertEqual(DeviceRoleStore.load(directory: directory, fallback: .macLibrary), chosen)
         let listed = """
-        {"device":{"device_id":"this","name":"Original Media","device_name":"Studio Mac","device_type":"mac","roles":{"archive":true,"source":false,"viewer":true},"archive_directory":"/archives/photos","viewer_library":"/libraries/photos"},"devices":[{"device_id":"phone","name":"iPhone","device_name":"Ada's iPhone","device_type":"iphone","roles":{"archive":false,"source":true,"viewer":true},"source_directory":"Photos library"}]}
+        {"device":{"device_id":"this","name":"Photo Archive","device_name":"Studio Mac","device_type":"mac","roles":{"archive":true,"source":false,"viewer":true},"archive_directory":"/archives/photos","viewer_library":"/libraries/photos"},"devices":[{"device_id":"phone","name":"iPhone","device_name":"Ada's iPhone","device_type":"iphone","roles":{"archive":false,"source":true,"viewer":true},"source_directory":"Photos library"}]}
         """.data(using: .utf8)!
         let parsed = try XCTUnwrap(DeviceDirectory.parse(listed))
         XCTAssertEqual(parsed.host.deviceName, "Studio Mac")
@@ -382,22 +382,22 @@ final class NormieFlowTests: XCTestCase {
         XCTAssertEqual(DeviceCardText.title(name: "Studio Mac"), "Studio Mac")
         XCTAssertFalse(DeviceCardText.title(name: "Studio Mac").contains("·"))
         XCTAssertEqual(
-            DeviceCardText.archiveDirectoryLabel(nil, library: "/Volumes/Original Media target dir"),
+            DeviceCardText.archiveDirectoryLabel(nil, library: "/Volumes/Photo Archive target dir"),
             "Not set"
         )
         XCTAssertEqual(
-            DeviceCardText.archiveDirectoryLabel("", library: "/Volumes/Original Media target dir"),
+            DeviceCardText.archiveDirectoryLabel("", library: "/Volumes/Photo Archive target dir"),
             "Not set"
         )
         XCTAssertEqual(
             DeviceCardText.archiveDirectoryLabel(
-                "/Volumes/Original Media target dir",
-                library: "/Volumes/Original Media target dir"
+                "/Volumes/Photo Archive target dir",
+                library: "/Volumes/Photo Archive target dir"
             ),
-            "/Volumes/Original Media target dir"
+            "/Volumes/Photo Archive target dir"
         )
         XCTAssertEqual(
-            DeviceCardText.archiveDirectoryLabel("/archives/photos", library: "/Volumes/Original Media target dir"),
+            DeviceCardText.archiveDirectoryLabel("/archives/photos", library: "/Volumes/Photo Archive target dir"),
             "/archives/photos"
         )
         XCTAssertEqual(
@@ -416,7 +416,7 @@ final class NormieFlowTests: XCTestCase {
             DeviceFingerprint.shortID("A1B2C3D4-E5F6-7890-ABCD-EF1234567890"),
             "ID a1b2c3d4"
         )
-        let archive = "/Volumes/Original Media target dir"
+        let archive = "/Volumes/Photo Archive target dir"
         XCTAssertEqual(DirectoryChoice.normalize("  \(archive)  "), archive)
         let archiveHome = FileManager.default.temporaryDirectory
             .appendingPathComponent("albumen-archive-\(UUID().uuidString)", isDirectory: true)
@@ -450,7 +450,7 @@ final class NormieFlowTests: XCTestCase {
         try? FileManager.default.removeItem(at: archiveHome)
         XCTAssertEqual(parsed.host.roles, .macLibrary)
         XCTAssertEqual(parsed.host.archiveDirectory, "/archives/photos")
-        XCTAssertNotEqual(parsed.host.deviceName, "Original Media")
+        XCTAssertNotEqual(parsed.host.deviceName, "Photo Archive")
         XCTAssertEqual(parsed.paired.first?.deviceName, "Ada's iPhone")
         XCTAssertEqual(parsed.paired.first?.deviceType, "iphone")
         XCTAssertEqual(parsed.paired.first?.sourceDirectory, "Photos library")

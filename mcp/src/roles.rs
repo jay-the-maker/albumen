@@ -625,7 +625,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
-        let path = "/Volumes/Original Media target dir";
+        let path = "/Volumes/Photo Archive target dir";
         let chosen = apply_profile(
             &DeviceProfile::this_computer(),
             &json!({
