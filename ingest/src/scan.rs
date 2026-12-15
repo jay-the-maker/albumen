@@ -965,6 +965,15 @@ fn walk_readonly(
 
 #[cfg(test)]
 mod tests {
+    fn exiftool_or_skip() -> bool {
+        if crate::exiftool::exiftool_present() {
+            true
+        } else {
+            eprintln!("skipping: exiftool is not on PATH");
+            false
+        }
+    }
+
     use super::*;
     use crate::test_support::{write_file, Tmp};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1181,6 +1190,9 @@ mod tests {
 
     #[test]
     fn refuses_a_manifest_inside_the_source() {
+        if !exiftool_or_skip() {
+            return;
+        }
         let tmp = Tmp::new();
         let source = tmp.path().join("library");
         fs::create_dir_all(&source).unwrap();
@@ -1201,6 +1213,9 @@ mod tests {
 
     #[test]
     fn scan_of_a_read_only_tree_does_not_change_it() {
+        if !exiftool_or_skip() {
+            return;
+        }
         let tmp = Tmp::new();
         let source = tmp.path().join("library");
         fs::create_dir_all(&source).unwrap();
@@ -1238,6 +1253,9 @@ mod tests {
 
     #[test]
     fn file_modified_mid_scan_keeps_its_new_mtime_and_records_drift() {
+        if !exiftool_or_skip() {
+            return;
+        }
         let tmp = Tmp::new();
         let source = tmp.path().join("library");
         fs::create_dir_all(&source).unwrap();
@@ -1292,6 +1310,9 @@ mod tests {
 
     #[test]
     fn scan_resumes_after_the_last_complete_line() {
+        if !exiftool_or_skip() {
+            return;
+        }
         let tmp = Tmp::new();
         let source = tmp.path().join("library");
         fs::create_dir_all(&source).unwrap();
@@ -1319,6 +1340,9 @@ mod tests {
 
     #[test]
     fn scan_records_an_empty_file() {
+        if !exiftool_or_skip() {
+            return;
+        }
         let tmp = Tmp::new();
         let source = tmp.path().join("library");
         fs::create_dir_all(&source).unwrap();
@@ -1332,6 +1356,9 @@ mod tests {
 
     #[test]
     fn verify_reports_sha256_drift() {
+        if !exiftool_or_skip() {
+            return;
+        }
         let tmp = Tmp::new();
         let source = tmp.path().join("library");
         fs::create_dir_all(&source).unwrap();

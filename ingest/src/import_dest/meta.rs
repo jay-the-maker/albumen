@@ -232,6 +232,10 @@ mod tests {
 
     #[test]
     fn exiftool_reads_synthetic_jpeg_heic_and_video() {
+        if !crate::exiftool::exiftool_present() {
+            eprintln!("skipping: exiftool is not on PATH");
+            return;
+        }
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures");
         let jpeg = root.join("jpeg-gps/IMG_0001.jpg");
         let heic = root.join("heic/IMG_0002.heic");
