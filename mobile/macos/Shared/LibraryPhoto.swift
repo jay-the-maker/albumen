@@ -98,3 +98,37 @@ struct LibraryEvent: Identifiable, Hashable, Sendable {
         return PhotoCountText.line(photos.count, mixed: MediaKind.isMixed(photos))
     }
 }
+
+/// Finds a photo by id without scanning the library.
+///
+/// Scanning the catalog with first(where:) compares bridged strings and
+/// copies each photo, which took the main thread seconds on a large library
+/// when every People avatar did it at once.
+struct PhotoIndex: Sendable {
+    let revision: Int
+    private let photos: [LibraryPhoto]
+    private let positions: [String: Int]
+
+    init(photos: [LibraryPhoto], revision: Int) {
+        self.photos = photos
+        self.revision = revision
+        var positions = [String: Int](minimumCapacity: photos.count)
+        for (offset, photo) in photos.enumerated() where positions[photo.id] == nil {
+            positions[photo.id] = offset
+        }
+        self.positions = positions
+    }
+
+    func position(of id: String) -> Int? {
+        positions[id]
+    }
+
+    /// The cover photo, or the first member that is in the library.
+    func photo<Members: Sequence>(cover: String, members: Members) -> LibraryPhoto? where Members.Element == String {
+        if let found = positions[cover] { return photos[found] }
+        for member in members {
+            if let found = positions[member] { return photos[found] }
+        }
+        return nil
+    }
+}

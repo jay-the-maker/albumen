@@ -386,6 +386,13 @@ final class FaceImageBox: @unchecked Sendable {
     init(_ image: CGImage) { self.image = image }
 }
 
+extension FaceImageBox {
+    /// Reads a saved face thumbnail. Call it off the main thread.
+    static func read(dataRoot: URL, libraryPath: String, clusterID: String) -> FaceImageBox? {
+        FaceThumbStore.read(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID).map(FaceImageBox.init)
+    }
+}
+
 /// Vision face boxes use a bottom-left origin. Pixels use a top-left origin.
 enum FaceCrop {
     static func pixelRect(

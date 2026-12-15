@@ -2283,7 +2283,13 @@ struct LibraryPlayer: View {
     var body: some View {
         Group {
             if let player {
+                #if os(macOS)
+                // SwiftUI's VideoPlayer crashes on the Mac when AVKit is not
+                // linked into the app, so the Mac uses AVPlayerView directly.
+                MacPlayerView(player: player)
+                #else
                 VideoPlayer(player: player)
+                #endif
             } else {
                 ProgressView()
             }
@@ -2312,6 +2318,31 @@ struct LibraryPlayer: View {
         player.play()
     }
 }
+
+#if os(macOS)
+/// The system player view with its inline controls.
+struct MacPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player {
+            view.player = player
+        }
+    }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+        view.player?.pause()
+        view.player = nil
+    }
+}
+#endif
 
 #if canImport(MapKit)
 struct PlacesMap: View {

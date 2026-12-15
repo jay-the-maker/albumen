@@ -75,6 +75,8 @@ final class LibraryModel: ObservableObject {
     @Published var rejectedMergePairs: Set<String> = []
     @Published private(set) var peopleRevision = 0
     private var peopleGeneration = 0
+    /// Where each photo sits in the catalog, built off the main thread.
+    private var photoIndex: PhotoIndex?
     let thumbs = ThumbnailStore()
     private var session = LibrarySession(libraryPath: "")
     private var remoteGeneration = 0
@@ -864,18 +866,46 @@ final class LibraryModel: ObservableObject {
         showingPeople = true
     }
 
+    /// The index for the current library, built once per catalog change on a
+    /// background task. Callers that only need one photo never scan the library.
+    private func currentPhotoIndex() async -> PhotoIndex {
+        if let photoIndex, photoIndex.revision == catalogRevision {
+            return photoIndex
+        }
+        let photos = catalog.photos
+        let revision = catalogRevision
+        let built = await Task.detached(priority: .userInitiated) {
+            PhotoIndex(photos: photos, revision: revision)
+        }.value
+        if catalogRevision == revision {
+            photoIndex = built
+        }
+        return built
+    }
+
     func faceThumb(for focus: PeopleFocus) async -> CGImage? {
         #if os(macOS)
         let libraryPath = libraryURL?.path ?? ""
         #else
         let libraryPath = pairedMac?.libraryName ?? ""
         #endif
-        if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty,
-           let cached = FaceThumbStore.read(dataRoot: root, libraryPath: libraryPath, clusterID: focus.id) {
-            return cached
+        let root = try? AlbumenDataFolder.root()
+        if let root, !libraryPath.isEmpty {
+            let clusterID = focus.id
+            let cached = await Task.detached(priority: .utility) {
+                FaceImageBox.read(dataRoot: root, libraryPath: libraryPath, clusterID: clusterID)
+            }.value
+            if let cached { return cached.image }
         }
-        let photo = catalog.photos.first { $0.id == focus.coverPath }
-            ?? catalog.photos.first { focus.members.contains($0.id) }
+        // Finding the cover used to scan the whole catalog on the main thread,
+        // once per avatar, with slow string compares. The People screen shows
+        // every avatar at once, so the window stopped responding.
+        let index = await currentPhotoIndex()
+        let cover = focus.coverPath
+        let members = focus.members
+        let photo = await Task.detached(priority: .userInitiated) {
+            index.photo(cover: cover, members: members)
+        }.value
         guard let photo else { return nil }
         await thumbs.loadThumb(photo)
         let source: CGImage?
@@ -894,8 +924,11 @@ final class LibraryModel: ObservableObject {
             FaceCrop.crop(box.image, x: cropX, y: cropY, width: cropW, height: cropH).map(FaceImageBox.init)
         }.value
         guard let cropped else { return source }
-        if let root = try? AlbumenDataFolder.root(), !libraryPath.isEmpty {
-            FaceThumbStore.write(cropped.image, dataRoot: root, libraryPath: libraryPath, clusterID: focus.id)
+        if let root, !libraryPath.isEmpty {
+            let clusterID = focus.id
+            await Task.detached(priority: .utility) {
+                FaceThumbStore.write(cropped.image, dataRoot: root, libraryPath: libraryPath, clusterID: clusterID)
+            }.value
         }
         return cropped.image
     }
