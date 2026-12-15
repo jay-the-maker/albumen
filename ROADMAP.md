@@ -93,3 +93,9 @@ Storage adapters beyond the local directory and the S3 API that exist now:
 - Synced Google Drive and Dropbox folders stay a `LocalStore` root. Albumen reads and copies that folder as a filesystem, so the stored file is the file in the folder.
 
 Each connector refuses to overwrite, preserves the filename and mtime, and reports done only after the SHA-256 check.
+
+## Smart tags
+
+Long-term, not built, and not part of current import work. Smart tags start with eyes open or closed, to help pick the best shot in a burst. Tagging runs on the device only, with no private server. Tags live in Albumen's own rebuildable index and are never written into original files.
+
+In real testing, the eye-landmark openness score from Apple Vision did not reliably detect a blink: a photo with closed eyes scored as more open than nearby shots with open eyes. The plan is a small Core ML blink classifier, or a better landmark-based method, whose license allows redistribution in an Apache-2.0 app.
