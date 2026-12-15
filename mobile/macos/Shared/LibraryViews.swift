@@ -73,6 +73,9 @@ struct LibraryScreen: View {
     }
 
     private var gridPhotos: [LibraryPhoto] {
+        if let status = model.backupFilter {
+            return model.photos(withStatus: status)
+        }
         let base: [LibraryPhoto]
         if filterQuery.isActive {
             base = shownPhotos
@@ -142,8 +145,13 @@ struct LibraryScreen: View {
         }
         #endif
         .safeAreaInset(edge: .top) {
-            if sizeClass != .compact, !model.connectionPill.isEmpty {
-                connectionBanner
+            if sizeClass != .compact {
+                VStack(spacing: 0) {
+                    if !model.connectionPill.isEmpty {
+                        connectionBanner
+                    }
+                    BackupSummaryBar(model: model, board: model.backup)
+                }
             }
         }
         .sheet(isPresented: $model.showConnectionDetail) {
@@ -271,6 +279,7 @@ struct LibraryScreen: View {
                     set: { value in
                         model.section = value
                         model.openDay = nil
+                        model.backupFilter = nil
                         model.favoritesOnly = false
                         model.clearCollection()
                         model.showingPlaces = false
@@ -284,6 +293,7 @@ struct LibraryScreen: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
                 mediaTypeChips
+                BackupSummaryBar(model: model, board: model.backup)
                 if let focus = model.peopleFilter {
                     PersonHeader(focus: focus, model: model) {
                         model.closePerson()
@@ -1042,6 +1052,7 @@ struct LibraryScreen: View {
                 PhotoGrid(
                     photos: gridPhotos,
                     thumbs: model.thumbs,
+                    board: model.backup,
                     favoriteIDs: favoriteIDs,
                     flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
                     previewOnlyIDs: Set(gridPhotos.filter { model.previewOnly($0) }.map(\.id)),
@@ -1053,7 +1064,9 @@ struct LibraryScreen: View {
                         loadPending: model.loadPending || model.busy
                     ) == .loading
                         ? LibraryContent.loadingText(libraryName: model.sourceLabel, photoCount: model.savedPhotoCount)
-                        : (mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet."),
+                        : (model.backupFilter != nil
+                            ? "Nothing here right now."
+                            : (mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet.")),
                     setKeyPhoto: model.peopleFilter == nil ? nil : { photo in
                         if let id = model.peopleFilter?.id {
                             model.setKeyPhoto(id, path: photo.id)
@@ -1564,6 +1577,7 @@ struct PhotoGrid: View {
     /// Passed through to each tile. The grid itself does not watch thumbnail
     /// updates, so a new preview does not diff the whole library.
     let thumbs: ThumbnailStore
+    var board: BackupBoard? = nil
     var favoriteIDs: Set<String> = []
     var flaggedIDs: Set<String> = []
     var previewOnlyIDs: Set<String> = []
@@ -1590,6 +1604,7 @@ struct PhotoGrid: View {
                             PhotoTile(
                                 photo: photo,
                                 thumbs: thumbs,
+                                board: board,
                                 favorite: favoriteIDs.contains(photo.id),
                                 flagged: flaggedIDs.contains(photo.id),
                                 previewOnly: previewOnlyIDs.contains(photo.id),
@@ -1630,6 +1645,7 @@ struct PhotoGrid: View {
 struct PhotoTile: View {
     let photo: LibraryPhoto
     @ObservedObject var thumbs: ThumbnailStore
+    var board: BackupBoard? = nil
     var favorite = false
     var flagged = false
     var previewOnly = false
@@ -1666,6 +1682,11 @@ struct PhotoTile: View {
                 MediaBadges(photo: photo)
                     .padding(6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                if let board {
+                    BackupBadge(board: board, photo: photo)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
                 HStack(spacing: 4) {
                     if flagged {
                         Image(systemName: "flag.fill")
@@ -1698,6 +1719,113 @@ struct PhotoTile: View {
         )
         .task(id: photo.id) {
             await thumbs.loadThumb(photo)
+        }
+    }
+}
+
+/// One badge per item. Colour is never the only signal: each status has its own symbol and its own words for VoiceOver.
+struct BackupBadge: View {
+    @ObservedObject var board: BackupBoard
+    let photo: LibraryPhoto
+
+    var body: some View {
+        if let status = board.badge(for: photo) {
+            Image(systemName: status.symbol)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(BackupBadge.tint(status))
+                .padding(4)
+                .background(Color.black.opacity(0.55), in: Circle())
+                .accessibilityLabel(status.title)
+        }
+    }
+
+    static func tint(_ status: BackupStatus) -> Color {
+        switch status {
+        case .backedUp: return Color(red: 0.45, green: 0.78, blue: 0.55)
+        case .onlyOnPhone: return Color(red: 0.95, green: 0.72, blue: 0.32)
+        case .onMacOnly: return AlbumenTheme.ink
+        case .checking, .iCloudOnly: return AlbumenTheme.mute
+        }
+    }
+}
+
+/// The summary line and its filter chips. Tap a chip to see only those items; tap it again to see everything.
+struct BackupSummaryBar: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var board: BackupBoard
+
+    private let order: [BackupStatus] = [.onlyOnPhone, .backedUp, .onMacOnly, .checking, .iCloudOnly]
+
+    var body: some View {
+        switch board.access {
+        case .askable:
+            Button("Show this iPhone's photos here") { model.requestPhoneAccess?() }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+        case .denied:
+            Text("Allow Photos access in Settings to see which photos on this iPhone are backed up.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+        case .allowed where board.counts.phoneTotal > 0:
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(order, id: \.self) { status in
+                            if board.counts.count(status) > 0 || model.backupFilter == status {
+                                Button { model.toggleBackupFilter(status) } label: {
+                                    Label("\(status.chipTitle) \(PhotoCountText.grouped(board.counts.count(status)))", systemImage: status.symbol)
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(model.backupFilter == status ? AlbumenTheme.select : AlbumenTheme.mute)
+                            }
+                        }
+                    }
+                }
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !board.note.isEmpty {
+                    Text(board.note)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        default:
+            EmptyView()
+        }
+    }
+
+    private var line: String {
+        if let status = model.backupFilter {
+            return "\(status.title). \(status.detail) Tap the chip again to see everything."
+        }
+        return board.counts.summaryLine
+    }
+}
+
+/// The viewer's one-line answer to "is this safe?".
+struct BackupCaption: View {
+    @ObservedObject var board: BackupBoard
+    let photo: LibraryPhoto
+
+    var body: some View {
+        if let status = board.badge(for: photo) {
+            Label("\(status.title). \(status.detail)", systemImage: status.symbol)
+                .font(.caption)
+                .foregroundStyle(BackupBadge.tint(status))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
         }
     }
 }
@@ -1817,6 +1945,7 @@ struct PhotoViewer: View {
                     Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
                         .font(.callout)
                         .foregroundStyle(AlbumenTheme.ink)
+                    BackupCaption(board: model.backup, photo: current)
                     if edited != nil {
                         Text(showOriginal
                             ? "Untouched original. The file was not changed."
@@ -1920,7 +2049,9 @@ struct PhotoViewer: View {
                         ? "Show the crop and rotation from the sidecar"
                         : "Show the untouched original")
                 }
-                markControls(current)
+                if current.assetLocalID == nil || model.browsingPhonePhotos {
+                    markControls(current)
+                }
             }
             Spacer()
             closeButton

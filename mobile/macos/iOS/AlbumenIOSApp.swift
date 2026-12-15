@@ -27,6 +27,7 @@ struct IOSRoot: View {
     @State private var scanGeneration = 0
     @State private var browser = LanServiceBrowser()
     @State private var paths = PathWatch()
+    @State private var phone = PhoneLibrary()
 
     private enum PhonePhase {
         case starting
@@ -52,6 +53,7 @@ struct IOSRoot: View {
         .task { await restoreAndWatch() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             model.wakeReach()
+            Task { await phone.refresh(force: false) }
         }
         .sheet(isPresented: $showConnect) {
             ConnectMacSheet(message: $pairingMessage, scanGeneration: $scanGeneration) { code, roles, name in
@@ -117,6 +119,8 @@ struct IOSRoot: View {
 
     private func restoreAndWatch() async {
         await restore()
+        phone.attach(model)
+        Task { await phone.start() }
         let library = model
         browser.onFound = { base, hostID in
             Task { @MainActor in

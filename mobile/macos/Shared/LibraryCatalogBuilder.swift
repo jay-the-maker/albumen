@@ -135,7 +135,7 @@ struct LibraryCatalogBuilder {
         return left > right
     }
 
-    private static func merge(_ left: [LibraryPhoto], _ right: [LibraryPhoto]) -> [LibraryPhoto] {
+    static func merge(_ left: [LibraryPhoto], _ right: [LibraryPhoto]) -> [LibraryPhoto] {
         var merged: [LibraryPhoto] = []
         merged.reserveCapacity(left.count + right.count)
         var i = 0

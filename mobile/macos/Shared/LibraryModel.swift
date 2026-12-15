@@ -15,6 +15,15 @@ final class LibraryModel: ObservableObject {
 
     /// Sorted photos and day groups. Replaced as a whole snapshot.
     @Published private(set) var catalog = LibraryCatalogSnapshot.empty
+    /// The Mac's library alone. The grid reads catalog, which adds this iPhone's own photos.
+    private(set) var macBase = LibraryCatalogSnapshot.empty
+    private var phonePhotos: [LibraryPhoto] = []
+    let backup = BackupBoard()
+    @Published var backupFilter: BackupStatus?
+    var requestPhoneAccess: (() -> Void)?
+    var onMacShown: (() -> Void)?
+    var onMacOnline: (() -> Void)?
+    private var backupCache: (key: String, photos: [LibraryPhoto])?
     @Published var status = "Choose a folder of photos. Albumen only reads it."
     @Published var section: Section = .events
     @Published var openDay: String?
@@ -147,6 +156,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func sidecarReport(for photo: LibraryPhoto) async -> SidecarReport? {
+        if photo.assetLocalID != nil { return nil }
         #if os(macOS)
         if let root = libraryURL, photo.fileURL != nil {
             let relative = photo.id
@@ -218,14 +228,17 @@ final class LibraryModel: ObservableObject {
     }
 
     private func storeCatalog(_ snapshot: LibraryCatalogSnapshot) {
-        catalog = snapshot
+        macBase = snapshot
+        catalog = withPhone(snapshot, detail: .full)
         detail = .full
         catalogRevision += 1
+        recountBackup()
         scheduleArrange()
         scheduleSmart()
     }
 
     private func writeMark(_ photo: LibraryPhoto, favorite: Bool?, rating: Int?, flagged: Bool?) async {
+        guard photo.assetLocalID == nil || browsingPhonePhotos else { return }
         if let paired = pairedMac, photo.fileURL == nil {
             let edit = OfflineEdit.annotation(
                 path: photo.id,
@@ -436,7 +449,7 @@ final class LibraryModel: ObservableObject {
         _ = await readLines(
             url,
             arguments: McpArguments.scan(library: url.path),
-            refreshing: !catalog.photos.isEmpty,
+            refreshing: !macBase.photos.isEmpty,
             generation: generation
         )
         if generation == scanGeneration {
@@ -620,7 +633,7 @@ final class LibraryModel: ObservableObject {
         }
         placesLoading = true
         defer { placesLoading = false }
-        let photos = catalog.photos
+        let photos = macBase.photos
         let points = await Task.detached(priority: .utility) {
             let cache: [GeoPoint]
             if let root, let path {
@@ -653,7 +666,7 @@ final class LibraryModel: ObservableObject {
         let generation = peopleGeneration
         let path = libraryURL?.path
         // The array is copy-on-write, so handing it over costs nothing.
-        let photos = catalog.photos
+        let photos = macBase.photos
         Task(priority: .background) {
             guard let path, let people = await self.ensurePeopleCatalog(), self.libraryURL?.path == path else {
                 return
@@ -1038,7 +1051,8 @@ final class LibraryModel: ObservableObject {
         remoteGeneration += 1
         let generation = remoteGeneration
         browsingPhonePhotos = false
-        let keep = !catalog.photos.isEmpty || !catalog.events.isEmpty
+        onMacShown?()
+        let keep = !macBase.photos.isEmpty || !macBase.events.isEmpty
         if paired.baseURL != pairedMac?.baseURL {
             remoteSeen = -1
         }
@@ -1078,7 +1092,7 @@ final class LibraryModel: ObservableObject {
             case let .ready(library):
                 rememberHost(library.hostID)
                 let scanning = library.scanning
-                if !scanning || library.seen != lastSeen || catalog.photos.isEmpty {
+                if !scanning || library.seen != lastSeen || macBase.photos.isEmpty {
                     switch await Self.fetchCatalog(paired) {
                     case .unauthorized:
                         noteNeedsPairing()
@@ -1090,7 +1104,7 @@ final class LibraryModel: ObservableObject {
                         showViewerOff()
                         return
                     case let .ready(data):
-                        let known = detail == .full && !catalog.photos.isEmpty ? latestCatalog : ""
+                        let known = detail == .full && !macBase.photos.isEmpty ? latestCatalog : ""
                         let decoded = await Task.detached(priority: .userInitiated) { () -> (String, LibraryCatalogSnapshot?) in
                             let text = String(data: data, encoding: .utf8) ?? ""
                             if !known.isEmpty, SameText.bytes(text, known) {
@@ -1120,7 +1134,7 @@ final class LibraryModel: ObservableObject {
                     }
                 }
                 guard generation == remoteGeneration else { return }
-                let count = catalog.photos.count
+                let count = macBase.photos.count
                 viewingPaused = false
                 status = MacLibraryStatus.text(
                     libraryName: paired.libraryName,
@@ -1141,6 +1155,7 @@ final class LibraryModel: ObservableObject {
                     await archiveLibrary(paired)
                     applyReach(reach.reached())
                     refreshPreviewCacheSize()
+                    onMacOnline?()
                     return
                 }
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -1181,7 +1196,7 @@ final class LibraryModel: ObservableObject {
             showSummary(summary)
             LaunchTrace.mark("events-drawn days=\(summary.rows.count) photos=\(summary.photoCount)")
         }
-        if detail == .full, !catalog.photos.isEmpty { return }
+        if detail == .full, !macBase.photos.isEmpty { return }
         let prepared = await Task.detached(priority: .userInitiated) { () -> PreparedSavedLibrary? in
             if let snapshot = early.1 {
                 return PreparedSavedLibrary.prepare(snapshot)
@@ -1189,7 +1204,7 @@ final class LibraryModel: ObservableObject {
             return PreparedSavedLibrary.load(directory: root)
         }.value
         guard let prepared else {
-            if detail == .full, catalog.photos.isEmpty, linkState == .showingCache {
+            if detail == .full, macBase.photos.isEmpty, linkState == .showingCache {
                 bootReach(paired: pairedMac != nil, hasCache: false)
             }
             loadPending = false
@@ -1200,13 +1215,15 @@ final class LibraryModel: ObservableObject {
     }
 
     func showSummary(_ summary: SavedEventsSummary) {
-        guard catalog.photos.isEmpty, catalog.events.isEmpty, linkState != .online else { return }
+        guard macBase.photos.isEmpty, macBase.events.isEmpty, linkState != .online else { return }
         if !summary.libraryName.isEmpty {
             sourceLabel = summary.libraryName
         }
-        catalog = LibraryCatalogSnapshot(photos: [], events: summary.events(), byDay: [:])
+        macBase = LibraryCatalogSnapshot(photos: [], events: summary.events(), byDay: [:])
+        catalog = withPhone(macBase, detail: .summary)
         catalogRevision += 1
         detail = .summary
+        recountBackup()
         savedPhotoCount = summary.photoCount
         summaryMediaCounts = summary.mediaCounts
         summaryMediaMixed = summary.mediaMixed
@@ -1219,7 +1236,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func showSaved(_ prepared: PreparedSavedLibrary) {
-        guard catalog.photos.isEmpty, linkState != .online, let paired = pairedMac else { return }
+        guard macBase.photos.isEmpty, linkState != .online, let paired = pairedMac else { return }
         loadPending = false
         if latestCatalog.isEmpty {
             latestCatalog = prepared.catalogText
@@ -1240,7 +1257,7 @@ final class LibraryModel: ObservableObject {
         peopleRevision += 1
         replaceMarks(prepared.marks)
         session.switchLibrary(to: paired.baseURL)
-        session.showCached(catalog.photos.map(\.id))
+        session.showCached(macBase.photos.map(\.id))
         busy = false
         if linkState == .connecting {
             linkState = .showingCache
@@ -1248,11 +1265,11 @@ final class LibraryModel: ObservableObject {
         }
         openDay = nil
         viewer = nil
-        status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
+        status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: macBase.photos.count)
         scheduleArrange()
         refreshPreviewCacheSize()
         if summaryMediaCounts.isEmpty, let root = try? AlbumenDataFolder.root() {
-            let full = catalog
+            let full = macBase
             let name = sourceLabel
             Task.detached(priority: .utility) {
                 try? SavedEventsStore.save(SavedEventsSummary.make(libraryName: name, catalog: full), directory: root)
@@ -1879,7 +1896,7 @@ final class LibraryModel: ObservableObject {
             }
             return
         }
-        let photos = catalog.photos
+        let photos = macBase.photos
         let marks = annotations
         let clusters = peopleClusters
         #if os(macOS)
@@ -2039,6 +2056,91 @@ final class LibraryModel: ObservableObject {
         return data
     }
 
+    // MARK: This iPhone's own photos, in the same view
+
+    var hasPhonePhotos: Bool { !phonePhotos.isEmpty }
+    var phoneAccess: PhoneAccess { backup.access }
+
+    private func withPhone(_ base: LibraryCatalogSnapshot, detail: LibraryDetail) -> LibraryCatalogSnapshot {
+        guard !phonePhotos.isEmpty, !browsingPhonePhotos else { return base }
+        return CatalogMerge.adding(phonePhotos, to: base, detail: detail)
+    }
+
+    func setPhoneAccess(_ access: PhoneAccess) {
+        backup.set(access: access)
+    }
+
+    func setPhonePhotos(_ photos: [LibraryPhoto]) {
+        guard !browsingPhonePhotos else { return }
+        phonePhotos = photos
+        catalog = withPhone(macBase, detail: detail)
+        catalogRevision += 1
+        backup.set(showsBadges: !photos.isEmpty)
+        recountBackup()
+        scheduleArrange()
+    }
+
+    func setPhoneStatuses(_ statuses: [String: BackupStatus]) {
+        backup.set(statuses: statuses, counts: counts(for: statuses))
+        if backupFilter != nil {
+            backupCache = nil
+            objectWillChange.send()
+        }
+    }
+
+    func setBackupNote(_ text: String) {
+        backup.set(note: text)
+    }
+
+    private func macOnlyCount() -> Int {
+        if detail == .full { return macBase.photos.count }
+        return macBase.events.reduce(0) { $0 + ($1.summaryCount ?? $1.photos.count) }
+    }
+
+    private func counts(for statuses: [String: BackupStatus]) -> BackupCounts {
+        BackupCounts.make(phone: phonePhotos.map { statuses[$0.id] ?? .checking }, onMacOnly: macOnlyCount())
+    }
+
+    private func recountBackup() {
+        guard !phonePhotos.isEmpty else {
+            backup.set(counts: BackupCounts())
+            return
+        }
+        backup.set(counts: counts(for: backup.statuses))
+    }
+
+    private func endPhoneMerge() {
+        phonePhotos = []
+        backupFilter = nil
+        backupCache = nil
+        backup.clear()
+    }
+
+    /// Items with one status, for the filter chips. The result is kept until the library or a status changes.
+    func photos(withStatus status: BackupStatus) -> [LibraryPhoto] {
+        let key = "\(status.rawValue)|\(catalogRevision)|\(backup.revision)"
+        if let backupCache, backupCache.key == key { return backupCache.photos }
+        let found: [LibraryPhoto]
+        if status == .onMacOnly {
+            found = catalog.photos.filter { $0.assetLocalID == nil }
+        } else {
+            found = phonePhotos.filter { (backup.statuses[$0.id] ?? .checking) == status }
+        }
+        backupCache = (key, found)
+        return found
+    }
+
+    func toggleBackupFilter(_ status: BackupStatus) {
+        backupFilter = backupFilter == status ? nil : status
+        if backupFilter != nil {
+            section = .photos
+            openDay = nil
+            viewer = nil
+            showingPlaces = false
+            showingPeople = false
+        }
+    }
+
     func disconnectMac() {
         remoteGeneration += 1
         loadPending = false
@@ -2046,6 +2148,7 @@ final class LibraryModel: ObservableObject {
         remoteSeen = -1
         latestCatalog = ""
         thumbs.clearRemote()
+        endPhoneMerge()
         storeCatalog(.empty)
         annotations = [:]
         eventDocument = .empty
@@ -2089,10 +2192,10 @@ final class LibraryModel: ObservableObject {
         viewingPaused = false
         let step = reach.unreachable()
         applyReach(step)
-        if catalog.photos.isEmpty && catalog.events.isEmpty {
+        if macBase.photos.isEmpty && macBase.events.isEmpty {
             status = ConnectionCopy.looking
         } else {
-            status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
+            status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: macBase.photos.count)
         }
     }
 
@@ -2115,6 +2218,7 @@ final class LibraryModel: ObservableObject {
         connectionPill = ""
         linkState = .localPhotos
         browsingPhonePhotos = true
+        endPhoneMerge()
         storeCatalog(LibraryCatalogBuilder.snapshot(of: assets))
         sourceLabel = label
         let count = catalog.photos.count
@@ -2365,7 +2469,7 @@ final class LibraryModel: ObservableObject {
         let current = pairedMac ?? paired
         let catalogText = latestCatalog
         let savedAtMs = OfflineEditQueue.nowMs()
-        let shown = catalog
+        let shown = macBase
         await Task.detached(priority: .utility) {
             try? SavedEventsStore.save(
                 SavedEventsSummary.make(libraryName: current.libraryName, catalog: shown),
