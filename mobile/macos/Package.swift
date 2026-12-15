@@ -35,6 +35,8 @@ let package = Package(
                 "OfflineLibrary.swift",
                 "PeoplePetsIndexer.swift",
                 "PlaceCluster.swift",
+                "PreviewStore.swift",
+                "PreviewSync.swift",
                 "VisionCluster.swift",
                 "Sha256.swift",
                 "SidecarInspect.swift",

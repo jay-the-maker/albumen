@@ -84,6 +84,8 @@ pub struct LanOptions {
     pub media_pass: bool,
     /// Build the read-only fingerprint index of the library in the background.
     pub fingerprint: bool,
+    /// Build small grid previews in the background, in the data folder.
+    pub previews: bool,
     /// `true` listens on 127.0.0.1. The desktop browser uses this.
     pub loopback: bool,
     /// Bearer accepted for this process only. Empty means the field is unused.
@@ -123,6 +125,7 @@ impl LanOptions {
                 .ok()
                 .map(|text| text.trim() != "0")
                 .unwrap_or(true),
+            previews: crate::grid_previews::enabled(),
             loopback: false,
             session_token: String::new(),
             browser: false,
@@ -140,6 +143,7 @@ impl LanOptions {
             max_connections: DEFAULT_CONNECTIONS,
             media_pass: false,
             fingerprint: false,
+            previews: false,
             loopback: false,
             session_token: String::new(),
             browser: false,
@@ -167,6 +171,7 @@ pub fn start_browser(
         max_connections: DEFAULT_CONNECTIONS,
         media_pass: false,
         fingerprint: false,
+        previews: false,
         loopback: true,
         session_token: session_token.to_string(),
         browser: true,
@@ -262,7 +267,12 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     let bonjour = if options.loopback {
         None
     } else {
-        start_bonjour(&bonjour_instance(&library_name), port, &device_id)
+        start_bonjour(
+            &bonjour_instance(&library_name),
+            port,
+            &device_id,
+            &crate::roles::legacy_device_ids(home),
+        )
     };
     if options.browser {
         eprintln!("albumen browse: listening on 127.0.0.1:{port}");
@@ -287,6 +297,15 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         let home = home.to_path_buf();
         let media_flag = Arc::clone(&shutdown);
         thread::spawn(move || media_pass_loop(library, home, media_flag));
+    }
+    if options.previews {
+        let library = library.to_path_buf();
+        let home = home.to_path_buf();
+        let preview_flag = Arc::clone(&shutdown);
+        thread::spawn(move || {
+            let catalog = catalog_path(&home, &library);
+            crate::grid_previews::run_loop(&library, &home, &catalog, &preview_flag);
+        });
     }
     let fingerprint_thread = if options.fingerprint {
         let library = library.to_path_buf();
@@ -357,10 +376,18 @@ pub fn bonjour_instance(name: &str) -> String {
     }
 }
 
-fn start_bonjour(instance: &str, port: u16, device_id: &str) -> Option<std::process::Child> {
+fn start_bonjour(
+    instance: &str,
+    port: u16,
+    device_id: &str,
+    legacy_ids: &[String],
+) -> Option<std::process::Child> {
     #[cfg(target_os = "macos")]
     {
         let mut args = bonjour_register_command(instance, port, device_id);
+        if !legacy_ids.is_empty() {
+            args.push(format!("legacy={}", legacy_ids.join(",")));
+        }
         let program = args.remove(0);
         return std::process::Command::new(program)
             .args(&args)
@@ -372,7 +399,7 @@ fn start_bonjour(instance: &str, port: u16, device_id: &str) -> Option<std::proc
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (instance, port, device_id);
+        let _ = (instance, port, device_id, legacy_ids);
         None
     }
 }
@@ -412,6 +439,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         places: Mutex::new(()),
         places_cache: Mutex::new(None),
         place_points: Mutex::new(None),
+        previews: Mutex::new(None),
         people_summary: Mutex::new(None),
         organize: Mutex::new(()),
         events_cache: Mutex::new(None),
@@ -464,6 +492,7 @@ struct State {
     places: Mutex<()>,
     places_cache: Mutex<Option<(crate::geo::PlacesStamp, Arc<Vec<u8>>)>>,
     place_points: Mutex<Option<(crate::geo::PlacesStamp, Arc<Vec<crate::places_view::Point>>)>>,
+    previews: Mutex<Option<Arc<crate::grid_previews::Store>>>,
     people_summary: Mutex<Option<(crate::vision_album::FileStamp, Arc<Vec<u8>>)>>,
     organize: Mutex<()>,
     events_cache: Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>,
@@ -757,6 +786,9 @@ fn dispatch(
         "/v1/library"
         | "/v1/catalog"
         | "/v1/thumb"
+        | "/v1/previews/pack"
+        | "/v1/previews/blob"
+        | "/v1/previews/geo"
         | "/v1/media"
         | "/v1/sidecars"
         | "/v1/annotations"
@@ -819,6 +851,9 @@ fn dispatch_library(
         ("/v1/library", "GET") => library_info(state),
         ("/v1/catalog", "GET") => catalog(state),
         ("/v1/thumb", "GET") => thumb(query, state),
+        ("/v1/previews/pack", "GET") => previews_pack(query, state),
+        ("/v1/previews/blob", "GET") => previews_blob(query, state),
+        ("/v1/previews/geo", "GET") => previews_geo(headers, state),
         ("/v1/media", "GET" | "HEAD") => media(query, headers, method == "HEAD", state),
         ("/v1/sidecars", "GET") => sidecars(query, state),
         ("/v1/annotations", "GET") => annotations_get(state),
@@ -1087,6 +1122,10 @@ fn library_info(state: &State) -> Out {
             "complete": view.complete,
             "fingerprints": state.fingerprint.snapshot(&state.fingerprint_db, &path),
             "host_id": crate::roles::local_device_id(&state.home),
+            "legacy_host_ids": crate::roles::legacy_device_ids(&state.home),
+            "previews": previews_store(state)
+                .map(|store| store.status().to_json())
+                .unwrap_or(Value::Null),
         }),
     )
 }
@@ -1124,6 +1163,84 @@ fn catalog(state: &State) -> Out {
     let mut text = serde_json::to_string(&header).unwrap_or_else(|_| "{}".to_string());
     text.push('\n');
     plain(200, "application/x-ndjson", text.into_bytes())
+}
+
+fn previews_store(state: &State) -> Option<Arc<crate::grid_previews::Store>> {
+    let mut slot = state.previews.lock().unwrap_or_else(|err| err.into_inner());
+    if slot.is_none() {
+        *slot = crate::grid_previews::Store::open(&state.home)
+            .ok()
+            .map(Arc::new);
+    }
+    slot.clone()
+}
+
+/// Previews after a cursor, with their bytes, for a phone that keeps its own copy.
+fn previews_pack(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that request is not valid");
+    };
+    let after = query_param(&pairs, "after")
+        .and_then(|value| value.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    let limit = query_usize(&pairs, "limit").unwrap_or(500);
+    let Some(store) = previews_store(state) else {
+        return fail(503, "previews are not available");
+    };
+    let (body, cursor, done) = store.pack(after, limit);
+    let status = store.status();
+    let mut out = plain(200, "application/octet-stream", body);
+    out.extra.push(("X-Albumen-Cursor".to_string(), cursor.to_string()));
+    out.extra
+        .push(("X-Albumen-Done".to_string(), if done { "1" } else { "0" }.to_string()));
+    out.extra.push(("X-Albumen-Last".to_string(), status.last_seq.to_string()));
+    out.extra.push(("X-Albumen-Built".to_string(), status.built.to_string()));
+    out.extra.push(("X-Albumen-Skipped".to_string(), status.skipped.to_string()));
+    out.extra.push(("X-Albumen-Target".to_string(), status.target.to_string()));
+    out.extra.push(("X-Albumen-Bytes".to_string(), status.bytes.to_string()));
+    out
+}
+
+/// One saved preview by photo path. A phone asks when it dropped that preview to stay under its size limit.
+fn previews_blob(query: &str, state: &State) -> Out {
+    let relative = match query_path(query) {
+        Ok(relative) => relative,
+        Err(status) => return fail(status, "that path is not in the library"),
+    };
+    let Some(store) = previews_store(state) else {
+        return fail(503, "previews are not available");
+    };
+    let Some(entry) = store.entry_for(&relative) else {
+        return fail(404, "no saved preview for that photo yet");
+    };
+    let Some(bytes) = store.read_blob(&entry.hash) else {
+        return fail(404, "no saved preview for that photo yet");
+    };
+    let mut out = plain(200, "image/jpeg", bytes);
+    out.extra.push(("ETag".to_string(), format!("\"{}\"", entry.hash)));
+    out
+}
+
+/// Every located photo as "latitude, longitude, path" lines, so a phone can draw Places without asking again.
+fn previews_geo(headers: &[(String, String)], state: &State) -> Out {
+    let points = place_points(state);
+    let mut body = String::with_capacity(points.len() * 64);
+    for point in points.iter() {
+        if point.path.contains(['\t', '\n']) {
+            continue;
+        }
+        body.push_str(&format!("{:.6}\t{:.6}\t{}\n", point.latitude, point.longitude, point.path));
+    }
+    let etag = format!("\"{}\"", crate::grid_previews::content_hash(body.as_bytes()));
+    if header_value(headers, "if-none-match") == Some(etag.as_str()) {
+        let mut out = plain(304, "text/tab-separated-values", Vec::new());
+        out.extra.push(("ETag".to_string(), etag));
+        return out;
+    }
+    let mut out = plain(200, "text/tab-separated-values", body.into_bytes());
+    out.extra.push(("ETag".to_string(), etag));
+    out
 }
 
 fn thumb(query: &str, state: &State) -> Out {
@@ -2415,6 +2532,9 @@ fn wants_viewer(route: &str, method: &str) -> bool {
         (route, method),
         ("/v1/catalog", "GET")
             | ("/v1/thumb", "GET")
+            | ("/v1/previews/pack", "GET")
+            | ("/v1/previews/blob", "GET")
+            | ("/v1/previews/geo", "GET")
             | ("/v1/media", "GET" | "HEAD")
             | ("/v1/sidecars", "GET")
             | ("/v1/places", "GET")

@@ -2478,3 +2478,125 @@ fn the_people_summary_leaves_out_photo_lists_and_one_person_brings_theirs() {
     let again = get(fix.server.port, "/v1/people?summary=1", Some(&token));
     assert_eq!(again.json()["clusters"][0]["name"], "Ada L");
 }
+
+
+#[test]
+fn a_phone_keeps_its_own_previews_and_the_library_stays_untouched() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    fs::create_dir_all(fix.library.path().join("2026/a")).unwrap();
+    for name in ["one.jpg", "two.jpg"] {
+        fs::copy(FIXTURE, fix.library.path().join("2026/a").join(name)).unwrap();
+    }
+    fs::write(fix.library.path().join("2026/a/notes.txt"), b"not a photo").unwrap();
+    write_catalog(
+        fix.home.path(),
+        fix.library.path(),
+        &[
+            ("2026/a/one.jpg", "one.jpg", "2026-01-01"),
+            ("2026/a/two.jpg", "two.jpg", "2026-01-01"),
+            ("2026/a/notes.txt", "notes.txt", "2026-01-01"),
+        ],
+    );
+    let before = snapshot(fix.library.path());
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let progress = albumen_mcp::grid_previews::Progress::default();
+    let catalog = fix
+        .home
+        .path()
+        .join("catalog")
+        .join(albumen_mcp::library_scan::library_key(fix.library.path()))
+        .join("photos.jsonl");
+    let status = albumen_mcp::grid_previews::run_pass(
+        fix.library.path(),
+        fix.home.path(),
+        &catalog,
+        2,
+        &stop,
+        &progress,
+    )
+    .unwrap();
+    assert_eq!((status.built, status.skipped), (2, 1));
+    let token = device_token(&fix);
+
+    assert_eq!(get(fix.server.port, "/v1/previews/pack", None).status, 401);
+    let pack = get(fix.server.port, "/v1/previews/pack?after=0&limit=10", Some(&token));
+    assert_eq!(pack.status, 200);
+    assert_eq!(pack.header("x-albumen-done"), Some("1"));
+    assert_eq!(pack.header("x-albumen-built"), Some("2"));
+    assert_eq!(pack.header("x-albumen-target"), Some("3"));
+    let cursor: i64 = pack.header("x-albumen-cursor").unwrap().parse().unwrap();
+    assert_eq!(cursor, 2);
+    let mut offset = 0usize;
+    let mut seen = Vec::new();
+    while offset < pack.body.len() {
+        let end = pack.body[offset..].iter().position(|byte| *byte == b'\n').unwrap() + offset;
+        let head: Value = serde_json::from_slice(&pack.body[offset..end]).unwrap();
+        let length = head["bytes"].as_u64().unwrap() as usize;
+        let bytes = &pack.body[end + 1..end + 1 + length];
+        assert_eq!(&bytes[..2], &[0xff, 0xd8]);
+        assert_eq!(head["hash"].as_str().unwrap(), albumen_mcp::grid_previews::content_hash(bytes));
+        assert!(length < 20_000);
+        seen.push(head["path"].as_str().unwrap().to_string());
+        offset = end + 1 + length + 1;
+    }
+    seen.sort();
+    assert_eq!(seen, vec!["2026/a/one.jpg", "2026/a/two.jpg"]);
+    let resumed = get(
+        fix.server.port,
+        &format!("/v1/previews/pack?after={cursor}"),
+        Some(&token),
+    );
+    assert!(resumed.body.is_empty());
+    assert_eq!(resumed.header("x-albumen-done"), Some("1"));
+
+    let blob = get(fix.server.port, "/v1/previews/blob?path=2026/a/one.jpg", Some(&token));
+    assert_eq!(blob.status, 200);
+    assert_eq!(blob.content_type, "image/jpeg");
+    assert_eq!(
+        get(fix.server.port, "/v1/previews/blob?path=2026/a/notes.txt", Some(&token)).status,
+        404
+    );
+
+    let info = get(fix.server.port, "/v1/library", Some(&token)).json();
+    assert_eq!(info["previews"]["built"], 2);
+    assert_eq!(info["previews"]["complete"], true);
+    assert!(info["legacy_host_ids"].as_array().unwrap().is_empty());
+
+    let geo = get(fix.server.port, "/v1/previews/geo", Some(&token));
+    assert_eq!(geo.status, 200);
+    let etag = geo.header("etag").unwrap().to_string();
+    let again = request_extra(
+        fix.server.port,
+        "GET",
+        "/v1/previews/geo",
+        Some(&token),
+        &[("If-None-Match", &etag)],
+        "",
+        true,
+    );
+    assert_eq!(again.status, 304);
+
+    assert_eq!(snapshot(fix.library.path()), before);
+    assert!(fix.home.path().join("previews").join("grid.sqlite").is_file());
+}
+
+#[test]
+fn a_mac_with_a_bad_saved_id_gets_a_new_one_and_tells_phones_the_old_one() {
+    let library = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("device-id"), "=\n").unwrap();
+    let server = albumen_mcp::lan::start(library.path(), home.path(), LanOptions::testing(vec![])).unwrap();
+    let fix = Fixture {
+        library,
+        home,
+        server,
+    };
+    let token = device_token(&fix);
+    let info = get(fix.server.port, "/v1/library", Some(&token)).json();
+    let host = info["host_id"].as_str().unwrap();
+    assert_ne!(host, "=");
+    assert!(host.len() >= 8);
+    assert_eq!(info["legacy_host_ids"], json!(["="]));
+    let again = get(fix.server.port, "/v1/library", Some(&token)).json();
+    assert_eq!(again["host_id"], info["host_id"]);
+}

@@ -24,6 +24,8 @@
 		B20000000000000000000012 /* LibrarySearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* LibrarySearch.swift */; };
 		B20000000000000000000013 /* MediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* MediaPlayback.swift */; };
 		B20000000000000000000014 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* Sha256.swift */; };
+		B2000000000000000000F002 /* PreviewSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F002 /* PreviewSync.swift */; };
+		B2000000000000000000F001 /* PreviewStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F001 /* PreviewStore.swift */; };
 		B20000000000000000000015 /* PlaceCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* PlaceCluster.swift */; };
 		B20000000000000000000016 /* VisionCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* VisionCluster.swift */; };
 		B20000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
@@ -51,6 +53,8 @@
 		B30000000000000000000012 /* LibrarySearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* LibrarySearch.swift */; };
 		B30000000000000000000013 /* MediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* MediaPlayback.swift */; };
 		B30000000000000000000014 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* Sha256.swift */; };
+		B3000000000000000000F002 /* PreviewSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F002 /* PreviewSync.swift */; };
+		B3000000000000000000F001 /* PreviewStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F001 /* PreviewStore.swift */; };
 		B30000000000000000000015 /* PlaceCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* PlaceCluster.swift */; };
 		B30000000000000000000016 /* VisionCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* VisionCluster.swift */; };
 		B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
@@ -85,6 +89,8 @@
 		F10000000000000000000012 /* LibrarySearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearch.swift; sourceTree = "<group>"; };
 		F10000000000000000000013 /* MediaPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlayback.swift; sourceTree = "<group>"; };
 		F10000000000000000000014 /* Sha256.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sha256.swift; sourceTree = "<group>"; };
+		F1000000000000000000F002 /* PreviewSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewSync.swift; sourceTree = "<group>"; };
+		F1000000000000000000F001 /* PreviewStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewStore.swift; sourceTree = "<group>"; };
 		F10000000000000000000015 /* PlaceCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaceCluster.swift; sourceTree = "<group>"; };
 		F10000000000000000000016 /* VisionCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionCluster.swift; sourceTree = "<group>"; };
 		F10000000000000000000017 /* PeoplePetsIndexer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeoplePetsIndexer.swift; sourceTree = "<group>"; };
@@ -143,6 +149,8 @@
 				F10000000000000000000012 /* LibrarySearch.swift */,
 				F10000000000000000000013 /* MediaPlayback.swift */,
 				F10000000000000000000014 /* Sha256.swift */,
+				F1000000000000000000F002 /* PreviewSync.swift */,
+				F1000000000000000000F001 /* PreviewStore.swift */,
 				F10000000000000000000015 /* PlaceCluster.swift */,
 				F10000000000000000000016 /* VisionCluster.swift */,
 				F10000000000000000000017 /* PeoplePetsIndexer.swift */,
@@ -300,6 +308,8 @@
 				B20000000000000000000012 /* LibrarySearch.swift in Sources */,
 				B20000000000000000000013 /* MediaPlayback.swift in Sources */,
 				B20000000000000000000014 /* Sha256.swift in Sources */,
+				B2000000000000000000F002 /* PreviewSync.swift in Sources */,
+				B2000000000000000000F001 /* PreviewStore.swift in Sources */,
 				B20000000000000000000015 /* PlaceCluster.swift in Sources */,
 				B20000000000000000000016 /* VisionCluster.swift in Sources */,
 				B20000000000000000000017 /* PeoplePetsIndexer.swift in Sources */,
@@ -333,6 +343,8 @@
 				B30000000000000000000012 /* LibrarySearch.swift in Sources */,
 				B30000000000000000000013 /* MediaPlayback.swift in Sources */,
 				B30000000000000000000014 /* Sha256.swift in Sources */,
+				B3000000000000000000F002 /* PreviewSync.swift in Sources */,
+				B3000000000000000000F001 /* PreviewStore.swift in Sources */,
 				B30000000000000000000015 /* PlaceCluster.swift in Sources */,
 				B30000000000000000000016 /* VisionCluster.swift in Sources */,
 				B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */,

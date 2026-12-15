@@ -125,10 +125,10 @@ struct IOSRoot: View {
         phone.attach(model)
         Task { await phone.start() }
         let library = model
-        browser.onFound = { base, hostID in
+        browser.onFound = { base, hostID, legacy in
             Task { @MainActor in
                 guard let saved = library.pairedDevice else { return }
-                guard LanDiscovery.accept(advertisedHostID: hostID, savedHostID: saved.hostID) else { return }
+                guard LanDiscovery.accept(advertisedHostID: hostID, savedHostID: saved.hostID, legacyHostIDs: legacy) else { return }
                 guard saved.baseURL != base else { return }
                 library.retarget(baseURL: base)
                 library.wakeReach()
@@ -343,7 +343,7 @@ final class PathWatch: @unchecked Sendable {
 }
 
 final class LanServiceBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
-    var onFound: ((String, String) -> Void)?
+    var onFound: ((String, String, [String]) -> Void)?
     private let browser = NetServiceBrowser()
     private var resolving: [NetService] = []
 
@@ -373,7 +373,8 @@ final class LanServiceBrowser: NSObject, NetServiceBrowserDelegate, NetServiceDe
         guard !base.isEmpty else { return }
         let record = NetService.dictionary(fromTXTRecord: sender.txtRecordData() ?? Data())
         let hostID = String(data: record["id"] ?? Data(), encoding: .utf8) ?? ""
-        onFound?(base, hostID)
+        let legacy = LanDiscovery.legacyIDs(String(data: record["legacy"] ?? Data(), encoding: .utf8) ?? "")
+        onFound?(base, hostID, legacy)
         resolving.removeAll { $0 === sender }
     }
 

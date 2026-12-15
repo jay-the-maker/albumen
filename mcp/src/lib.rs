@@ -18,6 +18,7 @@ pub mod faces;
 pub mod fingerprint;
 pub mod gate;
 pub mod geo;
+pub mod grid_previews;
 mod import;
 pub mod io;
 pub mod lan;

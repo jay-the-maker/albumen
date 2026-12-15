@@ -74,6 +74,7 @@ final class ThumbnailStore: ObservableObject {
     var assetFull: ((LibraryPhoto) async -> CGImage?)?
 
     private var order: [String] = []
+    private var waiting: Set<String> = []
     private let memoryCap = 300
     private let gate = ThumbGate()
     private var remoteBase: String?
@@ -144,18 +145,19 @@ final class ThumbnailStore: ObservableObject {
         return box?.image
     }
 
+    /// A face picture saved on this device comes first. Only a face this device has not saved yet is asked for.
     nonisolated private static func fetchFace(base: String, token: String, id: String) async -> ThumbImage? {
-        let cacheID = "face:\(base)\n\(id)"
-        if let cached = readCache(id: cacheID) {
-            return ThumbImage(cached)
+        let store = PreviewStore.standard()
+        if let data = store?.data(space: PreviewStore.faceSpace, key: id),
+           let image = PreviewImage.decode(data, maxPixel: 300) {
+            return ThumbImage(image)
         }
         guard let request = RemoteLibraryRequest.faceThumb(base: base, token: token, id: id),
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+              let image = PreviewImage.decode(data, maxPixel: 300)
         else { return nil }
-        writeCache(id: cacheID, image: image)
+        store?.put(space: PreviewStore.faceSpace, key: id, data: data)
         return ThumbImage(image)
     }
 
@@ -185,6 +187,9 @@ final class ThumbnailStore: ObservableObject {
         }
         if let box {
             remember(id, box.image)
+        } else if remoteBase != nil, photo.fileURL == nil, photo.assetLocalID == nil {
+            if waiting.count > 3000 { waiting.removeAll() }
+            waiting.insert(id)
         }
     }
 
@@ -204,19 +209,39 @@ final class ThumbnailStore: ObservableObject {
         return await assetFull?(photo)
     }
 
+    /// A grid tile reads the preview this device saved. It never asks the Mac to
+    /// make one and never reads an original. A preview this device dropped to
+    /// stay under its size limit comes back one at a time.
     nonisolated private static func fetchRemoteThumb(base: String, token: String, path: String) async -> ThumbImage? {
-        let cacheID = "lan:\(base)\n\(path)"
-        if let cached = readCache(id: cacheID) {
-            return ThumbImage(cached)
+        guard let store = PreviewStore.standard() else { return nil }
+        if let data = store.data(space: PreviewStore.photoSpace, key: path), let image = PreviewImage.decode(data) {
+            PreviewMetrics.note("shown")
+            return ThumbImage(image)
         }
-        guard let request = RemoteLibraryRequest.thumb(base: base, token: token, path: path),
-              let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
-        else { return nil }
-        writeCache(id: cacheID, image: image)
-        return ThumbImage(image)
+        PreviewMetrics.note("waiting")
+        if let data = await PreviewRefetch.data(path: path, base: base, token: token, store: store),
+           let image = PreviewImage.decode(data) {
+            return ThumbImage(image)
+        }
+        return nil
+    }
+
+    /// Looks again for previews that were not saved yet when their tile first asked.
+    func reloadWaiting() async {
+        guard !waiting.isEmpty, let store = PreviewStore.standard() else { return }
+        let ids = Array(waiting.prefix(400))
+        let found = await Task.detached(priority: .utility) { () -> [(String, ThumbImage)] in
+            ids.compactMap { id in
+                guard let data = store.data(space: PreviewStore.photoSpace, key: id),
+                      let image = PreviewImage.decode(data)
+                else { return nil }
+                return (id, ThumbImage(image))
+            }
+        }.value
+        for (id, box) in found {
+            waiting.remove(id)
+            remember(id, box.image)
+        }
     }
 
     nonisolated private static func fetchRemoteFull(base: String, token: String, path: String) async -> CGImage? {

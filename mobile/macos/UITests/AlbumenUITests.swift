@@ -154,6 +154,37 @@ final class AlbumenUITests: XCTestCase {
         app.buttons["Close"].tap(); sleep(2)
     }
 
+    func openSettings() {
+        openMore("Settings")
+        _ = app.staticTexts["preview-usage"].waitForExistence(timeout: 8)
+    }
+
+    func testPreviewsLiveOnThePhone() {
+        launch()
+        step("open Settings") { openSettings() }
+        snap("50-settings-previews")
+        let usage = app.staticTexts["preview-usage"]
+        XCTAssertTrue(usage.exists, "Settings shows no preview usage")
+        XCTAssertTrue(app.buttons["preview-cap"].exists || app.otherElements["preview-cap"].exists || app.menuButtons["preview-cap"].exists, "no size limit control")
+        let deadline = Date().addingTimeInterval(300)
+        var status = ""
+        while Date() < deadline {
+            status = app.staticTexts["preview-status"].exists ? app.staticTexts["preview-status"].label : ""
+            print("PREVIEW \(usage.label) | \(status)")
+            if status.hasPrefix("All previews") || status.hasPrefix("Paused") || status.hasPrefix("Your Mac is still") { break }
+            sleep(10)
+        }
+        snap("51-settings-previews-synced")
+        app.buttons["Close"].tap()
+        app.terminate()
+        launch()
+        step("reopen Settings") { openSettings() }
+        snap("52-settings-after-relaunch")
+        let rebuilds = app.staticTexts["preview-rebuilds"].label
+        print("PREVIEW after relaunch \(app.staticTexts["preview-usage"].label) | \(rebuilds)")
+        XCTAssertTrue(rebuilds.hasSuffix(" 0"), "relaunch rebuilt previews: \(rebuilds)")
+    }
+
     func testSwipeThroughPhotos() {
         launch()
         step("Photos mode") { app.segmentedControls.buttons["Photos"].tap(); sleep(3) }

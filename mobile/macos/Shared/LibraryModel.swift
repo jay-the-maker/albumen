@@ -95,6 +95,33 @@ final class LibraryModel: ObservableObject {
 
     var savedPreviewLabel: String { ByteCountText.line(savedPreviewBytes) }
 
+    /// This device's own copy of the previews, places and people. Every browse
+    /// screen on a phone reads it; the Mac only fills it in the background.
+    let previewSync = PreviewSync()
+    private var savedReloadTask: Task<Void, Never>?
+
+    func startPreviewSync() {
+        #if !os(macOS)
+        guard let paired = pairedMac else { return }
+        previewSync.onSaved = { [weak self] in self?.previewSaved() }
+        previewSync.start(PreviewSync.Identity(
+            base: paired.baseURL,
+            token: paired.token,
+            libraryName: paired.libraryName,
+            hostID: paired.hostID
+        ))
+        #endif
+    }
+
+    private func previewSaved() {
+        guard savedReloadTask == nil else { return }
+        savedReloadTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            await self?.thumbs.reloadWaiting()
+            self?.savedReloadTask = nil
+        }
+    }
+
     func previewOnly(_ photo: LibraryPhoto) -> Bool {
         guard photo.fileURL == nil, photo.assetLocalID == nil else { return false }
         guard linkState == .showingCache || linkState == .connecting else { return false }
@@ -857,6 +884,13 @@ final class LibraryModel: ObservableObject {
             return PlacePage(clusters: clusters, total: points.count, inView: clusters.reduce(0) { $0 + $1.count })
         }.value
         #else
+        if let store = PreviewStore.standard(), store.geoCount > 0 {
+            let edges = region.edges
+            return await Task.detached(priority: .userInitiated) {
+                let view = PreviewBounds(minLat: edges.minLat, maxLat: edges.maxLat, minLon: edges.minLon, maxLon: edges.maxLon)
+                return PlacePage.decode(store.placeClusters(view: view, columns: 8))
+            }.value
+        }
         guard let paired = pairedMac,
               let request = RemoteLibraryRequest.placeClusters(base: paired.baseURL, token: paired.token, region: region.edges),
               let (data, response) = try? await URLSession.shared.data(for: request),
@@ -879,6 +913,16 @@ final class LibraryModel: ObservableObject {
             return
         }
         #if !os(macOS)
+        if let store = PreviewStore.standard(), store.geoCount > 0, let box = cluster.bounds {
+            let area = PreviewBounds(minLat: box.minLat, maxLat: box.maxLat, minLon: box.minLon, maxLon: box.maxLon)
+            let found = await Task.detached(priority: .userInitiated) {
+                PlacePage.ids(from: store.placePhotos(in: area, limit: 20_000))
+            }.value
+            if let found {
+                show(place: Set(found))
+                return
+            }
+        }
         guard let paired = pairedMac, let box = cluster.bounds,
               let request = RemoteLibraryRequest.placePhotos(base: paired.baseURL, token: paired.token, bounds: box),
               let (data, response) = try? await URLSession.shared.data(for: request),
@@ -923,6 +967,16 @@ final class LibraryModel: ObservableObject {
     /// comes from the Mac when that person is opened.
     private func loadPersonMembers(id: String, paired: PairedMac) async {
         defer { peopleMembersLoading = false }
+        if let saved = PreviewStore.standard()?.doc(PreviewDocs.person(id)) {
+            let loaded = await Task.detached(priority: .utility) { PeopleStore.decode(saved) }.value
+            if let cluster = loaded.clusters.first, !cluster.members.isEmpty, peopleFilter?.id == id {
+                peopleFilter?.members = Set(cluster.members)
+                if let index = peopleClusters.firstIndex(where: { $0.id == id }) {
+                    peopleClusters[index].memberCount = cluster.members.count
+                }
+                return
+            }
+        }
         guard let request = RemoteLibraryRequest.person(base: paired.baseURL, token: paired.token, id: id),
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
@@ -1153,6 +1207,7 @@ final class LibraryModel: ObservableObject {
     #endif
 
     func loadRemotePeople(_ paired: PairedMac) async {
+        await loadSavedPeople()
         guard let request = RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token, summary: true),
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
@@ -1162,6 +1217,7 @@ final class LibraryModel: ObservableObject {
             }
             return
         }
+        PreviewStore.standard()?.setDoc(PreviewDocs.peopleSummary, data)
         let loaded = await Task.detached(priority: .utility) { PeopleStore.decode(data) }.value
         if loaded.clusters != peopleClusters {
             peopleClusters = loaded.clusters
@@ -1171,11 +1227,24 @@ final class LibraryModel: ObservableObject {
         peopleStatus = loaded.clusters.isEmpty ? "No people or pets yet" : "People and pets are ready"
     }
 
+    /// The people this phone saved last time, shown before the Mac is asked.
+    func loadSavedPeople() async {
+        guard peopleClusters.isEmpty, let data = PreviewStore.standard()?.doc(PreviewDocs.peopleSummary) else { return }
+        let loaded = await Task.detached(priority: .utility) { PeopleStore.decode(data) }.value
+        guard peopleClusters.isEmpty, !loaded.clusters.isEmpty else { return }
+        peopleClusters = loaded.clusters
+        peopleRevision += 1
+        rejectedMergePairs = Set(loaded.rejectedPairs)
+        peopleStatus = "People and pets are ready"
+    }
+
     /// The People screen asks again when it opens, so it never waits on a scan.
     func refreshPeople() async {
         #if !os(macOS)
         if let paired = pairedMac {
             await loadRemotePeople(paired)
+        } else {
+            await loadSavedPeople()
         }
         #endif
     }
@@ -1311,6 +1380,7 @@ final class LibraryModel: ObservableObject {
         loadPending = true
         status = LibraryContent.loadingText(libraryName: paired.libraryName, photoCount: nil)
         bootReach(paired: true, hasCache: hasSavedLibrary)
+        startPreviewSync()
     }
 
     /// Shows the saved days first, then the saved photos. Both are read off the
@@ -1426,6 +1496,7 @@ final class LibraryModel: ObservableObject {
         if let root = try? AlbumenDataFolder.root() {
             try? PairingStore.save(current, directory: root)
         }
+        startPreviewSync()
     }
 
     /// The device token when pairing succeeds, or a message the sheet can show.
@@ -2374,11 +2445,15 @@ final class LibraryModel: ObservableObject {
     func refreshPreviewCacheSize() {
         guard let directory = try? AlbumenDataFolder.cachesDirectory() else { return }
         let cache = ThumbnailDiskCache.load(directory: directory)
-        savedPreviewBytes = cache.totalBytes
+        previewSync.refreshUsage()
+        savedPreviewBytes = Int(previewSync.savedBytes) + cache.totalBytes
         cachedOriginals = cache.originalIDs()
     }
 
     private func applyReach(_ step: ReconnectStep) {
+        if step.presence == .online, linkState != .online {
+            previewSync.nudge()
+        }
         linkState = step.presence
         connectionPill = step.pill
         macUnreachable = step.showsBlockingError
@@ -2391,6 +2466,7 @@ final class LibraryModel: ObservableObject {
         if let root = try? AlbumenDataFolder.root() {
             try? PairingStore.save(current, directory: root)
         }
+        startPreviewSync()
     }
 
     private func applyMarkLocal(path: String, favorite: Bool?, rating: Int?, flagged: Bool?) {

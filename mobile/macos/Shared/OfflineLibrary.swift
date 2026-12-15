@@ -866,6 +866,8 @@ enum ConnectionCopy {
     static let originalInline = "This is the saved preview. The full photo is on your Mac."
     static let editSaved = "Saved on this iPhone. It will sync when your Mac is available."
     static let connectAffordance = "Connect to your Mac"
+    static let connected = "Connected to your Mac"
+    static let connectedDetail = "Browsing reads from previews saved on this iPhone, so it stays quick and works offline. Photos and videos open from your Mac when you tap them."
     static let cacheSizeTitle = "Saved previews"
 }
 
@@ -875,7 +877,10 @@ enum ByteCountText {
         if bytes < 1024 * 1024 {
             return String(format: "%.1f KB", Double(bytes) / 1024)
         }
-        return String(format: "%.1f MB", Double(bytes) / 1024 / 1024)
+        if bytes < 1024 * 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / 1024 / 1024)
+        }
+        return String(format: "%.2f GB", Double(bytes) / 1024 / 1024 / 1024)
     }
 }
 
@@ -993,9 +998,17 @@ enum LanDiscovery {
         return "http://\(name):\(port)"
     }
 
-    /// A discovered Mac is this phone's Mac when both ids are present and equal.
-    static func accept(advertisedHostID: String, savedHostID: String) -> Bool {
-        !savedHostID.isEmpty && !advertisedHostID.isEmpty && advertisedHostID == savedHostID
+    /// A discovered Mac is this phone's Mac when both ids are present and equal,
+    /// or when the Mac says the id this phone saved is one it used before.
+    static func accept(advertisedHostID: String, savedHostID: String, legacyHostIDs: [String] = []) -> Bool {
+        guard !savedHostID.isEmpty else { return false }
+        if !advertisedHostID.isEmpty, advertisedHostID == savedHostID { return true }
+        return legacyHostIDs.contains(savedHostID)
+    }
+
+    /// The ids a Mac lists under "legacy" in its Bonjour record, separated by commas.
+    static func legacyIDs(_ text: String) -> [String] {
+        text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 }
 

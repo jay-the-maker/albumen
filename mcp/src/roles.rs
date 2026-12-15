@@ -331,17 +331,64 @@ const DEVICE_ID_FILE: &str = "device-id";
 
 /// A stable id for this computer. A saved value in the data folder wins, so
 /// the id does not change between launches.
+///
+/// An id too short to be unique, such as a stray "=", is replaced once. The
+/// old value is kept in legacy_device_ids so a phone that paired under it
+/// still recognises this computer and adopts the new id.
 pub fn local_device_id(home: &Path) -> String {
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = GUARD.lock().unwrap_or_else(|err| err.into_inner());
     let path = home.join(DEVICE_ID_FILE);
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        let saved = clean_label(text.trim());
-        if !saved.is_empty() {
-            return saved;
-        }
+    let saved = std::fs::read_to_string(&path)
+        .map(|text| clean_label(text.trim()))
+        .unwrap_or_default();
+    if is_valid_device_id(&saved) {
+        return saved;
     }
-    let id = hardware_device_id().unwrap_or_else(random_device_id);
+    let id = hardware_device_id()
+        .filter(|id| is_valid_device_id(id))
+        .unwrap_or_else(random_device_id);
+    if !saved.is_empty() {
+        remember_legacy_id(home, &saved);
+    }
     let _ = write_atomic(&path, format!("{id}\n").as_bytes());
     id
+}
+
+const LEGACY_IDS_FILE: &str = "device-id-legacy";
+
+/// An id is usable when it has enough characters to tell computers apart.
+pub fn is_valid_device_id(id: &str) -> bool {
+    id.chars().filter(|ch| ch.is_ascii_alphanumeric()).count() >= 8
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+}
+
+/// Ids this computer used before it got its current one.
+pub fn legacy_device_ids(home: &Path) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(home.join(LEGACY_IDS_FILE)) {
+        for line in text.lines() {
+            let id = clean_label(line.trim());
+            if !id.is_empty() && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn remember_legacy_id(home: &Path, id: &str) {
+    let mut ids = legacy_device_ids(home);
+    if ids.iter().any(|known| known == id) {
+        return;
+    }
+    ids.push(id.to_string());
+    let _ = write_atomic(
+        &home.join(LEGACY_IDS_FILE),
+        format!("{}\n", ids.join("\n")).as_bytes(),
+    );
 }
 
 fn hardware_device_id() -> Option<String> {
@@ -378,16 +425,21 @@ fn platform_uuid_from_ioreg() -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    parse_platform_uuid(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The value in a line like "IOPlatformUUID" = "1234-..." from ioreg.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_platform_uuid(text: &str) -> Option<String> {
     let marker = "IOPlatformUUID";
     let start = text.find(marker)?;
-    let after = &text[start + marker.len()..];
-    let quoted = after.split('"').nth(1)?;
-    let id = clean_label(quoted);
-    if id.is_empty() {
-        None
-    } else {
+    let line = text[start + marker.len()..].lines().next()?;
+    let value = line[line.find('=')? + 1..].trim().trim_matches('"');
+    let id = clean_label(value);
+    if is_valid_device_id(&id) {
         Some(id)
+    } else {
+        None
     }
 }
 
@@ -665,6 +717,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let first = local_device_id(&home);
         let second = local_device_id(&home);
+        assert!(is_valid_device_id(&first));
+        assert!(legacy_device_ids(&home).is_empty());
         assert_eq!(first, second);
         assert!(!first.is_empty());
         let stored = std::fs::read_to_string(home.join("device-id")).unwrap();
@@ -703,5 +757,43 @@ mod tests {
         assert_eq!(kept[0].device_id, "new");
         assert_eq!(kept[1].device_id, "named");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_hardware_id_is_the_uuid_and_never_the_equals_sign() {
+        let line = "    | |   \"IOPlatformUUID\" = \"4A9B2C3D-1111-2222-3333-ABCDEF012345\"\n";
+        assert_eq!(
+            parse_platform_uuid(line).as_deref(),
+            Some("4A9B2C3D-1111-2222-3333-ABCDEF012345")
+        );
+        assert_eq!(parse_platform_uuid("\"IOPlatformUUID\" = \"\"\n"), None);
+        assert_eq!(parse_platform_uuid("nothing here"), None);
+    }
+
+    #[test]
+    fn a_saved_id_that_is_too_short_is_replaced_once_and_remembered() {
+        let home = std::env::temp_dir().join(format!("albumen-roles-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("device-id"), "=\n").unwrap();
+        let fresh = local_device_id(&home);
+        assert!(is_valid_device_id(&fresh));
+        assert_ne!(fresh, "=");
+        assert_eq!(legacy_device_ids(&home), vec!["=".to_string()]);
+        assert_eq!(local_device_id(&home), fresh);
+        assert_eq!(legacy_device_ids(&home), vec!["=".to_string()]);
+        std::fs::write(home.join("device-id"), "kept-id-0001\n").unwrap();
+        assert_eq!(local_device_id(&home), "kept-id-0001");
+        assert_eq!(legacy_device_ids(&home), vec!["=".to_string()]);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn two_computers_do_not_share_an_id() {
+        assert!(!is_valid_device_id("="));
+        assert!(!is_valid_device_id(""));
+        assert!(!is_valid_device_id("abc"));
+        assert!(is_valid_device_id("b92b2de334d30ae4dcb5e5bda075bf42"));
+        assert_ne!(random_device_id(), random_device_id());
     }
 }

@@ -493,6 +493,10 @@ struct LibraryScreen: View {
                 }
             }
             Button("Devices", systemImage: "iphone.and.arrow.forward") { showDevices = true }
+            Button("Settings", systemImage: "gearshape") {
+                model.refreshPreviewCacheSize()
+                showPhoneSettings = true
+            }
             Menu("Edit", systemImage: "pencil") {
                 if selectedEvents.count >= 2 {
                     Button("Merge Events") {
@@ -3790,26 +3794,70 @@ struct ConnectionDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance : model.connectionPill)
-                .font(.headline)
-                .foregroundStyle(AlbumenTheme.ink)
-            Text(ConnectionCopy.detail)
-                .foregroundStyle(AlbumenTheme.mute)
-                .fixedSize(horizontal: false, vertical: true)
-            Text("\(ConnectionCopy.cacheSizeTitle) · \(model.savedPreviewLabel)")
-                .foregroundStyle(AlbumenTheme.ink)
-            if let connectMac {
-                Button(ConnectionCopy.connectAffordance, action: connectMac)
-                    .buttonStyle(.borderedProminent)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                let connected = model.connectionPill.isEmpty && model.previewSync.macTarget > 0
+                Text(connected ? ConnectionCopy.connected : (model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance : model.connectionPill))
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(connected ? ConnectionCopy.connectedDetail : ConnectionCopy.detail)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                PreviewSettingsSection(sync: model.previewSync)
+                if let connectMac {
+                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Close") { dismiss() }
+                    .buttonStyle(.bordered)
             }
-            Button("Close") { dismiss() }
-                .buttonStyle(.bordered)
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(AlbumenTheme.canvas)
         .onAppear { model.refreshPreviewCacheSize() }
+    }
+}
+
+/// How much room the saved previews take on this device, and a limit the person can change.
+struct PreviewSettingsSection: View {
+    @ObservedObject var sync: PreviewSync
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Previews on this device")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            Text("\(PreviewNumbers.grouped(sync.savedPhotos)) previews · \(ByteCountText.line(Int(sync.savedBytes))) of \(PreviewCap.label(sync.capBytes))")
+                .foregroundStyle(AlbumenTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("preview-usage")
+            ProgressView(value: min(Double(sync.savedBytes), Double(sync.capBytes)), total: Double(max(sync.capBytes, 1)))
+                .tint(AlbumenTheme.select)
+            if let line = sync.phase.sentence(saved: sync.savedPhotos, target: sync.macTarget, skipped: sync.macSkipped) {
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("preview-status")
+            }
+            Menu {
+                ForEach(PreviewCap.choices, id: \.self) { choice in
+                    Button(PreviewCap.label(choice)) { sync.setCap(choice) }
+                }
+            } label: {
+                Label("Size limit: \(PreviewCap.label(sync.capBytes))", systemImage: "internaldrive")
+            }
+            .accessibilityIdentifier("preview-cap")
+            Text("Made again this launch: \(PreviewMetrics.rebuilds)")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityIdentifier("preview-rebuilds")
+            Text("Previews are small pictures your Mac already made. Photos and videos open from your Mac when you tap them.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
