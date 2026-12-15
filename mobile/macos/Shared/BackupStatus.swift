@@ -74,20 +74,132 @@ struct PhoneFingerprint: Equatable, Sendable {
 /// when the archive's own ledger listed it.
 struct BackupLedgerKnowledge: Equatable, Sendable {
     var present: Set<String> = []
+    /// Fingerprints present only because the Mac's library index holds them.
+    /// They are asked about again, because a file can leave the library.
+    var indexPresent: Set<String> = []
     var absent: Set<String> = []
+    /// True when the Mac's library index was complete at the last answer. A
+    /// fingerprint is "not backed up" only when this was true.
+    var indexComplete = false
     var checkedAtMs: Int64 = 0
 
-    mutating func record(asked: [String], present found: Set<String>, at ms: Int64) {
+    /// Record one answer from the Mac.
+    ///
+    /// `ledger` is the subset of `found` the upload ledger holds. A Mac that does
+    /// not say (nil) is treated as answering from the ledger alone. A
+    /// fingerprint that is not found is "absent" only when the library index
+    /// was complete, so an unfinished index never says "not backed up".
+    mutating func record(
+        asked: [String],
+        present found: Set<String>,
+        ledger: Set<String>? = nil,
+        indexComplete complete: Bool = true,
+        at ms: Int64
+    ) {
         for sha in asked {
             let key = sha.lowercased()
             if found.contains(key) {
+                let fromLedger = ledger?.contains(key) ?? true
+                let heldByLedger = present.contains(key) && !indexPresent.contains(key)
                 present.insert(key)
                 absent.remove(key)
-            } else if !present.contains(key) {
-                absent.insert(key)
+                if fromLedger || heldByLedger {
+                    indexPresent.remove(key)
+                } else {
+                    indexPresent.insert(key)
+                }
+            } else {
+                if indexPresent.contains(key) {
+                    present.remove(key)
+                    indexPresent.remove(key)
+                }
+                if !present.contains(key), complete {
+                    absent.insert(key)
+                }
             }
         }
+        indexComplete = complete
         checkedAtMs = ms
+    }
+}
+
+/// How far the Mac's read-only fingerprint index of the library has come.
+struct FingerprintProgress: Equatable, Sendable {
+    var total: Int = 0
+    var fingerprinted: Int = 0
+    var complete = false
+    var running = false
+    var indexBytes: Int64 = 0
+
+    var percent: Int {
+        if complete { return 100 }
+        guard total > 0 else { return 0 }
+        return min(99, fingerprinted * 100 / total)
+    }
+
+    init(total: Int = 0, fingerprinted: Int = 0, complete: Bool = false, running: Bool = false, indexBytes: Int64 = 0) {
+        self.total = total
+        self.fingerprinted = fingerprinted
+        self.complete = complete
+        self.running = running
+        self.indexBytes = indexBytes
+    }
+
+    init?(json object: [String: Any]?) {
+        guard let object, object["total"] != nil || object["complete"] != nil else { return nil }
+        total = (object["total"] as? NSNumber)?.intValue ?? 0
+        fingerprinted = (object["fingerprinted"] as? NSNumber)?.intValue ?? 0
+        complete = object["complete"] as? Bool ?? false
+        running = object["running"] as? Bool ?? false
+        indexBytes = (object["index_bytes"] as? NSNumber)?.int64Value ?? 0
+    }
+
+    /// For the phone: one plain line, only while the index is unfinished.
+    var phoneLine: String? {
+        complete ? nil : "Checking your library: \(percent)% fingerprinted"
+    }
+
+    /// For the Mac: progress while it runs, the size of the index when it is done.
+    var macLine: String {
+        if complete {
+            let size = ByteCountFormatter.string(fromByteCount: indexBytes, countStyle: .file)
+            return "Library fingerprinted: \(PhotoCountText.grouped(total)) files · index \(size)"
+        }
+        if total == 0 { return "Getting ready to check your library" }
+        let counts = "\(PhotoCountText.grouped(fingerprinted)) of \(PhotoCountText.grouped(total)) files"
+        return "Checking your library: \(percent)% fingerprinted · \(counts)\(running ? "" : " · paused")"
+    }
+}
+
+/// Reads the status file the Mac's library server keeps in the data folder.
+@MainActor
+final class FingerprintWatch: ObservableObject {
+    @Published private(set) var progress: FingerprintProgress?
+    private var task: Task<Void, Never>?
+
+    nonisolated static func read(directory: URL) -> FingerprintProgress? {
+        let file = directory.appendingPathComponent("fingerprints").appendingPathComponent("status.json")
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return FingerprintProgress(json: object)
+    }
+
+    /// Looks every few seconds. Nothing happens on a phone, which has no such file.
+    func start(directory: URL) {
+        guard task == nil else { return }
+        task = Task { [weak self] in
+            while !Task.isCancelled {
+                let value = await Task.detached(priority: .utility) { Self.read(directory: directory) }.value
+                if let self, value != self.progress { self.progress = value }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
     }
 }
 
@@ -122,7 +234,7 @@ enum BackupClassifier {
         var out: [String] = []
         for fingerprint in fingerprints.values {
             guard fingerprint.originalOnPhone, let sha = fingerprint.sha256?.lowercased(), sha.count == 64 else { continue }
-            if ledger.present.contains(sha) { continue }
+            if ledger.present.contains(sha), !(includeAbsent && ledger.indexPresent.contains(sha)) { continue }
             if !includeAbsent, ledger.absent.contains(sha) { continue }
             if seen.insert(sha).inserted { out.append(sha) }
         }
@@ -256,7 +368,9 @@ enum PhoneBackupStore {
             "v": 1,
             "checked_at_ms": ledger.checkedAtMs,
             "present": ledger.present.sorted(),
+            "index_present": ledger.indexPresent.sorted(),
             "absent": ledger.absent.sorted(),
+            "index_complete": ledger.indexComplete,
         ]
         let data = try JSONSerialization.data(withJSONObject: object)
         try data.write(to: directory.appendingPathComponent(ledgerFile), options: .atomic)
@@ -267,9 +381,13 @@ enum PhoneBackupStore {
         guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return BackupLedgerKnowledge() }
+        let complete = object["index_complete"] as? Bool ?? false
         return BackupLedgerKnowledge(
             present: Set((object["present"] as? [String]) ?? []),
-            absent: Set((object["absent"] as? [String]) ?? []),
+            indexPresent: Set((object["index_present"] as? [String]) ?? []),
+            // An answer given before the library index was complete cannot say "not backed up".
+            absent: complete ? Set((object["absent"] as? [String]) ?? []) : [],
+            indexComplete: complete,
             checkedAtMs: (object["checked_at_ms"] as? NSNumber)?.int64Value ?? 0
         )
     }
@@ -363,6 +481,8 @@ final class BackupBoard: ObservableObject {
     @Published private(set) var note = ""
     @Published private(set) var access: PhoneAccess = .unavailable
     @Published private(set) var showsBadges = false
+    /// The Mac's library index. Nil until the Mac has answered once.
+    @Published private(set) var index: FingerprintProgress?
     private(set) var revision = 0
 
     func badge(for photo: LibraryPhoto) -> BackupStatus? {
@@ -391,6 +511,10 @@ final class BackupBoard: ObservableObject {
         if value != access { access = value }
     }
 
+    func set(index value: FingerprintProgress?) {
+        if value != index { index = value }
+    }
+
     func set(showsBadges value: Bool) {
         if value != showsBadges { showsBadges = value }
     }
@@ -400,6 +524,7 @@ final class BackupBoard: ObservableObject {
         counts = BackupCounts()
         note = ""
         showsBadges = false
+        index = nil
         revision += 1
     }
 }

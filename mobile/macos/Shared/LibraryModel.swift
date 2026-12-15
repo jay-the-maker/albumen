@@ -19,6 +19,8 @@ final class LibraryModel: ObservableObject {
     private(set) var macBase = LibraryCatalogSnapshot.empty
     private var phonePhotos: [LibraryPhoto] = []
     let backup = BackupBoard()
+    /// The Mac's own fingerprint progress, read from the data folder. Empty on a phone.
+    let fingerprints = FingerprintWatch()
     @Published var backupFilter: BackupStatus?
     var requestPhoneAccess: (() -> Void)?
     var onMacShown: (() -> Void)?
@@ -2090,6 +2092,10 @@ final class LibraryModel: ObservableObject {
 
     func setBackupNote(_ text: String) {
         backup.set(note: text)
+    }
+
+    func setIndexProgress(_ progress: FingerprintProgress?) {
+        backup.set(index: progress)
     }
 
     private func macOnlyCount() -> Int {

@@ -82,6 +82,8 @@ pub struct LanOptions {
     pub max_connections: usize,
     /// A finished older catalog is walked again so videos, RAW, and 3D join it.
     pub media_pass: bool,
+    /// Build the read-only fingerprint index of the library in the background.
+    pub fingerprint: bool,
     /// `true` listens on 127.0.0.1. The desktop browser uses this.
     pub loopback: bool,
     /// Bearer accepted for this process only. Empty means the field is unused.
@@ -117,6 +119,10 @@ impl LanOptions {
                 .ok()
                 .map(|text| text.trim() != "0")
                 .unwrap_or(true),
+            fingerprint: std::env::var("ALBUMEN_FINGERPRINT")
+                .ok()
+                .map(|text| text.trim() != "0")
+                .unwrap_or(true),
             loopback: false,
             session_token: String::new(),
             browser: false,
@@ -133,6 +139,7 @@ impl LanOptions {
             max_pairing_codes: DEFAULT_CODES,
             max_connections: DEFAULT_CONNECTIONS,
             media_pass: false,
+            fingerprint: false,
             loopback: false,
             session_token: String::new(),
             browser: false,
@@ -159,6 +166,7 @@ pub fn start_browser(
         max_pairing_codes: DEFAULT_CODES,
         max_connections: DEFAULT_CONNECTIONS,
         media_pass: false,
+        fingerprint: false,
         loopback: true,
         session_token: session_token.to_string(),
         browser: true,
@@ -174,6 +182,7 @@ pub struct RunningLan {
     home: PathBuf,
     shutdown: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    fingerprint_thread: Option<JoinHandle<()>>,
     bonjour: Option<std::process::Child>,
 }
 
@@ -185,6 +194,9 @@ impl RunningLan {
             let _ = bonjour.wait();
         }
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.fingerprint_thread.take() {
             let _ = thread.join();
         }
         dest::remove_file_best_effort(&self.home.join(STATUS_FILE));
@@ -276,6 +288,18 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         let media_flag = Arc::clone(&shutdown);
         thread::spawn(move || media_pass_loop(library, home, media_flag));
     }
+    let fingerprint_thread = if options.fingerprint {
+        let library = library.to_path_buf();
+        let home = home.to_path_buf();
+        let progress = Arc::clone(&state.fingerprint);
+        let index_flag = Arc::clone(&shutdown);
+        Some(thread::spawn(move || {
+            let catalog = catalog_path(&home, &library);
+            crate::fingerprint::run_loop(&library, &home, &catalog, &progress, &index_flag);
+        }))
+    } else {
+        None
+    };
     let thread = thread::spawn(move || accept_loop(listener, state, flag));
     Ok(RunningLan {
         port,
@@ -284,6 +308,7 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         home: home.to_path_buf(),
         shutdown,
         thread: Some(thread),
+        fingerprint_thread,
         bonjour,
     })
 }
@@ -393,6 +418,10 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         smart_match_cache: Mutex::new(None),
         session_token: options.session_token.clone(),
         browser: options.browser,
+        fingerprint_db: crate::fingerprint::db_path(home, library),
+        fingerprint: Arc::new(crate::fingerprint::Progress::from_index(
+            &crate::fingerprint::db_path(home, library),
+        )),
         browse_cache: Mutex::new(BrowseCache::empty()),
         semantic_cache: Mutex::new(None),
     }))
@@ -439,6 +468,8 @@ struct State {
     smart_match_cache: Mutex<Option<(SmartMatchKey, Arc<Vec<u8>>)>>,
     session_token: String,
     browser: bool,
+    fingerprint_db: PathBuf,
+    fingerprint: Arc<crate::fingerprint::Progress>,
     browse_cache: Mutex<BrowseCache>,
     semantic_cache: Mutex<Option<(SemanticQueryKey, Arc<Vec<u8>>)>>,
 }
@@ -1042,6 +1073,7 @@ fn library_info(state: &State) -> Out {
             "scanning": scanning,
             "seen": view.seen,
             "complete": view.complete,
+            "fingerprints": state.fingerprint.snapshot(&state.fingerprint_db, &path),
             "host_id": crate::roles::local_device_id(&state.home),
         }),
     )
@@ -2320,12 +2352,31 @@ fn originals_check(body: &[u8], state: &State, caller: &Device) -> Out {
         })
         .unwrap_or_default();
     let known = receipt_hashes(&state.home);
-    let present: Vec<&str> = wanted
-        .iter()
-        .filter(|sha| known.contains(*sha))
-        .map(String::as_str)
-        .collect();
-    json_out(200, json!({"present": present}))
+    let indexed = crate::fingerprint::lookup(&state.fingerprint_db, &wanted);
+    let mut present: Vec<String> = Vec::new();
+    let mut sources = serde_json::Map::new();
+    for sha in &wanted {
+        let mut from: Vec<&str> = Vec::new();
+        if known.contains(sha) {
+            from.push("ledger");
+        }
+        if indexed.contains(sha) {
+            from.push("index");
+        }
+        if !from.is_empty() && !sources.contains_key(sha) {
+            present.push(sha.clone());
+            sources.insert(sha.clone(), json!(from));
+        }
+    }
+    let catalog = catalog_path(&state.home, &state.library);
+    json_out(
+        200,
+        json!({
+            "present": present,
+            "sources": sources,
+            "index": state.fingerprint.snapshot(&state.fingerprint_db, &catalog),
+        }),
+    )
 }
 
 fn receive_original(

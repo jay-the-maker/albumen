@@ -70,7 +70,7 @@ final class BackupStatusTests: XCTestCase {
         let prints = ["x": fp(sha), "y": fp(nil, onPhone: false), "z": fp(nil)]
         try PhoneBackupStore.saveFingerprints(prints, directory: dir)
         XCTAssertEqual(PhoneBackupStore.loadFingerprints(directory: dir), prints)
-        let ledger = BackupLedgerKnowledge(present: [sha], absent: [other], checkedAtMs: 9)
+        let ledger = BackupLedgerKnowledge(present: [sha], indexPresent: [sha], absent: [other], indexComplete: true, checkedAtMs: 9)
         try PhoneBackupStore.saveLedger(ledger, directory: dir)
         XCTAssertEqual(PhoneBackupStore.loadLedger(directory: dir), ledger)
         XCTAssertTrue(PhoneBackupStore.loadFingerprints(directory: dir.appendingPathComponent("none")).isEmpty)
@@ -139,5 +139,74 @@ final class BackupStatusTests: XCTestCase {
         XCTAssertEqual(board.counts.backedUp, 1)
         board.clear()
         XCTAssertNil(board.badge(for: phoneItem))
+    }
+
+    func testAnUnfinishedLibraryIndexNeverSaysNotBackedUp() {
+        var ledger = BackupLedgerKnowledge()
+        ledger.record(asked: [sha], present: [], indexComplete: false, at: 1)
+        XCTAssertTrue(ledger.absent.isEmpty)
+        XCTAssertEqual(BackupClassifier.status(fingerprint: fp(sha), ledger: ledger), .checking)
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: ["a": fp(sha)], ledger: ledger, includeAbsent: false), [sha])
+        ledger.record(asked: [sha], present: [], indexComplete: true, at: 2)
+        XCTAssertEqual(BackupClassifier.status(fingerprint: fp(sha), ledger: ledger), .onlyOnPhone)
+    }
+
+    func testALibraryIndexMatchIsBackedUpAndIsAskedAboutAgain() {
+        var ledger = BackupLedgerKnowledge()
+        ledger.record(asked: [sha], present: [sha], ledger: [], indexComplete: true, at: 1)
+        XCTAssertEqual(BackupClassifier.status(fingerprint: fp(sha), ledger: ledger), .backedUp)
+        XCTAssertTrue(ledger.indexPresent.contains(sha))
+        let prints = ["a": fp(sha)]
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: false), [])
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true), [sha])
+        ledger.record(asked: [sha], present: [], indexComplete: true, at: 2)
+        XCTAssertEqual(BackupClassifier.status(fingerprint: fp(sha), ledger: ledger), .onlyOnPhone, "a file that left the library is no longer a copy")
+    }
+
+    func testAnUploadLedgerAnswerStaysEvenWhenTheIndexLaterLosesIt() {
+        var ledger = BackupLedgerKnowledge()
+        ledger.record(asked: [sha], present: [sha], ledger: [sha], indexComplete: true, at: 1)
+        ledger.record(asked: [sha], present: [], indexComplete: true, at: 2)
+        XCTAssertEqual(BackupClassifier.status(fingerprint: fp(sha), ledger: ledger), .backedUp)
+        XCTAssertTrue(ledger.indexPresent.isEmpty)
+    }
+
+    func testAnOldAnswerThatPredatesAFinishedIndexIsNotTrustedForNotBackedUp() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("backup-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let old = ["v": 1, "checked_at_ms": 3, "present": [sha], "absent": [other]] as [String: Any]
+        try JSONSerialization.data(withJSONObject: old).write(to: dir.appendingPathComponent(PhoneBackupStore.ledgerFile))
+        let loaded = PhoneBackupStore.loadLedger(directory: dir)
+        XCTAssertEqual(loaded.present, [sha])
+        XCTAssertTrue(loaded.absent.isEmpty)
+        XCTAssertEqual(BackupClassifier.status(fingerprint: fp(other), ledger: loaded), .checking)
+    }
+
+    func testIndexProgressWordsForThePhoneAndTheMac() {
+        let object: [String: Any] = ["total": 344_585, "fingerprinted": 141_280, "complete": false, "running": true, "index_bytes": 1000]
+        let progress = FingerprintProgress(json: object)
+        XCTAssertEqual(progress?.percent, 41)
+        XCTAssertEqual(progress?.phoneLine, "Checking your library: 41% fingerprinted")
+        XCTAssertEqual(progress?.macLine, "Checking your library: 41% fingerprinted · 141,280 of 344,585 files")
+        let done = FingerprintProgress(total: 344_585, fingerprinted: 344_585, complete: true, running: false, indexBytes: 33_000_000)
+        XCTAssertNil(done.phoneLine)
+        XCTAssertEqual(done.percent, 100)
+        XCTAssertTrue(done.macLine.hasPrefix("Library fingerprinted: 344,585 files · index "), done.macLine)
+        XCTAssertEqual(FingerprintProgress(total: 10, fingerprinted: 10, complete: false).percent, 99, "100% is only for a finished index")
+        XCTAssertNil(FingerprintProgress(json: ["unrelated": 1]))
+    }
+
+    @MainActor
+    func testTheMacReadsTheStatusFileFromTheDataFolder() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("backup-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertNil(FingerprintWatch.read(directory: dir))
+        let folder = dir.appendingPathComponent("fingerprints")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let text = "{\"v\":1,\"total\":10,\"fingerprinted\":4,\"complete\":false,\"running\":true,\"index_bytes\":2048}"
+        try Data(text.utf8).write(to: folder.appendingPathComponent("status.json"))
+        let progress = FingerprintWatch.read(directory: dir)
+        XCTAssertEqual(progress, FingerprintProgress(total: 10, fingerprinted: 4, complete: false, running: true, indexBytes: 2048))
     }
 }

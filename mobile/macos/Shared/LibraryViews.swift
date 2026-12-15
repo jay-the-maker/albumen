@@ -129,6 +129,13 @@ struct LibraryScreen: View {
         }
         .background(AlbumenTheme.canvas)
         .preferredColorScheme(.dark)
+        .task {
+            #if os(macOS)
+            if let root = try? AlbumenDataFolder.root() {
+                model.fingerprints.start(directory: root)
+            }
+            #endif
+        }
         #if os(iOS)
         .fullScreenCover(isPresented: Binding(
             get: { model.viewer != nil },
@@ -497,6 +504,7 @@ struct LibraryScreen: View {
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
+                FingerprintStatusLine(watch: model.fingerprints)
                 if !model.sourceLabel.isEmpty {
                     Text(model.sourceLabel)
                         .font(.caption2)
@@ -1723,6 +1731,20 @@ struct PhotoTile: View {
     }
 }
 
+/// A small line on the Mac: how far the read-only fingerprint index of the library has come.
+struct FingerprintStatusLine: View {
+    @ObservedObject var watch: FingerprintWatch
+
+    var body: some View {
+        if let progress = watch.progress {
+            Text(progress.macLine)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 /// One badge per item. Colour is never the only signal: each status has its own symbol and its own words for VoiceOver.
 struct BackupBadge: View {
     @ObservedObject var board: BackupBoard
@@ -1791,6 +1813,12 @@ struct BackupSummaryBar: View {
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
+                if let line = board.index?.phoneLine {
+                    Text(line)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !board.note.isEmpty {
                     Text(board.note)
                         .font(.caption)

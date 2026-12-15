@@ -15,6 +15,7 @@ mod dedup;
 mod diag;
 mod events;
 pub mod faces;
+pub mod fingerprint;
 pub mod gate;
 pub mod geo;
 mod import;

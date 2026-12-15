@@ -2010,7 +2010,10 @@ fn lan_contract_fixtures_match_the_server() {
         &contract_json("originals-check.request.json").to_string(),
     );
     assert_eq!(check.status, 200, "{}", check.text());
-    assert_eq!(check.json(), contract_json("originals-check.response.json"));
+    let mut answer = check.json();
+    assert!(answer["index"]["complete"].is_boolean(), "{answer}");
+    answer.as_object_mut().unwrap().remove("index");
+    assert_eq!(answer, contract_json("originals-check.response.json"));
     assert_eq!(
         fs::read(library.join("keep.txt")).unwrap(),
         b"synthetic-library-file"
@@ -2201,3 +2204,119 @@ fn write_jpeg(path: &Path, color: [u8; 3]) {
         .unwrap();
     fs::write(path, bytes).unwrap();
 }
+
+
+#[test]
+fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
+    let library = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let archive = tempfile::tempdir().unwrap();
+    let indexed = b"synthetic photo already in the library".to_vec();
+    let uploaded = b"synthetic photo uploaded from a phone".to_vec();
+    let both = b"synthetic photo in both places".to_vec();
+    fs::create_dir_all(library.path().join("2019")).unwrap();
+    fs::write(library.path().join("2019/in-library.jpg"), &indexed).unwrap();
+    fs::write(library.path().join("2019/both.jpg"), &both).unwrap();
+    let key = albumen_mcp::library_scan::library_key(library.path());
+    let catalog = home.path().join("catalog").join(&key);
+    fs::create_dir_all(&catalog).unwrap();
+    fs::write(
+        catalog.join("photos.jsonl"),
+        concat!(
+            "{\"complete\":true,\"count\":2,\"v\":1}\n",
+            "{\"kind\":\"photo\",\"path\":\"2019/in-library.jpg\"}\n",
+            "{\"kind\":\"photo\",\"path\":\"2019/both.jpg\"}\n"
+        ),
+    )
+    .unwrap();
+    let receipts = home.path().join("receipts");
+    fs::create_dir_all(&receipts).unwrap();
+    fs::write(
+        receipts.join("originals.jsonl"),
+        format!(
+            "{{\"sha256\":\"{}\"}}\n{{\"sha256\":\"{}\"}}\n",
+            sha256_hex(&uploaded),
+            sha256_hex(&both)
+        ),
+    )
+    .unwrap();
+    let before = snapshot(library.path());
+
+    // A test machine can be busy; the real worker runs at background priority.
+    std::env::set_var("ALBUMEN_FINGERPRINT_NICE", "0");
+    let mut options = LanOptions::testing(vec![]);
+    options.fingerprint = true;
+    let server = albumen_mcp::lan::start(library.path(), home.path(), options).unwrap();
+    let fix = Fixture { library, home, server };
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = fs::read_to_string(fix.home.path().join("fingerprints").join("status.json")).unwrap_or_default();
+        if status.contains("\"complete\":true") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the index did not finish: {status}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let minted = mint(&fix);
+    let paired = pair_with(&fix, minted["token"].as_str().unwrap());
+    assert_eq!(paired.status, 200, "{}", paired.text());
+    let token = paired.json()["token"].as_str().unwrap().to_string();
+    let chosen = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({
+            "device_id": "this",
+            "roles": {"archive": true, "viewer": true, "source": false},
+            "archive_directory": archive.path().display().to_string()
+        })
+        .to_string(),
+    );
+    assert_eq!(chosen.status, 200, "{}", chosen.text());
+
+    let missing = sha256_hex(b"synthetic photo that exists nowhere");
+    let wanted = [
+        sha256_hex(&indexed),
+        sha256_hex(&uploaded),
+        sha256_hex(&both),
+        missing.clone(),
+        "not-a-fingerprint".to_string(),
+    ];
+    let check = post(
+        fix.server.port,
+        "/v1/originals/check",
+        Some(&token),
+        &json!({ "sha256": wanted }).to_string(),
+    );
+    assert_eq!(check.status, 200, "{}", check.text());
+    let answer = check.json();
+    let present: Vec<String> = answer["present"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(present, vec![wanted[0].clone(), wanted[1].clone(), wanted[2].clone()]);
+    assert_eq!(answer["sources"][&wanted[0]], json!(["index"]));
+    assert_eq!(answer["sources"][&wanted[1]], json!(["ledger"]));
+    assert_eq!(answer["sources"][&wanted[2]], json!(["ledger", "index"]));
+    assert!(answer["sources"].get(&missing).is_none());
+    assert_eq!(answer["index"]["complete"], json!(true));
+    assert_eq!(answer["index"]["fingerprinted"], json!(2));
+    assert_eq!(answer["index"]["total"], json!(2));
+    assert!(answer["index"]["index_bytes"].as_u64().unwrap() > 0);
+
+    let info = get(fix.server.port, "/v1/library", Some(&token));
+    assert_eq!(info.status, 200, "{}", info.text());
+    assert_eq!(info.json()["fingerprints"]["complete"], json!(true));
+
+    assert_eq!(snapshot(fix.library.path()), before, "the library is unchanged");
+    assert!(fix.home.path().join("fingerprints").is_dir());
+    assert!(
+        files_under(archive.path()).is_empty(),
+        "a check does not write to the archive"
+    );
+}
+

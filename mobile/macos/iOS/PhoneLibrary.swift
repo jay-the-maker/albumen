@@ -167,24 +167,35 @@ final class PhoneLibrary {
         }.value
     }
 
-    /// Asks the Mac's own ledger. The question is read only: a list of
-    /// fingerprints in, the ones the ledger holds out.
+    /// Asks the Mac which fingerprints its upload ledger or its library index
+    /// holds. The question is read only: fingerprints in, the ones it holds out.
     private func askLedger(includeAbsent: Bool, minimumGap: TimeInterval) async {
         guard let model, !asking, model.linkState == .online, let paired = model.pairedDevice else { return }
-        guard Date().timeIntervalSince(lastAsked) >= minimumGap else { return }
+        let indexDone = model.backup.index?.complete ?? false
+        let gap = indexDone ? minimumGap : max(minimumGap, 10)
+        guard Date().timeIntervalSince(lastAsked) >= gap else { return }
         let wanted = BackupClassifier.hashesToAsk(fingerprints: fingerprints, ledger: ledger, includeAbsent: includeAbsent)
-        guard !wanted.isEmpty else { return }
+        if wanted.isEmpty, indexDone { return }
         asking = true
         defer {
             asking = false
             lastAsked = Date()
         }
         var changed = false
-        for start in stride(from: 0, to: wanted.count, by: 500) {
-            let slice = Array(wanted[start..<min(start + 500, wanted.count)])
+        let slices: [[String]] = wanted.isEmpty
+            ? [[]]
+            : stride(from: 0, to: wanted.count, by: 500).map { Array(wanted[$0..<min($0 + 500, wanted.count)]) }
+        for slice in slices {
             switch await Self.ask(base: paired.baseURL, token: paired.token, hashes: slice) {
-            case let .answered(present):
-                ledger.record(asked: slice, present: present, at: Int64(Date().timeIntervalSince1970 * 1000))
+            case let .answered(answer):
+                model.setIndexProgress(answer.index)
+                ledger.record(
+                    asked: slice,
+                    present: answer.present,
+                    ledger: answer.ledger,
+                    indexComplete: answer.index?.complete ?? false,
+                    at: Int64(Date().timeIntervalSince1970 * 1000)
+                )
                 changed = true
                 model.setBackupNote("")
             case let .refused(note):
@@ -288,8 +299,15 @@ final class PhoneLibrary {
         return PhoneFingerprint(sha256: sha, bytes: digest.bytes, modifiedMs: modifiedMs, originalOnPhone: true)
     }
 
+    struct Answer: Sendable {
+        var present: Set<String>
+        /// The subset the upload ledger holds. Nil when the Mac does not say.
+        var ledger: Set<String>?
+        var index: FingerprintProgress?
+    }
+
     enum LedgerAnswer {
-        case answered(Set<String>)
+        case answered(Answer)
         case refused(String)
         case unreachable
     }
@@ -312,7 +330,15 @@ final class PhoneLibrary {
             guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rows = object["present"] as? [String]
             else { return .unreachable }
-            return .answered(Set(rows.map { $0.lowercased() }))
+            var ledgerHeld: Set<String>?
+            if let sources = object["sources"] as? [String: [String]] {
+                ledgerHeld = Set(sources.filter { $0.value.contains("ledger") }.keys.map { $0.lowercased() })
+            }
+            return .answered(Answer(
+                present: Set(rows.map { $0.lowercased() }),
+                ledger: ledgerHeld,
+                index: FingerprintProgress(json: object["index"] as? [String: Any])
+            ))
         case 403:
             return .refused("This iPhone is not a Source in Devices & Roles, so it cannot ask your Mac what is backed up.")
         default:
