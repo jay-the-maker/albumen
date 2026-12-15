@@ -394,7 +394,15 @@ pub fn format_report(report: &ArchiveReport) -> String {
         lines.push(format!("skipped {reason}: {count}"));
     }
     for (year, (files, bytes)) in &report.by_year {
-        lines.push(format!("year {year}: {files} files, {bytes} bytes"));
+        let undated = year == "undated";
+        if *bytes == 0 && !undated {
+            continue;
+        }
+        if undated && *files == 0 {
+            continue;
+        }
+        let label = if undated { "_undated" } else { year.as_str() };
+        lines.push(format!("year {label}: {files} files, {bytes} bytes"));
     }
     if let Some(rate) = &report.throughput_mib_s {
         lines.push(format!("throughput: {rate} MiB/s"));
@@ -1925,6 +1933,18 @@ mod tests {
         assert_eq!(parse_size("2K").unwrap(), 2048);
         assert_eq!(parse_size("1M").unwrap(), 1024 * 1024);
         assert!(parse_size("14.6T").unwrap() > parse_size("14T").unwrap());
+    }
+
+    #[test]
+    fn a_resume_report_keeps_undated_and_drops_empty_years() {
+        let mut report = ArchiveReport::new(false);
+        report.by_year.insert("2020".into(), (4, 0));
+        report.by_year.insert("undated".into(), (2, 0));
+        report.by_year.insert("2021".into(), (1, 40));
+        let text = format_report(&report);
+        assert!(!text.contains("year 2020:"));
+        assert!(text.contains("year _undated: 2 files, 0 bytes"));
+        assert!(text.contains("year 2021: 1 files, 40 bytes"));
     }
 
     #[test]
