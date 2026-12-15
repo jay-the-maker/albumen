@@ -202,6 +202,23 @@ fn default_preset_dedupes_keeps_both_names_and_skips_errata() {
         assert!(log.contains(reason), "{reason} missing from {log}");
     }
     assert!(!dest.join(".DS_Store").exists());
+    let lines = log.lines().count();
+    run(
+        &source,
+        &dest,
+        &data,
+        ArchiveRules::preset(Preset::Default),
+        &fixed,
+        &WideOpen,
+        None,
+    )
+    .unwrap();
+    let again = fs::read_to_string(dest.join("archive.jsonl")).unwrap();
+    assert_eq!(
+        again.lines().count(),
+        lines,
+        "skip lines stay one per source\n{again}"
+    );
 }
 
 #[test]

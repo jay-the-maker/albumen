@@ -557,7 +557,14 @@ pub fn run_archive(
         }
         report.seen += 1;
         if let Some(reason) = skip_reason(&file.item, &opts.rules) {
-            note_skip(&mut report, events, opts, &file.item.relative, reason)?;
+            note_skip(
+                &mut report,
+                events,
+                opts,
+                &mut journal,
+                &file.item.relative,
+                reason,
+            )?;
             continue;
         }
         let full = source.canonical().join(rel_path(&file.item.relative));
@@ -1218,6 +1225,7 @@ struct Journal {
     by_source: HashMap<String, Kept>,
     by_hash: HashMap<String, String>,
     manifest_paths: BTreeSet<String>,
+    skips: BTreeSet<(String, String)>,
 }
 
 fn load_journal(path: &Path) -> Result<Journal, IngestError> {
@@ -1225,7 +1233,9 @@ fn load_journal(path: &Path) -> Result<Journal, IngestError> {
         by_source: HashMap::new(),
         by_hash: HashMap::new(),
         manifest_paths: BTreeSet::new(),
+        skips: BTreeSet::new(),
     };
+    load_skips(&path.with_file_name(LOG), &mut journal.skips)?;
     if !path.exists() {
         return Ok(journal);
     }
@@ -1267,14 +1277,51 @@ fn load_journal(path: &Path) -> Result<Journal, IngestError> {
     Ok(journal)
 }
 
+fn load_skips(path: &Path, skips: &mut BTreeSet<(String, String)>) -> Result<(), IngestError> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path).map_err(|err| IngestError::io(path, err))?;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if value.get("action").and_then(Value::as_str) != Some("skipped") {
+            continue;
+        }
+        let Some(source) = value.get("source").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(reason) = value.get("reason").and_then(Value::as_str) else {
+            continue;
+        };
+        skips.insert((source.to_string(), reason.to_string()));
+    }
+    Ok(())
+}
+
 fn note_skip(
     report: &mut ArchiveReport,
     events: &mut dyn FnMut(ArchiveEvent),
     opts: &ArchiveOptions<'_>,
+    journal: &mut Journal,
     source: &str,
     reason: &str,
 ) -> Result<(), IngestError> {
     *report.skipped.entry(reason.to_string()).or_default() += 1;
+    if !journal
+        .skips
+        .insert((source.to_string(), reason.to_string()))
+    {
+        events(ArchiveEvent::Skipped {
+            source: source.to_string(),
+            reason: reason.to_string(),
+        });
+        return Ok(());
+    }
     let line = json!({
         "source": source,
         "action": "skipped",
