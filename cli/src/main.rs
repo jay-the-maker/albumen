@@ -742,6 +742,9 @@ fn archive_command(
             println!("duplicate {source} -> {stored} {sha256}");
         }
         albumen_ingest::ArchiveEvent::Stopped => println!("stopped"),
+        albumen_ingest::ArchiveEvent::Progress { mib_s, eta } => {
+            println!("throughput: {mib_s} MiB/s eta: {eta}");
+        }
     })?;
     println!("{}", format_report(&report));
     Ok(())

@@ -16,6 +16,7 @@
 //! The journal lives in Albumen's data folder, never in the source.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -375,6 +376,11 @@ pub enum ArchiveEvent {
         sha256: String,
     },
     Stopped,
+    /// Bytes copied so far against the dry-run total.
+    Progress {
+        mib_s: String,
+        eta: String,
+    },
 }
 
 /// Text summary for the CLI and a future backup screen.
@@ -412,6 +418,14 @@ pub fn format_report(report: &ArchiveReport) -> String {
     }
     if report.stopped {
         lines.push("stopped: run again with --resume".to_string());
+    }
+    if !report.dry_run {
+        if let Some(rate) = &report.throughput_mib_s {
+            lines.push(format!(
+                "summary: copied {} files, {} bytes, {rate} MiB/s",
+                report.copied, report.unique_bytes
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -554,6 +568,14 @@ pub fn run_archive(
     let planned = arrange(opts, &source, &items);
     let control = opts.control.cloned().unwrap_or_default();
     let pace = pace_ms();
+    let started = Instant::now();
+    let mut last_print = Instant::now() - Duration::from_secs(2);
+    let mut plan_bytes: u64 = planned
+        .iter()
+        .filter(|file| skip_reason(&file.item, &opts.rules).is_none())
+        .map(|file| file.item.len)
+        .sum();
+    let mut copied_bytes = 0u64;
     for file in planned {
         if !control.wait() {
             report.stopped = true;
@@ -580,12 +602,14 @@ pub fn run_archive(
         let sha_hex = to_hex(&sha);
         if let Some(kept) = journal.by_source.get(&file.item.relative) {
             if kept.sha256 == sha_hex && dest_has(&sink, &kept.stored, &sha_hex)? {
+                plan_bytes = plan_bytes.saturating_sub(file.item.len);
                 remember_year(&mut report, file.day, file.item.len, false);
                 continue;
             }
         }
         if opts.rules.dedupe == DedupeScope::Content {
             if let Some(kept) = journal.by_hash.get(&sha_hex) {
+                plan_bytes = plan_bytes.saturating_sub(file.item.len);
                 note_duplicate(&mut report, events, opts, &file, &sha_hex, kept)?;
                 continue;
             }
@@ -601,11 +625,38 @@ pub fn run_archive(
             if !journal.by_source.contains_key(&file.item.relative) {
                 record(&mut journal, &mut report, opts, &file, &kept, "stored")?;
             }
+            plan_bytes = plan_bytes.saturating_sub(file.item.len);
             remember_year(&mut report, file.day, file.item.len, false);
             continue;
         }
         ensure_space(opts, &sink, file.item.len)?;
-        place_new(&source, &sink, opts, &full, &stored_rel, &sha)?;
+        place_new(
+            &source,
+            &sink,
+            opts,
+            &full,
+            &stored_rel,
+            &sha,
+            &mut |file_done| {
+                note_progress(
+                    events,
+                    started,
+                    &mut last_print,
+                    copied_bytes + file_done,
+                    plan_bytes,
+                    false,
+                );
+            },
+        )?;
+        copied_bytes += file.item.len;
+        note_progress(
+            events,
+            started,
+            &mut last_print,
+            copied_bytes,
+            plan_bytes,
+            true,
+        );
         let kept = Kept {
             stored: stored_rel.clone(),
             sha256: sha_hex.clone(),
@@ -623,7 +674,37 @@ pub fn run_archive(
         });
     }
     publish_remote_manifests(opts, &sink)?;
+    if copied_bytes > 0 {
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let mib = (copied_bytes as f64 / elapsed) / (1024.0 * 1024.0);
+        report.throughput_mib_s = Some(format!("{mib:.2}"));
+        report.eta = Some(eta_text(
+            elapsed,
+            copied_bytes,
+            plan_bytes.max(copied_bytes),
+        ));
+    }
     Ok(report)
+}
+
+fn note_progress(
+    events: &mut dyn FnMut(ArchiveEvent),
+    started: Instant,
+    last_print: &mut Instant,
+    done: u64,
+    total: u64,
+    force: bool,
+) {
+    if done == 0 || (!force && last_print.elapsed() < Duration::from_secs(1)) {
+        return;
+    }
+    *last_print = Instant::now();
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let mib = (done as f64 / elapsed) / (1024.0 * 1024.0);
+    events(ArchiveEvent::Progress {
+        mib_s: format!("{mib:.2}"),
+        eta: eta_text(elapsed, done, total.max(done)),
+    });
 }
 
 fn run_throughput(opts: &ArchiveOptions<'_>, bytes: u64) -> Result<ArchiveReport, IngestError> {
@@ -656,6 +737,7 @@ fn run_throughput(opts: &ArchiveOptions<'_>, bytes: u64) -> Result<ArchiveReport
         &source,
         relative,
         &sha256_file(&source)?,
+        &mut |_| {},
     )?;
     let elapsed = started.elapsed().as_secs_f64().max(0.001);
     let mut report = ArchiveReport::new(false);
@@ -1055,9 +1137,11 @@ fn choose_name(
         if n > 0 {
             candidate = suffix_relative(relative, n, rules.collision);
         }
-        if journal.by_hash.get(sha_hex).is_some_and(|kept| {
-            collision_key(file_of(kept)) == collision_key(file_of(&candidate))
-        }) {
+        if journal
+            .by_hash
+            .get(sha_hex)
+            .is_some_and(|kept| collision_key(file_of(kept)) == collision_key(file_of(&candidate)))
+        {
             return Ok(candidate);
         }
         match name_state(sink, &candidate, sha_hex)? {
@@ -1211,21 +1295,28 @@ fn place_new(
     full: &Path,
     relative: &str,
     expected: &[u8; 32],
+    on_chunk: &mut dyn FnMut(u64),
 ) -> Result<(), IngestError> {
     match sink {
-        Sink::Dir(root) => copy_fs(source, full, &push_rel(root, relative), expected),
+        Sink::Dir(root) => copy_fs(source, full, &push_rel(root, relative), expected, on_chunk),
         Sink::S3(store) => {
             let staged = staged_source(opts, full, relative)?;
             let result = store.place(&staged, relative).map(|_| ());
             if staged != full {
                 let _ = dest::remove_file(&staged);
             }
+            if result.is_ok() {
+                on_chunk(std::fs::metadata(full).map(|meta| meta.len()).unwrap_or(0));
+            }
             result.map_err(explain)
         }
-        Sink::Smb(store) => store
-            .put_relative(full, relative)
-            .map(|_| ())
-            .map_err(explain),
+        Sink::Smb(store) => {
+            let result = store.put_relative(full, relative).map(|_| ());
+            if result.is_ok() {
+                on_chunk(std::fs::metadata(full).map(|meta| meta.len()).unwrap_or(0));
+            }
+            result.map_err(explain)
+        }
     }
 }
 
@@ -1249,7 +1340,7 @@ fn staged_source(
         let _ = dest::remove_file(&dest);
     }
     let root = SourceRoot::open(full.parent().unwrap_or(full))?;
-    copy_fs(&root, full, &dest, &sha256_file(full)?)?;
+    copy_fs(&root, full, &dest, &sha256_file(full)?, &mut |_| {})?;
     Ok(dest)
 }
 
@@ -1258,6 +1349,7 @@ fn copy_fs(
     full: &Path,
     dest: &Path,
     expected: &[u8; 32],
+    on_chunk: &mut dyn FnMut(u64),
 ) -> Result<(), IngestError> {
     let parent = dest.parent().unwrap_or(dest);
     dest::create_dir_all(parent).map_err(explain)?;
@@ -1270,7 +1362,14 @@ fn copy_fs(
     let mut input = source.open_read(full)?;
     let copy_result = (|| {
         let mut output = dest::open_new(&partial)?;
-        let written = copy_hashed(&mut input, &mut output, full, &partial)?;
+        let written = {
+            let mut tick = ChunkTick {
+                inner: &mut output,
+                written: 0,
+                on_chunk,
+            };
+            copy_hashed(&mut input, &mut tick, full, &partial)?
+        };
         if written != *expected {
             return Err(IngestError::checksum_mismatch(
                 name,
@@ -1870,6 +1969,25 @@ fn civil_from_days(mut z: i64) -> (i32, u32, u32) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if month <= 2 { y + 1 } else { y };
     (year as i32, month as u32, day as u32)
+}
+
+struct ChunkTick<'a, W> {
+    inner: &'a mut W,
+    written: u64,
+    on_chunk: &'a mut dyn FnMut(u64),
+}
+
+impl<W: Write> Write for ChunkTick<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.written += n as u64;
+        (self.on_chunk)(self.written);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn fresh_partial(filename: &str) -> Result<String, IngestError> {

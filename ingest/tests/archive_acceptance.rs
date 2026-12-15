@@ -177,10 +177,7 @@ fn default_preset_dedupes_keeps_both_names_and_skips_errata() {
     assert!(stored
         .iter()
         .any(|path| path.contains("2019/2019-01-02/IMG_E1234.HEIC")));
-    let cafe_lines = stored
-        .iter()
-        .filter(|path| path.contains("caf"))
-        .count();
+    let cafe_lines = stored.iter().filter(|path| path.contains("caf")).count();
     assert_eq!(cafe_lines, 2, "both Unicode forms are kept\n{manifest}");
     for line in manifest.lines() {
         let (hash, rel) = line.split_once("  ").unwrap();
@@ -397,7 +394,10 @@ fn chronoframe_preset_uses_categories_and_keeps_same_bytes_under_two_names() {
     assert!(!dest.join("2020/20200520/Other/clip.part").exists());
     assert!(!dest.join(".DS_Store").exists());
     let log = fs::read_to_string(dest.join("archive.jsonl")).unwrap();
-    assert!(log.contains("zero-byte") && log.contains("partial"), "{log}");
+    assert!(
+        log.contains("zero-byte") && log.contains("partial"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -427,7 +427,8 @@ fn collisions_ignore_case_and_unicode_form() {
     assert!(manifest.contains("SAME.jpg"), "{manifest}");
     assert!(manifest.contains("same_1.JPG"), "{manifest}");
     assert!(
-        manifest.contains(nfc) && (manifest.contains("cafe\u{0301}_1.jpg") || manifest.contains("caf\u{00e9}_1.jpg")),
+        manifest.contains(nfc)
+            && (manifest.contains("cafe\u{0301}_1.jpg") || manifest.contains("caf\u{00e9}_1.jpg")),
         "{manifest}"
     );
     let _ = nfd;
@@ -443,7 +444,7 @@ fn a_custom_layout_is_not_tied_to_one_preset() {
     write_at(&source, "IMG.JPG", &jpeg());
     let mut rules = ArchiveRules::preset(Preset::Default);
     rules.layout = "{YYYY}/{YYYYMMDD}".to_string();
-    run(
+    let report = run(
         &source,
         &dest,
         &data,
@@ -453,6 +454,9 @@ fn a_custom_layout_is_not_tied_to_one_preset() {
         None,
     )
     .unwrap();
+    assert!(report.throughput_mib_s.is_some(), "{report:?}");
+    let text = albumen_ingest::format_report(&report);
+    assert!(text.contains("summary: copied"), "{text}");
     assert!(dest.join("2020/20200520/IMG.JPG").is_file());
     assert!(!dest.join("2020/2020-05-20/IMG.JPG").exists());
 }
