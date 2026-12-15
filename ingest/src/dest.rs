@@ -251,6 +251,16 @@ fn sync_dir_windows(path: &Path) -> Result<(), IngestError> {
             note_dir_sync(DirSyncKind::Flush);
             Ok(())
         }
+        // An SMB share answers a directory flush with ERROR_INVALID_FUNCTION (1) or
+        // ERROR_NOT_SUPPORTED (50): the filesystem has no directory flush. File
+        // data is still synced with sync_all and renames use write-through.
+        Err(err) if matches!(err.raw_os_error(), Some(1) | Some(50)) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!("albumen: this destination has no directory flush ({err}); file data is still synced");
+            });
+            Ok(())
+        }
         Err(err) => {
             count(&DIR_SYNC_FAILED);
             Err(IngestError::io(path, err))

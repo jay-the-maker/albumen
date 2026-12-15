@@ -378,7 +378,7 @@ pub fn local_offset_seconds() -> Option<i32> {
     let mut info = TIME_ZONE_INFORMATION {
         Bias: 0,
         StandardName: [0; 32],
-        StandardDate: windows_sys::Win32::System::Time::SYSTEMTIME {
+        StandardDate: windows_sys::Win32::Foundation::SYSTEMTIME {
             wYear: 0,
             wMonth: 0,
             wDayOfWeek: 0,
@@ -390,7 +390,7 @@ pub fn local_offset_seconds() -> Option<i32> {
         },
         StandardBias: 0,
         DaylightName: [0; 32],
-        DaylightDate: windows_sys::Win32::System::Time::SYSTEMTIME {
+        DaylightDate: windows_sys::Win32::Foundation::SYSTEMTIME {
             wYear: 0,
             wMonth: 0,
             wDayOfWeek: 0,

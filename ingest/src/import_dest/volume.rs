@@ -128,9 +128,10 @@ fn device_id(meta: &fs::Metadata) -> Option<u64> {
 }
 
 #[cfg(windows)]
-fn device_id(meta: &fs::Metadata) -> Option<u64> {
-    use std::os::windows::fs::MetadataExt;
-    Some(u64::from(meta.volume_serial_number()))
+fn device_id(_meta: &fs::Metadata) -> Option<u64> {
+    // volume_serial_number is unstable (windows_by_handle) on stable Rust.
+    // The mount point and volume uuid still identify the volume.
+    None
 }
 
 #[cfg(not(any(unix, windows)))]
