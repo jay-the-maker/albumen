@@ -142,20 +142,8 @@ struct LibraryScreen: View {
         }
         #endif
         .safeAreaInset(edge: .top) {
-            if !model.connectionPill.isEmpty {
-                Button {
-                    model.showConnectionDetail = true
-                    model.refreshPreviewCacheSize()
-                } label: {
-                    Text(model.connectionPill)
-                        .font(.caption)
-                        .foregroundStyle(AlbumenTheme.ink)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(AlbumenTheme.line.opacity(0.85), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .padding(.top, 8)
+            if sizeClass != .compact, !model.connectionPill.isEmpty {
+                connectionBanner
             }
         }
         .sheet(isPresented: $model.showConnectionDetail) {
@@ -205,6 +193,11 @@ struct LibraryScreen: View {
         }
         #endif
         .task(id: model.catalogRevision) {
+            if model.detail == .summary {
+                mediaCounts = model.summaryMediaCounts
+                mediaMixed = model.summaryMediaMixed
+                return
+            }
             let photos = model.catalog.photos
             let found = await Task.detached(priority: .userInitiated) {
                 (MediaKind.counts(photos), MediaKind.isMixed(photos))
@@ -249,9 +242,30 @@ struct LibraryScreen: View {
         }
     }
 
+    /// The connection note. On a phone it sits under the title bar, so it never covers the toolbar.
+    private var connectionBanner: some View {
+        Button {
+            model.showConnectionDetail = true
+            model.refreshPreviewCacheSize()
+        } label: {
+            Text(model.connectionPill)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(AlbumenTheme.line.opacity(0.85), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+    }
+
     private var compactBody: some View {
         NavigationStack {
             VStack(spacing: 0) {
+                if !model.connectionPill.isEmpty {
+                    connectionBanner
+                }
                 Picker("Show", selection: Binding(
                     get: { model.section },
                     set: { value in
@@ -942,6 +956,16 @@ struct LibraryScreen: View {
         if showsEvents {
             EventGrid(
                 events: gridEvents,
+                content: LibraryContent.decide(
+                    itemCount: gridEvents.count,
+                    needsFullCatalog: false,
+                    detail: model.detail,
+                    loadPending: model.loadPending
+                ),
+                loadingText: LibraryContent.loadingText(libraryName: model.sourceLabel, photoCount: model.savedPhotoCount),
+                emptyText: model.pairedDevice != nil && model.linkState != .online
+                    ? "Your library will show here when your Mac is reachable."
+                    : "No events yet.",
                 thumbs: model.thumbs,
                 selected: selectedEvents,
                 open: { event in
@@ -1022,8 +1046,13 @@ struct LibraryScreen: View {
                     flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
                     previewOnlyIDs: Set(gridPhotos.filter { model.previewOnly($0) }.map(\.id)),
                     selected: selectedPhotos,
-                    emptyText: model.busy && gridPhotos.isEmpty
-                        ? "Loading photos…"
+                    emptyText: gridPhotos.isEmpty && LibraryContent.decide(
+                        itemCount: gridPhotos.count,
+                        needsFullCatalog: true,
+                        detail: model.detail,
+                        loadPending: model.loadPending || model.busy
+                    ) == .loading
+                        ? LibraryContent.loadingText(libraryName: model.sourceLabel, photoCount: model.savedPhotoCount)
                         : (mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet."),
                     setKeyPhoto: model.peopleFilter == nil ? nil : { photo in
                         if let id = model.peopleFilter?.id {
@@ -1405,6 +1434,9 @@ struct MediaShown {
 
 struct EventGrid: View {
     let events: [LibraryEvent]
+    var content: LibraryContent = .ready
+    var loadingText = "Loading your library…"
+    var emptyText = "No events yet."
     /// Passed through to each tile. The grid itself does not watch thumbnail
     /// updates, so a new preview does not diff the whole library.
     let thumbs: ThumbnailStore
@@ -1419,10 +1451,20 @@ struct EventGrid: View {
     var body: some View {
         ScrollView {
             if events.isEmpty {
-                Text("No events yet.")
-                    .foregroundStyle(AlbumenTheme.mute)
+                if content == .loading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(loadingText)
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
+                } else {
+                    Text(emptyText)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(24)
+                }
             } else {
                 LazyVGrid(columns: columns, spacing: 22) {
                     ForEach(events) { event in

@@ -108,6 +108,309 @@ enum LibrarySnapshotStore {
     }
 }
 
+/// How much of the library is on screen. A summary has every day with its
+/// cover photo and count. The full catalog has every photo.
+enum LibraryDetail: Equatable, Sendable {
+    case summary
+    case full
+}
+
+/// What a grid shows before it has anything to draw. A library that is still
+/// loading is never shown as an empty one.
+enum LibraryContent: Equatable {
+    case loading
+    case empty
+    case ready
+
+    static func decide(itemCount: Int, needsFullCatalog: Bool, detail: LibraryDetail, loadPending: Bool) -> LibraryContent {
+        let haveItems = itemCount > 0 && !(needsFullCatalog && detail == .summary)
+        if haveItems { return .ready }
+        if needsFullCatalog && detail == .summary { return .loading }
+        return loadPending ? .loading : .empty
+    }
+
+    static func loadingText(libraryName: String, photoCount: Int?) -> String {
+        guard let photoCount, photoCount > 0 else { return "Loading your library…" }
+        let name = libraryName.isEmpty ? "your library" : libraryName
+        return "Loading \(name)… \(PhotoCountText.line(photoCount))"
+    }
+}
+
+/// The days of the saved library with a cover photo and a count each. It is a
+/// small file next to the saved catalog, so Events can draw in a moment.
+struct SavedEventsSummary: Equatable, Sendable {
+    struct Row: Equatable, Sendable {
+        var day: String
+        var count: Int
+        var mixed: Bool
+        var coverID: String
+        var coverName: String
+        var coverKind: String
+    }
+
+    var libraryName: String
+    var photoCount: Int
+    var savedAtMs: Int64
+    var mediaCounts: [String: Int]
+    var mediaMixed: Bool
+    var rows: [Row]
+
+    static func make(libraryName: String, catalog: LibraryCatalogSnapshot) -> SavedEventsSummary {
+        let rows = catalog.events.compactMap { event -> Row? in
+            guard let cover = event.photos.first else { return nil }
+            return Row(
+                day: event.day,
+                count: event.summaryCount ?? event.photos.count,
+                mixed: event.summaryCount == nil ? MediaKind.isMixed(event.photos) : event.summaryMixed,
+                coverID: cover.id,
+                coverName: cover.name,
+                coverKind: cover.kind
+            )
+        }
+        return SavedEventsSummary(
+            libraryName: libraryName,
+            photoCount: catalog.photos.count,
+            savedAtMs: OfflineEditQueue.nowMs(),
+            mediaCounts: MediaKind.counts(catalog.photos),
+            mediaMixed: MediaKind.isMixed(catalog.photos),
+            rows: rows
+        )
+    }
+
+    func events() -> [LibraryEvent] {
+        var dates = CatalogDates()
+        return rows.map { row in
+            let cover = LibraryPhoto(
+                id: row.coverID,
+                name: row.coverName,
+                date: dates.date(for: row.day),
+                day: row.day,
+                fileURL: nil,
+                assetLocalID: nil,
+                kind: row.coverKind
+            )
+            return LibraryEvent(day: row.day, cover: cover, count: row.count, mixed: row.mixed)
+        }
+    }
+
+    /// Days and counts read straight from the saved catalog text, one pass over
+    /// the bytes with no photo built. A phone that saved only the full catalog
+    /// gets its summary this way once.
+    static func scan(catalog: String, libraryName: String, savedAtMs: Int64) -> SavedEventsSummary {
+        var text = catalog
+        text.makeContiguousUTF8()
+        return text.withUTF8 { scan(bytes: $0, libraryName: libraryName, savedAtMs: savedAtMs) }
+    }
+
+    private static let dayKey = Array("\"day\":\"".utf8)
+    private static let pathKey = Array("\"path\":\"".utf8)
+    private static let nameKey = Array("\"name\":\"".utf8)
+    private static let kindKey = Array("\"kind\":\"".utf8)
+    private static let typesKey = Array("\"media_types\":[".utf8)
+
+    private static func scan(bytes: UnsafeBufferPointer<UInt8>, libraryName: String, savedAtMs: Int64) -> SavedEventsSummary {
+        var rowsByDay: [String: Row] = [:]
+        var counts: [String: Int] = [:]
+        var mixedAll = false
+        var total = 0
+        guard let base = bytes.baseAddress else {
+            return SavedEventsSummary(libraryName: libraryName, photoCount: 0, savedAtMs: savedAtMs, mediaCounts: [:], mediaMixed: false, rows: [])
+        }
+        var at = 0
+        while at < bytes.count {
+            let length: Int
+            if let hit = memchr(base + at, 10, bytes.count - at) {
+                length = base.distance(to: hit.assumingMemoryBound(to: UInt8.self)) - at
+            } else {
+                length = bytes.count - at
+            }
+            defer { at += length + 1 }
+            guard length > 2 else { continue }
+            let line = UnsafeRawBufferPointer(start: base + at, count: length)
+            var escaped = false
+            let path = value(after: pathKey, in: line, escaped: &escaped)
+            if escaped {
+                guard let fields = CatalogFields.parse(String(decoding: line, as: UTF8.self)), !fields.path.isEmpty else { continue }
+                add(fields: fields, to: &rowsByDay, counts: &counts, mixedAll: &mixedAll, total: &total)
+                continue
+            }
+            guard let path, !path.isEmpty else { continue }
+            let day = value(after: dayKey, in: line, escaped: &escaped) ?? ""
+            let kind = value(after: kindKey, in: line, escaped: &escaped) ?? ""
+            if escaped {
+                guard let fields = CatalogFields.parse(String(decoding: line, as: UTF8.self)), !fields.path.isEmpty else { continue }
+                add(fields: fields, to: &rowsByDay, counts: &counts, mixedAll: &mixedAll, total: &total)
+                continue
+            }
+            total += 1
+            var name = ""
+            if kind.isEmpty || rowsByDay[day] == nil {
+                name = value(after: nameKey, in: line, escaped: &escaped) ?? ""
+                if name.isEmpty, let slash = path.lastIndex(of: "/") {
+                    name = String(path[path.index(after: slash)...])
+                } else if name.isEmpty {
+                    name = path
+                }
+            }
+            let resolvedKind = kind.isEmpty ? MediaKind.kind(forName: name) : kind
+            let mixed = resolvedKind != "photo"
+            if mixed { mixedAll = true }
+            if var row = rowsByDay[day] {
+                row.count += 1
+                row.mixed = row.mixed || mixed
+                rowsByDay[day] = row
+            } else {
+                rowsByDay[day] = Row(day: day, count: 1, mixed: mixed, coverID: path, coverName: name, coverKind: kind)
+            }
+            tally(types: line, into: &counts)
+        }
+        let days = rowsByDay.keys.sorted { LibraryCatalogBuilder.dayComesBefore($0, $1) }
+        return SavedEventsSummary(
+            libraryName: libraryName,
+            photoCount: total,
+            savedAtMs: savedAtMs,
+            mediaCounts: counts,
+            mediaMixed: mixedAll,
+            rows: days.compactMap { rowsByDay[$0] }
+        )
+    }
+
+    private static func add(
+        fields: CatalogFields,
+        to rows: inout [String: Row],
+        counts: inout [String: Int],
+        mixedAll: inout Bool,
+        total: inout Int
+    ) {
+        total += 1
+        let name = fields.name.isEmpty ? (fields.path.split(separator: "/").last.map(String.init) ?? fields.path) : fields.name
+        let kind = fields.kind.isEmpty ? MediaKind.kind(forName: name) : fields.kind
+        let mixed = kind != "photo"
+        if mixed { mixedAll = true }
+        if var row = rows[fields.day] {
+            row.count += 1
+            row.mixed = row.mixed || mixed
+            rows[fields.day] = row
+        } else {
+            rows[fields.day] = Row(day: fields.day, count: 1, mixed: mixed, coverID: fields.path, coverName: name, coverKind: fields.kind)
+        }
+        for tag in fields.mediaTypes where MediaKind.order.contains(tag) {
+            counts[tag, default: 0] += 1
+        }
+    }
+
+    private static func tally(types line: UnsafeRawBufferPointer, into counts: inout [String: Int]) {
+        guard let start = find(typesKey, in: line) else { return }
+        var index = start
+        while index < line.count, line[index] != UInt8(ascii: "]") {
+            if line[index] == UInt8(ascii: "\"") {
+                var end = index + 1
+                while end < line.count, line[end] != UInt8(ascii: "\"") { end += 1 }
+                if end < line.count {
+                    let tag = String(decoding: UnsafeRawBufferPointer(rebasing: line[(index + 1)..<end]), as: UTF8.self)
+                    if MediaKind.order.contains(tag) {
+                        counts[tag, default: 0] += 1
+                    }
+                }
+                index = end + 1
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    private static func find(_ needle: [UInt8], in line: UnsafeRawBufferPointer) -> Int? {
+        needle.withUnsafeBytes { key in
+            guard let base = line.baseAddress,
+                  let hit = memmem(base, line.count, key.baseAddress, key.count)
+            else { return nil }
+            return base.distance(to: UnsafeRawPointer(hit)) + key.count
+        }
+    }
+
+    /// The string after a key, or nil. Sets escaped when the value has a
+    /// backslash, so the caller reads that line with the full parser instead.
+    private static func value(after key: [UInt8], in line: UnsafeRawBufferPointer, escaped: inout Bool) -> String? {
+        guard let start = find(key, in: line) else { return nil }
+        var end = start
+        while end < line.count, line[end] != UInt8(ascii: "\"") {
+            if line[end] == UInt8(ascii: "\\") {
+                escaped = true
+                return nil
+            }
+            end += 1
+        }
+        guard end < line.count else { return nil }
+        return String(decoding: UnsafeRawBufferPointer(rebasing: line[start..<end]), as: UTF8.self)
+    }
+}
+
+enum SavedEventsStore {
+    static let fileName = "saved-events.json"
+
+    static func exists(directory: URL) -> Bool {
+        let path = directory.appendingPathComponent(fileName).path
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attributes[.size] as? NSNumber
+        else { return false }
+        return size.int64Value > 0
+    }
+
+    static func save(_ summary: SavedEventsSummary, directory: URL) throws {
+        let rows: [[Any]] = summary.rows.map { row in
+            [row.day, row.count, row.mixed ? 1 : 0, row.coverID, row.coverName, row.coverKind]
+        }
+        let object: [String: Any] = [
+            "v": 1,
+            "library_name": summary.libraryName,
+            "photo_count": summary.photoCount,
+            "saved_at_ms": summary.savedAtMs,
+            "media_counts": summary.mediaCounts,
+            "media_mixed": summary.mediaMixed,
+            "events": rows,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: object)
+        try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
+    }
+
+    static func load(directory: URL) -> SavedEventsSummary? {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = object["events"] as? [[Any]]
+        else { return nil }
+        let parsed = rows.compactMap { row -> SavedEventsSummary.Row? in
+            guard row.count >= 6,
+                  let day = row[0] as? String,
+                  let count = (row[1] as? NSNumber)?.intValue,
+                  let mixed = row[2] as? NSNumber,
+                  let id = row[3] as? String,
+                  let name = row[4] as? String,
+                  let kind = row[5] as? String
+            else { return nil }
+            return SavedEventsSummary.Row(day: day, count: count, mixed: mixed.intValue != 0, coverID: id, coverName: name, coverKind: kind)
+        }
+        guard !parsed.isEmpty else { return nil }
+        var counts: [String: Int] = [:]
+        for (key, value) in (object["media_counts"] as? [String: Any]) ?? [:] {
+            if let number = value as? NSNumber { counts[key] = number.intValue }
+        }
+        return SavedEventsSummary(
+            libraryName: object["library_name"] as? String ?? "",
+            photoCount: (object["photo_count"] as? NSNumber)?.intValue ?? parsed.reduce(0) { $0 + $1.count },
+            savedAtMs: (object["saved_at_ms"] as? NSNumber)?.int64Value ?? 0,
+            mediaCounts: counts,
+            mediaMixed: (object["media_mixed"] as? Bool) ?? false,
+            rows: parsed
+        )
+    }
+
+    static func remove(directory: URL) {
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(fileName))
+    }
+}
+
+
 /// What the phone decides at launch, before anything is drawn. It looks at two
 /// small things, the pairing file and the size of the saved library, and never
 /// waits on the network or parses the saved library.
@@ -167,10 +470,14 @@ struct PreparedSavedLibrary: @unchecked Sendable {
     }
 }
 
-/// Debug builds print how long each launch step took after the process started.
+/// Prints how long each launch step took after the process started, to stderr,
+/// when the ALBUMEN_LAUNCH_TRACE environment variable is set.
 enum LaunchTrace {
+    private static let enabled = ProcessInfo.processInfo.environment["ALBUMEN_LAUNCH_TRACE"] != nil
+
     static func mark(_ name: String) {
-        #if DEBUG && canImport(Darwin)
+        #if canImport(Darwin)
+        guard enabled else { return }
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]

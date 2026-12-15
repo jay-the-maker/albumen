@@ -26,6 +26,13 @@ final class LibraryModel: ObservableObject {
     @Published var connectionPill = ""
     @Published var showConnectionDetail = false
     @Published var linkState: LibraryPresence = .starting
+    /// Summary: every day with its cover and count. Full: every photo.
+    @Published private(set) var detail: LibraryDetail = .full
+    /// True from launch until a library, saved or from the Mac, has been read or has failed.
+    @Published private(set) var loadPending = false
+    @Published private(set) var savedPhotoCount: Int?
+    @Published private(set) var summaryMediaCounts: [String: Int] = [:]
+    @Published private(set) var summaryMediaMixed = false
     @Published var savedPreviewBytes = 0
     @Published var cachedOriginals: Set<String> = []
     @Published var viewingPaused = false
@@ -212,6 +219,7 @@ final class LibraryModel: ObservableObject {
 
     private func storeCatalog(_ snapshot: LibraryCatalogSnapshot) {
         catalog = snapshot
+        detail = .full
         catalogRevision += 1
         scheduleArrange()
         scheduleSmart()
@@ -298,6 +306,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func photos(on day: String) -> [LibraryPhoto] {
+        guard detail == .full else { return [] }
         if let event = events.first(where: { $0.id == day }) {
             return event.photos
         }
@@ -1029,7 +1038,7 @@ final class LibraryModel: ObservableObject {
         remoteGeneration += 1
         let generation = remoteGeneration
         browsingPhonePhotos = false
-        let keep = !catalog.photos.isEmpty
+        let keep = !catalog.photos.isEmpty || !catalog.events.isEmpty
         if paired.baseURL != pairedMac?.baseURL {
             remoteSeen = -1
         }
@@ -1081,27 +1090,33 @@ final class LibraryModel: ObservableObject {
                         showViewerOff()
                         return
                     case let .ready(data):
-                        let decoded = await Task.detached(priority: .userInitiated) { () -> (String, LibraryCatalogSnapshot) in
+                        let known = detail == .full && !catalog.photos.isEmpty ? latestCatalog : ""
+                        let decoded = await Task.detached(priority: .userInitiated) { () -> (String, LibraryCatalogSnapshot?) in
                             let text = String(data: data, encoding: .utf8) ?? ""
+                            if !known.isEmpty, SameText.bytes(text, known) {
+                                return (text, nil)
+                            }
                             return (text, LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text)))
                         }.value
                         guard generation == remoteGeneration else { return }
-                        let snapshot = decoded.1
-                        latestCatalog = decoded.0
-                        let previousDay = openDay
-                        let previousViewer = viewer
-                        storeCatalog(snapshot)
-                        if let previousDay, snapshot.byDay[previousDay] != nil || previousDay.hasPrefix("e") {
-                            openDay = previousDay
-                        } else {
-                            openDay = nil
+                        loadPending = false
+                        if let snapshot = decoded.1 {
+                            latestCatalog = decoded.0
+                            let previousDay = openDay
+                            let previousViewer = viewer
+                            storeCatalog(snapshot)
+                            if let previousDay, snapshot.byDay[previousDay] != nil || previousDay.hasPrefix("e") {
+                                openDay = previousDay
+                            } else {
+                                openDay = nil
+                            }
+                            if let previousViewer, snapshot.photos.contains(previousViewer) {
+                                viewer = previousViewer
+                            } else {
+                                viewer = nil
+                            }
+                            session.showCached(snapshot.photos.map(\.id))
                         }
-                        if let previousViewer, snapshot.photos.contains(previousViewer) {
-                            viewer = previousViewer
-                        } else {
-                            viewer = nil
-                        }
-                        session.showCached(snapshot.photos.map(\.id))
                     }
                 }
                 guard generation == remoteGeneration else { return }
@@ -1139,32 +1154,73 @@ final class LibraryModel: ObservableObject {
         pairedMac = paired
         thumbs.useRemote(base: paired.baseURL, token: paired.token, resetMemory: false)
         sourceLabel = paired.libraryName
-        if hasSavedLibrary {
-            busy = true
-            status = "Opening your saved library…"
-        }
+        loadPending = true
+        status = LibraryContent.loadingText(libraryName: paired.libraryName, photoCount: nil)
         bootReach(paired: true, hasCache: hasSavedLibrary)
     }
 
-    /// Reads and decodes the saved library off the main thread, then shows it
-    /// unless the Mac already answered with a fresher catalog.
+    /// Shows the saved days first, then the saved photos. Both are read off the
+    /// main thread. The days come from a small summary file, so Events can draw
+    /// almost at once. The photos follow unless the Mac answered first.
     func loadSavedLibrary() async {
         guard let root = try? AlbumenDataFolder.root() else { return }
-        let prepared = await Task.detached(priority: .userInitiated) {
-            PreparedSavedLibrary.load(directory: root)
+        let early = await Task.detached(priority: .userInitiated) { () -> (SavedEventsSummary?, SavedLibrarySnapshot?) in
+            if let summary = SavedEventsStore.load(directory: root) {
+                return (summary, nil)
+            }
+            guard let snapshot = LibrarySnapshotStore.load(directory: root) else { return (nil, nil) }
+            let summary = SavedEventsSummary.scan(
+                catalog: snapshot.catalog,
+                libraryName: snapshot.libraryName,
+                savedAtMs: snapshot.savedAtMs
+            )
+            try? SavedEventsStore.save(summary, directory: root)
+            return (summary, snapshot)
+        }.value
+        if let summary = early.0 {
+            showSummary(summary)
+            LaunchTrace.mark("events-drawn days=\(summary.rows.count) photos=\(summary.photoCount)")
+        }
+        if detail == .full, !catalog.photos.isEmpty { return }
+        let prepared = await Task.detached(priority: .userInitiated) { () -> PreparedSavedLibrary? in
+            if let snapshot = early.1 {
+                return PreparedSavedLibrary.prepare(snapshot)
+            }
+            return PreparedSavedLibrary.load(directory: root)
         }.value
         guard let prepared else {
-            if catalog.photos.isEmpty, linkState == .showingCache {
+            if detail == .full, catalog.photos.isEmpty, linkState == .showingCache {
                 bootReach(paired: pairedMac != nil, hasCache: false)
             }
+            loadPending = false
             if linkState != .connecting { busy = false }
             return
         }
         showSaved(prepared)
     }
 
+    func showSummary(_ summary: SavedEventsSummary) {
+        guard catalog.photos.isEmpty, catalog.events.isEmpty, linkState != .online else { return }
+        if !summary.libraryName.isEmpty {
+            sourceLabel = summary.libraryName
+        }
+        catalog = LibraryCatalogSnapshot(photos: [], events: summary.events(), byDay: [:])
+        catalogRevision += 1
+        detail = .summary
+        savedPhotoCount = summary.photoCount
+        summaryMediaCounts = summary.mediaCounts
+        summaryMediaMixed = summary.mediaMixed
+        busy = false
+        status = "\(PhotoCountText.line(summary.photoCount)) in \(sourceLabel). Loading photos…"
+        if linkState == .connecting {
+            linkState = .showingCache
+            connectionPill = ConnectionCopy.connecting
+        }
+    }
+
     func showSaved(_ prepared: PreparedSavedLibrary) {
         guard catalog.photos.isEmpty, linkState != .online, let paired = pairedMac else { return }
+        loadPending = false
         if latestCatalog.isEmpty {
             latestCatalog = prepared.catalogText
         }
@@ -1195,6 +1251,13 @@ final class LibraryModel: ObservableObject {
         status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
         scheduleArrange()
         refreshPreviewCacheSize()
+        if summaryMediaCounts.isEmpty, let root = try? AlbumenDataFolder.root() {
+            let full = catalog
+            let name = sourceLabel
+            Task.detached(priority: .utility) {
+                try? SavedEventsStore.save(SavedEventsSummary.make(libraryName: name, catalog: full), directory: root)
+            }
+        }
     }
 
     func retarget(baseURL: String) {
@@ -1978,6 +2041,7 @@ final class LibraryModel: ObservableObject {
 
     func disconnectMac() {
         remoteGeneration += 1
+        loadPending = false
         pairedMac = nil
         remoteSeen = -1
         latestCatalog = ""
@@ -2003,12 +2067,14 @@ final class LibraryModel: ObservableObject {
         session = LibrarySession(libraryPath: "")
         if let root = try? AlbumenDataFolder.root() {
             LibrarySnapshotStore.remove(directory: root)
+            SavedEventsStore.remove(directory: root)
             OfflineEditQueue.remove(directory: root)
         }
         status = "Choose a folder of photos. Albumen only reads it."
     }
 
     private func showViewerOff() {
+        loadPending = false
         busy = false
         macUnreachable = false
         macNeedsPairing = false
@@ -2017,12 +2083,13 @@ final class LibraryModel: ObservableObject {
     }
 
     private func noteUnreachable() {
+        loadPending = false
         busy = false
         macNeedsPairing = false
         viewingPaused = false
         let step = reach.unreachable()
         applyReach(step)
-        if catalog.photos.isEmpty {
+        if catalog.photos.isEmpty && catalog.events.isEmpty {
             status = ConnectionCopy.looking
         } else {
             status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: catalog.photos.count)
@@ -2030,6 +2097,7 @@ final class LibraryModel: ObservableObject {
     }
 
     private func noteNeedsPairing() {
+        loadPending = false
         busy = false
         macNeedsPairing = true
         viewingPaused = false
@@ -2039,6 +2107,7 @@ final class LibraryModel: ObservableObject {
 
     func show(assets: [LibraryPhoto], label: String) {
         remoteGeneration += 1
+        loadPending = false
         pairedMac = nil
         thumbs.clearRemote()
         macUnreachable = false
@@ -2296,7 +2365,12 @@ final class LibraryModel: ObservableObject {
         let current = pairedMac ?? paired
         let catalogText = latestCatalog
         let savedAtMs = OfflineEditQueue.nowMs()
+        let shown = catalog
         await Task.detached(priority: .utility) {
+            try? SavedEventsStore.save(
+                SavedEventsSummary.make(libraryName: current.libraryName, catalog: shown),
+                directory: root
+            )
             func text(_ data: Data?) -> String {
                 guard let data else { return "" }
                 return String(data: data, encoding: .utf8) ?? ""
@@ -2545,5 +2619,22 @@ final class PeopleIndexState: Sendable {
 
     func finish() async -> PeopleCatalog.Snapshot {
         await catalog.finish()
+    }
+}
+
+enum SameText {
+    /// Byte equality without Unicode normalization, so a 76 MB catalog compares in milliseconds.
+    static func bytes(_ left: String, _ right: String) -> Bool {
+        var a = left
+        var b = right
+        a.makeContiguousUTF8()
+        b.makeContiguousUTF8()
+        guard a.utf8.count == b.utf8.count else { return false }
+        return a.withUTF8 { x in
+            b.withUTF8 { y in
+                guard let px = x.baseAddress, let py = y.baseAddress else { return x.count == y.count }
+                return memcmp(px, py, x.count) == 0
+            }
+        }
     }
 }

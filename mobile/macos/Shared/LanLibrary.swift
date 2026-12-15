@@ -717,27 +717,62 @@ enum PairingFailureNote {
 /// are read from the Mac, and the photo folder is not a path on this phone.
 enum RemoteCatalog {
     static func photos(from jsonl: String) -> [LibraryPhoto] {
+        var text = jsonl
+        text.makeContiguousUTF8()
+        return text.withUTF8 { photos(in: $0) }
+    }
+
+    /// Splits the catalog at line breaks into one slice per core and decodes
+    /// the slices at the same time. Splitting walks bytes, never characters.
+    private static func photos(in bytes: UnsafeBufferPointer<UInt8>) -> [LibraryPhoto] {
+        let total = bytes.count
+        guard total > 0, let base = bytes.baseAddress else { return [] }
+        let slices = total < 256 * 1024 ? 1 : max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+        var bounds = [0]
+        for index in 1..<max(slices, 1) {
+            var at = max(total * index / slices, bounds[bounds.count - 1])
+            if let hit = memchr(base + at, 10, total - at) {
+                at = base.distance(to: hit.assumingMemoryBound(to: UInt8.self)) + 1
+            } else {
+                at = total
+            }
+            bounds.append(max(at, bounds[bounds.count - 1]))
+        }
+        bounds.append(total)
+        var parts = [[LibraryPhoto]](repeating: [], count: slices)
+        parts.withUnsafeMutableBufferPointer { out in
+            let results = out
+            DispatchQueue.concurrentPerform(iterations: slices) { slice in
+                results[slice] = photos(inSlice: bytes, from: bounds[slice], to: bounds[slice + 1])
+            }
+        }
+        var photos: [LibraryPhoto] = []
+        photos.reserveCapacity(parts.reduce(0) { $0 + $1.count })
+        for part in parts {
+            photos.append(contentsOf: part)
+        }
+        return photos
+    }
+
+    private static func photos(inSlice bytes: UnsafeBufferPointer<UInt8>, from start: Int, to end: Int) -> [LibraryPhoto] {
+        guard let base = bytes.baseAddress, start < end else { return [] }
         var dates = CatalogDates()
         var photos: [LibraryPhoto] = []
-        var reserved = false
-        var start = jsonl.startIndex
-        while start < jsonl.endIndex {
-            let end = jsonl[start...].firstIndex(of: "\n") ?? jsonl.endIndex
-            let line = jsonl[start..<end]
-            if end < jsonl.endIndex {
-                start = jsonl.index(after: end)
+        var at = start
+        while at < end {
+            let length: Int
+            if let hit = memchr(base + at, 10, end - at) {
+                length = base.distance(to: hit.assumingMemoryBound(to: UInt8.self)) - at
             } else {
-                start = end
+                length = end - at
             }
-            guard let fields = CatalogFields.parse(String(line)) else { continue }
-            if fields.path.isEmpty {
-                if !reserved, fields.count > 0 {
-                    photos.reserveCapacity(fields.count)
-                    reserved = true
+            if length > 0 {
+                let line = String(decoding: UnsafeBufferPointer(start: base + at, count: length), as: UTF8.self)
+                if let fields = CatalogFields.parse(line), !fields.path.isEmpty {
+                    photos.append(photo(from: fields, dates: &dates))
                 }
-                continue
             }
-            photos.append(photo(from: fields, dates: &dates))
+            at += length + 1
         }
         return photos
     }

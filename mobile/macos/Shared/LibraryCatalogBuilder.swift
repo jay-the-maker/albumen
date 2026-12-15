@@ -128,7 +128,7 @@ struct LibraryCatalogBuilder {
         days.insert(day, at: low)
     }
 
-    private static func dayComesBefore(_ left: String, _ right: String) -> Bool {
+    static func dayComesBefore(_ left: String, _ right: String) -> Bool {
         if left == right { return false }
         if left.isEmpty { return false }
         if right.isEmpty { return true }

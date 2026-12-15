@@ -65,6 +65,9 @@ struct LibraryEvent: Identifiable, Hashable, Sendable {
     let day: String
     let title: String
     let photos: [LibraryPhoto]
+    /// Set when only the cover photo is loaded. The tile shows the whole day's count.
+    var summaryCount: Int? = nil
+    var summaryMixed = false
 
     init(day: String, photos: [LibraryPhoto]) {
         let id = day.isEmpty ? "undated" : day
@@ -78,7 +81,20 @@ struct LibraryEvent: Identifiable, Hashable, Sendable {
         self.photos = photos
     }
 
+    /// A day known from the saved summary: the cover photo and the day's count.
+    init(day: String, cover: LibraryPhoto, count: Int, mixed: Bool) {
+        self.id = day.isEmpty ? "undated" : day
+        self.day = day
+        self.title = day.isEmpty ? "No date" : day
+        self.photos = [cover]
+        self.summaryCount = count
+        self.summaryMixed = mixed
+    }
+
     var countLabel: String {
-        PhotoCountText.line(photos.count, mixed: MediaKind.isMixed(photos))
+        if let summaryCount {
+            return PhotoCountText.line(summaryCount, mixed: summaryMixed)
+        }
+        return PhotoCountText.line(photos.count, mixed: MediaKind.isMixed(photos))
     }
 }
