@@ -81,3 +81,109 @@ Storage adapters beyond the local directory and the S3 API that exist now:
 - Synced Google Drive and Dropbox folders stay a `LocalStore` root. Albumen reads and copies that folder as a filesystem, so the stored file is the file in the folder.
 
 Each connector refuses to overwrite, preserves the filename and mtime, and reports done only after the SHA-256 check.
+
+## Linux and NAS
+
+A home NAS holds the library as a folder of ordinary files. The gates below are the checks for that folder, in order. A gate is Shipped when the pass condition is met on `main`. Work that exists only on `cursor/integration-2026-12-13` is on the integration branch, not yet merged. Nothing here is a date. The measures are reliability, fidelity, respect, and control.
+
+### LN0. Bit-exact dated tree
+
+Partial. Pass: every original is the camera bytes, in a plain dated folder such as `YYYY/YYYY-MM-DD/`, and that folder opens without Albumen.
+
+`copy_verify` stores the bytes it read and leaves the source unchanged (`ingest/src/store.rs`). The receiver keeps the camera filename and records the camera directory in a `.albumen.json` sidecar (`receive/src/store.rs`). `albumen export` keeps the relative paths of the library it copies (`ingest/src/export.rs`). `cli/tests/offline_restore.rs` reads that export with a cleared environment. The default import-destination layout `{YYYY}/{YYYY-MM-DD}` is on the integration branch, not yet merged (`ingest/src/import_dest/layout.rs`). The receiver library on that branch still stores by camera filename.
+
+### LN1. Edits in XMP sidecars
+
+Partial. Pass: a rating, a crop, or a caption Albumen records is an XMP sidecar beside the original, and the original bytes stay as they were.
+
+Existing `.xmp` and `.aae` sidecars are copied with the original (`ingest/src/discover.rs`). `albumen import-takeout --derive-xmp` writes a new XMP from Takeout JSON and leaves the original untouched (`ingest/src/takeout.rs`). The flag is off unless it is passed. A rating, flag, or favorite set in Albumen is stored in `notes.json` in the data folder (`mcp/src/notes.rs`).
+
+### LN2. Rebuildable index
+
+Shipped. Pass: deleting the index and opening the library again restores the file list and the metadata that lives in the files and sidecars.
+
+`LibraryIndex::open` lists the library through a read-only root. A missing index, or a file whose first line is not `albumen-index/1`, is built again from those directories (`ingest/src/index.rs`). Search reads capture date, camera, lens, GPS, keywords, and captions from the files and from XMP or AAE sidecars (`mcp/src/metadata.rs`). The saved index lives outside the library. A separate SHA-256 fingerprint index, a SQLite file in the data folder that stores no path and no file bytes, is on the integration branch, not yet merged (`mcp/src/fingerprint.rs`).
+
+### LN3. No database holds the only copy
+
+Partial. Pass: removing every database leaves the originals, their embedded metadata, and their sidecars readable.
+
+On `main` those bytes are the files. Search does not keep a catalog that replaces a caption or a GPS point (`docs/architecture.md`). An iCloud `Photos.sqlite` is opened `mode=ro&immutable=1` and is not the library (`ingest/src/photos_library.rs`). Ratings, flags, favorites, and album notes Albumen writes live in the data folder (`mcp/src/notes.rs`). The fingerprint SQLite on the integration branch holds hashes that can be computed again from the files. It is on the integration branch, not yet merged.
+
+### LN4. Manifest beside the files
+
+Partial. Pass: a SHA-256 manifest sits beside the files, and `sha256sum -c` on that manifest exits 0.
+
+`albumen export` writes `<destination>/ALBUMEN-MANIFEST.txt` (`cli/src/main.rs`). Each line is the SHA-256, the byte length, and the relative path, under a `# albumen-manifest-v1` header (`ingest/src/export.rs`). `albumen verify-manifest` checks that file. `sha256sum -c` reads a hash, then two spaces or a space and an asterisk, then the path. The export line carries the byte length as well, so that command does not check this manifest. `ingest/tests/real_corpus.rs` parses sha256sum lines from an external `sanitized.sha256`. Albumen does not write that form beside the library.
+
+### LN5. Scheduled scrub
+
+Roadmap. Pass: a schedule re-hashes every stored file, writes a report, and leaves a match in place. That report is the one the self-healing scrub-and-repair work reads.
+
+Neither tree has that schedule or that shared report. `albumen verify-manifest` checks an export when a person runs it. A checksum mismatch names both hashes (`ingest/src/export.rs`).
+
+### LN6. Headless receive image
+
+Roadmap. Pass: a headless `albumen-receive` image is published for `linux/amd64` and `linux/arm64`, and a compose file runs it.
+
+The Dockerfile builds `albumen-mcp` and starts `albumen-mcp --library /library` (`Dockerfile`). CI builds that image on `ubuntu-24.04` (`.github/workflows/ci.yml`). The publish workflow pushes `ghcr.io/jay-the-maker/albumen-mcp` (`.github/workflows/publish-mcp.yml`). Release archives include an `albumen-receive` binary for Linux `x86_64` and `aarch64` (`.github/workflows/macos-binaries.yml`). `albumen-receive --print-service` prints a systemd user unit and does not start it (`receive/src/service.rs`). `GET /albumen/destinations` and a destination upload are on the integration branch, not yet merged (`receive/src/webdav.rs`, `receive/src/destinations.rs`).
+
+### LN7. NAS application catalogs
+
+Roadmap. Pass: that same image installs from the application catalog on Unraid, on TrueNAS, and on Synology.
+
+No catalog package for those three is in either tree.
+
+### LN8. Low-memory board
+
+Roadmap. Pass: the headless image completes a verified receive on a low-memory Raspberry Pi.
+
+No board job and no memory budget for that receive are in either tree. Library memory stays constant as the file count grows (`docs/scale.md`). That bound is the library, and it is a separate check from this gate.
+
+### LN9. Snapshots on ZFS and Btrfs
+
+Partial. Pass: a library on ZFS and a library on Btrfs can be snapshotted, and each original in the snapshot matches the stored file. Albumen adds files and does not rewrite a stored original.
+
+New files are created and renamed in `ingest/src/dest.rs`. A source is opened read-only (`ingest/src/source.rs`). Neither tree runs a ZFS or Btrfs snapshot test.
+
+### LN10. Files Albumen did not write
+
+Shipped. Pass: after every command, a file Albumen did not create still has the same bytes, mtime, mode, and extended attributes.
+
+`SourceRoot` opens `O_RDONLY` and, on Linux, `O_NOATIME` when the kernel allows it (`ingest/src/source.rs`). Scan records drift and leaves the file (`ingest/src/scan.rs`). `cli/tests/source_readonly.rs` and `cli/tests/scan_source_untouched.rs` check the source. A destination that already holds different bytes is left in place (`ingest/src/local.rs`). `scripts/check-dest-writes.py` fails the CI job when production code writes outside `ingest/src/dest.rs` (`.github/workflows/ci.yml`). The integration branch also refuses a writable SQLite open outside `mcp/src/fingerprint.rs`. That extra check is on the integration branch, not yet merged.
+
+### LN11. Read-only mounts
+
+Partial. Pass: scan, search, and verify finish on a library mounted read-only, and the mount is unchanged.
+
+Commands open the library through `SourceRoot`. The test ladder runs them again after the tree is made unwritable (`docs/test-ladder.md`, `cli/tests/source_readonly.rs`). The MCP image mounts `/library` read-only, and `scripts/check-library-mount.sh` checks that create, modify, rename, and delete fail while the host bytes stay. That script reads the file with the shell. On the integration branch, not yet merged, a volume probe reads `/proc/self/mountinfo` and reports a mount whose option is `ro` (`ingest/src/import_dest/volume.rs`). Placement then refuses that destination.
+
+### LN12. Index an existing tree in place
+
+Shipped. Pass: pointing Albumen at an existing folder builds an index and does not copy those files.
+
+`albumen scan` hashes the folder and writes the manifest outside it (`ingest/src/scan.rs`, `cli/src/main.rs`). `LibraryIndex` lists that same folder (`ingest/src/index.rs`). On the integration branch, not yet merged, a dated tree can be recognized by reading directory names (`ingest/src/import_dest/layout.rs`), and an unmounted SMB share can be a destination through `RcloneStore::smb` (`ingest/src/rclone.rs`). A mounted share on `main` is a directory.
+
+### LN13. Duplicates by hash
+
+Shipped. Pass: a SHA-256 with more than one path is reported, and no file is removed.
+
+The `duplicates` tool groups provenance by SHA-256. With no index file it groups the provenance log in memory and writes nothing (`mcp/src/dedup.rs`, `mcp/src/tools.rs`). `dedup_refresh` rewrites `duplicates.json` in the data folder when apply is set, and does not unlink. `mcp/tests/dedup.rs` checks the sources and the stored files. A delete, remove, unlink, or move tool is refused (`mcp/src/gate.rs`). The receiver answers that the same bytes are already stored and leaves that file in place (`receive/src/store.rs`). On the integration branch, not yet merged, an opt-in `dedup_across_names` can skip storing a second copy of the same hash. It leaves the file that is already there (`ingest/src/import_dest/place.rs`).
+
+### LN14. No telemetry and no account
+
+Shipped. Pass: the library works with no account, and no command sends telemetry.
+
+There is no account (`DESIGN_PHILOSOPHY.md`, `docs/friction.md`). `cli/tests/offline_restore.rs` exports and runs `verify-manifest` with a cleared environment, and on Linux with `connect()` blocked. Diagnostics report `"telemetry": false` (`mcp/src/diag.rs`, `mcp/tests/diagnostics.rs`). The optional ONNX build calls `with_telemetry(false)` (`mcp/src/faces_onnx.rs`). `scripts/no-unexpected-egress.sh` fails a connection the command did not name.
+
+### LN15. CLI and readable logs
+
+Partial. Pass: every library action has a command, and the log is lines a person can read.
+
+`albumen` implements export, scan, import-takeout, import-icloud, family, receive hide and unhide, ledger, verify-manifest, platform-dirs, completions, and gui (`cli/src/main.rs`). `albumen-receive` is the listener. A stored camera file prints `camera-verify` with the protocol, the byte length, and the SHA-256 (`receive/src/store.rs`). Activity is JSON lines in `diagnostics/activity.jsonl` (`mcp/src/diag.rs`, `docs/diagnostics.md`). The duplicate report is an MCP tool and a page in `albumen gui` (`cli/tests/gui_duplicates.rs`). On the integration branch, not yet merged, `albumen browse` serves the library page on this computer (`cli/src/browse.rs`) and a LAN server listens for a paired phone (`mcp/src/lan.rs`).
+
+### LN16. An upgrade keeps the library
+
+Partial. Pass: a library from the previous release still verifies with the new binary, and a test fails when it does not.
+
+The library is the files. A saved index whose first line is not `albumen-index/1` is ignored and built again from the directories (`ingest/src/index.rs`). Neither tree has a test that opens a library written by an older binary and checks `verify-manifest`.
