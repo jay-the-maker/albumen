@@ -241,6 +241,56 @@ enum Command {
         #[arg(long)]
         open: bool,
     },
+    /// Copy a source tree into an archive layout.
+    ///
+    /// The source is opened read-only. The default layout is
+    /// `YYYY/YYYY-MM-DD/<original name>`. Identical bytes are stored once,
+    /// and every source path for that hash is logged. Dot-files, AppleDouble
+    /// names, zero-byte files, and partial files are skipped. `--dry-run`
+    /// only reads the source. `--resume` continues from the journal in the
+    /// data folder. `--preset chronoframe` selects the legacy dated category
+    /// layout.
+    Archive {
+        /// Folder of originals. Opened read-only.
+        #[arg(long)]
+        source: PathBuf,
+        /// Directory, mounted share, `s3://bucket/prefix`, or `smb://host/share`.
+        #[arg(long)]
+        dest: String,
+        /// Read the source and print counts. Writes nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Continue from the journal. Verified files are left in place.
+        #[arg(long)]
+        resume: bool,
+        /// `default` or `chronoframe`.
+        #[arg(long, default_value = "default")]
+        preset: String,
+        /// Directory pattern. The original file name is added after it.
+        #[arg(long)]
+        layout: Option<String>,
+        /// `content`, `same-name`, or `none`.
+        #[arg(long)]
+        dedupe: Option<String>,
+        /// `skip` or `copy`.
+        #[arg(long)]
+        zero_byte: Option<String>,
+        /// `albumen` (`name__2.ext`) or `chrono` (`name_1.ext`).
+        #[arg(long)]
+        collision: Option<String>,
+        /// Free space to leave on a directory destination. Default `1G`.
+        #[arg(long, default_value = "1G")]
+        reserve: String,
+        /// Journal directory. Refused inside the source. Default: the data folder.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Copy one generated stream of this size and print a rate.
+        #[arg(long)]
+        synthetic_size: Option<String>,
+        /// Extrapolate the measured rate to this size, such as `14.6T`.
+        #[arg(long)]
+        eta_for: Option<String>,
+    },
     /// Open the library in the browser on this computer.
     ///
     /// Listens on 127.0.0.1. A per-session token stays on this machine.
@@ -302,13 +352,14 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
             download,
             limit,
         } => {
-            let value = albumen_mcp::semantic::index(&library, download, limit, true).map_err(
-                |err| IngestError::Store {
-                    operation: "semantic",
-                    filename: library.display().to_string(),
-                    message: err,
-                },
-            )?;
+            let value =
+                albumen_mcp::semantic::index(&library, download, limit, true).map_err(|err| {
+                    IngestError::Store {
+                        operation: "semantic",
+                        filename: library.display().to_string(),
+                        message: err,
+                    }
+                })?;
             println!("visual index");
             println!(
                 "  model: {} {}",
@@ -327,19 +378,21 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
             limit,
             threshold,
         } => {
-            let value =
-                albumen_mcp::semantic::search(&library, &query, limit, threshold).map_err(|err| {
-                    IngestError::Store {
-                        operation: "semantic",
-                        filename: library.display().to_string(),
-                        message: err,
-                    }
-                })?;
+            let value = albumen_mcp::semantic::search(&library, &query, limit, threshold).map_err(
+                |err| IngestError::Store {
+                    operation: "semantic",
+                    filename: library.display().to_string(),
+                    message: err,
+                },
+            )?;
             let Some(rows) = value.get("matches").and_then(|matches| matches.as_array()) else {
                 return Ok(());
             };
             for row in rows {
-                let score = row.get("score").and_then(|score| score.as_f64()).unwrap_or(0.0);
+                let score = row
+                    .get("score")
+                    .and_then(|score| score.as_f64())
+                    .unwrap_or(0.0);
                 let path = row.get("path").and_then(|path| path.as_str()).unwrap_or("");
                 println!("{score:.6}\t{path}");
             }
@@ -563,7 +616,114 @@ fn run() -> Result<(), IngestError> {
             port,
             no_open,
         } => browse::run(library, port, !no_open),
+        Command::Archive {
+            source,
+            dest,
+            dry_run,
+            resume,
+            preset,
+            layout,
+            dedupe,
+            zero_byte,
+            collision,
+            reserve,
+            data_dir,
+            synthetic_size,
+            eta_for,
+        } => archive_command(
+            source,
+            dest,
+            dry_run,
+            resume,
+            preset,
+            layout,
+            dedupe,
+            zero_byte,
+            collision,
+            reserve,
+            data_dir,
+            synthetic_size,
+            eta_for,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn archive_command(
+    source: PathBuf,
+    dest: String,
+    dry_run: bool,
+    resume: bool,
+    preset: String,
+    layout: Option<String>,
+    dedupe: Option<String>,
+    zero_byte: Option<String>,
+    collision: Option<String>,
+    reserve: String,
+    data_dir: Option<PathBuf>,
+    synthetic_size: Option<String>,
+    eta_for: Option<String>,
+) -> Result<(), IngestError> {
+    use albumen_ingest::{
+        format_report, parse_size, run_archive, ArchiveOptions, ArchiveRules, MetadataDates,
+        Preset, VolumeFree,
+    };
+    let rules = ArchiveRules::preset(Preset::parse(&preset)?).apply_flags(
+        layout,
+        dedupe.as_deref(),
+        zero_byte.as_deref(),
+        collision.as_deref(),
+    )?;
+    let data_dir = if let Some(path) = data_dir {
+        path
+    } else if synthetic_size.is_some() {
+        std::env::temp_dir().join(format!("albumen-archive-{}", std::process::id()))
+    } else {
+        albumen_ingest::ledger::directory(&source).join("archive")
+    };
+    let dates = MetadataDates {
+        policy: rules.date_policy,
+    };
+    let space = VolumeFree;
+    let reserve_bytes = parse_size(&reserve)?;
+    let synthetic_bytes = synthetic_size.as_deref().map(parse_size).transpose()?;
+    let eta_for = eta_for.as_deref().map(parse_size).transpose()?;
+    let options = ArchiveOptions {
+        source: &source,
+        dest: &dest,
+        rules,
+        dry_run,
+        resume,
+        reserve_bytes,
+        data_dir: &data_dir,
+        dates: &dates,
+        space: &space,
+        control: None,
+        synthetic_bytes,
+        eta_for,
+    };
+    let report = run_archive(&options, &mut |event| match event {
+        albumen_ingest::ArchiveEvent::Skipped { source, reason } => {
+            println!("skipped {source} {reason}");
+        }
+        albumen_ingest::ArchiveEvent::Stored {
+            source,
+            stored,
+            sha256,
+        } => {
+            println!("stored {stored} from {source} {sha256}");
+        }
+        albumen_ingest::ArchiveEvent::Duplicate {
+            source,
+            stored,
+            sha256,
+        } => {
+            println!("duplicate {source} -> {stored} {sha256}");
+        }
+        albumen_ingest::ArchiveEvent::Stopped => println!("stopped"),
+    })?;
+    println!("{}", format_report(&report));
+    Ok(())
 }
 
 fn compare_import(

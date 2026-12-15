@@ -25,6 +25,7 @@ enum Token {
     DateCompact,
     Member,
     Device,
+    Category,
 }
 
 impl Token {
@@ -37,6 +38,7 @@ impl Token {
             "YYYYMMDD" => Self::DateCompact,
             "member" => Self::Member,
             "device" => Self::Device,
+            "category" => Self::Category,
             _ => return None,
         })
     }
@@ -148,10 +150,21 @@ pub fn render_layout(
     member: Option<&str>,
     device: Option<&str>,
 ) -> Result<PathBuf, ImportDestError> {
+    render_layout_with(template, day, member, device, None)
+}
+
+/// [`render_layout`] plus a `{category}` value such as `Photo` or `Video`.
+pub fn render_layout_with(
+    template: &str,
+    day: CivilDay,
+    member: Option<&str>,
+    device: Option<&str>,
+    category: Option<&str>,
+) -> Result<PathBuf, ImportDestError> {
     let parsed = LayoutTemplate::parse(template)?;
     let mut path = PathBuf::new();
     for segment in parsed.segments {
-        let Some(rendered) = render_segment(&segment, day, member, device)? else {
+        let Some(rendered) = render_segment(&segment, day, member, device, category)? else {
             continue;
         };
         if rendered.is_empty() || rendered == "." || rendered == ".." || rendered.contains('/') {
@@ -171,6 +184,7 @@ fn render_segment(
     day: CivilDay,
     member: Option<&str>,
     device: Option<&str>,
+    category: Option<&str>,
 ) -> Result<Option<String>, ImportDestError> {
     if segment.pieces.len() == 1 {
         if let Piece::Token(token) = segment.pieces[0] {
@@ -204,6 +218,13 @@ fn render_segment(
                     "{member} and {device} each stand as their own segment",
                 ));
             }
+            Piece::Token(Token::Category) => {
+                let Some(value) = category.map(str::trim).filter(|text| !text.is_empty()) else {
+                    return Err(rule("{category} needs a category"));
+                };
+                check_token_value(value)?;
+                out.push_str(value);
+            }
         }
     }
     Ok(Some(out))
@@ -235,7 +256,7 @@ impl RecognizedLayout {
     pub fn template(self) -> &'static str {
         match self {
             Self::YearDay => DEFAULT_LAYOUT,
-            Self::ChronoFrame => "{YYYY}/{YYYYMMDD}/{Photo|Video|Audio|Other}",
+            Self::ChronoFrame => "{YYYY}/{YYYYMMDD}/{category}",
         }
     }
 }
@@ -451,10 +472,7 @@ mod tests {
         let before = snapshot(&chrono);
         let found = detect_layout(&chrono).unwrap();
         assert_eq!(found, Some(RecognizedLayout::ChronoFrame));
-        assert_eq!(
-            found.unwrap().template(),
-            "{YYYY}/{YYYYMMDD}/{Photo|Video|Audio|Other}"
-        );
+        assert_eq!(found.unwrap().template(), "{YYYY}/{YYYYMMDD}/{category}");
         assert_eq!(snapshot(&chrono), before);
 
         let empty = tmp.path().join("empty");

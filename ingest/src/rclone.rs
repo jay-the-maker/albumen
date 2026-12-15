@@ -170,6 +170,134 @@ impl RcloneStore {
         })
     }
 
+    /// Append a relative prefix under this remote. The prefix comes from the
+    /// destination URL. Credentials stay out of `label`.
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        let prefix = prefix.trim_matches('/');
+        if prefix.is_empty() {
+            return self;
+        }
+        self.root = format!("{}{prefix}/", self.root);
+        let label = self.label.trim_end_matches('/');
+        self.label = format!("{label}/{prefix}");
+        self
+    }
+
+    /// Copy `source` to `relative`, which may contain `/`.
+    ///
+    /// The stored name is the last component of `relative`. A suffix chosen
+    /// for a collision can differ from the source basename. An existing
+    /// object is left in place. The bytes are read back and checked.
+    pub fn put_relative(
+        &self,
+        source: &Path,
+        relative: &str,
+    ) -> Result<VerifiedObject, IngestError> {
+        crate::export::check_relative(relative)?;
+        if !source.is_file() {
+            return Err(IngestError::NotAFile(source.to_path_buf()));
+        }
+        let base = relative.rsplit('/').next().unwrap_or(relative);
+        check_filename(base)?;
+        if self.remote_exists(relative)? {
+            return Err(IngestError::AlreadyExists {
+                filename: relative.to_string(),
+                destination: format!("{}{relative}", self.label),
+            });
+        }
+        let digest = sha256_hex(source)?;
+        let mtime = mtime_of(source)?;
+        let nanos = to_unix_nanos_string(mtime);
+        let data = self.remote(relative);
+        let verify_rel = verify_relative(relative);
+        let verify = self.remote(&verify_rel);
+        if let Err(err) = self.copy_to(path_arg(source)?, &data, base) {
+            let _ = self.delete_remote(&data, base);
+            return Err(err);
+        }
+        let record = format!("{nanos}\n{digest}\n");
+        if let Err(err) = self.write_text(&verify, &record, base) {
+            let _ = self.delete_remote(&data, base);
+            let _ = self.delete_remote(&verify, base);
+            return Err(err);
+        }
+        let read_back = match self.cat(&verify, base) {
+            Ok(text) => text,
+            Err(err) => {
+                let _ = self.delete_remote(&data, base);
+                let _ = self.delete_remote(&verify, base);
+                return Err(err);
+            }
+        };
+        if read_back != record {
+            let _ = self.delete_remote(&data, base);
+            let _ = self.delete_remote(&verify, base);
+            return Err(IngestError::store(
+                "verify record",
+                base,
+                "the mtime record read back did not match what was written",
+            ));
+        }
+        let downloaded = temp_path(base);
+        let guard = TempPath {
+            path: downloaded.clone(),
+            armed: true,
+        };
+        if let Err(err) = self.copy_to(&data, path_arg(&downloaded)?, base) {
+            let _ = self.delete_remote(&data, base);
+            let _ = self.delete_remote(&verify, base);
+            return Err(err);
+        }
+        let actual_digest = match sha256_hex(&downloaded) {
+            Ok(hash) => hash,
+            Err(err) => {
+                let _ = self.delete_remote(&data, base);
+                let _ = self.delete_remote(&verify, base);
+                return Err(err);
+            }
+        };
+        drop(guard);
+        if actual_digest != digest {
+            let removed = self.delete_remote(&data, base).is_ok()
+                && self.delete_remote(&verify, base).is_ok();
+            return Err(IngestError::checksum_mismatch(
+                base,
+                digest,
+                actual_digest,
+                data,
+                removed,
+            ));
+        }
+        let byte_len = fs::metadata(source)
+            .map_err(|err| IngestError::io(source, err))?
+            .len();
+        Ok(VerifiedObject {
+            filename: relative.to_string(),
+            sha256: digest,
+            byte_len,
+            mtime,
+            sha256_verify_ms: 0,
+        })
+    }
+
+    pub fn exists_relative(&self, relative: &str) -> Result<bool, IngestError> {
+        self.remote_exists(relative)
+    }
+
+    fn remote_exists(&self, relative: &str) -> Result<bool, IngestError> {
+        let output = self.run(&["lsf".into(), self.remote(relative)])?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_missing(&stderr) {
+                return Ok(false);
+            }
+            return Err(self.fail("lsf", relative, &output));
+        }
+        Ok(!String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .all(|line| line.trim().is_empty()))
+    }
+
     /// Backblaze B2 through rclone's `b2` backend.
     pub fn b2(
         bin: impl Into<PathBuf>,
@@ -569,6 +697,13 @@ fn parse_hex32(value: &str) -> Result<[u8; 32], String> {
             .map_err(|_| format!("invalid sha256 {value}"))?;
     }
     Ok(out)
+}
+
+fn verify_relative(relative: &str) -> String {
+    match relative.rsplit_once('/') {
+        Some((parent, name)) => format!("{parent}/.{name}{VERIFY_SUFFIX}"),
+        None => format!(".{relative}{VERIFY_SUFFIX}"),
+    }
 }
 
 fn is_missing(stderr: &str) -> bool {

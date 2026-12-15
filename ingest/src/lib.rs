@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+mod archive;
 mod archive_receive;
 mod checksum;
 mod copy_profile;
@@ -36,6 +37,11 @@ mod source;
 mod store;
 mod takeout;
 
+pub use archive::{
+    format_report, parse_size, run_archive, ArchiveControl, ArchiveEvent, ArchiveOptions,
+    ArchiveReport, ArchiveRules, CollisionStyle, DatePolicy, DateProbe, DedupeScope, FixedDates,
+    FreeSpace, MetadataDates, Preset, VolumeFree, ZeroByte,
+};
 pub use archive_receive::{
     place_staged, stage_upload, PlaceError, PlaceStatus, PlacedOriginal, StageError, StagedUpload,
 };

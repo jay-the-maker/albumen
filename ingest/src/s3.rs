@@ -27,9 +27,11 @@ const SHA_META: &str = "albumen-sha256";
 
 /// Connection settings for an S3-compatible store.
 ///
-/// `endpoint` is required so tests can point at MinIO. Credentials are dummy
-/// values in CI; this crate does not ship secrets.
-#[derive(Debug, Clone)]
+/// `endpoint` is required so a caller can point at any S3-compatible server.
+/// Credentials come from the caller (environment variables at the edge). Debug
+/// output redacts them. An endpoint that embeds userinfo is refused so a
+/// secret in the URL cannot land in an error.
+#[derive(Clone)]
 pub struct S3Config {
     pub endpoint: String,
     pub bucket: String,
@@ -37,6 +39,20 @@ pub struct S3Config {
     pub access_key: String,
     pub secret_key: String,
     pub prefix: String,
+}
+
+impl std::fmt::Debug for S3Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("S3Config")
+            .field("endpoint", &endpoint_for_display(&self.endpoint))
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("access_key", &"<redacted>")
+            .field("secret_key", &"<redacted>")
+            .finish()
+    }
 }
 
 impl S3Config {
@@ -85,6 +101,13 @@ impl std::fmt::Debug for S3Store {
 
 impl S3Store {
     pub fn connect(config: S3Config) -> Result<Self, IngestError> {
+        if endpoint_embeds_credentials(&config.endpoint) {
+            return Err(IngestError::store(
+                "connect",
+                "s3",
+                "endpoint must not embed credentials; pass the access key and secret as environment variables",
+            ));
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(s3_worker_threads())
             .enable_all()
@@ -128,6 +151,12 @@ impl S3Store {
     }
 
     async fn ensure_bucket(&self) -> Result<(), IngestError> {
+        // A bucket that is already there is ready. Creating it again is only
+        // for a fresh test server. A key that can write objects and cannot
+        // create buckets still proceeds when the bucket exists.
+        if self.bucket_head_ok().await {
+            return Ok(());
+        }
         match self
             .client
             .create_bucket()
@@ -137,12 +166,26 @@ impl S3Store {
         {
             Ok(_) => Ok(()),
             Err(err) if sdk_already_exists(&err) => Ok(()),
-            Err(err) => Err(IngestError::store(
-                "create bucket",
-                &self.bucket,
-                format!("{err}; endpoint {}", self.endpoint),
-            )),
+            Err(err) => {
+                if self.bucket_head_ok().await {
+                    return Ok(());
+                }
+                Err(IngestError::store(
+                    "create bucket",
+                    &self.bucket,
+                    format!("{err}; endpoint {}", endpoint_for_display(&self.endpoint)),
+                ))
+            }
         }
+    }
+
+    async fn bucket_head_ok(&self) -> bool {
+        self.client
+            .head_bucket()
+            .bucket(&self.bucket)
+            .send()
+            .await
+            .is_ok()
     }
 }
 
@@ -254,7 +297,11 @@ impl S3Store {
             let body = ByteStream::from_path(source)
                 .await
                 .map_err(|err| IngestError::store("read", &display, err))?;
-            self.client
+            // If-None-Match: * stores the object only when the key is absent.
+            // A race that finds an existing object returns AlreadyExists and
+            // leaves that object in place.
+            let put = self
+                .client
                 .put_object()
                 .bucket(&self.bucket)
                 .key(&key)
@@ -262,10 +309,19 @@ impl S3Store {
                 .content_type("application/octet-stream")
                 .metadata(MTIME_META, &mtime_string)
                 .metadata(SHA_META, &expected_hex)
+                .if_none_match("*")
                 .body(body)
                 .send()
-                .await
-                .map_err(|err| IngestError::store("put", &display, err))?;
+                .await;
+            if let Err(err) = put {
+                if sdk_precondition(&err) {
+                    return Err(IngestError::AlreadyExists {
+                        filename: display.clone(),
+                        destination: self.destination(&key),
+                    });
+                }
+                return Err(IngestError::store("put", &display, err));
+            }
 
             let head = self
                 .client
@@ -543,6 +599,29 @@ fn sdk_missing(err: &impl std::fmt::Debug) -> bool {
     text.contains("NotFound") || text.contains("NoSuchKey") || text.contains("404")
 }
 
+fn sdk_precondition(err: &impl std::fmt::Debug) -> bool {
+    format!("{err:?}").contains("PreconditionFailed")
+}
+
+fn endpoint_embeds_credentials(endpoint: &str) -> bool {
+    let rest = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint);
+    rest.split(['/', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .contains('@')
+}
+
+fn endpoint_for_display(endpoint: &str) -> String {
+    if endpoint_embeds_credentials(endpoint) {
+        "<redacted>".to_string()
+    } else {
+        endpoint.to_string()
+    }
+}
+
 fn parse_hex32(value: &str, filename: &str) -> Result<[u8; 32], IngestError> {
     if value.len() != 64 || !value.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return Err(IngestError::store(
@@ -592,5 +671,52 @@ impl Drop for TempFile {
         if self.armed {
             let _ = dest::remove_file(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_config() -> S3Config {
+        S3Config {
+            endpoint: "http://127.0.0.1:9".to_string(),
+            bucket: "albumen-test".to_string(),
+            region: "us-east-1".to_string(),
+            access_key: "access-value-12345678".to_string(),
+            secret_key: "secret-value-12345678".to_string(),
+            prefix: String::new(),
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_credentials() {
+        let mut embedded = sample_config();
+        embedded.endpoint =
+            "http://access-value-12345678:secret-value-12345678@127.0.0.1:9".to_string();
+        for config in [sample_config(), embedded] {
+            let text = format!("{config:?}");
+            assert!(!text.contains("access-value-12345678"), "{text}");
+            assert!(!text.contains("secret-value-12345678"), "{text}");
+            assert!(text.contains("<redacted>"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_with_userinfo_is_refused_without_echoing_it() {
+        let mut config = sample_config();
+        config.endpoint =
+            "http://access-value-12345678:secret-value-12345678@127.0.0.1:9".to_string();
+        let err = S3Store::connect(config).unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains("secret-value-12345678"), "{text}");
+        assert!(!text.contains("access-value-12345678"), "{text}");
+        assert!(text.contains("must not embed credentials"), "{text}");
+    }
+
+    #[test]
+    fn a_precondition_failure_names_an_existing_object() {
+        assert!(sdk_precondition(&"PreconditionFailed"));
+        assert!(!sdk_precondition(&"NoSuchKey"));
     }
 }
