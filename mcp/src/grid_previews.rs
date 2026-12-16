@@ -178,12 +178,12 @@ impl Store {
         let conn = self.conn();
         let mut known = HashMap::new();
         for table in ["grid", "skipped"] {
-            let Ok(mut stmt) = conn.prepare(&format!("SELECT path, src_mtime FROM {table}"))
-            else {
+            let Ok(mut stmt) = conn.prepare(&format!("SELECT path, src_mtime FROM {table}")) else {
                 continue;
             };
-            let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
-            else {
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) else {
                 continue;
             };
             for row in rows.flatten() {
@@ -330,11 +330,14 @@ impl Store {
             let Ok(mut stmt) = conn.prepare("SELECT path, hash FROM grid") else {
                 return 0;
             };
-            let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            else {
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) else {
                 return 0;
             };
-            rows.flatten().filter(|(path, _)| !live.contains(path)).collect()
+            rows.flatten()
+                .filter(|(path, _)| !live.contains(path))
+                .collect()
         };
         for (path, hash) in &stale {
             let still_used = {
@@ -446,9 +449,25 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// One frame or one rendering of a file this build cannot decode, made by a
+/// tool already on the computer, as JPEG bytes. The original is only read.
+pub(crate) fn render_frame(
+    file: &Path,
+    relative: &str,
+    scratch: &Path,
+    id: u64,
+) -> Option<Result<Vec<u8>, String>> {
+    Some(render_external(file, relative, scratch, id)?.map(|(bytes, _, _)| bytes))
+}
+
 /// Makes a preview with a tool the computer already has. The original is only
 /// read. Returns None when this computer has no way to decode it.
-fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Option<Result<(Vec<u8>, u32, u32), String>> {
+fn render_external(
+    file: &Path,
+    relative: &str,
+    scratch: &Path,
+    id: u64,
+) -> Option<Result<(Vec<u8>, u32, u32), String>> {
     let ext = extension(relative);
     let out = scratch.join(format!("{id}.jpg"));
     let edge = GRID_EDGE.to_string();
@@ -456,7 +475,16 @@ fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Opti
     let made = if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         let sips = find_tool("sips")?;
         Command::new(sips)
-            .args(["-Z", &edge, "-s", "format", "jpeg", "-s", "formatOptions", &quality])
+            .args([
+                "-Z",
+                &edge,
+                "-s",
+                "format",
+                "jpeg",
+                "-s",
+                "formatOptions",
+                &quality,
+            ])
             .arg(file)
             .arg("--out")
             .arg(&out)
@@ -467,7 +495,8 @@ fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Opti
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let ffmpeg = find_tool("ffmpeg");
         let ffmpeg_ok = ffmpeg.is_some_and(|ffmpeg| {
-            let filter = format!("scale='if(gt(iw,ih),{GRID_EDGE},-2)':'if(gt(iw,ih),-2,{GRID_EDGE})'");
+            let filter =
+                format!("scale='if(gt(iw,ih),{GRID_EDGE},-2)':'if(gt(iw,ih),-2,{GRID_EDGE})'");
             ["1", "0"].iter().any(|start| {
                 Command::new(&ffmpeg)
                     .args(["-nostdin", "-v", "error", "-y", "-ss", start, "-i"])
@@ -500,7 +529,14 @@ fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Opti
     Some(Ok((bytes, width, height)))
 }
 
-fn quicklook_video(file: &Path, scratch: &Path, id: u64, out: &Path, edge: &str, quality: &str) -> bool {
+fn quicklook_video(
+    file: &Path,
+    scratch: &Path,
+    id: u64,
+    out: &Path,
+    edge: &str,
+    quality: &str,
+) -> bool {
     let (Some(qlmanage), Some(sips)) = (find_tool("qlmanage"), find_tool("sips")) else {
         return false;
     };
@@ -557,7 +593,10 @@ fn catalog_rows(catalog: &Path) -> (Vec<Job>, HashSet<String>, bool) {
             continue;
         };
         if index == 0 && value.get("path").is_none() {
-            complete = value.get("complete").and_then(Value::as_bool).unwrap_or(false);
+            complete = value
+                .get("complete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             continue;
         }
         let Some(path) = value.get("path").and_then(Value::as_str) else {
@@ -588,7 +627,9 @@ fn build_one(
     for part in job.path.split('/') {
         path.push(part);
     }
-    let meta = root.metadata_nofollow(&path).map_err(|err| err.to_string())?;
+    let meta = root
+        .metadata_nofollow(&path)
+        .map_err(|err| err.to_string())?;
     if !meta.is_file() {
         return Err("not a file".to_string());
     }
@@ -731,7 +772,14 @@ pub fn run_loop(library: &Path, home: &Path, catalog: &Path, shutdown: &AtomicBo
             sleep(30);
             continue;
         }
-        match run_pass(library, home, catalog, builder_threads(), shutdown, &progress) {
+        match run_pass(
+            library,
+            home,
+            catalog,
+            builder_threads(),
+            shutdown,
+            &progress,
+        ) {
             Ok(status) => {
                 eprintln!(
                     "albumen previews: {} of {} ready, {} skipped",
@@ -850,7 +898,9 @@ mod tests {
             noisy.push(bytes);
         }
         for (index, bytes) in noisy.iter().enumerate() {
-            store.put(&format!("n/{index}.jpg"), 1, bytes, 900, 900).unwrap();
+            store
+                .put(&format!("n/{index}.jpg"), 1, bytes, 900, 900)
+                .unwrap();
         }
         let (body, cursor, done) = store.pack(0, MAX_PACK_ITEMS);
         assert!(body.len() <= MAX_PACK_BYTES + noisy[0].len() + 512);
@@ -896,14 +946,22 @@ mod tests {
         for index in 0..3u8 {
             let rel = format!("2026/a/{index}.jpg");
             std::fs::write(library.join(&rel), jpeg(300, 200, index)).unwrap();
-            lines.push(json!({"path": rel, "mtime": 100 + index as i64, "kind":"photo"}).to_string());
+            lines.push(
+                json!({"path": rel, "mtime": 100 + index as i64, "kind":"photo"}).to_string(),
+            );
         }
         lines.push(json!({"path": "2026/a/notes.txt", "mtime": 1, "kind":"other"}).to_string());
         std::fs::write(library.join("2026/a/notes.txt"), b"hello").unwrap();
         let catalog = home.join("photos.jsonl");
-        std::fs::write(&catalog, lines.join("
-") + "
-").unwrap();
+        std::fs::write(
+            &catalog,
+            lines.join(
+                "
+",
+            ) + "
+",
+        )
+        .unwrap();
         let before = std::fs::read(library.join("2026/a/0.jpg")).unwrap();
         let stop = AtomicBool::new(false);
         let progress = Progress::default();

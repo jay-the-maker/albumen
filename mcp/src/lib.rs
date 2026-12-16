@@ -42,6 +42,7 @@ pub mod semantic;
 pub mod sidecars;
 mod smart;
 pub mod thumbnail;
+pub mod thumb_backfill;
 pub mod tools;
 mod vision_album;
 

@@ -1,0 +1,170 @@
+{
+  "note": "Shared by ingest/src/cache_policy.rs and mobile/macos/Shared/ThumbCachePolicy.swift. Defaults: share 25%, floor 2 GiB, ceiling 50% of capacity, reserve max(5% of capacity, 4 GiB).",
+  "plan": [
+    {
+      "name": "1 TB phone, 600 GB free: whole library kept",
+      "capacity": 1000000000000,
+      "free": 600000000000,
+      "cache_used": 0,
+      "user_bytes": null,
+      "level_bytes": [
+        650000000,
+        6400000000,
+        96000000000
+      ],
+      "budget": 150000000000,
+      "whole_levels": 3,
+      "by_use_budget": 46950000000
+    },
+    {
+      "name": "1 TB Mac, 80 GB free: swatch and small whole, grid by use",
+      "capacity": 1000000000000,
+      "free": 80000000000,
+      "cache_used": 0,
+      "user_bytes": null,
+      "level_bytes": [
+        650000000,
+        6400000000,
+        96000000000
+      ],
+      "budget": 20000000000,
+      "whole_levels": 2,
+      "by_use_budget": 12950000000
+    },
+    {
+      "name": "cache already holding 100 GB counts as available",
+      "capacity": 1000000000000,
+      "free": 20000000000,
+      "cache_used": 100000000000,
+      "user_bytes": null,
+      "level_bytes": [
+        650000000,
+        6400000000,
+        96000000000
+      ],
+      "budget": 30000000000,
+      "whole_levels": 2,
+      "by_use_budget": 22950000000
+    },
+    {
+      "name": "nearly full 64 GB phone keeps the reserve free",
+      "capacity": 64000000000,
+      "free": 3000000000,
+      "cache_used": 0,
+      "user_bytes": null,
+      "level_bytes": [
+        650000000,
+        6400000000,
+        96000000000
+      ],
+      "budget": 0,
+      "whole_levels": 0,
+      "by_use_budget": 0
+    },
+    {
+      "name": "user picked 10 GB",
+      "capacity": 1000000000000,
+      "free": 600000000000,
+      "cache_used": 0,
+      "user_bytes": 10000000000,
+      "level_bytes": [
+        650000000,
+        6400000000,
+        96000000000
+      ],
+      "budget": 10000000000,
+      "whole_levels": 2,
+      "by_use_budget": 2950000000
+    }
+  ],
+  "evict": [
+    {
+      "name": "frequency beats recency; pinned stays",
+      "now": 1000,
+      "half_life": 100,
+      "budget": 20,
+      "shards": [
+        {
+          "id": 1,
+          "bytes": 10,
+          "score": 4,
+          "last_used": 1000,
+          "pinned": false
+        },
+        {
+          "id": 2,
+          "bytes": 10,
+          "score": 8,
+          "last_used": 800,
+          "pinned": false
+        },
+        {
+          "id": 3,
+          "bytes": 10,
+          "score": 1,
+          "last_used": 1000,
+          "pinned": false
+        },
+        {
+          "id": 4,
+          "bytes": 10,
+          "score": 0.5,
+          "last_used": 1000,
+          "pinned": true
+        }
+      ],
+      "evicted": [
+        3,
+        2
+      ]
+    },
+    {
+      "name": "fits: nothing evicted",
+      "now": 1000,
+      "half_life": 100,
+      "budget": 40,
+      "shards": [
+        {
+          "id": 1,
+          "bytes": 10,
+          "score": 4,
+          "last_used": 1000,
+          "pinned": false
+        },
+        {
+          "id": 2,
+          "bytes": 30,
+          "score": 1,
+          "last_used": 0,
+          "pinned": false
+        }
+      ],
+      "evicted": []
+    },
+    {
+      "name": "an old heavy-use shard ages out below a fresh one",
+      "now": 10000,
+      "half_life": 1000,
+      "budget": 10,
+      "shards": [
+        {
+          "id": 7,
+          "bytes": 10,
+          "score": 100,
+          "last_used": 0,
+          "pinned": false
+        },
+        {
+          "id": 8,
+          "bytes": 10,
+          "score": 1,
+          "last_used": 10000,
+          "pinned": false
+        }
+      ],
+      "evicted": [
+        7
+      ]
+    }
+  ]
+}

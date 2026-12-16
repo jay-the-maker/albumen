@@ -192,10 +192,16 @@ fn render_segment(
     for piece in &segment.pieces {
         match piece {
             Piece::Literal(text) => out.push_str(text),
-            Piece::Token(Token::Year) => out.push_str(&format!("{:04}", day.year)),
+            Piece::Token(Token::Year) => {
+                out.push_str(&crate::day_layout::year_name(day.year as i64))
+            }
             Piece::Token(Token::Month) => out.push_str(&format!("{:02}", day.month)),
             Piece::Token(Token::Day) => out.push_str(&format!("{:02}", day.day)),
-            Piece::Token(Token::Date) => out.push_str(&day.format()),
+            Piece::Token(Token::Date) => out.push_str(&crate::day_layout::date_name(
+                day.year as i64,
+                day.month,
+                day.day,
+            )),
             Piece::Token(Token::DateCompact) => {
                 out.push_str(&format!("{:04}{:02}{:02}", day.year, day.month, day.day));
             }

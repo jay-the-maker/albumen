@@ -10,8 +10,11 @@
 #![forbid(unsafe_code)]
 
 mod archive_receive;
+pub mod browse_shape;
+pub mod cache_policy;
 mod checksum;
 mod copy_profile;
+pub mod day_layout;
 pub mod dest;
 mod discover;
 mod error;
@@ -31,10 +34,12 @@ mod photos_library;
 mod platform;
 mod rclone;
 mod s3;
+pub mod scale_settings;
 mod scan;
 mod source;
 mod store;
 mod takeout;
+pub mod thumbpack;
 
 pub use archive_receive::{
     place_staged, stage_upload, PlaceError, PlaceStatus, PlacedOriginal, StageError, StagedUpload,
