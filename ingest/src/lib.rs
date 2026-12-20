@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod archive;
+pub mod archive_config;
 mod archive_receive;
 pub mod browse_shape;
 pub mod cache_policy;
@@ -42,6 +43,12 @@ mod store;
 mod takeout;
 pub mod thumbpack;
 
+pub use archive_config::{
+    archive_config_path, build_selection_from_flags, default_archive_config_dir,
+    format_archive_config, list_archive_configs, load_archive_config, save_archive_config,
+    validate_archive_name, ArchiveLocationConfig, ArchiveSelection, ArchiveSelector,
+    DEFAULT_ARCHIVE_LAYOUT, DEFAULT_ARCHIVE_RESERVE_BYTES,
+};
 pub use archive::{
     format_report, parse_size, run_archive, ArchiveControl, ArchiveEvent, ArchiveOptions,
     ArchiveReport, ArchiveRules, CollisionStyle, DatePolicy, DateProbe, DedupeScope, FixedDates,

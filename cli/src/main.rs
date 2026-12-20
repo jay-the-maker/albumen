@@ -1,146 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
-
-//! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
-//! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, `albumen family`,
-//! `albumen compare-import`, and `albumen browse`.
-//!
-//! Export is `copy_verify` across a library. It does not modify sources and
-//! it does not overwrite a destination that differs. Without `--apply` or
-//! `--execute` it prints the plan and writes nothing. Takeout and iCloud
-//! import read the download or library and copy into a directory you choose.
-//! Scan only reads the source and writes a JSONL manifest outside that tree.
-
-// IngestError is the library's error. The CLI prints it; it does not reshape it.
-#![allow(clippy::result_large_err)]
-
-use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-
-use albumen_ingest::{
-    dest, export_tree, import_icloud, import_takeout_with, parse_manifest, plan_icloud,
-    plan_takeout, platform_dirs, scan_tree, verify_scan_manifest, verify_tree, walk_sorted,
-    write_manifest, DirectoryTree, ExportDest, IngestError, ManifestEntry, S3Config, S3Store,
-    SourceRoot, WalkControl,
-};
-use clap::{CommandFactory, Parser, Subcommand};
-use clap_complete::Shell;
-
-mod browse;
-mod family;
-mod gui;
-mod receive;
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "albumen",
-    version,
-    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, a read-only import comparison, and a browser for the library on this computer. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing. browse listens on 127.0.0.1."
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Copy the library and sidecars to a directory or s3://bucket/prefix.
-    ///
-    /// Without `--apply` or `--execute`, print the plan and write nothing.
-    Export {
-        /// Library root. Files under it are not modified.
-        #[arg(long)]
-        from: PathBuf,
-        /// Destination directory, or s3://bucket/prefix.
-        #[arg(long)]
-        to: String,
-        /// SHA-256 manifest to write. Defaults to <to>/ALBUMEN-MANIFEST.txt for a directory.
-        #[arg(long)]
-        manifest: Option<PathBuf>,
-        /// Copy the files. Without this or `--execute`, print the plan and write nothing.
-        #[arg(long)]
-        apply: bool,
-        /// Same as `--apply`.
-        #[arg(long)]
-        execute: bool,
-    },
-    /// Print the platform config and data directories. Creates nothing.
-    ///
-    /// Linux uses XDG, macOS uses ~/Library/Application Support, and Windows
-    /// uses the roaming Known Folder. These paths are not used unless you
-    /// pass them to another command.
-    PlatformDirs,
-    /// Read a library and write a JSONL manifest outside it.
-    ///
-    /// The source is opened read-only. Scan does not write the source.
-    /// A size or mtime change during the read is recorded on that line as
-    /// `drift`, with the before and after values. The manifest is refused
-    /// when it resolves inside the library. Running the command again
-    /// continues after the last complete line.
-    Scan {
-        /// Library root.
-        dir: PathBuf,
-        /// JSONL manifest to write. Must not resolve inside the library.
-        #[arg(long)]
-        manifest: PathBuf,
-        /// Ledger directory. Default: under ALBUMEN_HOME or the platform data
-        /// directory, keyed by source. Refused inside the source or its parent.
-        #[arg(long)]
-        ledger: Option<PathBuf>,
-    },
-    /// Copy a Google Takeout archive or extracted folder into a library.
-    ///
-    /// The source is opened read-only. Each file is copy-verified. Takeout
-    /// JSON stays byte-for-byte beside its original. Capture time and GPS are
-    /// written into a new Albumen sidecar and are not written into the
-    /// original. Without `--apply` or `--execute`, print the plan and write
-    /// nothing. The command exits non-zero when the reconciliation report
-    /// does not match.
-    ImportTakeout {
-        /// Directory of split .zip and .tgz parts, one archive, or an extracted folder.
-        #[arg(long)]
-        from: PathBuf,
-        /// Destination library. Must not be the archive directory.
-        #[arg(long)]
-        to: PathBuf,
-        /// JSONL reconciliation report, outside the archives and the library.
-        #[arg(long)]
-        report: PathBuf,
-        /// Write a new XMP file rendered from each Takeout JSON.
-        ///
-        /// Off by default. The original's bytes and mtime are not changed.
-        #[arg(long)]
-        derive_xmp: bool,
-        /// Copy the files. Without this or `--execute`, print the plan and write nothing.
-        #[arg(long)]
-        apply: bool,
-        /// Same as `--apply`.
-        #[arg(long)]
-        execute: bool,
-    },
-    /// Copy an iCloud Photos download, export, or Photos library.
-    ///
-    /// The source is opened read-only. A folder of zip parts and Photo Details
-    /// CSVs is a multi-part download: the archives are streamed and the CSVs
-    /// are copied byte-for-byte. A Photos library database is opened in
-    /// SQLite read-only immutable mode. Album, favorite, caption, capture time,
-    /// and GPS metadata is written beside the original and is not written back
-    /// into the library. Without `--apply` or `--execute`, print the plan and
-    /// write nothing. The command exits non-zero when the reconciliation
-    /// report does not match.
-    ImportIcloud {
-        /// Export directory, `.photoslibrary` bundle, or one `.zip`/`.tgz` download.
-        #[arg(long)]
-        from: PathBuf,
-        /// Destination library. Must not overlap the source.
-        #[arg(long)]
-        to: PathBuf,
-        /// JSONL reconciliation report, outside the source and the library.
-        #[arg(long)]
-        report: PathBuf,
-        /// Copy the files. Without this or `--execute`, print the plan and write nothing.
-        #[arg(long)]
-        apply: bool,
-        /// Same as `--apply`.
+[... earlier output omitted: 143 lines, 6121 characters dropped from the start ...]
         #[arg(long)]
         execute: bool,
     },
@@ -251,12 +109,26 @@ enum Command {
     /// data folder. `--preset chronoframe` selects the legacy dated category
     /// layout.
     Archive {
+        #[command(subcommand)]
+        action: Option<ArchiveAction>,
+        /// Saved archive location name from `albumen archive configure`.
+        #[arg(long)]
+        name: Option<String>,
         /// Folder of originals. Opened read-only.
         #[arg(long)]
-        source: PathBuf,
+        source: Option<PathBuf>,
         /// Directory, mounted share, `s3://bucket/prefix`, or `smb://host/share`.
         #[arg(long)]
-        dest: String,
+        dest: Option<String>,
+        /// Include only items captured in these calendar years (repeatable).
+        #[arg(long = "year")]
+        years: Vec<u16>,
+        /// Include only items in these inclusive ISO date ranges `YYYY-MM-DD..YYYY-MM-DD` (repeatable).
+        #[arg(long = "range")]
+        ranges: Vec<String>,
+        /// Also include items with no resolved capture date when filtering by year or range.
+        #[arg(long)]
+        include_undated: bool,
         /// Read the source and print counts. Writes nothing.
         #[arg(long)]
         dry_run: bool,
@@ -279,9 +151,9 @@ enum Command {
         #[arg(long)]
         collision: Option<String>,
         /// Free space to leave on a directory destination. Default `1G`.
-        #[arg(long, default_value = "1G")]
-        reserve: String,
-        /// Journal directory. Refused inside the source. Default: the data folder.
+        #[arg(long)]
+        reserve: Option<String>,
+        /// Albumen data directory for configs and journals. Refused inside the source.
         #[arg(long)]
         data_dir: Option<PathBuf>,
         /// Copy one generated stream of this size and print a rate.
@@ -292,8 +164,8 @@ enum Command {
         eta_for: Option<String>,
         /// Zone for a video that stores UTC. `local` is the default. A fixed
         /// offset looks like `-07:00` or `Z`.
-        #[arg(long, default_value = "local")]
-        timezone: String,
+        #[arg(long)]
+        timezone: Option<String>,
     },
     /// Open the library in the browser on this computer.
     ///
@@ -621,8 +493,13 @@ fn run() -> Result<(), IngestError> {
             no_open,
         } => browse::run(library, port, !no_open),
         Command::Archive {
+            action,
+            name,
             source,
             dest,
+            years,
+            ranges,
+            include_undated,
             dry_run,
             resume,
             preset,
@@ -635,22 +512,150 @@ fn run() -> Result<(), IngestError> {
             synthetic_size,
             eta_for,
             timezone,
-        } => archive_command(
-            source,
+        } => match action {
+            Some(action) => archive_action_command(action),
+            None => archive_command(
+                name,
+                source,
+                dest,
+                years,
+                ranges,
+                include_undated,
+                dry_run,
+                resume,
+                preset,
+                layout,
+                dedupe,
+                zero_byte,
+                collision,
+                reserve,
+                data_dir,
+                synthetic_size,
+                eta_for,
+                timezone,
+            ),
+        },
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ArchiveAction {
+    /// Save or update a named archive location in Albumen's data folder.
+    Configure {
+        /// Safe slug for this archive location (stored as `<data_dir>/archives/<name>.json`).
+        #[arg(long)]
+        name: String,
+        /// Directory, mounted share, `s3://bucket/prefix`, or `smb://host/share`.
+        #[arg(long)]
+        dest: String,
+        /// Keep only items captured in these calendar years (repeatable).
+        #[arg(long = "year")]
+        years: Vec<u16>,
+        /// Keep only items in these inclusive ISO date ranges `YYYY-MM-DD..YYYY-MM-DD` (repeatable).
+        #[arg(long = "range")]
+        ranges: Vec<String>,
+        /// Keep every non-skipped item in the library (default when no year/range is passed).
+        #[arg(long)]
+        all: bool,
+        /// Include items with no resolved capture date when selecting years or ranges.
+        #[arg(long)]
+        include_undated: bool,
+        /// Directory pattern. Default `{YYYY}/{YYYY-MM-DD}`.
+        #[arg(long)]
+        layout: Option<String>,
+        /// `content`, `same-name`, or `none`. Default `content`.
+        #[arg(long)]
+        dedupe: Option<String>,
+        /// Free space to leave on a directory destination. Default `1G`.
+        #[arg(long)]
+        reserve: Option<String>,
+        /// Zone for a video that stores UTC. `local` is the default.
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Albumen data directory where configs live. Default: the platform data folder.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// List configured archive locations.
+    List {
+        /// Albumen data directory where configs live.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Print one configured archive location.
+    Show {
+        /// Name of the archive location.
+        #[arg(long)]
+        name: String,
+        /// Albumen data directory where configs live.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
+fn archive_action_command(action: ArchiveAction) -> Result<(), IngestError> {
+    use albumen_ingest::{
+        build_selection_from_flags, default_archive_config_dir, format_archive_config,
+        list_archive_configs, load_archive_config, parse_size, save_archive_config,
+        ArchiveLocationConfig,
+    };
+    match action {
+        ArchiveAction::Configure {
+            name,
             dest,
-            dry_run,
-            resume,
-            preset,
+            years,
+            ranges,
+            all,
+            include_undated,
             layout,
             dedupe,
-            zero_byte,
-            collision,
             reserve,
-            data_dir,
-            synthetic_size,
-            eta_for,
             timezone,
-        ),
+            data_dir,
+        } => {
+            let config_dir = data_dir.unwrap_or_else(default_archive_config_dir);
+            let mut config = ArchiveLocationConfig::new(name, dest)?;
+            config.selection = build_selection_from_flags(all, &years, &ranges, include_undated)?;
+            if let Some(layout) = layout {
+                config.layout = layout;
+            }
+            if let Some(dedupe) = dedupe {
+                config.dedupe = dedupe;
+            }
+            if let Some(reserve) = reserve {
+                config.reserve_bytes = parse_size(&reserve)?;
+            }
+            if let Some(timezone) = timezone {
+                config.timezone = timezone;
+            }
+            let path = save_archive_config(&config_dir, &config)?;
+            println!("configured archive '{}' at {}", config.name, path.display());
+            println!("{}", format_archive_config(&config));
+            Ok(())
+        }
+        ArchiveAction::List { data_dir } => {
+            let config_dir = data_dir.unwrap_or_else(default_archive_config_dir);
+            let configs = list_archive_configs(&config_dir)?;
+            if configs.is_empty() {
+                println!("no archive locations configured");
+            } else {
+                for cfg in configs {
+                    println!(
+                        "{}\t{}\t{}",
+                        cfg.name,
+                        cfg.dest,
+                        cfg.selection.summary()
+                    );
+                }
+            }
+            Ok(())
+        }
+        ArchiveAction::Show { name, data_dir } => {
+            let config_dir = data_dir.unwrap_or_else(default_archive_config_dir);
+            let config = load_archive_config(&config_dir, &name)?;
+            println!("{}", format_archive_config(&config));
+            Ok(())
+        }
     }
 }
 
@@ -669,8 +674,12 @@ fn archive_zone(text: &str) -> Result<Option<i32>, IngestError> {
 
 #[allow(clippy::too_many_arguments)]
 fn archive_command(
-    source: PathBuf,
-    dest: String,
+    name: Option<String>,
+    source: Option<PathBuf>,
+    dest: Option<String>,
+    years: Vec<u16>,
+    ranges: Vec<String>,
+    include_undated: bool,
     dry_run: bool,
     resume: bool,
     preset: String,
@@ -678,35 +687,85 @@ fn archive_command(
     dedupe: Option<String>,
     zero_byte: Option<String>,
     collision: Option<String>,
-    reserve: String,
+    reserve: Option<String>,
     data_dir: Option<PathBuf>,
     synthetic_size: Option<String>,
     eta_for: Option<String>,
-    timezone: String,
+    timezone: Option<String>,
 ) -> Result<(), IngestError> {
     use albumen_ingest::{
-        format_report, parse_size, run_archive, ArchiveOptions, ArchiveRules, MetadataDates,
-        Preset, VolumeFree,
+        build_selection_from_flags, default_archive_config_dir, format_report, load_archive_config,
+        parse_size, run_archive, ArchiveOptions, ArchiveRules, MetadataDates, Preset, VolumeFree,
     };
-    let rules = ArchiveRules::preset(Preset::parse(&preset)?).apply_flags(
-        layout,
-        dedupe.as_deref(),
+    let source = source.ok_or_else(|| {
+        IngestError::Store {
+            operation: "archive",
+            filename: "--source".to_string(),
+            message: "--source is required when running an archive sync".to_string(),
+        }
+    })?;
+    let loaded = if let Some(ref archive_name) = name {
+        let config_dir = data_dir.clone().unwrap_or_else(default_archive_config_dir);
+        Some(load_archive_config(&config_dir, archive_name)?)
+    } else {
+        None
+    };
+    let dest = match (dest, loaded.as_ref()) {
+        (Some(d), _) => d,
+        (None, Some(cfg)) => cfg.dest.clone(),
+        (None, None) => {
+            return Err(IngestError::Store {
+                operation: "archive",
+                filename: "--dest".to_string(),
+                message: "pass --dest or --name <archive-location>".to_string(),
+            });
+        }
+    };
+    let effective_layout = layout.or_else(|| loaded.as_ref().map(|c| c.layout.clone()));
+    let effective_dedupe = dedupe.or_else(|| loaded.as_ref().map(|c| c.dedupe.clone()));
+    let mut rules = ArchiveRules::preset(Preset::parse(&preset)?).apply_flags(
+        effective_layout,
+        effective_dedupe.as_deref(),
         zero_byte.as_deref(),
         collision.as_deref(),
     )?;
-    let data_dir = if let Some(path) = data_dir {
-        path
+    let has_inline_selection = !years.is_empty() || !ranges.is_empty() || include_undated;
+    rules.selection = if has_inline_selection {
+        build_selection_from_flags(false, &years, &ranges, include_undated)?
+    } else if let Some(ref cfg) = loaded {
+        cfg.selection.clone()
+    } else {
+        albumen_ingest::ArchiveSelection::All
+    };
+    let timezone = timezone
+        .or_else(|| loaded.as_ref().map(|c| c.timezone.clone()))
+        .unwrap_or_else(|| "local".to_string());
+    let reserve_bytes = match (reserve, loaded.as_ref()) {
+        (Some(text), _) => parse_size(&text)?,
+        (None, Some(cfg)) => cfg.reserve_bytes,
+        (None, None) => parse_size("1G")?,
+    };
+    let journal_dir = if let Some(path) = data_dir {
+        if let Some(ref archive_name) = name {
+            path.join("journals").join(archive_name)
+        } else {
+            path
+        }
     } else if synthetic_size.is_some() {
         std::env::temp_dir().join(format!("albumen-archive-{}", std::process::id()))
+    } else if let Some(ref archive_name) = name {
+        albumen_ingest::ledger::directory(&source)
+            .join("archive")
+            .join(archive_name)
     } else {
         albumen_ingest::ledger::directory(&source).join("archive")
     };
+    let data_dir = journal_dir;
     let dates = MetadataDates {
         policy: rules.date_policy,
         zone_offset: archive_zone(&timezone)?,
     };
     let space = VolumeFree;
-    let reserve_bytes = parse_size(&reserve)?;
     let synthetic_bytes = synthetic_size.as_deref().map(parse_size).transpose()?;
     let eta_for = eta_for.as_deref().map(parse_size).transpose()?;
     let options = ArchiveOptions {

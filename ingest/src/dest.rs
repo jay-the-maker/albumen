@@ -327,6 +327,41 @@ fn flush_dir(path: &Path) -> Result<(), std::io::Error> {
     file.sync_all()
 }
 
+static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Write `bytes` to `path` atomically via a temp file in the same directory,
+/// fsync, rename, and parent directory sync.
+///
+/// Used for Albumen's own config files in the data folder. Never called on a
+/// user photo folder.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), IngestError> {
+        let mut file = open_new(&tmp)?;
+        std::io::Write::write_all(&mut file, bytes).map_err(|err| IngestError::io(&tmp, err))?;
+        sync_file(&file).map_err(|err| IngestError::io(&tmp, err))?;
+        drop(file);
+        rename(&tmp, path)?;
+        #[cfg(not(windows))]
+        sync_dir(parent)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        remove_file_best_effort(&tmp);
+    }
+    write_res
+}
+
 /// Write a new file and, on Unix, restrict it to the owner.
 ///
 /// Used for a family signing key that lives outside the library. An existing
