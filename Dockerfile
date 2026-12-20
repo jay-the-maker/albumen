@@ -51,10 +51,13 @@ RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin albu
     && mkdir -p /library /data \
     && chown albumen:albumen /data
 ENV ALBUMEN_HOME=/data
+ENV ALBUMEN_LIBRARY=/library
+ENV ALBUMEN_BIND=0.0.0.0
+ENV ALBUMEN_PORT=47820
 EXPOSE 47820
 USER albumen
 WORKDIR /data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:47820/ >/dev/null || exit 1
 ENTRYPOINT ["albumen"]
-CMD ["browse", "--library", "/library", "--bind", "0.0.0.0", "--port", "47820", "--no-open"]
+CMD ["browse", "--no-open"]

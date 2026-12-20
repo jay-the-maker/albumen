@@ -312,22 +312,24 @@ enum Command {
     },
     /// Open the library in the browser on this computer.
     ///
-    /// Listens on 127.0.0.1 unless `--bind` names another address. A
-    /// per-session token stays on this machine. The page is embedded in
-    /// this binary. Albumen writes its own files in the data folder and
-    /// leaves the photo folder as it is.
+    /// Listens on 127.0.0.1 port 47820 unless `--bind` or `--port` names
+    /// another address. `ALBUMEN_BIND` and `ALBUMEN_PORT` apply when the
+    /// flags are omitted. A per-session token stays on this machine. The
+    /// page is embedded in this binary. Albumen writes its own files in
+    /// the data folder and leaves the photo folder as it is.
     Browse {
-        /// Photo folder. When omitted, the folder remembered in the data
-        /// folder is used. When none is remembered, the page asks for one.
+        /// Photo folder. When omitted, `ALBUMEN_LIBRARY` is used, then the
+        /// folder saved in the data folder. When none is saved, the page
+        /// asks for one.
         #[arg(long)]
         library: Option<PathBuf>,
-        /// Port. 0 picks a free port.
-        #[arg(long, default_value_t = 0)]
-        port: u16,
+        /// Port. Default 47820. 0 picks a free port.
+        #[arg(long)]
+        port: Option<u16>,
         /// Address to listen on. Default 127.0.0.1. Use 0.0.0.0 to serve
         /// the local network.
-        #[arg(long, default_value = "127.0.0.1")]
-        bind: std::net::IpAddr,
+        #[arg(long)]
+        bind: Option<std::net::IpAddr>,
         /// Print the address and leave the browser closed.
         #[arg(long)]
         no_open: bool,

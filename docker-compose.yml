@@ -16,6 +16,9 @@ services:
       - "47820:47820"
     environment:
       ALBUMEN_HOME: /data
+      ALBUMEN_LIBRARY: /library
+      ALBUMEN_BIND: 0.0.0.0
+      ALBUMEN_PORT: "47820"
     volumes:
       # Photo folder, read-only. Albumen never writes into photo folders.
       - ${ALBUMEN_LIBRARY_DIR:-./library}:/library:ro

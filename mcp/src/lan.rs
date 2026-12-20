@@ -163,7 +163,7 @@ impl LanOptions {
 /// 127.0.0.1. A LAN bind such as 0.0.0.0 serves the same token-gated page
 /// on that address.
 pub fn start_browser(
-    library: &Path,
+    library: Option<&Path>,
     home: &Path,
     port: Option<u16>,
     session_token: &str,
@@ -184,7 +184,127 @@ pub fn start_browser(
         session_token: session_token.to_string(),
         browser: true,
     };
-    start(library, home, options)
+    start_browser_session(library, home, options)
+}
+
+fn start_browser_session(
+    library: Option<&Path>,
+    home: &Path,
+    options: LanOptions,
+) -> Result<RunningLan, String> {
+    dest::create_dir_all(home).map_err(|err| err.to_string())?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let hub = Arc::new(BrowserHub {
+        slot: Mutex::new(None),
+        home: home.to_path_buf(),
+        options: options.clone(),
+        shutdown: Arc::clone(&shutdown),
+        catalog_started: AtomicBool::new(false),
+    });
+    let state = if let Some(library) = library {
+        hub.attach(library)?;
+        hub.current()
+    } else {
+        let pending = home.join(".albumen-browse-setup");
+        let state = build_state(&pending, home, &options)?;
+        state.browser_ready.store(false, Ordering::Relaxed);
+        *hub.slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&state));
+        state
+    };
+    let listener = bind_listener(options.port, options.bind)?;
+    let port = listener.local_addr().map_err(|err| err.to_string())?.port();
+    listener
+        .set_nonblocking(true)
+        .map_err(|err| err.to_string())?;
+    let urls = if options.loopback {
+        vec![format!("http://{}:{port}", options.bind)]
+    } else {
+        lan_urls(port, &options.advertise)
+    };
+    let admin_token = state.admin_token.clone();
+    let bind = options.bind.to_string();
+    let library_name = if state.browser_ready.load(Ordering::Relaxed) {
+        state.library_name.clone()
+    } else {
+        "Albumen".to_string()
+    };
+    let device_id = crate::roles::local_device_id(home);
+    write_status(
+        home,
+        port,
+        &urls,
+        &admin_token,
+        &library_name,
+        &bind,
+        &device_id,
+    )?;
+    let _ = write_private(&home.join(PORT_FILE), format!("{port}\n").as_bytes());
+    eprintln!("albumen browse: listening on {}:{port}", options.bind);
+    let flag = Arc::clone(&shutdown);
+    let thread = thread::spawn(move || accept_loop_hub(listener, state, Some(hub), flag));
+    Ok(RunningLan {
+        port,
+        urls,
+        admin_token,
+        home: home.to_path_buf(),
+        shutdown,
+        thread: Some(thread),
+        fingerprint_thread: None,
+        bonjour: None,
+    })
+}
+
+struct BrowserHub {
+    slot: Mutex<Option<Arc<State>>>,
+    home: PathBuf,
+    options: LanOptions,
+    shutdown: Arc<AtomicBool>,
+    catalog_started: AtomicBool,
+}
+
+impl BrowserHub {
+    fn current(&self) -> Arc<State> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+            .expect("browse state")
+    }
+
+    fn attach(&self, library: &Path) -> Result<PathBuf, String> {
+        let kept = crate::browser::prepare(&self.home, library)?;
+        ensure_outside(&kept, &self.home)?;
+        let state = build_state(&kept, &self.home, &self.options)?;
+        *self.slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(Arc::clone(&state));
+        self.start_catalog(&kept);
+        let port = saved_port(&self.home).unwrap_or(0);
+        if port != 0 {
+            let urls = if self.options.loopback {
+                vec![format!("http://{}:{port}", self.options.bind)]
+            } else {
+                lan_urls(port, &self.options.advertise)
+            };
+            let _ = write_status(
+                &self.home,
+                port,
+                &urls,
+                &state.admin_token,
+                &state.library_name,
+                &self.options.bind.to_string(),
+                &crate::roles::local_device_id(&self.home),
+            );
+        }
+        Ok(kept)
+    }
+
+    fn start_catalog(&self, library: &Path) {
+        if self.catalog_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let library = library.to_path_buf();
+        let flag = Arc::clone(&self.shutdown);
+        thread::spawn(move || browser_catalog_loop(library, flag));
+    }
 }
 
 /// A running server. Dropping it stops the listener and removes `lan-server.json`.
@@ -453,6 +573,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         session_token: options.session_token.clone(),
         browser: options.browser,
         browser_loopback_only: options.browser && options.bind.is_loopback(),
+        browser_ready: AtomicBool::new(true),
         fingerprint_db: crate::fingerprint::db_path(home, library),
         fingerprint: Arc::new(crate::fingerprint::Progress::from_index(
             &crate::fingerprint::db_path(home, library),
@@ -507,6 +628,7 @@ struct State {
     session_token: String,
     browser: bool,
     browser_loopback_only: bool,
+    browser_ready: AtomicBool,
     fingerprint_db: PathBuf,
     fingerprint: Arc<crate::fingerprint::Progress>,
     browse_cache: Mutex<BrowseCache>,
@@ -557,11 +679,24 @@ struct Device {
 }
 
 fn accept_loop(listener: TcpListener, state: Arc<State>, shutdown: Arc<AtomicBool>) {
+    accept_loop_hub(listener, state, None, shutdown);
+}
+
+fn accept_loop_hub(
+    listener: TcpListener,
+    state: Arc<State>,
+    hub: Option<Arc<BrowserHub>>,
+    shutdown: Arc<AtomicBool>,
+) {
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, peer)) => {
-                let state = Arc::clone(&state);
-                thread::spawn(move || handle_connection(stream, peer, state));
+                let state = hub
+                    .as_ref()
+                    .map(|hub| hub.current())
+                    .unwrap_or_else(|| Arc::clone(&state));
+                let hub = hub.clone();
+                thread::spawn(move || handle_connection(stream, peer, state, hub));
             }
             Err(err)
                 if err.kind() == io::ErrorKind::WouldBlock
@@ -588,7 +723,12 @@ impl Drop for ConnectionGuard<'_> {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<State>) {
+fn handle_connection(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    state: Arc<State>,
+    hub: Option<Arc<BrowserHub>>,
+) {
     let current = state.connections.fetch_add(1, Ordering::Relaxed);
     let _guard = ConnectionGuard(&state.connections);
     let _ = stream.set_nonblocking(false);
@@ -632,6 +772,7 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<State>)
         &request.headers,
         &request.body,
         &state,
+        hub.as_deref(),
     );
     let _ = write_out(&mut stream, &out);
 }
@@ -745,6 +886,7 @@ fn dispatch(
     headers: &[(String, String)],
     body: &[u8],
     state: &State,
+    hub: Option<&BrowserHub>,
 ) -> Out {
     let (path, query) = split_target(target);
     if path.contains("..") {
@@ -760,6 +902,12 @@ fn dispatch(
         }
         if let Some(out) = browser_asset(method, route, headers, state) {
             return out;
+        }
+        if let Some(out) = browser_setup(method, route, query, headers, body, state, hub) {
+            return out;
+        }
+        if !state.browser_ready.load(Ordering::Relaxed) && route.starts_with("/v1/") {
+            return fail(409, "Choose the folder that holds the photos.");
         }
     }
     match route {
@@ -1564,11 +1712,12 @@ fn browser_asset(
         if require_device(headers, state).is_err() {
             return Some(unauthorized());
         }
+        let ready = state.browser_ready.load(Ordering::Relaxed);
         return Some(json_out(
             200,
             json!({
-                "ready": true,
-                "name": state.library_name,
+                "ready": ready,
+                "name": if ready { state.library_name.clone() } else { String::new() },
             }),
         ));
     }
@@ -1581,7 +1730,13 @@ fn browser_asset(
             body: OutBody::Bytes(Vec::new()),
         });
     }
+    let ready = state.browser_ready.load(Ordering::Relaxed);
     let (content_type, body, cookie) = match route {
+        "/" | "/index.html" if !ready => (
+            "text/html; charset=utf-8",
+            crate::browser::setup_page(&state.session_token),
+            true,
+        ),
         "/" | "/index.html" => (
             "text/html; charset=utf-8",
             crate::browser::page(&state.session_token),
@@ -1610,6 +1765,68 @@ fn browser_asset(
         omit_body: method == "HEAD",
         body: OutBody::Bytes(body),
     })
+}
+
+fn browser_setup(
+    method: &str,
+    route: &str,
+    query: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+    state: &State,
+    hub: Option<&BrowserHub>,
+) -> Option<Out> {
+    if !matches!(
+        route,
+        "/api/setup/library" | "/api/setup/dirs" | "/browse/library" | "/browse/pick"
+    ) {
+        return None;
+    }
+    if require_device(headers, state).is_err() {
+        return Some(unauthorized());
+    }
+    if route == "/api/setup/dirs" {
+        if method != "GET" && method != "HEAD" {
+            return Some(fail(405, "the folder list uses GET"));
+        }
+        let pairs = parse_query(query).unwrap_or_default();
+        let path = query_param(&pairs, "path").unwrap_or_default();
+        return Some(match crate::browser::list_directories(Path::new(&path)) {
+            Ok(value) => json_out(200, value),
+            Err(message) => fail(400, &message),
+        });
+    }
+    if method != "POST" {
+        return Some(fail(405, "choosing a folder uses POST"));
+    }
+    if route == "/browse/pick" {
+        let choice = crate::browser::choose_folder();
+        return Some(json_out(
+            200,
+            json!({
+                "path": crate::browser::simplified_path(&choice.path),
+                "message": choice.message,
+            }),
+        ));
+    }
+    let Some(hub) = hub else {
+        return Some(fail(409, "Choose the folder that holds the photos."));
+    };
+    let value: Value = serde_json::from_slice(body).unwrap_or(json!({}));
+    let path = value.get("path").and_then(Value::as_str).unwrap_or("");
+    if path.is_empty() {
+        return Some(fail(400, "Type the folder path."));
+    }
+    match hub.attach(Path::new(path)) {
+        Ok(kept) => Some(json_out(
+            200,
+            json!({
+                "ok": true,
+                "library": crate::browser::simplified_path(&kept.display().to_string()),
+            }),
+        )),
+        Err(message) => Some(fail(400, &message)),
+    }
 }
 
 fn inject_access_token(headers: &[(String, String)], query: &str) -> Vec<(String, String)> {
@@ -3938,10 +4155,11 @@ mod tests {
             )],
             b"",
             &state,
+            None,
         );
         assert_eq!(out.status, 404);
         let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
-        let missing = dispatch(local, "GET", "/v1/admin/devices", &[], b"", &state);
+        let missing = dispatch(local, "GET", "/v1/admin/devices", &[], b"", &state, None);
         assert_eq!(missing.status, 401);
         let listed = dispatch(
             local,
@@ -3953,6 +4171,7 @@ mod tests {
             )],
             b"",
             &state,
+            None,
         );
         assert_eq!(listed.status, 200);
     }

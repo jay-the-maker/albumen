@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="albumen-token" content="__ALBUMEN_TOKEN__">
+  <title>Albumen</title>
+  <style>
+    :root {
+      --canvas: #14171c;
+      --ink: #e8ebf0;
+      --mute: #9ea6b3;
+      --line: #383d47;
+      --select: #47669e;
+      color-scheme: dark;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      min-height: 100%;
+      background: var(--canvas);
+      color: var(--ink);
+      font: 15px/1.45 "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    }
+    main {
+      max-width: 560px;
+      margin: 48px auto;
+      padding: 0 20px 40px;
+    }
+    h1 { margin: 0 0 8px; font-size: 28px; font-weight: 600; }
+    p { margin: 0 0 16px; }
+    .hint { color: var(--mute); }
+    label { display: block; margin: 18px 0 6px; font-size: 12px; color: var(--mute); }
+    input {
+      width: 100%;
+      padding: 8px 10px;
+      background: #121418;
+      color: inherit;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      font: inherit;
+    }
+    .row { display: flex; gap: 8px; margin-top: 12px; }
+    button {
+      font: inherit;
+      color: inherit;
+      background: #1e2126;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+    button.primary { background: var(--select); border-color: var(--select); }
+    #dirs {
+      list-style: none;
+      margin: 12px 0 0;
+      padding: 0;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      max-height: 280px;
+      overflow: auto;
+      background: #121418;
+    }
+    #dirs li button {
+      width: 100%;
+      text-align: left;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      padding: 8px 12px;
+    }
+    #dirs li button:hover { background: #1e2126; }
+    #note { min-height: 1.4em; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Albumen</h1>
+    <p class="hint">Choose the folder that holds the photos. Albumen reads that folder and keeps its own files in its data folder.</p>
+    <label for="folder-path">Folder</label>
+    <input id="folder-path" type="text" autocomplete="off" spellcheck="false">
+    <div class="row">
+      <button type="button" id="up">Up</button>
+      <button type="button" id="open-listed">Open listed folder</button>
+      <button type="button" class="primary" id="use-folder">Use this folder</button>
+    </div>
+    <ul id="dirs"></ul>
+    <p id="note" class="hint"></p>
+  </main>
+  <script>
+    var TOKEN = document.querySelector('meta[name="albumen-token"]').getAttribute("content");
+    var pathInput = document.getElementById("folder-path");
+    var dirsEl = document.getElementById("dirs");
+    var noteEl = document.getElementById("note");
+    var current = "";
+
+    function api(path, options) {
+      options = options || {};
+      options.headers = options.headers || {};
+      options.headers.Authorization = "Bearer " + TOKEN;
+      return fetch(path, options).then(function (response) {
+        return response.json().then(function (body) {
+          if (!response.ok) {
+            throw new Error(body.error || "The request failed.");
+          }
+          return body;
+        });
+      });
+    }
+
+    function setNote(text) {
+      noteEl.textContent = text || "";
+    }
+
+    function showDirs(data) {
+      current = data.path || "";
+      pathInput.value = current;
+      dirsEl.innerHTML = "";
+      (data.dirs || []).forEach(function (name) {
+        var item = document.createElement("li");
+        var button = document.createElement("button");
+        button.type = "button";
+        button.textContent = name;
+        button.addEventListener("click", function () {
+          var next = current.replace(/[\\\/]$/, "") + "/" + name;
+          load(next);
+        });
+        item.appendChild(button);
+        dirsEl.appendChild(item);
+      });
+    }
+
+    function load(path) {
+      setNote("Opening that folder…");
+      var query = path ? ("?path=" + encodeURIComponent(path)) : "";
+      api("/api/setup/dirs" + query).then(function (data) {
+        showDirs(data);
+        setNote("");
+      }).catch(function (err) {
+        setNote(err.message);
+      });
+    }
+
+    document.getElementById("up").addEventListener("click", function () {
+      load(current ? current.replace(/[\\\/][^\\\/]+$/, "") || "/" : "");
+    });
+    document.getElementById("open-listed").addEventListener("click", function () {
+      load(pathInput.value.trim());
+    });
+    document.getElementById("use-folder").addEventListener("click", function () {
+      var path = pathInput.value.trim();
+      if (!path) {
+        setNote("Type the folder path.");
+        return;
+      }
+      setNote("Opening that folder…");
+      api("/api/setup/library", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: path })
+      }).then(function () {
+        location.reload();
+      }).catch(function (err) {
+        setNote(err.message);
+      });
+    });
+    pathInput.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        document.getElementById("use-folder").click();
+      }
+    });
+    load("");
+  </script>
+</body>
+</html>

@@ -329,6 +329,142 @@ fn browse_asks_for_a_folder_and_remembers_it() {
     assert!(body.contains("\"ready\":true"), "{body}");
 }
 
+#[test]
+fn browse_without_a_library_serves_the_setup_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let session = start_without_library(&home);
+    let (headers, html) = get(&session.url, "/");
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(
+        html.contains("Choose the folder that holds the photos"),
+        "{html}"
+    );
+    assert!(html.contains("albumen-token"), "{html}");
+    let token = token_from(&html);
+    let (status_headers, status_body) = request(
+        host_of(&session.url),
+        "GET",
+        "/browse/status",
+        &format!("Authorization: Bearer {token}\r\n"),
+        "",
+    );
+    let status_body = text(&status_body);
+    assert!(
+        status_headers.starts_with("HTTP/1.1 200"),
+        "{status_headers}"
+    );
+    assert!(status_body.contains("\"ready\":false"), "{status_body}");
+}
+
+#[test]
+fn browse_setup_saves_a_library_and_serves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    save_jpeg(&library.join("frame-1.jpg"), [40, 80, 120]);
+    let before = snapshot(&library);
+
+    let session = start_without_library(&home);
+    let html = get(&session.url, "/").1;
+    let token = token_from(&html);
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let (open_headers, open_body) = request(
+        host_of(&session.url),
+        "POST",
+        "/api/setup/library",
+        &format!("{auth}Content-Type: application/json\r\n"),
+        &format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(library.to_str().unwrap()).unwrap()
+        ),
+    );
+    let open_body = text(&open_body);
+    assert!(
+        open_headers.starts_with("HTTP/1.1 200"),
+        "{open_headers} {open_body}"
+    );
+    let saved = fs::read_to_string(home.join("browse.json")).unwrap();
+    assert!(saved.contains("library"), "{saved}");
+    let page = get(&session.url, "/").1;
+    assert!(page.contains("albumen-browse"), "{page}");
+    assert!(page.contains("LIBRARY"), "{page}");
+    let ready = poll_photos(&session.url, &auth);
+    assert!(ready.contains("frame-1.jpg"), "{ready}");
+    assert_eq!(snapshot(&library), before);
+}
+
+#[test]
+fn browse_setup_rejects_a_folder_that_contains_the_data_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("photos");
+    let home = library.join("albumen-data");
+    fs::create_dir_all(&home).unwrap();
+    let photo = library.join("frame-1.jpg");
+    save_jpeg(&photo, [8, 16, 24]);
+    let before = sha256_hex(&photo).unwrap();
+
+    let session = start_without_library(&home);
+    let html = get(&session.url, "/").1;
+    let token = token_from(&html);
+    let (headers, body) = request(
+        host_of(&session.url),
+        "POST",
+        "/api/setup/library",
+        &format!("Authorization: Bearer {token}\r\nContent-Type: application/json\r\n"),
+        &format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(library.to_str().unwrap()).unwrap()
+        ),
+    );
+    let body = text(&body);
+    assert!(headers.starts_with("HTTP/1.1 400"), "{headers} {body}");
+    assert!(
+        body.contains("That folder contains Albumen's data folder"),
+        "{body}"
+    );
+    assert!(!home.join("browse.json").exists());
+    assert_eq!(sha256_hex(&photo).unwrap(), before);
+}
+
+#[test]
+fn browse_setup_accepts_a_library_path_with_spaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("photo library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    save_jpeg(&library.join("frame-1.jpg"), [12, 48, 96]);
+    let before = snapshot(&library);
+
+    let session = start_without_library(&home);
+    let html = get(&session.url, "/").1;
+    let token = token_from(&html);
+    let auth = format!("Authorization: Bearer {token}\r\n");
+    let (headers, body) = request(
+        host_of(&session.url),
+        "POST",
+        "/api/setup/library",
+        &format!("{auth}Content-Type: application/json\r\n"),
+        &format!(
+            "{{\"path\":{}}}",
+            serde_json::to_string(library.to_str().unwrap()).unwrap()
+        ),
+    );
+    let body = text(&body);
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers} {body}");
+    let saved = fs::read_to_string(home.join("browse.json")).unwrap();
+    assert!(saved.contains("photo library"), "{saved}");
+    let ready = poll_photos(&session.url, &auth);
+    assert!(ready.contains("frame-1.jpg"), "{ready}");
+    let page = get(&session.url, "/").1;
+    assert!(page.contains("LIBRARY"), "{page}");
+    assert_eq!(snapshot(&library), before);
+}
+
 fn start(library: &Path, home: &Path) -> Browse {
     start_with_bind(library, home, None)
 }
