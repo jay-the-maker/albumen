@@ -140,6 +140,7 @@ fn run_with_rules(
         resume: true,
         reserve_bytes: 0,
         data_dir,
+        user_meta_dir: None,
         dates,
         space: &WideOpen,
         control: None,

@@ -971,6 +971,7 @@ fn archive_command(
         (None, Some(cfg)) => cfg.reserve_bytes,
         (None, None) => parse_size("1G")?,
     };
+    let meta_home = data_dir.clone().unwrap_or_else(default_archive_config_dir);
     let journal_dir = if let Some(path) = data_dir {
         if let Some(ref archive_name) = name {
             path.join("journals").join(archive_name)
@@ -1002,6 +1003,7 @@ fn archive_command(
         resume,
         reserve_bytes,
         data_dir: &data_dir,
+        user_meta_dir: Some(&meta_home),
         dates: &dates,
         space: &space,
         control: None,

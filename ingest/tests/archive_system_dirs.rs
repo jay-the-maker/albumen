@@ -94,6 +94,7 @@ fn run(
         resume: true,
         reserve_bytes: 0,
         data_dir,
+        user_meta_dir: None,
         dates: &dates,
         space: &WideOpen,
         control: None,

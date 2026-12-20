@@ -38,6 +38,10 @@ use crate::import_dest::{
 };
 use crate::mtime::{mtime_of, representable_mtime};
 use crate::source::SourceRoot;
+use crate::user_meta::{
+    data_meta_root, resolve_effective_metadata, EmbeddedMetadata, PhotoIdentity, ResolveRequest,
+    UserMetaIndex, UserMetaStore,
+};
 
 /// Photo extensions. Compared in lowercase, without the dot.
 pub const PHOTO_EXT: &[&str] = &[
@@ -487,6 +491,9 @@ pub struct ArchiveOptions<'a> {
     pub resume: bool,
     pub reserve_bytes: u64,
     pub data_dir: &'a Path,
+    /// Folder that holds `<dir>/meta` user-metadata shards. When `None`,
+    /// [`Self::data_dir`] is used. Journals stay in `data_dir`.
+    pub user_meta_dir: Option<&'a Path>,
     pub dates: &'a dyn DateProbe,
     pub space: &'a dyn FreeSpace,
     pub control: Option<&'a ArchiveControl>,
@@ -563,9 +570,13 @@ pub fn run_archive(
     let source = SourceRoot::open(opts.source)?;
     refuse_dest_text(&source, opts.dest)?;
     source.refuse_destination(opts.data_dir)?;
+    if let Some(meta_dir) = opts.user_meta_dir {
+        source.refuse_destination(meta_dir)?;
+    }
+    let user_meta = load_user_meta(opts)?;
     if opts.dry_run {
         let items = collect(&source)?;
-        return plan_only(opts, &items);
+        return plan_only(opts, &items, &user_meta);
     }
     let sink = open_sink(opts.dest)?;
     if let Sink::Dir(ref root) = sink {
@@ -576,7 +587,7 @@ pub fn run_archive(
     let mut journal = load_journal(&opts.data_dir.join(JOURNAL))?;
     let mut report = ArchiveReport::new(false);
     let items = collect(&source)?;
-    let planned = arrange(opts, &source, &items);
+    let planned = arrange(opts, &source, &items, &user_meta)?;
     let control = opts.control.cloned().unwrap_or_default();
     let pace = pace_ms();
     let started = Instant::now();
@@ -584,8 +595,7 @@ pub fn run_archive(
     let mut plan_bytes: u64 = planned
         .iter()
         .filter(|file| {
-            skip_reason(&file.item, &opts.rules).is_none()
-                && opts.rules.selection.matches(file.day)
+            skip_reason(&file.item, &opts.rules).is_none() && opts.rules.selection.matches(file.day)
         })
         .map(|file| file.item.len)
         .sum();
@@ -783,9 +793,13 @@ fn eta_text(elapsed: f64, copied: u64, total: u64) -> String {
     format!("{hours}h {mins}m")
 }
 
-fn plan_only(opts: &ArchiveOptions<'_>, items: &[Item]) -> Result<ArchiveReport, IngestError> {
+fn plan_only(
+    opts: &ArchiveOptions<'_>,
+    items: &[Item],
+    user_meta: &UserMetaIndex,
+) -> Result<ArchiveReport, IngestError> {
     let source = SourceRoot::open(opts.source)?;
-    let planned = arrange(opts, &source, items);
+    let planned = arrange(opts, &source, items, user_meta)?;
     let mut report = ArchiveReport::new(true);
     let mut seen_hash: HashMap<String, String> = HashMap::new();
     for file in planned {
@@ -814,7 +828,12 @@ fn plan_only(opts: &ArchiveOptions<'_>, items: &[Item]) -> Result<ArchiveReport,
     Ok(report)
 }
 
-fn arrange(opts: &ArchiveOptions<'_>, source: &SourceRoot, items: &[Item]) -> Vec<Planned> {
+fn arrange(
+    opts: &ArchiveOptions<'_>,
+    source: &SourceRoot,
+    items: &[Item],
+    user_meta: &UserMetaIndex,
+) -> Result<Vec<Planned>, IngestError> {
     let mut groups: BTreeMap<(String, String), Vec<&Item>> = BTreeMap::new();
     for item in items {
         if skip_reason(item, &opts.rules).is_some() {
@@ -838,7 +857,8 @@ fn arrange(opts: &ArchiveOptions<'_>, source: &SourceRoot, items: &[Item]) -> Ve
     for ((_parent, _stem), group) in groups {
         let primary = primary_of(&group);
         let full = source.canonical().join(rel_path(&primary.relative));
-        let day = opts.dates.day(&full, &primary.name);
+        let embedded = opts.dates.day(&full, &primary.name);
+        let day = effective_archive_day(source, primary, embedded, user_meta)?;
         let category = live_category(&group, primary);
         for item in group {
             let cat = if follows_primary(&item.name, &category) {
@@ -854,7 +874,65 @@ fn arrange(opts: &ArchiveOptions<'_>, source: &SourceRoot, items: &[Item]) -> Ve
         }
     }
     out.sort_by(|left, right| left.item.relative.cmp(&right.item.relative));
-    out
+    Ok(out)
+}
+
+/// Load `<data_dir>/meta` shards. A missing folder is an empty index.
+fn load_user_meta(opts: &ArchiveOptions<'_>) -> Result<UserMetaIndex, IngestError> {
+    let root = opts.user_meta_dir.unwrap_or(opts.data_dir);
+    UserMetaStore::rebuild_from_shards(&data_meta_root(root))
+}
+
+/// Capture day after user overrides. A bulk rule or a later per-photo
+/// record wins over the embedded (or filename) day from [`DateProbe`].
+fn effective_archive_day(
+    source: &SourceRoot,
+    item: &Item,
+    embedded: Option<CivilDay>,
+    index: &UserMetaIndex,
+) -> Result<Option<CivilDay>, IngestError> {
+    if index.photo_count() == 0 && index.rule_count() == 0 {
+        return Ok(embedded);
+    }
+    let full = source.canonical().join(rel_path(&item.relative));
+    let sha256 = sha256_hex(&full)?;
+    let source_folder = full
+        .parent()
+        .map(|parent| parent.display().to_string().replace('\\', "/"));
+    let identity = PhotoIdentity {
+        sha256,
+        source_folder,
+        relative_folder: if item.parent.is_empty() {
+            None
+        } else {
+            Some(item.parent.clone())
+        },
+        filename: Some(item.name.clone()),
+        ..PhotoIdentity::default()
+    };
+    let embedded_meta = EmbeddedMetadata {
+        capture_date: embedded.map(CivilDay::format),
+        ..EmbeddedMetadata::default()
+    };
+    let effective = resolve_effective_metadata(
+        index,
+        &ResolveRequest {
+            identity: &identity,
+            embedded: &embedded_meta,
+            folder_hint: None,
+            allow_folder_hint: false,
+        },
+    );
+    Ok(effective
+        .capture_date
+        .as_deref()
+        .and_then(civil_day_from_capture))
+}
+
+fn civil_day_from_capture(date: &str) -> Option<CivilDay> {
+    let day = date.get(..10).unwrap_or(date);
+    let (year, month, day) = crate::day_layout::parse_date_name(day)?;
+    Some(CivilDay::new(year as i32, month, day))
 }
 
 impl Item {
