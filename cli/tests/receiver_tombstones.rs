@@ -125,7 +125,10 @@ fn receiver_tombstones_on_copy_a_stay_on_copy_a() {
     assert!(text.contains("exported 2 files"), "{text}");
 
     // B: no tombstone, originals bit-exact, original manifest still passes.
-    assert_eq!(files(&copy_b), ["IMG_0001.jpg", "IMG_0002.jpg"]);
+    assert_eq!(
+        files(&copy_b),
+        ["IMG_0001.jpg", "IMG_0002.jpg", "SHA256SUMS"]
+    );
     for (index, name) in ["IMG_0001.jpg", "IMG_0002.jpg"].iter().enumerate() {
         assert_eq!(
             original(&copy_b, name),

@@ -143,7 +143,8 @@ fn receiver_hide_on_copy_a_leaves_copy_b_and_a_originals() {
     ]);
     let a_before = snapshot(&copy_a);
     let b_before = snapshot(&copy_b);
-    assert_eq!(b_before.len(), 3);
+    assert_eq!(b_before.len(), 4);
+    assert!(b_before.contains_key("SHA256SUMS"));
 
     // Receiver hide: writes a tombstone sidecar on A.
     library.hide("IMG_0001.jpg").unwrap();

@@ -26,6 +26,8 @@ if [ "$1" = "configure" ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl enable albumen.service >/dev/null 2>&1 || true
     systemctl start albumen.service >/dev/null 2>&1 || true
+    systemctl enable albumen-scrub.timer >/dev/null 2>&1 || true
+    systemctl start albumen-scrub.timer >/dev/null 2>&1 || true
   fi
 
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet avahi-daemon; then

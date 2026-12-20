@@ -32,6 +32,7 @@ pub mod index;
 pub mod ledger;
 pub mod library_lock;
 mod local;
+pub mod manifest;
 mod mtime;
 mod photos_library;
 mod platform;
@@ -39,22 +40,23 @@ mod rclone;
 mod s3;
 pub mod scale_settings;
 mod scan;
+pub mod scrub;
 mod source;
 mod store;
 mod takeout;
 pub mod thumbpack;
 pub mod user_meta;
 
+pub use archive::{
+    format_report, parse_size, run_archive, ArchiveControl, ArchiveEvent, ArchiveOptions,
+    ArchiveReport, ArchiveRules, CollisionStyle, DatePolicy, DateProbe, DedupeScope, FixedDates,
+    FreeSpace, MetadataDates, Preset, VolumeFree, ZeroByte,
+};
 pub use archive_config::{
     archive_config_path, build_selection_from_flags, default_archive_config_dir,
     format_archive_config, list_archive_configs, load_archive_config, save_archive_config,
     validate_archive_name, ArchiveLocationConfig, ArchiveSelection, ArchiveSelector,
     DEFAULT_ARCHIVE_LAYOUT, DEFAULT_ARCHIVE_RESERVE_BYTES,
-};
-pub use archive::{
-    format_report, parse_size, run_archive, ArchiveControl, ArchiveEvent, ArchiveOptions,
-    ArchiveReport, ArchiveRules, CollisionStyle, DatePolicy, DateProbe, DedupeScope, FixedDates,
-    FreeSpace, MetadataDates, Preset, VolumeFree, ZeroByte,
 };
 pub use archive_receive::{
     place_staged, stage_upload, PlaceError, PlaceStatus, PlacedOriginal, StageError, StagedUpload,
@@ -83,10 +85,15 @@ pub use local::{
     copy_verify_file, copy_verify_files_pipelined, pipelined_verifiers, prefetch_source,
     store_prefetched, LocalStore, PrefetchedSource, PREFETCH_MAX_BYTES,
 };
+pub use manifest::{
+    default_manifest_path, library_id, parse_sha256sums, write_export_sha256sums,
+    write_library_sha256sums, Sha256SumEntry, ALBUMEN_MANIFEST_NAME, SHA256SUMS_NAME,
+};
 pub use platform::{is_windows_reserved_component, platform_dirs};
 pub use rclone::RcloneStore;
 pub use s3::{parse_addressing, path_style_from_env, S3Config, S3Store};
 pub use scan::{scan_tree, verify_scan_manifest, ScanDrift, ScanStats};
+pub use scrub::{default_report_dir, resolve_manifest, scrub_library, ScrubSummary, SCRUB_SCHEMA};
 pub use source::SourceRoot;
 pub use store::{
     copy_verify, copy_verify_quarantine, BlobStore, IngestReport, Quarantine, StoredFile,

@@ -101,9 +101,16 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+fn generated_export_file(name: &str) -> bool {
+    name == "SHA256SUMS" || name == "ALBUMEN-MANIFEST.txt"
+}
+
 fn assert_same(label: &str, before: &BTreeMap<String, (Vec<u8>, SystemTime)>, root: &Path) {
     let after = snapshot(root);
     for (name, (bytes, modified)) in before {
+        if generated_export_file(name) {
+            continue;
+        }
         let Some((now_bytes, now_modified)) = after.get(name) else {
             panic!("{label}: {name} was deleted");
         };
@@ -144,7 +151,7 @@ fn a_delete_at_the_source_or_in_one_copy_never_reaches_the_other_copy() {
     // Delete a photo in copy A and sync A to B again: copy B keeps it.
     let gone_in_a = a_before
         .keys()
-        .find(|name| name.as_str() != gone_at_source)
+        .find(|name| name.as_str() != gone_at_source && !generated_export_file(name))
         .unwrap()
         .clone();
     fs::remove_file(copy_a.join(&gone_in_a)).unwrap();

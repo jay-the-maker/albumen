@@ -1,0 +1,20 @@
+[Unit]
+Description=Albumen library scrub
+Documentation=https://github.com/jay-the-maker/albumen/blob/main/docs/linux-nas.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=albumen
+Group=albumen
+Nice=19
+IOSchedulingClass=idle
+Environment=ALBUMEN_HOME=/var/lib/albumen
+EnvironmentFile=-/etc/albumen/albumen.env
+ExecStart=/usr/lib/albumen/albumen-scrub
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/albumen
+StateDirectory=albumen

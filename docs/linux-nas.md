@@ -32,6 +32,10 @@ sudo apt install ./dist/albumen_<version>_<arch>.deb
 
 The package installs `/usr/bin/albumen`, starts `albumen.service`, and serves the library page on port 47820. Immediately after install, open `http://127.0.0.1:47820/` and choose the photo folder. That choice is saved in `/var/lib/albumen/browse.json`. You can also set `ALBUMEN_LIBRARY` in `/etc/albumen/albumen.env`. Paths with spaces stay intact because the service reads the folder from the environment or from that saved file.
 
+`albumen manifest` writes a GNU `SHA256SUMS` list for a library. `albumen export` writes the same list beside `ALBUMEN-MANIFEST.txt`. From the library or the export directory, `sha256sum -c SHA256SUMS` checks every listed file.
+
+`albumen scrub` re-hashes the library against that list and writes a JSONL report under `/var/lib/albumen/scrub`. The photo folder stays as it is. The package enables `albumen-scrub.timer`, which runs a low-priority scrub once a week. Until a library is chosen, the timer exits cleanly.
+
 If UFW is active:
 
 ```bash

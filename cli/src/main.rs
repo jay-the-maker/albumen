@@ -2,13 +2,16 @@
 
 //! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
 //! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, `albumen family`,
-//! `albumen compare-import`, and `albumen browse`.
+//! `albumen compare-import`, `albumen manifest`, `albumen scrub`, and
+//! `albumen browse`.
 //!
 //! Export is `copy_verify` across a library. It does not modify sources and
 //! it does not overwrite a destination that differs. Without `--apply` or
 //! `--execute` it prints the plan and writes nothing. Takeout and iCloud
 //! import read the download or library and copy into a directory you choose.
 //! Scan only reads the source and writes a JSONL manifest outside that tree.
+//! `manifest` writes a GNU `SHA256SUMS` list. `scrub` re-hashes the library
+//! against that list and writes a JSONL report outside it.
 
 // IngestError is the library's error. The CLI prints it; it does not reshape it.
 #![allow(clippy::result_large_err)]
@@ -17,11 +20,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use albumen_ingest::{
-    default_archive_config_dir, dest, export_tree, import_icloud, import_takeout_with,
+    default_archive_config_dir, default_manifest_path, default_report_dir, dest, export_tree,
+    import_icloud, import_takeout_with,
     library_lock::{LibraryLock, LibraryLockError},
-    parse_manifest, plan_icloud, plan_takeout, platform_dirs, scan_tree, verify_scan_manifest,
-    verify_tree, walk_sorted, write_manifest, DirectoryTree, ExportDest, IngestError,
-    ManifestEntry, S3Config, S3Store, SourceRoot, WalkControl,
+    parse_manifest, plan_icloud, plan_takeout, platform_dirs, resolve_manifest, scan_tree,
+    scrub_library, sha256_hex, verify_scan_manifest, verify_tree, walk_sorted,
+    write_export_sha256sums, write_library_sha256sums, write_manifest, DirectoryTree, ExportDest,
+    IngestError, ManifestEntry, S3Config, S3Store, SourceRoot, WalkControl, SHA256SUMS_NAME,
 };
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
@@ -35,7 +40,7 @@ mod receive;
 #[command(
     name = "albumen",
     version,
-    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, a read-only import comparison, and a browser for the library on this computer. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing. browse listens on 127.0.0.1."
+    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, a read-only import comparison, a GNU SHA256SUMS manifest, a read-only scrub, and a browser for the library on this computer. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing. browse listens on 127.0.0.1."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -174,6 +179,41 @@ enum Command {
         #[arg(long)]
         ledger: Option<PathBuf>,
         /// Print JSON. The default is a short text account.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a GNU `sha256sum` manifest for a library.
+    ///
+    /// The library is opened read-only. Each file is hashed once. The
+    /// manifest is written to `--out`, or to
+    /// `<ALBUMEN_HOME>/manifests/<library-id>.sha256`. An output path
+    /// inside the library is refused. `albumen export` writes
+    /// `SHA256SUMS` into the export destination.
+    Manifest {
+        /// Library root. Files under it are not modified.
+        library: PathBuf,
+        /// Manifest path. Default: under ALBUMEN_HOME or the platform data directory.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Re-hash a library and compare it with a SHA256SUMS manifest.
+    ///
+    /// The library is opened read-only. Each stored file is hashed once.
+    /// The JSONL report and `latest.json` are written to `--report-dir`,
+    /// or to `<ALBUMEN_HOME>/scrub`. A report directory inside the
+    /// library is refused. Exit status is 0 when every listed file is
+    /// present and matches, and 2 when a file is corrupted or missing.
+    Scrub {
+        /// Library root. Files under it are not modified.
+        library: PathBuf,
+        /// GNU SHA256SUMS manifest. Default: `<library>/SHA256SUMS`, then
+        /// `<ALBUMEN_HOME>/manifests/<library-id>.sha256`.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Directory for the JSONL report. Default: `<ALBUMEN_HOME>/scrub`.
+        #[arg(long)]
+        report_dir: Option<PathBuf>,
+        /// Print the `latest.json` summary.
         #[arg(long)]
         json: bool,
     },
@@ -465,7 +505,7 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
 
 fn main() -> ExitCode {
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("albumen: {err}");
             ExitCode::from(1)
@@ -473,7 +513,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), IngestError> {
+fn run() -> Result<ExitCode, IngestError> {
     let cli = Cli::parse();
     match cli.command {
         Command::Export {
@@ -489,18 +529,24 @@ fn run() -> Result<(), IngestError> {
             };
             refuse_export_targets(&from, &to, &manifest_path)?;
             if !(apply || execute) {
-                return print_export_plan(&from, &to, &manifest_path);
+                print_export_plan(&from, &to, &manifest_path)?;
+                return Ok(ExitCode::SUCCESS);
             }
             let _lock = hold_library_lock_for(&library_data_dir(), Some(&from))?;
             albumen_ingest::ledger::anchor(&from, "export");
             let dest = open_target(&to)?;
             let source = SourceRoot::open(&from)?;
-            let entries = export_tree(&source, dest.as_ref())?;
+            let mut entries = export_tree(&source, dest.as_ref())?;
             refuse_clobber(&manifest_path, &to, &entries)?;
+            let sums_path = sha256sums_path(&to, &manifest_path)?;
+            source.refuse_destination(&sums_path)?;
+            write_export_sha256sums(&sums_path, &entries)?;
+            refresh_copied_sha256sums(&to, &sums_path, &mut entries)?;
             write_manifest(&manifest_path, &entries)?;
             println!("exported {} files to {to}", entries.len());
             println!("manifest {}", manifest_path.display());
-            Ok(())
+            println!("sha256sums {}", sums_path.display());
+            Ok(ExitCode::SUCCESS)
         }
         Command::Scan {
             dir,
@@ -519,7 +565,7 @@ fn run() -> Result<(), IngestError> {
                 stats.bytes,
                 manifest.display()
             );
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::ImportTakeout {
             from,
@@ -548,7 +594,7 @@ fn run() -> Result<(), IngestError> {
                 if derive_xmp {
                     println!("  derive-xmp: on --apply");
                 }
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let data_dir = library_data_dir();
             if to.is_dir() {
@@ -564,7 +610,7 @@ fn run() -> Result<(), IngestError> {
                 to.display()
             );
             println!("report {}", report.display());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::ImportIcloud {
             from,
@@ -589,7 +635,7 @@ fn run() -> Result<(), IngestError> {
                 for stem in &plan.live_photos {
                     println!("  live-photo: {stem}");
                 }
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let data_dir = library_data_dir();
             if to.is_dir() {
@@ -604,7 +650,7 @@ fn run() -> Result<(), IngestError> {
                 to.display()
             );
             println!("report {}", report.display());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Family { action } => {
             let _lock = if family::writes(&action) {
@@ -612,7 +658,8 @@ fn run() -> Result<(), IngestError> {
             } else {
                 None
             };
-            family::run(action)
+            family::run(action)?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Receive { action } => {
             let _lock = if receive::writes(&action) {
@@ -620,7 +667,8 @@ fn run() -> Result<(), IngestError> {
             } else {
                 None
             };
-            receive::run(action)
+            receive::run(action)?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Ledger {
             library,
@@ -637,7 +685,7 @@ fn run() -> Result<(), IngestError> {
             } else {
                 print!("{}", ledger.to_text());
             }
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::PlatformDirs => {
             let (config, data) = platform_dirs()?;
@@ -645,7 +693,53 @@ fn run() -> Result<(), IngestError> {
             println!("  config: {}", config.display());
             println!("  data: {}", data.display());
             println!("  creates: nothing");
-            Ok(())
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Manifest { library, out } => {
+            let data_dir = library_data_dir();
+            let source = SourceRoot::open(&library)?;
+            source.refuse_inside(&data_dir)?;
+            let out = out.unwrap_or_else(|| default_manifest_path(&data_dir, source.canonical()));
+            source.refuse_destination(&out)?;
+            let count = write_library_sha256sums(&source, &out)?;
+            println!("wrote {count} files to {}", out.display());
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Scrub {
+            library,
+            manifest,
+            report_dir,
+            json,
+        } => {
+            let data_dir = library_data_dir();
+            let source = SourceRoot::open(&library)?;
+            source.refuse_inside(&data_dir)?;
+            let manifest = resolve_manifest(source.canonical(), manifest.as_deref(), &data_dir)?;
+            let report_dir = report_dir.unwrap_or_else(|| default_report_dir(&data_dir));
+            source.refuse_destination(&report_dir)?;
+            let summary = scrub_library(&source, &manifest, &report_dir)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_else(|_| {
+                        format!(
+                            "{{\"ok\":{},\"corrupted\":{},\"missing\":{},\"untracked\":{}}}",
+                            summary.ok, summary.corrupted, summary.missing, summary.untracked
+                        )
+                    })
+                );
+            } else {
+                println!(
+                    "scrub ok={} corrupted={} missing={} untracked={} bytes={}",
+                    summary.ok,
+                    summary.corrupted,
+                    summary.missing,
+                    summary.untracked,
+                    summary.bytes_checked
+                );
+                println!("report {}", summary.report);
+            }
+            Ok(ExitCode::from(summary.exit_code()))
         }
         Command::VerifyManifest { manifest, against } => {
             if manifest_is_jsonl(&manifest)? {
@@ -662,7 +756,7 @@ fn run() -> Result<(), IngestError> {
                     println!("{} {} {}", drift.kind, drift.path, drift.detail);
                 })?;
                 println!("verified scan manifest against {against}");
-                return Ok(());
+                return Ok(ExitCode::SUCCESS);
             }
             let text = std::fs::read_to_string(&manifest).map_err(|err| IngestError::Io {
                 path: manifest.clone(),
@@ -670,14 +764,21 @@ fn run() -> Result<(), IngestError> {
             })?;
             let entries = parse_manifest(&text)?;
             let dest = open_target(&against)?;
-            let ignore = manifest_ignore(&manifest, &against)?;
+            let mut ignore = manifest_ignore(&manifest, &against)?;
+            if !against.starts_with("s3://")
+                && !entries
+                    .iter()
+                    .any(|entry| entry.relative_path == SHA256SUMS_NAME)
+            {
+                ignore.push(SHA256SUMS_NAME.to_string());
+            }
             verify_tree(&entries, dest.as_ref(), &ignore)?;
             let count = entries.len() as u64;
             println!("verified {count} files in {against}");
             println!(
                 "{{\"summary\":true,\"count_in\":{count},\"count_out\":{count},\"mismatched\":0}}"
             );
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::CompareImport {
             reference,
@@ -685,13 +786,19 @@ fn run() -> Result<(), IngestError> {
             since,
             undated_folder,
             timezone,
-        } => compare_import(reference, destination, since, undated_folder, timezone),
+        } => {
+            compare_import(reference, destination, since, undated_folder, timezone)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "albumen", &mut std::io::stdout());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
-        Command::Semantic { action } => semantic_command(action),
+        Command::Semantic { action } => {
+            semantic_command(action)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Gui {
             library,
             port,
@@ -700,14 +807,18 @@ fn run() -> Result<(), IngestError> {
             open,
         } => {
             let _lock = hold_library_lock_for(&library_data_dir(), Some(&library))?;
-            gui::run(library, port, apply || execute, open)
+            gui::run(library, port, apply || execute, open)?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Browse {
             library,
             port,
             bind,
             no_open,
-        } => browse::run(library, port, bind, !no_open),
+        } => {
+            browse::run(library, port, bind, !no_open)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Archive {
             action,
             name,
@@ -728,32 +839,10 @@ fn run() -> Result<(), IngestError> {
             synthetic_size,
             eta_for,
             timezone,
-        } => match action {
-            Some(action) => archive_action_command(action),
-            None if dry_run => archive_command(
-                name,
-                source,
-                dest,
-                years,
-                ranges,
-                include_undated,
-                dry_run,
-                resume,
-                preset,
-                layout,
-                dedupe,
-                zero_byte,
-                collision,
-                reserve,
-                data_dir,
-                synthetic_size,
-                eta_for,
-                timezone,
-            ),
-            None => {
-                let lock_dir = data_dir.clone().unwrap_or_else(library_data_dir);
-                let _lock = hold_library_lock_for(&lock_dir, source.as_deref())?;
-                archive_command(
+        } => {
+            match action {
+                Some(action) => archive_action_command(action)?,
+                None if dry_run => archive_command(
                     name,
                     source,
                     dest,
@@ -772,9 +861,34 @@ fn run() -> Result<(), IngestError> {
                     synthetic_size,
                     eta_for,
                     timezone,
-                )
+                )?,
+                None => {
+                    let lock_dir = data_dir.clone().unwrap_or_else(library_data_dir);
+                    let _lock = hold_library_lock_for(&lock_dir, source.as_deref())?;
+                    archive_command(
+                        name,
+                        source,
+                        dest,
+                        years,
+                        ranges,
+                        include_undated,
+                        dry_run,
+                        resume,
+                        preset,
+                        layout,
+                        dedupe,
+                        zero_byte,
+                        collision,
+                        reserve,
+                        data_dir,
+                        synthetic_size,
+                        eta_for,
+                        timezone,
+                    )?;
+                }
             }
-        },
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -1181,6 +1295,43 @@ fn split_s3(rest: &str) -> Result<(String, String), IngestError> {
         });
     }
     Ok((bucket, prefix))
+}
+
+fn sha256sums_path(to: &str, manifest: &Path) -> Result<PathBuf, IngestError> {
+    if to.starts_with("s3://") {
+        let parent = manifest
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        return Ok(parent.join(SHA256SUMS_NAME));
+    }
+    Ok(Path::new(to).join(SHA256SUMS_NAME))
+}
+
+fn refresh_copied_sha256sums(
+    to: &str,
+    sums_path: &Path,
+    entries: &mut [ManifestEntry],
+) -> Result<(), IngestError> {
+    if to.starts_with("s3://") {
+        return Ok(());
+    }
+    let Some(entry) = entries
+        .iter_mut()
+        .find(|entry| entry.relative_path == SHA256SUMS_NAME)
+    else {
+        return Ok(());
+    };
+    let hash = sha256_hex(sums_path)?;
+    let len = std::fs::metadata(sums_path)
+        .map_err(|err| IngestError::Io {
+            path: sums_path.to_path_buf(),
+            source: err,
+        })?
+        .len();
+    entry.sha256 = hash;
+    entry.byte_len = len;
+    Ok(())
 }
 
 fn default_manifest(to: &str) -> Result<PathBuf, IngestError> {

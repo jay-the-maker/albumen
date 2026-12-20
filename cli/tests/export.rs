@@ -94,6 +94,7 @@ fn export_and_verify_local_fixture_corpus() {
     assert!(ok, "{text}");
     let manifest = dest_path.join("ALBUMEN-MANIFEST.txt");
     assert!(manifest.is_file());
+    assert!(dest_path.join("SHA256SUMS").is_file());
     let (ok, text) = run(&[
         OsStr::new("verify-manifest"),
         OsStr::new("--manifest"),

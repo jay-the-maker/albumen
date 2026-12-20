@@ -179,7 +179,10 @@ pub fn export_tree(
     }
     let mut files = Vec::new();
     source.walk(None, &mut |relative| {
-        if !is_copy_local_tombstone(relative) {
+        if !is_copy_local_tombstone(relative)
+            && relative != crate::manifest::SHA256SUMS_NAME
+            && relative != crate::manifest::ALBUMEN_MANIFEST_NAME
+        {
             files.push(relative.to_string());
         }
         true

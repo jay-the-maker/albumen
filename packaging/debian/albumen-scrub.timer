@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Albumen library scrub
+Documentation=https://github.com/jay-the-maker/albumen/blob/main/docs/linux-nas.md
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

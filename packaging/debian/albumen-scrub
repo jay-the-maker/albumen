@@ -1,0 +1,18 @@
+#!/bin/sh
+# Re-hash the configured library and write the scrub report under ALBUMEN_HOME.
+# Photo folders are only read. When no library is configured yet, exit 0.
+set -eu
+
+DATA_DIR=${ALBUMEN_HOME:-/var/lib/albumen}
+LIBRARY=${ALBUMEN_LIBRARY:-}
+
+if [ -z "$LIBRARY" ] && [ -f "$DATA_DIR/browse.json" ]; then
+  LIBRARY=$(sed -n 's/.*"library"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$DATA_DIR/browse.json" | head -n 1)
+fi
+
+if [ -z "$LIBRARY" ] || [ ! -d "$LIBRARY" ]; then
+  echo "albumen-scrub: no library configured yet"
+  exit 0
+fi
+
+exec /usr/bin/albumen scrub "$LIBRARY"

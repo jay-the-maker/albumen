@@ -96,6 +96,7 @@ main() {
     "${stage}/DEBIAN" \
     "${stage}/usr/bin" \
     "${stage}/lib/systemd/system" \
+    "${stage}/usr/lib/albumen" \
     "${stage}/etc/albumen" \
     "${stage}/etc/avahi/services" \
     "${stage}/etc/ufw/applications.d"
@@ -103,6 +104,12 @@ main() {
   install -m 0755 "$binary" "${stage}/usr/bin/albumen"
   install -m 0644 "${root}/packaging/debian/albumen.service" \
     "${stage}/lib/systemd/system/albumen.service"
+  install -m 0644 "${root}/packaging/debian/albumen-scrub.service" \
+    "${stage}/lib/systemd/system/albumen-scrub.service"
+  install -m 0644 "${root}/packaging/debian/albumen-scrub.timer" \
+    "${stage}/lib/systemd/system/albumen-scrub.timer"
+  install -m 0755 "${root}/packaging/debian/albumen-scrub" \
+    "${stage}/usr/lib/albumen/albumen-scrub"
   install -m 0644 "${root}/packaging/debian/albumen.env" \
     "${stage}/etc/albumen/albumen.env"
   install -m 0644 "${root}/packaging/debian/albumen.avahi.service" \
