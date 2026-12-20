@@ -88,6 +88,8 @@ pub struct LanOptions {
     pub previews: bool,
     /// `true` listens on 127.0.0.1. The desktop browser uses this.
     pub loopback: bool,
+    /// Address the listener binds. Loopback browse uses 127.0.0.1.
+    pub bind: IpAddr,
     /// Bearer accepted for this process only. Empty means the field is unused.
     pub session_token: String,
     /// Serve the embedded library browser on this listener.
@@ -127,6 +129,7 @@ impl LanOptions {
                 .unwrap_or(true),
             previews: crate::grid_previews::enabled(),
             loopback: false,
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             session_token: String::new(),
             browser: false,
         }
@@ -145,22 +148,26 @@ impl LanOptions {
             fingerprint: false,
             previews: false,
             loopback: false,
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             session_token: String::new(),
             browser: false,
         }
     }
 }
 
-/// Listen on 127.0.0.1 and serve the embedded library browser.
+/// Listen on `bind` and serve the embedded library browser.
 ///
 /// `session_token` is the bearer for this process. It is not written into
 /// the paired-device list. The photo folder is only read. The catalog, the
-/// remembered folder, and thumbnails stay in `home`.
+/// remembered folder, and thumbnails stay in `home`. The default bind is
+/// 127.0.0.1. A LAN bind such as 0.0.0.0 serves the same token-gated page
+/// on that address.
 pub fn start_browser(
     library: &Path,
     home: &Path,
     port: Option<u16>,
     session_token: &str,
+    bind: IpAddr,
 ) -> Result<RunningLan, String> {
     let options = LanOptions {
         advertise: Advertise::Only(Vec::new()),
@@ -172,7 +179,8 @@ pub fn start_browser(
         media_pass: false,
         fingerprint: false,
         previews: false,
-        loopback: true,
+        loopback: bind.is_loopback(),
+        bind,
         session_token: session_token.to_string(),
         browser: true,
     };
@@ -236,22 +244,18 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     ensure_outside(library, home)?;
     dest::create_dir_all(home).map_err(|err| err.to_string())?;
     let state = build_state(library, home, &options)?;
-    let listener = bind_listener(options.port, options.loopback)?;
+    let listener = bind_listener(options.port, options.bind)?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();
     listener
         .set_nonblocking(true)
         .map_err(|err| err.to_string())?;
     let urls = if options.loopback {
-        vec![format!("http://127.0.0.1:{port}")]
+        vec![format!("http://{}:{port}", options.bind)]
     } else {
         lan_urls(port, &options.advertise)
     };
     let admin_token = state.admin_token.clone();
-    let bind = if options.loopback {
-        "127.0.0.1"
-    } else {
-        "0.0.0.0"
-    };
+    let bind = options.bind.to_string();
     let library_name = state.library_name.clone();
     let device_id = crate::roles::local_device_id(home);
     write_status(
@@ -260,7 +264,7 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         &urls,
         &admin_token,
         &library_name,
-        bind,
+        &bind,
         &device_id,
     )?;
     let _ = write_private(&home.join(PORT_FILE), format!("{port}\n").as_bytes());
@@ -275,7 +279,7 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         )
     };
     if options.browser {
-        eprintln!("albumen browse: listening on 127.0.0.1:{port}");
+        eprintln!("albumen browse: listening on {}:{port}", options.bind);
     } else {
         eprintln!("albumen-mcp: library server on port {port}");
     }
@@ -448,6 +452,7 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         smart_match_cache: Mutex::new(None),
         session_token: options.session_token.clone(),
         browser: options.browser,
+        browser_loopback_only: options.browser && options.bind.is_loopback(),
         fingerprint_db: crate::fingerprint::db_path(home, library),
         fingerprint: Arc::new(crate::fingerprint::Progress::from_index(
             &crate::fingerprint::db_path(home, library),
@@ -501,6 +506,7 @@ struct State {
     smart_match_cache: Mutex<Option<(SmartMatchKey, Arc<Vec<u8>>)>>,
     session_token: String,
     browser: bool,
+    browser_loopback_only: bool,
     fingerprint_db: PathBuf,
     fingerprint: Arc<crate::fingerprint::Progress>,
     browse_cache: Mutex<BrowseCache>,
@@ -747,7 +753,9 @@ fn dispatch(
     let route = path.trim_end_matches('/');
     let route = if route.is_empty() { "/" } else { route };
     if state.browser {
-        if !is_loopback(peer) || !crate::browser::host_is_local(header_value(headers, "host")) {
+        if state.browser_loopback_only
+            && (!is_loopback(peer) || !crate::browser::host_is_local(header_value(headers, "host")))
+        {
             return fail(403, "this browser listens on this computer");
         }
         if let Some(out) = browser_asset(method, route, headers, state) {
@@ -1191,14 +1199,22 @@ fn previews_pack(query: &str, state: &State) -> Out {
     let (body, cursor, done) = store.pack(after, limit);
     let status = store.status();
     let mut out = plain(200, "application/octet-stream", body);
-    out.extra.push(("X-Albumen-Cursor".to_string(), cursor.to_string()));
     out.extra
-        .push(("X-Albumen-Done".to_string(), if done { "1" } else { "0" }.to_string()));
-    out.extra.push(("X-Albumen-Last".to_string(), status.last_seq.to_string()));
-    out.extra.push(("X-Albumen-Built".to_string(), status.built.to_string()));
-    out.extra.push(("X-Albumen-Skipped".to_string(), status.skipped.to_string()));
-    out.extra.push(("X-Albumen-Target".to_string(), status.target.to_string()));
-    out.extra.push(("X-Albumen-Bytes".to_string(), status.bytes.to_string()));
+        .push(("X-Albumen-Cursor".to_string(), cursor.to_string()));
+    out.extra.push((
+        "X-Albumen-Done".to_string(),
+        if done { "1" } else { "0" }.to_string(),
+    ));
+    out.extra
+        .push(("X-Albumen-Last".to_string(), status.last_seq.to_string()));
+    out.extra
+        .push(("X-Albumen-Built".to_string(), status.built.to_string()));
+    out.extra
+        .push(("X-Albumen-Skipped".to_string(), status.skipped.to_string()));
+    out.extra
+        .push(("X-Albumen-Target".to_string(), status.target.to_string()));
+    out.extra
+        .push(("X-Albumen-Bytes".to_string(), status.bytes.to_string()));
     out
 }
 
@@ -1218,7 +1234,8 @@ fn previews_blob(query: &str, state: &State) -> Out {
         return fail(404, "no saved preview for that photo yet");
     };
     let mut out = plain(200, "image/jpeg", bytes);
-    out.extra.push(("ETag".to_string(), format!("\"{}\"", entry.hash)));
+    out.extra
+        .push(("ETag".to_string(), format!("\"{}\"", entry.hash)));
     out
 }
 
@@ -1230,9 +1247,15 @@ fn previews_geo(headers: &[(String, String)], state: &State) -> Out {
         if point.path.contains(['\t', '\n']) {
             continue;
         }
-        body.push_str(&format!("{:.6}\t{:.6}\t{}\n", point.latitude, point.longitude, point.path));
+        body.push_str(&format!(
+            "{:.6}\t{:.6}\t{}\n",
+            point.latitude, point.longitude, point.path
+        ));
     }
-    let etag = format!("\"{}\"", crate::grid_previews::content_hash(body.as_bytes()));
+    let etag = format!(
+        "\"{}\"",
+        crate::grid_previews::content_hash(body.as_bytes())
+    );
     if header_value(headers, "if-none-match") == Some(etag.as_str()) {
         let mut out = plain(304, "text/tab-separated-values", Vec::new());
         out.extra.push(("ETag".to_string(), etag));
@@ -2160,7 +2183,8 @@ fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> V
             favorite,
             flagged,
         };
-        if !crate::organize::eval_smart_with(std::slice::from_ref(&item), album, &semantic).is_empty()
+        if !crate::organize::eval_smart_with(std::slice::from_ref(&item), album, &semantic)
+            .is_empty()
         {
             matches.push(photo.to_string());
         }
@@ -2435,8 +2459,7 @@ fn places_clusters(query: &str, state: &State) -> Out {
     let Ok(pairs) = parse_query(query) else {
         return fail(400, "that places request is not valid");
     };
-    let columns =
-        query_usize(&pairs, "columns").unwrap_or(crate::places_view::DEFAULT_COLUMNS);
+    let columns = query_usize(&pairs, "columns").unwrap_or(crate::places_view::DEFAULT_COLUMNS);
     let points = place_points(state);
     json_out(
         200,
@@ -3291,12 +3314,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn bind_listener(port: Option<u16>, loopback: bool) -> Result<TcpListener, String> {
-    let ip = if loopback {
-        Ipv4Addr::LOCALHOST
-    } else {
-        Ipv4Addr::UNSPECIFIED
-    };
+fn bind_listener(port: Option<u16>, ip: IpAddr) -> Result<TcpListener, String> {
     if let Some(port) = port {
         let addr = SocketAddr::from((ip, port));
         // The previous listener can still own the port for a moment after it

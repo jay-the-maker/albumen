@@ -312,9 +312,10 @@ enum Command {
     },
     /// Open the library in the browser on this computer.
     ///
-    /// Listens on 127.0.0.1. A per-session token stays on this machine.
-    /// The page is embedded in this binary. Albumen writes its own files
-    /// in the data folder and leaves the photo folder as it is.
+    /// Listens on 127.0.0.1 unless `--bind` names another address. A
+    /// per-session token stays on this machine. The page is embedded in
+    /// this binary. Albumen writes its own files in the data folder and
+    /// leaves the photo folder as it is.
     Browse {
         /// Photo folder. When omitted, the folder remembered in the data
         /// folder is used. When none is remembered, the page asks for one.
@@ -323,6 +324,10 @@ enum Command {
         /// Port. 0 picks a free port.
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Address to listen on. Default 127.0.0.1. Use 0.0.0.0 to serve
+        /// the local network.
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: std::net::IpAddr,
         /// Print the address and leave the browser closed.
         #[arg(long)]
         no_open: bool,
@@ -698,8 +703,9 @@ fn run() -> Result<(), IngestError> {
         Command::Browse {
             library,
             port,
+            bind,
             no_open,
-        } => browse::run(library, port, !no_open),
+        } => browse::run(library, port, bind, !no_open),
         Command::Archive {
             action,
             name,

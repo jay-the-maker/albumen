@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `albumen browse` opens the library in the browser on this computer.
+//! `albumen browse` opens the library in the browser.
 //!
-//! The listener is 127.0.0.1. A per-session token is required for the library
-//! API. The page is embedded in the binary. Albumen writes its catalog,
-//! thumbnails, and the remembered folder in the data folder. The photo folder
-//! is only read.
+//! The default listener is 127.0.0.1. `--bind` can name another address,
+//! including 0.0.0.0 for a headless machine on the local network. A
+//! per-session token is required for the library API. The page is embedded
+//! in the binary. Albumen writes its catalog, thumbnails, and the remembered
+//! folder in the data folder. The photo folder is only read.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -18,47 +19,57 @@ use albumen_mcp::browser::{self, FolderChoice};
 use albumen_mcp::lan::{self, RunningLan};
 use serde_json::{json, Value};
 
-pub fn run(library: Option<PathBuf>, port: u16, open: bool) -> Result<(), IngestError> {
+pub fn run(
+    library: Option<PathBuf>,
+    port: u16,
+    bind: IpAddr,
+    open: bool,
+) -> Result<(), IngestError> {
     let home = browser::data_home();
     let token = launch_secret();
     if let Some(path) = library {
         let path = browser::prepare(&home, &path).map_err(|message| store(&path, message))?;
         let _lock = crate::hold_library_lock(&home)?;
-        return serve_ready(path, &home, Some(port), &token, open, true);
+        return serve_ready(path, &home, Some(port), bind, &token, open, true);
     }
     if let Some(path) = browser::remembered(&home) {
         if let Ok(path) = browser::prepare(&home, &path) {
             let _lock = crate::hold_library_lock(&home)?;
-            return serve_ready(path, &home, Some(port), &token, open, true);
+            return serve_ready(path, &home, Some(port), bind, &token, open, true);
         }
     }
     let _lock = crate::hold_library_lock(&home)?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(store_io)?;
-    let bound = listener.local_addr().map_err(store_io)?.port();
-    announce(bound, None, open);
-    let path = serve_picker(listener, &home, &token)?;
-    serve_ready(path, &home, Some(bound), &token, false, false)
+    let listener = TcpListener::bind((bind, port)).map_err(|err| store_bind(bind, err))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|err| store_bind(bind, err))?
+        .port();
+    announce(bind, bound, None, open);
+    let path = serve_picker(listener, &home, &token, bind)?;
+    serve_ready(path, &home, Some(bound), bind, &token, false, false)
 }
 
 fn serve_ready(
     library: PathBuf,
     home: &Path,
     port: Option<u16>,
+    bind: IpAddr,
     token: &str,
     open: bool,
     announce_url: bool,
 ) -> Result<(), IngestError> {
-    let running = lan::start_browser(&library, home, port, token)
+    let running = lan::start_browser(&library, home, port, token, bind)
         .map_err(|message| store(&library, message))?;
     if announce_url {
-        announce(running.port, Some(&library), open);
+        announce(bind, running.port, Some(&library), open);
     }
     park(running);
     Ok(())
 }
 
-fn announce(port: u16, library: Option<&Path>, open: bool) {
-    let url = format!("http://127.0.0.1:{port}/");
+fn announce(bind: IpAddr, port: u16, library: Option<&Path>, open: bool) {
+    let url = browse_url(bind, port);
+    println!("listening on {bind}:{port}");
     println!("albumen browse: {url}");
     if let Some(library) = library {
         println!(
@@ -71,6 +82,24 @@ fn announce(port: u16, library: Option<&Path>, open: bool) {
     let _ = std::io::stdout().flush();
     if open {
         open_browser(&url);
+    }
+}
+
+fn browse_url(bind: IpAddr, port: u16) -> String {
+    let host = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V6(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
+    };
+    format!("http://{host}:{port}/")
+}
+
+fn host_allowed(bind: IpAddr, host: Option<&str>) -> bool {
+    if bind.is_loopback() {
+        browser::host_is_local(host)
+    } else {
+        host.is_some_and(|value| !value.trim().is_empty())
     }
 }
 
@@ -94,25 +123,35 @@ fn open_browser(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
-fn serve_picker(listener: TcpListener, home: &Path, token: &str) -> Result<PathBuf, IngestError> {
+fn serve_picker(
+    listener: TcpListener,
+    home: &Path,
+    token: &str,
+    bind: IpAddr,
+) -> Result<PathBuf, IngestError> {
     for conn in listener.incoming() {
         let Ok(mut stream) = conn else {
             continue;
         };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        if let Some(path) = handle_picker(&mut stream, home, token) {
+        if let Some(path) = handle_picker(&mut stream, home, token, bind) {
             return Ok(path);
         }
     }
     Err(store_msg(
-        "127.0.0.1",
+        &bind.to_string(),
         "the folder chooser stopped before a folder was chosen".to_string(),
     ))
 }
 
-fn handle_picker(stream: &mut TcpStream, home: &Path, token: &str) -> Option<PathBuf> {
+fn handle_picker(
+    stream: &mut TcpStream,
+    home: &Path,
+    token: &str,
+    bind: IpAddr,
+) -> Option<PathBuf> {
     let request = read_request(stream)?;
-    if !browser::host_is_local(header(&request.headers, "host")) {
+    if !host_allowed(bind, header(&request.headers, "host")) {
         write_json(
             stream,
             403,
@@ -365,8 +404,8 @@ fn store(path: &Path, message: String) -> IngestError {
     store_msg(&path.display().to_string(), message)
 }
 
-fn store_io(err: std::io::Error) -> IngestError {
-    store_msg("127.0.0.1", err.to_string())
+fn store_bind(bind: IpAddr, err: std::io::Error) -> IngestError {
+    store_msg(&bind.to_string(), err.to_string())
 }
 
 fn store_msg(filename: &str, message: String) -> IngestError {

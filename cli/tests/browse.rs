@@ -17,12 +17,87 @@ use image::{ImageBuffer, Rgb};
 struct Browse {
     child: std::process::Child,
     url: String,
+    drain: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Browse {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.drain.take() {
+            let _ = drain.join();
+        }
+    }
+}
+
+fn drain_stdout(mut stdout: std::process::ChildStdout) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        while stdout.read(&mut buf).ok().is_some_and(|n| n > 0) {}
+    })
+}
+
+#[test]
+fn browse_help_lists_bind_and_the_loopback_default() {
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen"))
+        .args(["browse", "--help"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "browse --help failed: {stderr}");
+    assert!(stdout.contains("--bind"), "{stdout}");
+    assert!(stdout.contains("127.0.0.1"), "{stdout}");
+}
+
+#[test]
+fn browse_rejects_a_bind_address_that_is_not_an_ip() {
+    let output = Command::new(env!("CARGO_BIN_EXE_albumen"))
+        .args(["browse", "--bind", "not-an-ip", "--no-open", "--port", "0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("invalid") || stderr.contains("not-an-ip") || stderr.contains("IpAddr"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn browse_bind_flag_listens_on_loopback_and_unspecified() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("library");
+    fs::create_dir(&library).unwrap();
+    save_jpeg(&library.join("frame-1.jpg"), [12, 24, 36]);
+
+    for (index, bind) in [None, Some("127.0.0.1"), Some("0.0.0.0")]
+        .into_iter()
+        .enumerate()
+    {
+        let home = dir.path().join(format!("home-{index}"));
+        fs::create_dir(&home).unwrap();
+        let session = start_with_bind(&library, &home, bind);
+        let port = port_of(&session.url);
+        let html = get(&session.url, "/").1;
+        assert!(
+            html.contains("albumen-browse"),
+            "bind {bind:?} page: {html}"
+        );
+        if bind == Some("0.0.0.0") {
+            let probe = TcpStream::connect(("127.0.0.1", port));
+            assert!(
+                probe.is_ok(),
+                "0.0.0.0 bind did not accept loopback: {probe:?}"
+            );
+        } else {
+            let other = TcpListener::bind(("127.0.0.2", port));
+            assert!(
+                other.is_ok(),
+                "loopback browse held more than 127.0.0.1: {other:?}"
+            );
+        }
+        drop(session);
     }
 }
 
@@ -255,6 +330,10 @@ fn browse_asks_for_a_folder_and_remembers_it() {
 }
 
 fn start(library: &Path, home: &Path) -> Browse {
+    start_with_bind(library, home, None)
+}
+
+fn start_with_bind(library: &Path, home: &Path, bind: Option<&str>) -> Browse {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
     cmd.args([
         "browse",
@@ -263,15 +342,20 @@ fn start(library: &Path, home: &Path) -> Browse {
         "--no-open",
         "--port",
         "0",
-    ])
-    .env("ALBUMEN_HOME", home)
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
+    ]);
+    if let Some(bind) = bind {
+        cmd.args(["--bind", bind]);
+    }
+    cmd.env("ALBUMEN_HOME", home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
     let mut child = cmd.spawn().unwrap();
     let mut stdout = child.stdout.take().unwrap();
+    let url = read_url(&mut stdout);
     Browse {
         child,
-        url: read_url(&mut stdout),
+        url,
+        drain: Some(drain_stdout(stdout)),
     }
 }
 
@@ -283,9 +367,11 @@ fn start_without_library(home: &Path) -> Browse {
         .stderr(Stdio::null());
     let mut child = cmd.spawn().unwrap();
     let mut stdout = child.stdout.take().unwrap();
+    let url = read_url(&mut stdout);
     Browse {
         child,
-        url: read_url(&mut stdout),
+        url,
+        drain: Some(drain_stdout(stdout)),
     }
 }
 
