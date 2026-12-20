@@ -1,4 +1,256 @@
-[... earlier output omitted: 253 lines, 8995 characters dropped from the start ...]
+// SPDX-License-Identifier: Apache-2.0
+
+//! rclone transport for SMB, SFTP, WebDAV, and Backblaze B2.
+//!
+//! Albumen does not vendor rclone. The binary is a separate process. Each
+//! `put_verified` uploads through rclone, reads the object back, and checks
+//! SHA-256. SMB, SFTP, WebDAV, and B2 do not keep nanosecond mtimes, so the
+//! exact source mtime and digest are stored in a sibling
+//! `.{name}.albumen-verify` object and restored on read. That sibling is
+//! transport metadata, not a camera sidecar. An existing object is not
+//! overwritten. A mounted SMB share is a filesystem directory:
+//! [`crate::local::LocalStore`] copies that path.
+
+use crate::dest;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use crate::checksum::sha256_hex;
+use crate::discover::{check_filename, file_name_str};
+use crate::error::IngestError;
+use crate::export::scratch_name_chars;
+use crate::local::finalize_verified;
+use crate::mtime::{from_unix_nanos_string, mtime_of, set_mtime, to_unix_nanos_string};
+use crate::store::{BlobStore, VerifiedObject};
+
+const VERIFY_SUFFIX: &str = ".albumen-verify";
+
+/// A remote reached by shelling out to rclone.
+pub struct RcloneStore {
+    bin: PathBuf,
+    /// Remote path of the directory, with a trailing slash. `:sftp:`,
+    /// `:smb:share/`, or `:b2:bucket/prefix/`.
+    root: String,
+    flags: Vec<String>,
+    secrets: Vec<String>,
+    label: String,
+    /// Host and port this store contacts. Logged once, before the first rclone run.
+    contact: Option<(String, u16)>,
+    contact_logged: AtomicBool,
+}
+
+impl std::fmt::Debug for RcloneStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RcloneStore")
+            .field("root", &self.root)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RcloneStore {
+    pub fn sftp(
+        bin: impl Into<PathBuf>,
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+    ) -> Result<Self, IngestError> {
+        let bin = bin.into();
+        let obscured = obscure(&bin, password)?;
+        Ok(Self {
+            flags: vec![
+                "--sftp-host".into(),
+                host.into(),
+                "--sftp-port".into(),
+                port.to_string(),
+                "--sftp-user".into(),
+                user.into(),
+                "--sftp-pass".into(),
+                obscured.clone(),
+                "--sftp-known-hosts-file".into(),
+                "none".into(),
+            ],
+            secrets: vec![obscured, password.to_string()],
+            root: ":sftp:".into(),
+            label: format!("sftp://{user}@{host}:{port}"),
+            bin,
+            contact: Some((host.to_string(), port)),
+            contact_logged: AtomicBool::new(false),
+        })
+    }
+
+    pub fn webdav(
+        bin: impl Into<PathBuf>,
+        url: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<Self, IngestError> {
+        let bin = bin.into();
+        let obscured = obscure(&bin, password)?;
+        let (host, port) = crate::ledger::endpoint_host_port(url)?;
+        Ok(Self {
+            flags: vec![
+                "--webdav-url".into(),
+                url.trim_end_matches('/').into(),
+                "--webdav-user".into(),
+                user.into(),
+                "--webdav-pass".into(),
+                obscured.clone(),
+            ],
+            secrets: vec![obscured, password.to_string()],
+            root: ":webdav:".into(),
+            label: format!("webdav://{url}"),
+            bin,
+            contact: Some((host, port)),
+            contact_logged: AtomicBool::new(false),
+        })
+    }
+
+    /// An SMB share through rclone's `smb` backend.
+    ///
+    /// `share` is the share name on `host`. `domain` is the SMB domain, or
+    /// empty when the server does not use one. Port 445 is the usual port.
+    /// A share that is already mounted on this computer is a directory:
+    /// [`crate::local::LocalStore`] copies that path. This constructor is the
+    /// path for a share rclone dials itself. The copy is add-only. An object
+    /// that is already stored stays, and removing the source leaves that
+    /// object in place.
+    pub fn smb(
+        bin: impl Into<PathBuf>,
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        share: &str,
+        domain: &str,
+    ) -> Result<Self, IngestError> {
+        check_smb_host(host)?;
+        if port == 0 {
+            return Err(IngestError::store(
+                "smb",
+                host,
+                "SMB port must be between 1 and 65535",
+            ));
+        }
+        check_smb_user(user)?;
+        check_share(share)?;
+        if !domain.is_empty() {
+            check_smb_domain(domain)?;
+        }
+        let bin = bin.into();
+        let obscured = obscure(&bin, password)?;
+        let mut flags = vec![
+            "--smb-host".into(),
+            host.into(),
+            "--smb-port".into(),
+            port.to_string(),
+            "--smb-user".into(),
+            user.into(),
+            "--smb-pass".into(),
+            obscured.clone(),
+        ];
+        if !domain.is_empty() {
+            flags.push("--smb-domain".into());
+            flags.push(domain.into());
+        }
+        Ok(Self {
+            flags,
+            secrets: vec![obscured, password.to_string()],
+            root: format!(":smb:{share}/"),
+            label: format!("smb://{user}@{host}:{port}/{share}"),
+            bin,
+            contact: Some((host.to_string(), port)),
+            contact_logged: AtomicBool::new(false),
+        })
+    }
+
+    /// Append a relative prefix under this remote. The prefix comes from the
+    /// destination URL. Credentials stay out of `label`.
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        let prefix = prefix.trim_matches('/');
+        if prefix.is_empty() {
+            return self;
+        }
+        self.root = format!("{}{prefix}/", self.root);
+        let label = self.label.trim_end_matches('/');
+        self.label = format!("{label}/{prefix}");
+        self
+    }
+
+    /// Copy `source` to `relative`, which may contain `/`.
+    ///
+    /// The stored name is the last component of `relative`. A suffix chosen
+    /// for a collision can differ from the source basename. An existing
+    /// object is left in place. The bytes are read back and checked.
+    pub fn put_relative(
+        &self,
+        source: &Path,
+        relative: &str,
+    ) -> Result<VerifiedObject, IngestError> {
+        crate::export::check_relative(relative)?;
+        if !source.is_file() {
+            return Err(IngestError::NotAFile(source.to_path_buf()));
+        }
+        let base = relative.rsplit('/').next().unwrap_or(relative);
+        check_filename(base)?;
+        if self.remote_exists(relative)? {
+            return Err(IngestError::AlreadyExists {
+                filename: relative.to_string(),
+                destination: format!("{}{relative}", self.label),
+            });
+        }
+        let digest = sha256_hex(source)?;
+        let mtime = mtime_of(source)?;
+        let nanos = to_unix_nanos_string(mtime);
+        let data = self.remote(relative);
+        let verify_rel = verify_relative(relative);
+        let verify = self.remote(&verify_rel);
+        if let Err(err) = self.copy_to(path_arg(source)?, &data, base) {
+            let _ = self.delete_remote(&data, base);
+            return Err(err);
+        }
+        let record = format!("{nanos}\n{digest}\n");
+        if let Err(err) = self.write_text(&verify, &record, base) {
+            let _ = self.delete_remote(&data, base);
+            let _ = self.delete_remote(&verify, base);
+            return Err(err);
+        }
+        let read_back = match self.cat(&verify, base) {
+            Ok(text) => text,
+            Err(err) => {
+                let _ = self.delete_remote(&data, base);
+                let _ = self.delete_remote(&verify, base);
+                return Err(err);
+            }
+        };
+        if read_back != record {
+            let _ = self.delete_remote(&data, base);
+            let _ = self.delete_remote(&verify, base);
+            return Err(IngestError::store(
+                "verify record",
+                base,
+                "the mtime record read back did not match what was written",
+            ));
+        }
+        let downloaded = temp_path(base);
+        let guard = TempPath {
+            path: downloaded.clone(),
+            armed: true,
+        };
+        if let Err(err) = self.copy_to(&data, path_arg(&downloaded)?, base) {
+            let _ = self.delete_remote(&data, base);
+            let _ = self.delete_remote(&verify, base);
+            return Err(err);
+        }
+        let actual_digest = match sha256_hex(&downloaded) {
+            Ok(hash) => hash,
+            Err(err) => {
                 let _ = self.delete_remote(&data, base);
                 let _ = self.delete_remote(&verify, base);
                 return Err(err);

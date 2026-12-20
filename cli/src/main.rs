@@ -1,4 +1,146 @@
-[... earlier output omitted: 143 lines, 6121 characters dropped from the start ...]
+// SPDX-License-Identifier: Apache-2.0
+
+//! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
+//! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, `albumen family`,
+//! `albumen compare-import`, and `albumen browse`.
+//!
+//! Export is `copy_verify` across a library. It does not modify sources and
+//! it does not overwrite a destination that differs. Without `--apply` or
+//! `--execute` it prints the plan and writes nothing. Takeout and iCloud
+//! import read the download or library and copy into a directory you choose.
+//! Scan only reads the source and writes a JSONL manifest outside that tree.
+
+// IngestError is the library's error. The CLI prints it; it does not reshape it.
+#![allow(clippy::result_large_err)]
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use albumen_ingest::{
+    dest, export_tree, import_icloud, import_takeout_with, parse_manifest, plan_icloud,
+    plan_takeout, platform_dirs, scan_tree, verify_scan_manifest, verify_tree, walk_sorted,
+    write_manifest, DirectoryTree, ExportDest, IngestError, ManifestEntry, S3Config, S3Store,
+    SourceRoot, WalkControl,
+};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
+
+mod browse;
+mod family;
+mod gui;
+mod receive;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "albumen",
+    version,
+    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, a read-only import comparison, and a browser for the library on this computer. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing. browse listens on 127.0.0.1."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Copy the library and sidecars to a directory or s3://bucket/prefix.
+    ///
+    /// Without `--apply` or `--execute`, print the plan and write nothing.
+    Export {
+        /// Library root. Files under it are not modified.
+        #[arg(long)]
+        from: PathBuf,
+        /// Destination directory, or s3://bucket/prefix.
+        #[arg(long)]
+        to: String,
+        /// SHA-256 manifest to write. Defaults to <to>/ALBUMEN-MANIFEST.txt for a directory.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Copy the files. Without this or `--execute`, print the plan and write nothing.
+        #[arg(long)]
+        apply: bool,
+        /// Same as `--apply`.
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Print the platform config and data directories. Creates nothing.
+    ///
+    /// Linux uses XDG, macOS uses ~/Library/Application Support, and Windows
+    /// uses the roaming Known Folder. These paths are not used unless you
+    /// pass them to another command.
+    PlatformDirs,
+    /// Read a library and write a JSONL manifest outside it.
+    ///
+    /// The source is opened read-only. Scan does not write the source.
+    /// A size or mtime change during the read is recorded on that line as
+    /// `drift`, with the before and after values. The manifest is refused
+    /// when it resolves inside the library. Running the command again
+    /// continues after the last complete line.
+    Scan {
+        /// Library root.
+        dir: PathBuf,
+        /// JSONL manifest to write. Must not resolve inside the library.
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Ledger directory. Default: under ALBUMEN_HOME or the platform data
+        /// directory, keyed by source. Refused inside the source or its parent.
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+    },
+    /// Copy a Google Takeout archive or extracted folder into a library.
+    ///
+    /// The source is opened read-only. Each file is copy-verified. Takeout
+    /// JSON stays byte-for-byte beside its original. Capture time and GPS are
+    /// written into a new Albumen sidecar and are not written into the
+    /// original. Without `--apply` or `--execute`, print the plan and write
+    /// nothing. The command exits non-zero when the reconciliation report
+    /// does not match.
+    ImportTakeout {
+        /// Directory of split .zip and .tgz parts, one archive, or an extracted folder.
+        #[arg(long)]
+        from: PathBuf,
+        /// Destination library. Must not be the archive directory.
+        #[arg(long)]
+        to: PathBuf,
+        /// JSONL reconciliation report, outside the archives and the library.
+        #[arg(long)]
+        report: PathBuf,
+        /// Write a new XMP file rendered from each Takeout JSON.
+        ///
+        /// Off by default. The original's bytes and mtime are not changed.
+        #[arg(long)]
+        derive_xmp: bool,
+        /// Copy the files. Without this or `--execute`, print the plan and write nothing.
+        #[arg(long)]
+        apply: bool,
+        /// Same as `--apply`.
+        #[arg(long)]
+        execute: bool,
+    },
+    /// Copy an iCloud Photos download, export, or Photos library.
+    ///
+    /// The source is opened read-only. A folder of zip parts and Photo Details
+    /// CSVs is a multi-part download: the archives are streamed and the CSVs
+    /// are copied byte-for-byte. A Photos library database is opened in
+    /// SQLite read-only immutable mode. Album, favorite, caption, capture time,
+    /// and GPS metadata is written beside the original and is not written back
+    /// into the library. Without `--apply` or `--execute`, print the plan and
+    /// write nothing. The command exits non-zero when the reconciliation
+    /// report does not match.
+    ImportIcloud {
+        /// Export directory, `.photoslibrary` bundle, or one `.zip`/`.tgz` download.
+        #[arg(long)]
+        from: PathBuf,
+        /// Destination library. Must not overlap the source.
+        #[arg(long)]
+        to: PathBuf,
+        /// JSONL reconciliation report, outside the source and the library.
+        #[arg(long)]
+        report: PathBuf,
+        /// Copy the files. Without this or `--execute`, print the plan and write nothing.
+        #[arg(long)]
+        apply: bool,
+        /// Same as `--apply`.
         #[arg(long)]
         execute: bool,
     },

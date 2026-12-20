@@ -1,4 +1,390 @@
-[... earlier output omitted: 387 lines, 12769 characters dropped from the start ...]
+// SPDX-License-Identifier: Apache-2.0
+
+//! Read-only library scan.
+//!
+//! `scan_tree` walks a directory through [`crate::source::SourceRoot`], hashes
+//! each file, and appends one JSON object per file to a manifest that must
+//! live outside the source. Source files are opened `O_RDONLY` only, and on
+//! Linux with `O_NOATIME` when the kernel allows that flag. It does not change
+//! a source timestamp. If the size or mtime changes while a file is read, the
+//! manifest line records `drift` with the before and after values. The source
+//! file is left as it is. The manifest is a destination file and is written by
+//! the destination module.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::checksum::{sha256_reader, to_hex};
+use crate::dest;
+use crate::discover::companion_names;
+use crate::error::IngestError;
+use crate::exiftool::exiftool_command;
+use crate::mtime::to_unix_nanos_string;
+use crate::source::SourceRoot;
+
+/// Files and bytes committed by one `scan_tree` call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStats {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// One difference found by `verify_scan_manifest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanDrift {
+    pub path: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ScanLine {
+    path: String,
+    bytes: u64,
+    mtime_ns: String,
+    sha256: String,
+    sidecars: Vec<String>,
+    pairs: Vec<String>,
+    metadata: KeyMetadata,
+    /// Size and mtime at the start and end of the read, when those changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    drift: Option<EntryDrift>,
+}
+
+/// Size and mtime observed while a file was read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ObservedStat {
+    bytes: u64,
+    mtime_ns: String,
+}
+
+/// A source file changed while scan was reading it.
+///
+/// `before` is the size and mtime at open. `after` is the size and mtime
+/// after the read. Scan records both and leaves the file alone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct EntryDrift {
+    before: ObservedStat,
+    after: ObservedStat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+struct KeyMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    captured: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lens: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latitude: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    longitude: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    captions: Vec<String>,
+}
+
+struct Job {
+    index: u64,
+    relative: String,
+}
+
+struct Hashed {
+    index: u64,
+    relative: String,
+    bytes: u64,
+    mtime_ns: String,
+    sha256: String,
+    sidecars: Vec<String>,
+    pairs: Vec<String>,
+    drift: Option<EntryDrift>,
+}
+
+/// Walk `source` and append a JSONL manifest at `manifest`.
+///
+/// The manifest is refused when its resolved path is inside `source`. A
+/// manifest that already ends with complete lines is continued after the last
+/// path. An incomplete final line is truncated back to the last newline.
+/// Re-running the same command finishes the walk.
+pub fn scan_tree(source: &SourceRoot, manifest: &Path) -> Result<ScanStats, IngestError> {
+    if !source.canonical().is_dir() {
+        return Err(IngestError::store(
+            "scan",
+            source.canonical().display().to_string(),
+            "source is not a directory",
+        ));
+    }
+    source.refuse_destination(manifest)?;
+    if let Some(parent) = manifest.parent() {
+        if !parent.as_os_str().is_empty() {
+            dest::create_dir_all(parent)?;
+        }
+    }
+    require_exiftool()?;
+    crate::ledger::record_analysis(Some(source.canonical()), "exiftool", "on-device")?;
+    let (after, already) = prepare_resume(manifest)?;
+    let workers = scan_workers();
+    let (job_tx, job_rx) = sync_channel::<Job>(workers);
+    let (done_tx, done_rx) = sync_channel::<Result<Hashed, IngestError>>(workers);
+    let job_rx = Arc::new(Mutex::new(job_rx));
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let rx = Arc::clone(&job_rx);
+            let tx = done_tx.clone();
+            let cancel = Arc::clone(&cancel);
+            let source = source.clone();
+            scope.spawn(move || worker_loop(&source, rx, tx, &cancel));
+        }
+        drop(job_rx);
+        drop(done_tx);
+
+        let cancel_writer = Arc::clone(&cancel);
+        let source_writer = source.clone();
+        let manifest_writer = manifest.to_path_buf();
+        let writer = scope.spawn(move || {
+            write_ordered(
+                &source_writer,
+                &manifest_writer,
+                done_rx,
+                already,
+                &cancel_writer,
+            )
+        });
+
+        let mut index = 0u64;
+        let walked = walk_readonly(source, after.as_deref(), &mut |relative| {
+            if cancel.load(Ordering::Relaxed) {
+                return WalkStop::Stop;
+            }
+            let mut job = Job {
+                index,
+                relative: relative.to_string(),
+            };
+            index += 1;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return WalkStop::Stop;
+                }
+                match job_tx.try_send(job) {
+                    Ok(()) => return WalkStop::Continue,
+                    Err(TrySendError::Disconnected(_)) => return WalkStop::Stop,
+                    Err(TrySendError::Full(returned)) => {
+                        job = returned;
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+        });
+        drop(job_tx);
+        let written = writer.join().unwrap_or_else(|_| {
+            Err(IngestError::store(
+                "scan",
+                manifest.display().to_string(),
+                "manifest writer stopped",
+            ))
+        });
+        walked?;
+        written
+    })
+}
+
+/// Re-hash `source` and report drift against a scan JSONL manifest.
+///
+/// The walk and the manifest are merged in path order. The source is opened
+/// the same way as `scan_tree`. Metadata tags are not compared.
+pub fn verify_scan_manifest(
+    manifest: &Path,
+    source: &SourceRoot,
+    on_drift: &mut dyn FnMut(&ScanDrift),
+) -> Result<(), IngestError> {
+    if !source.canonical().is_dir() {
+        return Err(IngestError::store(
+            "verify-manifest",
+            source.canonical().display().to_string(),
+            "source is not a directory",
+        ));
+    }
+    let file = File::open(manifest).map_err(|err| IngestError::io(manifest, err))?;
+    let (tx, rx) = sync_channel::<Result<Option<String>, IngestError>>(8);
+    let drifts = thread::scope(|scope| {
+        let walker = scope.spawn(|| {
+            let walked = walk_readonly(source, None, &mut |relative| {
+                if tx.send(Ok(Some(relative.to_string()))).is_err() {
+                    WalkStop::Stop
+                } else {
+                    WalkStop::Continue
+                }
+            });
+            let _ = match walked {
+                Ok(()) => tx.send(Ok(None)),
+                Err(err) => tx.send(Err(err)),
+            };
+        });
+        let compared = compare_manifest(source, manifest, file, rx, on_drift);
+        walker.join().ok();
+        compared
+    })?;
+    if drifts == 0 {
+        Ok(())
+    } else {
+        Err(IngestError::ManifestDrift { count: drifts })
+    }
+}
+
+fn worker_loop(
+    source: &SourceRoot,
+    jobs: Arc<Mutex<Receiver<Job>>>,
+    done: std::sync::mpsc::SyncSender<Result<Hashed, IngestError>>,
+    cancel: &AtomicBool,
+) {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let job = {
+            let guard = jobs.lock().unwrap_or_else(|err| err.into_inner());
+            guard.recv()
+        };
+        let Ok(job) = job else {
+            break;
+        };
+        let result = hash_one(source, &job);
+        if result.is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if done.send(result).is_err() {
+            break;
+        }
+    }
+}
+
+fn hash_one(root: &SourceRoot, job: &Job) -> Result<Hashed, IngestError> {
+    let path = root.canonical().join(relative_path(&job.relative));
+    let file = root.open_read(&path)?;
+    let before = observe_file(&path, &file)?;
+    mid_scan_touch(&path);
+    let sha = to_hex(&sha256_reader(file, &path)?);
+    let after = observe_path(&path)?;
+    let (sidecar_names, pair_names) = companion_names(&path)?;
+    let parent = parent_relative(&job.relative);
+    Ok(Hashed {
+        index: job.index,
+        relative: job.relative.clone(),
+        bytes: before.bytes,
+        mtime_ns: before.mtime_ns.clone(),
+        sha256: sha,
+        sidecars: names_to_relative(&parent, &sidecar_names),
+        pairs: names_to_relative(&parent, &pair_names),
+        drift: drift_if_changed(&before, &after),
+    })
+}
+
+fn write_ordered(
+    source: &SourceRoot,
+    manifest: &Path,
+    done: Receiver<Result<Hashed, IngestError>>,
+    already: u64,
+    cancel: &AtomicBool,
+) -> Result<ScanStats, IngestError> {
+    let mut file = dest::open_append(manifest)?;
+    let mut next = 0u64;
+    let mut pending: BTreeMap<u64, Hashed> = BTreeMap::new();
+    let mut batch = Vec::new();
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut failure: Option<IngestError> = None;
+    let mut last_progress = Instant::now();
+    let batch_size = exiftool_batch();
+
+    while let Ok(item) = done.recv() {
+        if failure.is_some() {
+            continue;
+        }
+        let hashed = match item {
+            Ok(hashed) => hashed,
+            Err(err) => {
+                cancel.store(true, Ordering::Relaxed);
+                failure = Some(err);
+                continue;
+            }
+        };
+        pending.insert(hashed.index, hashed);
+        while let Some(ready) = pending.remove(&next) {
+            next += 1;
+            bytes += ready.bytes;
+            batch.push(ready);
+            if batch.len() >= batch_size {
+                files += flush_batch(source, &mut file, manifest, &mut batch)?;
+                note_progress(already + files, bytes, &mut last_progress, false);
+            }
+        }
+    }
+    if failure.is_none() && !batch.is_empty() {
+        files += flush_batch(source, &mut file, manifest, &mut batch)?;
+    }
+    if failure.is_none() && !pending.is_empty() {
+        failure = Some(IngestError::store(
+            "scan",
+            manifest.display().to_string(),
+            "manifest writer missed a file",
+        ));
+    }
+    note_progress(already + files, bytes, &mut last_progress, true);
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(ScanStats { files, bytes }),
+    }
+}
+
+fn flush_batch(
+    source: &SourceRoot,
+    file: &mut File,
+    manifest: &Path,
+    batch: &mut Vec<Hashed>,
+) -> Result<u64, IngestError> {
+    let paths: Vec<String> = batch.iter().map(|item| item.relative.clone()).collect();
+    let metadata = read_metadata(source, &paths)?;
+    for item in batch.iter_mut() {
+        let path = source.canonical().join(relative_path(&item.relative));
+        let after = observe_path(&path)?;
+        extend_drift(item, after);
+    }
+    if metadata.len() != batch.len() {
+        return Err(IngestError::store(
+            "exiftool",
+            source.canonical().display().to_string(),
+            format!(
+                "exiftool returned {} records for {} files",
+                metadata.len(),
+                batch.len()
+            ),
+        ));
+    }
+    let mut written = 0u64;
+    for (item, meta) in batch.drain(..).zip(metadata) {
+        let line = ScanLine {
+            path: item.relative,
+            bytes: item.bytes,
+            mtime_ns: item.mtime_ns,
+            sha256: item.sha256,
+            sidecars: item.sidecars,
+            pairs: item.pairs,
+            metadata: meta,
+            drift: item.drift,
         };
         writeln!(
             file,
