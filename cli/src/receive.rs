@@ -51,6 +51,13 @@ fn refuse(target: &Target, message: impl Into<String>) -> IngestError {
     }
 }
 
+/// True when this invocation writes a hide record.
+pub fn writes(command: &Command) -> bool {
+    match command {
+        Command::Hide(target) | Command::Unhide(target) => target.apply || target.execute,
+    }
+}
+
 pub fn run(command: Command) -> Result<(), IngestError> {
     let (target, hidden) = match command {
         Command::Hide(target) => (target, true),

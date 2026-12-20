@@ -53,6 +53,8 @@ fn the_page_imports_and_shows_provenance() {
     assert!(plan.contains(">Plan</p>"), "{plan}");
     assert!(plan.contains("Plan: 1 to copy"), "{plan}");
     assert!(!staging.join("Album/photo.jpg").exists());
+    shoot(&plain.url, &plan_path, "import-plan.png");
+    drop(plain);
 
     let open = start(&library, &home, true);
     let done = get(&open.url, &plan_path);
@@ -100,7 +102,6 @@ fn the_page_imports_and_shows_provenance() {
         b"synthetic-reunion-second\n",
     )
     .unwrap();
-    shoot(&plain.url, &plan_path, "import-plan.png");
     shoot(&open.url, &plan_path, "import-copied.png");
     shoot(&open.url, &prov_path, "import-provenance.png");
     let again = get(&open.url, &prov_path);

@@ -60,6 +60,22 @@ fn the_page_calls_paths_and_shows_a_refusal() {
         "paths-plan.png",
     );
 
+    let inside = library.join("nested");
+    fs::create_dir(&inside).unwrap();
+    let posted = post(
+        &plain.url,
+        &format!(
+            "{{\"data_dir\":\"{}\"}}",
+            inside
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+        ),
+    );
+    assert!(posted.contains("inside source"), "{posted}");
+    drop(plain);
+
     let open = start(&library, &home, true);
     let saved = get(
         &open.url,
@@ -70,8 +86,6 @@ fn the_page_calls_paths_and_shows_a_refusal() {
     assert!(saved.contains(&staging.canonicalize().unwrap().display().to_string()));
     assert!(home.join("paths.json").is_file());
 
-    let inside = library.join("nested");
-    fs::create_dir(&inside).unwrap();
     let refused = get(
         &open.url,
         &format!("/?view=paths&data_dir={}", encode(inside.to_str().unwrap())),
@@ -87,19 +101,6 @@ fn the_page_calls_paths_and_shows_a_refusal() {
         "{refused}"
     );
     assert!(refused.contains("The photo folder is unchanged."));
-
-    let posted = post(
-        &plain.url,
-        &format!(
-            "{{\"data_dir\":\"{}\"}}",
-            inside
-                .display()
-                .to_string()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-        ),
-    );
-    assert!(posted.contains("inside source"), "{posted}");
 
     assert_eq!(fingerprint(&library), before);
     assert!(!library.join("paths.json").exists());

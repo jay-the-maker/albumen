@@ -31,7 +31,12 @@ fn the_page_calls_apply_check_and_the_library_stays() {
     fs::write(library.join("contributor-a.txt"), b"synthetic-reunion-a\n").unwrap();
     let before = fingerprint(&library);
 
-    let plan = start(&library, false);
+    let plan_home = dir.path().join("plan-home");
+    let open_home = dir.path().join("open-home");
+    fs::create_dir(&plan_home).unwrap();
+    fs::create_dir(&open_home).unwrap();
+
+    let plan = start(&library, &plan_home, false);
     let plan_html = get(&plan.url, "/?confirm=1");
     assert!(plan_html.contains("Writes stay a plan."), "{plan_html}");
     assert!(plan_html
@@ -39,7 +44,7 @@ fn the_page_calls_apply_check_and_the_library_stays() {
     assert!(plan_html.contains(">Plan</p>"));
     assert!(plan_html.contains("The library is unchanged."));
 
-    let open = start(&library, true);
+    let open = start(&library, &open_home, true);
     let waiting = get(&open.url, "/");
     assert!(waiting.contains("Waiting for you"), "{waiting}");
     assert!(waiting.contains("A name stays a plan until you pass confirm true."));
@@ -58,9 +63,10 @@ fn the_page_calls_apply_check_and_the_library_stays() {
     shoot(&open.url, "/?confirm=1", "gate-confirmed.png");
 }
 
-fn start(library: &Path, apply: bool) -> Gui {
+fn start(library: &Path, home: &Path, apply: bool) -> Gui {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
-    cmd.args(["gui", "--library", library.to_str().unwrap(), "--port", "0"]);
+    cmd.args(["gui", "--library", library.to_str().unwrap(), "--port", "0"])
+        .env("ALBUMEN_HOME", home);
     if apply {
         cmd.arg("--apply");
     }

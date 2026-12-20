@@ -25,6 +25,16 @@ struct Snap {
 }
 
 #[cfg(unix)]
+
+fn isolated_home() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("albumen-cli-home-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn xattr_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "albumen.trial"
@@ -210,11 +220,15 @@ fn capture(root: &Path) -> Vec<Snap> {
 }
 
 fn albumen(args: &[impl AsRef<std::ffi::OsStr>]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_albumen"))
-        .args(args)
-        .env("ALBUMEN_EXIFTOOL_BATCH", "4096")
-        .output()
-        .expect("run albumen");
+    let output = {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
+        cmd.env("ALBUMEN_HOME", isolated_home());
+        cmd
+    }
+    .args(args)
+    .env("ALBUMEN_EXIFTOOL_BATCH", "4096")
+    .output()
+    .expect("run albumen");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     assert!(output.status.success(), "{text}");

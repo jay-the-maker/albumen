@@ -19,6 +19,7 @@ fn run(root: &Path, preload: Option<&Path>, args: &[&str]) -> (bool, String) {
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
     cmd.env("PATH", path);
     cmd.env("TMPDIR", root);
+    cmd.env("ALBUMEN_HOME", root.join("albumen-home"));
     // A Windows process cannot start without these. They are not an account
     // and they do not open a network. The Linux leg still blocks connect().
     if cfg!(windows) {

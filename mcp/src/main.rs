@@ -11,6 +11,7 @@ use std::io::BufReader;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use albumen_ingest::library_lock::LibraryLock;
 use albumen_mcp::io;
 use albumen_mcp::Library;
 use clap::Parser;
@@ -76,7 +77,8 @@ struct Cli {
 }
 
 fn semantic_hits(library: &std::path::Path, specs: &str) -> Result<(), String> {
-    let value: Value = serde_json::from_str(specs).map_err(|_| "visual queries need JSON".to_string())?;
+    let value: Value =
+        serde_json::from_str(specs).map_err(|_| "visual queries need JSON".to_string())?;
     let rows = value
         .as_array()
         .ok_or_else(|| "visual queries are a list".to_string())?;
@@ -97,9 +99,34 @@ fn semantic_hits(library: &std::path::Path, specs: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Hold `<data_dir>/albumen.lock` for this process. The lock lives only in
+/// Albumen's data folder. `--catalog` and `--semantic-hits` stay unlocked so
+/// a reader can inspect the library while another instance is running.
+/// A data folder inside the photo folder is refused before the lock file is
+/// created.
+fn hold_library_lock(library: &std::path::Path) -> Result<LibraryLock, ExitCode> {
+    let data_dir = albumen_mcp::browser::data_home();
+    if library.is_dir() {
+        if let Ok(root) = albumen_ingest::SourceRoot::open(library) {
+            if let Err(err) = root.refuse_inside(&data_dir) {
+                eprintln!("albumen-mcp: {err}");
+                return Err(ExitCode::from(1));
+            }
+        }
+    }
+    LibraryLock::acquire(&data_dir).map_err(|err| {
+        eprintln!("albumen-mcp: {err}");
+        ExitCode::from(1)
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.serve_lan {
+        let _lock = match hold_library_lock(&cli.library) {
+            Ok(lock) => lock,
+            Err(code) => return code,
+        };
         return match albumen_mcp::lan::serve(&cli.library) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -148,6 +175,10 @@ fn main() -> ExitCode {
         None => library,
     };
     let library = library.with_organize(cli.enable_organize);
+    let _lock = match hold_library_lock(library.root()) {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
     if cli.scan_stream {
         return match albumen_mcp::library_scan::stream_stdout(library.root()) {
             Ok(()) => ExitCode::SUCCESS,

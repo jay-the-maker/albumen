@@ -21,15 +21,18 @@ struct Client {
     child: Child,
     stdin: std::process::ChildStdin,
     stdout: BufReader<std::process::ChildStdout>,
+    _home: tempfile::TempDir,
 }
 
 impl Client {
     fn start(library: &Path, extra: &[&str]) -> Self {
+        let home = tempfile::tempdir().unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"));
         command
             .arg("--library")
             .arg(library)
             .args(extra)
+            .env("ALBUMEN_HOME", home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
@@ -40,6 +43,7 @@ impl Client {
             child,
             stdin,
             stdout,
+            _home: home,
         }
     }
 

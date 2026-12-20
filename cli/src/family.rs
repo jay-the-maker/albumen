@@ -248,6 +248,28 @@ pub enum Command {
     },
 }
 
+/// True when this invocation writes a key, a library, or a namespace.
+pub fn writes(command: &Command) -> bool {
+    match command {
+        Command::Policy { .. } => false,
+        Command::Manifest { apply, execute, .. } => *apply || *execute,
+        Command::Keygen { apply, execute, .. }
+        | Command::Init { apply, execute, .. }
+        | Command::Export { apply, execute, .. }
+        | Command::Add { apply, execute, .. }
+        | Command::Invite { apply, execute, .. }
+        | Command::Join { apply, execute, .. }
+        | Command::Admit { apply, execute, .. }
+        | Command::Revoke { apply, execute, .. }
+        | Command::Tombstone { apply, execute, .. }
+        | Command::Hide { apply, execute, .. }
+        | Command::AlbumAdd { apply, execute, .. }
+        | Command::AlbumOmit { apply, execute, .. }
+        | Command::Sync { apply, execute, .. }
+        | Command::Publish { apply, execute, .. } => *apply || *execute,
+    }
+}
+
 pub fn run(command: Command) -> Result<(), IngestError> {
     match command {
         Command::Keygen {

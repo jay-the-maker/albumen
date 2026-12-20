@@ -62,6 +62,7 @@ fn the_page_groups_duplicates_without_removing_files() {
     );
     assert!(second.contains("verified skip 1"), "{second}");
     let stored = fs::read(staging.join("Album/note.txt")).unwrap();
+    drop(open);
 
     let plain = start(&library, &home, false);
     let plan_path = format!("/?view=duplicates&refresh=1&to={staging_q}");
@@ -72,7 +73,9 @@ fn the_page_groups_duplicates_without_removing_files() {
     assert!(plan.contains("contributor-b"), "{plan}");
     assert!(!home.join("duplicates.json").exists());
     shoot(&plain.url, &plan_path, "duplicates-plan.png");
+    drop(plain);
 
+    let open = start(&library, &home, true);
     let indexed = get(&open.url, &plan_path);
     assert!(indexed.contains(">Indexed</p>"), "{indexed}");
     assert!(indexed.contains("No file is removed."), "{indexed}");

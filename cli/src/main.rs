@@ -17,10 +17,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use albumen_ingest::{
-    dest, export_tree, import_icloud, import_takeout_with, parse_manifest, plan_icloud,
-    plan_takeout, platform_dirs, scan_tree, verify_scan_manifest, verify_tree, walk_sorted,
-    write_manifest, DirectoryTree, ExportDest, IngestError, ManifestEntry, S3Config, S3Store,
-    SourceRoot, WalkControl,
+    default_archive_config_dir, dest, export_tree, import_icloud, import_takeout_with,
+    library_lock::{LibraryLock, LibraryLockError},
+    parse_manifest, plan_icloud, plan_takeout, platform_dirs, scan_tree, verify_scan_manifest,
+    verify_tree, walk_sorted, write_manifest, DirectoryTree, ExportDest, IngestError,
+    ManifestEntry, S3Config, S3Store, SourceRoot, WalkControl,
 };
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
@@ -363,6 +364,41 @@ enum SemanticCommand {
     },
 }
 
+/// Albumen's data folder: `ALBUMEN_HOME`, otherwise the platform data directory.
+pub(crate) fn library_data_dir() -> PathBuf {
+    default_archive_config_dir()
+}
+
+/// Refuse a data folder that resolves inside a photo folder, then take the lock.
+pub(crate) fn hold_library_lock_for(
+    data_dir: &Path,
+    source: Option<&Path>,
+) -> Result<LibraryLock, IngestError> {
+    if let Some(source) = source {
+        if source.is_dir() {
+            SourceRoot::open(source)?.refuse_inside(data_dir)?;
+        }
+    }
+    hold_library_lock(data_dir)
+}
+
+/// Hold `<data_dir>/albumen.lock` for a library-owning or mutating command.
+/// The lock lives only in Albumen's data folder.
+pub(crate) fn hold_library_lock(data_dir: &Path) -> Result<LibraryLock, IngestError> {
+    LibraryLock::acquire(data_dir).map_err(lock_error)
+}
+
+fn lock_error(err: LibraryLockError) -> IngestError {
+    match err {
+        LibraryLockError::InUse { ref data_dir, .. } => IngestError::Store {
+            operation: "library",
+            filename: data_dir.display().to_string(),
+            message: err.to_string(),
+        },
+        LibraryLockError::Io(inner) => *inner,
+    }
+}
+
 fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
     match action {
         SemanticCommand::Index {
@@ -370,6 +406,7 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
             download,
             limit,
         } => {
+            let _lock = hold_library_lock_for(&library_data_dir(), Some(&library))?;
             let value =
                 albumen_mcp::semantic::index(&library, download, limit, true).map_err(|err| {
                     IngestError::Store {
@@ -447,6 +484,7 @@ fn run() -> Result<(), IngestError> {
             if !(apply || execute) {
                 return print_export_plan(&from, &to, &manifest_path);
             }
+            let _lock = hold_library_lock_for(&library_data_dir(), Some(&from))?;
             albumen_ingest::ledger::anchor(&from, "export");
             let dest = open_target(&to)?;
             let source = SourceRoot::open(&from)?;
@@ -462,6 +500,7 @@ fn run() -> Result<(), IngestError> {
             manifest,
             ledger,
         } => {
+            let _lock = hold_library_lock_for(&library_data_dir(), Some(&dir))?;
             let source = SourceRoot::open(&dir)?;
             if let Some(ledger) = ledger.as_deref() {
                 albumen_ingest::ledger::set_ledger_dir(ledger, source.canonical())?;
@@ -504,6 +543,11 @@ fn run() -> Result<(), IngestError> {
                 }
                 return Ok(());
             }
+            let data_dir = library_data_dir();
+            if to.is_dir() {
+                SourceRoot::open(&to)?.refuse_inside(&data_dir)?;
+            }
+            let _lock = hold_library_lock_for(&data_dir, Some(&from))?;
             let outcome = import_takeout_with(&from, &to, &report, derive_xmp)?;
             println!(
                 "imported {} files ({} in, {} unmatched) to {}",
@@ -540,6 +584,11 @@ fn run() -> Result<(), IngestError> {
                 }
                 return Ok(());
             }
+            let data_dir = library_data_dir();
+            if to.is_dir() {
+                SourceRoot::open(&to)?.refuse_inside(&data_dir)?;
+            }
+            let _lock = hold_library_lock_for(&data_dir, Some(&from))?;
             let outcome = import_icloud(&from, &to, &report)?;
             println!(
                 "imported {} files ({} in) to {}",
@@ -550,8 +599,22 @@ fn run() -> Result<(), IngestError> {
             println!("report {}", report.display());
             Ok(())
         }
-        Command::Family { action } => family::run(action),
-        Command::Receive { action } => receive::run(action),
+        Command::Family { action } => {
+            let _lock = if family::writes(&action) {
+                Some(hold_library_lock(&library_data_dir())?)
+            } else {
+                None
+            };
+            family::run(action)
+        }
+        Command::Receive { action } => {
+            let _lock = if receive::writes(&action) {
+                Some(hold_library_lock(&library_data_dir())?)
+            } else {
+                None
+            };
+            receive::run(action)
+        }
         Command::Ledger {
             library,
             connection_log,
@@ -628,7 +691,10 @@ fn run() -> Result<(), IngestError> {
             apply,
             execute,
             open,
-        } => gui::run(library, port, apply || execute, open),
+        } => {
+            let _lock = hold_library_lock_for(&library_data_dir(), Some(&library))?;
+            gui::run(library, port, apply || execute, open)
+        }
         Command::Browse {
             library,
             port,
@@ -656,7 +722,7 @@ fn run() -> Result<(), IngestError> {
             timezone,
         } => match action {
             Some(action) => archive_action_command(action),
-            None => archive_command(
+            None if dry_run => archive_command(
                 name,
                 source,
                 dest,
@@ -676,6 +742,30 @@ fn run() -> Result<(), IngestError> {
                 eta_for,
                 timezone,
             ),
+            None => {
+                let lock_dir = data_dir.clone().unwrap_or_else(library_data_dir);
+                let _lock = hold_library_lock_for(&lock_dir, source.as_deref())?;
+                archive_command(
+                    name,
+                    source,
+                    dest,
+                    years,
+                    ranges,
+                    include_undated,
+                    dry_run,
+                    resume,
+                    preset,
+                    layout,
+                    dedupe,
+                    zero_byte,
+                    collision,
+                    reserve,
+                    data_dir,
+                    synthetic_size,
+                    eta_for,
+                    timezone,
+                )
+            }
         },
     }
 }
@@ -756,6 +846,7 @@ fn archive_action_command(action: ArchiveAction) -> Result<(), IngestError> {
             data_dir,
         } => {
             let config_dir = data_dir.unwrap_or_else(default_archive_config_dir);
+            let _lock = hold_library_lock(&config_dir)?;
             let mut config = ArchiveLocationConfig::new(name, dest)?;
             config.selection = build_selection_from_flags(all, &years, &ranges, include_undated)?;
             if let Some(layout) = layout {
@@ -782,12 +873,7 @@ fn archive_action_command(action: ArchiveAction) -> Result<(), IngestError> {
                 println!("no archive locations configured");
             } else {
                 for cfg in configs {
-                    println!(
-                        "{}\t{}\t{}",
-                        cfg.name,
-                        cfg.dest,
-                        cfg.selection.summary()
-                    );
+                    println!("{}\t{}\t{}", cfg.name, cfg.dest, cfg.selection.summary());
                 }
             }
             Ok(())
@@ -839,12 +925,10 @@ fn archive_command(
         build_selection_from_flags, default_archive_config_dir, format_report, load_archive_config,
         parse_size, run_archive, ArchiveOptions, ArchiveRules, MetadataDates, Preset, VolumeFree,
     };
-    let source = source.ok_or_else(|| {
-        IngestError::Store {
-            operation: "archive",
-            filename: "--source".to_string(),
-            message: "--source is required when running an archive sync".to_string(),
-        }
+    let source = source.ok_or_else(|| IngestError::Store {
+        operation: "archive",
+        filename: "--source".to_string(),
+        message: "--source is required when running an archive sync".to_string(),
     })?;
     let loaded = if let Some(ref archive_name) = name {
         let config_dir = data_dir.clone().unwrap_or_else(default_archive_config_dir);

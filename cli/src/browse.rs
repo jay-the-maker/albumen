@@ -23,13 +23,16 @@ pub fn run(library: Option<PathBuf>, port: u16, open: bool) -> Result<(), Ingest
     let token = launch_secret();
     if let Some(path) = library {
         let path = browser::prepare(&home, &path).map_err(|message| store(&path, message))?;
+        let _lock = crate::hold_library_lock(&home)?;
         return serve_ready(path, &home, Some(port), &token, open, true);
     }
     if let Some(path) = browser::remembered(&home) {
         if let Ok(path) = browser::prepare(&home, &path) {
+            let _lock = crate::hold_library_lock(&home)?;
             return serve_ready(path, &home, Some(port), &token, open, true);
         }
     }
+    let _lock = crate::hold_library_lock(&home)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(store_io)?;
     let bound = listener.local_addr().map_err(store_io)?.port();
     announce(bound, None, open);

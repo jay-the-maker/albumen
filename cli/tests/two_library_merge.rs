@@ -18,11 +18,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 type Snapshot = BTreeMap<String, (Vec<u8>, SystemTime)>;
 
+fn isolated_home() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("albumen-cli-home-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn ok(args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_albumen"))
-        .args(args)
-        .output()
-        .expect("run albumen");
+    let output = {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
+        cmd.env("ALBUMEN_HOME", isolated_home());
+        cmd
+    }
+    .args(args)
+    .output()
+    .expect("run albumen");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     assert!(
@@ -87,10 +100,14 @@ fn snapshot(root: &Path) -> Snapshot {
 }
 
 fn run(args: &[&str]) -> (bool, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_albumen"))
-        .args(args)
-        .output()
-        .expect("run albumen");
+    let output = {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
+        cmd.env("ALBUMEN_HOME", isolated_home());
+        cmd
+    }
+    .args(args)
+    .output()
+    .expect("run albumen");
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     (output.status.success(), text)

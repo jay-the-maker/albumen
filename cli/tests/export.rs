@@ -6,8 +6,19 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn isolated_home() -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("albumen-cli-home-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 fn albumen() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_albumen"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_albumen"));
+    cmd.env("ALBUMEN_HOME", isolated_home());
+    cmd
 }
 
 fn fixtures() -> PathBuf {
