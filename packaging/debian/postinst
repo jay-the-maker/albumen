@@ -1,0 +1,40 @@
+#!/bin/sh
+# Create the albumen service account, start the library browser, and leave
+# photo folders as they are.
+set -e
+
+DATA_DIR=/var/lib/albumen
+SERVICE_USER=albumen
+SERVICE_GROUP=albumen
+
+if [ "$1" = "configure" ]; then
+  if ! getent group "$SERVICE_GROUP" >/dev/null; then
+    addgroup --system "$SERVICE_GROUP"
+  fi
+  if ! getent passwd "$SERVICE_USER" >/dev/null; then
+    adduser --system --ingroup "$SERVICE_GROUP" --home "$DATA_DIR" \
+      --no-create-home --shell /usr/sbin/nologin \
+      --gecos "Albumen library browser" "$SERVICE_USER"
+  fi
+
+  mkdir -p "$DATA_DIR"
+  primary_group=$(id -gn "$SERVICE_USER")
+  chown "${SERVICE_USER}:${primary_group}" "$DATA_DIR"
+  chmod 0750 "$DATA_DIR"
+
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable albumen.service >/dev/null 2>&1 || true
+    systemctl start albumen.service >/dev/null 2>&1 || true
+  fi
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet avahi-daemon; then
+    systemctl reload avahi-daemon >/dev/null 2>&1 || systemctl restart avahi-daemon >/dev/null 2>&1 || true
+  fi
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    echo "sudo ufw allow Albumen"
+  fi
+fi
+
+exit 0

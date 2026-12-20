@@ -1,6 +1,7 @@
 /target
 .env
 /build/
+/dist/
 mobile/macos/.build/
 mobile/macos/build/
 **/DerivedData/

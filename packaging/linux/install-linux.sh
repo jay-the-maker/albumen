@@ -153,6 +153,7 @@ handle_firewall() {
     echo "Opened TCP ${PORT} in ufw for the local network."
   else
     echo "ufw is active. To open the library on the local network:"
+    echo "  sudo ufw allow Albumen"
     echo "  sudo ${rule}"
     echo "Or rerun this installer with --allow-lan."
   fi
@@ -163,8 +164,8 @@ write_dropin() {
   mkdir -p "$DROPIN_DIR"
   cat >"$DROPIN_FILE" <<EOF
 [Service]
-ReadOnlyPaths=${library}
-ReadWritePaths=${DATA_DIR}
+ReadOnlyPaths="${library}"
+ReadWritePaths="${DATA_DIR}"
 EOF
 }
 
@@ -226,6 +227,8 @@ do_install() {
   cat >"$ENV_FILE" <<EOF
 ALBUMEN_LIBRARY=${library_real}
 ALBUMEN_HOME=${DATA_DIR}
+ALBUMEN_BIND=0.0.0.0
+ALBUMEN_PORT=${PORT}
 EOF
   chmod 0644 "$ENV_FILE"
 

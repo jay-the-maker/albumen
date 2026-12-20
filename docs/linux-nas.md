@@ -19,7 +19,26 @@ S3-compatible storage uses the same commands with an `s3://` destination. The co
 
 ## Run Albumen on the NAS
 
-The library page listens on port 47820. Open `http://<nas-address>:47820/` from a browser on the same network. The photo folder is read-only. Albumen state goes to `/data` in Docker, or `/var/lib/albumen` for the systemd install. The photo folder needs to be readable by the container user or by the `albumen` service user.
+The library page listens on port 47820. Open `http://<nas-address>:47820/` from a browser on the same network. After Avahi is running, `hostname.local:47820` reaches the same page. The photo folder is read-only. Albumen state goes to `/var/lib/albumen` for the Debian package and the systemd install, or `/data` in Docker. The photo folder needs to be readable by the `albumen` service user or by the container user.
+
+### Debian and Ubuntu package
+
+Build the package, or copy a built `.deb` onto the machine, then install it:
+
+```bash
+bash scripts/build-deb.sh
+sudo apt install ./dist/albumen_<version>_<arch>.deb
+```
+
+The package installs `/usr/bin/albumen`, starts `albumen.service`, and serves the library page on port 47820. Immediately after install, open `http://127.0.0.1:47820/` and choose the photo folder. That choice is saved in `/var/lib/albumen/browse.json`. You can also set `ALBUMEN_LIBRARY` in `/etc/albumen/albumen.env`. Paths with spaces stay intact because the service reads the folder from the environment or from that saved file.
+
+If UFW is active:
+
+```bash
+sudo ufw allow Albumen
+```
+
+Avahi advertises `_albumen._tcp` and `_http._tcp` on port 47820 when `avahi-daemon` is installed.
 
 ### Docker Compose
 
@@ -42,7 +61,7 @@ On Ubuntu, Debian, or Raspberry Pi OS:
 sudo packaging/linux/install-linux.sh --library /path/to/photos
 ```
 
-The installer places `albumen` in `/usr/local/bin`, writes `/etc/albumen/albumen.env`, and starts `albumen.service`. It refuses a data folder that sits inside the photo folder. When the local page returns HTTP 200, it prints the LAN URL.
+The installer places `albumen` in `/usr/local/bin`, writes `/etc/albumen/albumen.env`, and starts `albumen.service`. The service reads the photo folder from that environment file, so a path with spaces stays intact. The installer refuses a data folder that sits inside the photo folder. When the local page returns HTTP 200, it prints the LAN URL.
 
 If `ufw` is active, the installer prints the one-line rule that opens port 47820. Pass `--allow-lan` to apply that rule.
 

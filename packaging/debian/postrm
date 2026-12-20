@@ -1,0 +1,18 @@
+#!/bin/sh
+# Remove Albumen state only on purge. Photo folders stay as they are.
+set -e
+
+if [ "$1" = "purge" ]; then
+  rm -rf /var/lib/albumen
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+fi
+
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet avahi-daemon; then
+    systemctl reload avahi-daemon >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

@@ -1,0 +1,4 @@
+[Albumen]
+title=Albumen photo library
+description=Albumen library browser on the local network
+ports=47820/tcp

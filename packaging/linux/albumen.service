@@ -8,9 +8,11 @@ Wants=network-online.target
 Type=simple
 User=albumen
 Group=albumen
-EnvironmentFile=/etc/albumen/albumen.env
 Environment=ALBUMEN_HOME=/var/lib/albumen
-ExecStart=/usr/local/bin/albumen browse --library ${ALBUMEN_LIBRARY} --bind 0.0.0.0 --port 47820 --no-open
+Environment=ALBUMEN_BIND=0.0.0.0
+Environment=ALBUMEN_PORT=47820
+EnvironmentFile=-/etc/albumen/albumen.env
+ExecStart=/usr/local/bin/albumen browse --no-open
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=true
