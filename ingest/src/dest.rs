@@ -180,6 +180,42 @@ pub fn write_lock_note(file: &mut File, path: &Path, note: &str) -> Result<(), I
     write().map_err(|err| IngestError::io(path, err))
 }
 
+/// Drop an incomplete last line left by a crash, so the next append starts
+/// on a whole-line boundary. A missing file, an empty file, or a file that
+/// already ends with a newline is left as it is.
+///
+/// Used for Albumen's own append-only JSONL shards in the data folder.
+pub fn truncate_incomplete_line(path: &Path) -> Result<(), IngestError> {
+    let opened_path = opened(path);
+    let bytes = match fs::read(&opened_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(IngestError::io(path, err)),
+    };
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let keep = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let file = open_read_write(path)?;
+    set_len(&file, path, keep as u64)?;
+    sync_file(&file).map_err(|err| IngestError::io(path, err))?;
+    Ok(())
+}
+
+/// Append one whole line after dropping a torn tail, then fsync.
+///
+/// A crash can leave at most one incomplete last line. Readers skip that
+/// line; the next write cuts it off before appending, so a later record
+/// never sits after a torn fragment.
+pub fn append_complete_line(path: &Path, line: &str) -> Result<(), IngestError> {
+    truncate_incomplete_line(path)?;
+    append_line(path, line)
+}
+
 /// Append one line to a log beside a library. The line is fsynced.
 ///
 /// An existing log is extended. It is not replaced and it is not removed.
@@ -629,6 +665,20 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn truncate_incomplete_line_drops_a_torn_tail_and_leaves_whole_lines() {
+        let tmp = Tmp::new();
+        let path = tmp.path().join("shard.jsonl");
+        fs::write(&path, b"{\"ok\":1}\n{\"torn").unwrap();
+        super::truncate_incomplete_line(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":1}\n");
+        super::append_complete_line(&path, "{\"ok\":2}").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":1}\n{\"ok\":2}\n");
+        super::truncate_incomplete_line(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"ok\":1}\n{\"ok\":2}\n");
+        super::truncate_incomplete_line(&tmp.path().join("missing.jsonl")).unwrap();
     }
 
     #[test]

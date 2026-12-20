@@ -43,6 +43,7 @@ mod source;
 mod store;
 mod takeout;
 pub mod thumbpack;
+pub mod user_meta;
 
 pub use archive_config::{
     archive_config_path, build_selection_from_flags, default_archive_config_dir,
@@ -92,6 +93,12 @@ pub use store::{
     VerifiedObject,
 };
 pub use takeout::{import_takeout, import_takeout_with, plan_takeout, TakeoutPlan, TakeoutReport};
+pub use user_meta::{
+    archive_meta_root, data_meta_root, merge_records, photo_shard_path, render_xmp_sidecar,
+    resolve_effective_metadata, rules_shard_path, BulkRuleRecord, EffectiveDateSource,
+    EffectiveMetadata, EmbeddedMetadata, FolderHint, PhotoIdentity, PhotoOverrideRecord,
+    ResolveRequest, UserMetaIndex, UserMetaStore, SCHEMA_VERSION,
+};
 
 #[cfg(test)]
 mod test_support {
