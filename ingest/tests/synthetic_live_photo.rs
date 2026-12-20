@@ -36,6 +36,9 @@ const VOLATILE_TAGS: &[&str] = &[
 
 #[test]
 fn synthetic_live_photo_survives_import_and_export() {
+    if albumen_ingest::exiftool_gate() != albumen_ingest::ExiftoolGate::Run {
+        return;
+    }
     let licenses = fs::read_to_string(repo_path("tests/fixtures/LICENSES.md")).unwrap();
     assert!(licenses.contains(CONTENT_ID));
     assert!(licenses.contains(HEIC_TAG));

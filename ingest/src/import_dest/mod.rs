@@ -27,7 +27,9 @@ pub use capture::{
 };
 pub use compare::{compare_trees, summary, CompareOptions, CompareReport};
 pub use index::{rebuild_index, update_index, Fingerprint, FingerprintIndex};
-pub use layout::{detect_layout, render_layout, RecognizedLayout, DEFAULT_LAYOUT};
+pub use layout::{
+    detect_layout, render_layout, render_layout_with, RecognizedLayout, DEFAULT_LAYOUT,
+};
 pub use meta::ExifToolClocks;
 pub use place::{group_spool, place, IncomingFile, PlaceReport, PlaceRequest, PlaceResult};
 pub use receipt::{cleanup_dead_partials, mark_session_dead};

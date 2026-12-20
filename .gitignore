@@ -7,6 +7,7 @@ mobile/macos/build/
 **/*.rs.bk
 .DS_Store
 *.log
+atlas-results/
 real-corpus/
 fixtures/real-device/
 *.real-corpus

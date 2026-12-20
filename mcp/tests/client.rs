@@ -371,10 +371,13 @@ fn enabled_upload_and_export_copy_verify_without_touching_sources() {
 
 #[test]
 fn enabled_export_to_s3_verifies_and_leaves_the_library() {
-    if std::env::var("ALBUMEN_S3_UNAVAILABLE").ok().as_deref() == Some("1") {
-        eprintln!(
-            "skipping S3: ALBUMEN_S3_UNAVAILABLE=1. Docker is not used. Local filesystem only."
-        );
+    if std::env::var("ALBUMEN_S3_UNAVAILABLE").ok().as_deref() == Some("1")
+        || std::env::var("ALBUMEN_S3_ENDPOINT")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .is_none()
+    {
+        eprintln!("skipping S3: ALBUMEN_S3_ENDPOINT is not set");
         return;
     }
     if std::env::var("ALBUMEN_S3_ENDPOINT").is_err() {

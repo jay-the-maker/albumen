@@ -30,6 +30,9 @@ const VOLATILE_TAGS: &[&str] = &[
 
 #[test]
 fn iptc_core_is_deterministic_and_survives_ingest_and_export() {
+    if albumen_ingest::exiftool_gate() != albumen_ingest::ExiftoolGate::Run {
+        return;
+    }
     let licenses = fs::read_to_string(repo_path("tests/fixtures/LICENSES.md")).unwrap();
     assert!(licenses.contains(JPEG_SHA));
     assert!(licenses.contains(HEIC_SHA));

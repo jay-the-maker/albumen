@@ -119,6 +119,28 @@ pub fn open_append(path: &Path) -> Result<File, IngestError> {
         .map_err(|err| IngestError::io(path, err))
 }
 
+/// Flush a file's bytes and metadata to stable storage.
+///
+/// This is `File::sync_all`, with one exception. On macOS that call is
+/// `fcntl(F_FULLFSYNC)`, which a network filesystem such as an SMB share
+/// answers with "operation not supported", so every copy to a share stopped at
+/// its first log line. For that one answer the plain `fsync` is used instead:
+/// it asks the server to commit the file, and the SHA-256 read-back still
+/// proves the bytes. A warning is printed once. Any other error is returned.
+pub fn sync_file(file: &File) -> std::io::Result<()> {
+    match file.sync_all() {
+        #[cfg(target_os = "macos")]
+        Err(err) if matches!(err.raw_os_error(), Some(25) | Some(45)) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!("albumen: this destination has no full flush ({err}); using fsync");
+            });
+            albumen_win::fsync(file)
+        }
+        other => other,
+    }
+}
+
 /// Append one line to a log beside a library. The line is fsynced.
 ///
 /// An existing log is extended. It is not replaced and it is not removed.
@@ -134,7 +156,7 @@ pub fn append_line(path: &Path, line: &str) -> Result<(), IngestError> {
         bytes.push(b'\n');
     }
     std::io::Write::write_all(&mut file, &bytes).map_err(|err| IngestError::io(path, err))?;
-    file.sync_all().map_err(|err| IngestError::io(path, err))?;
+    sync_file(&file).map_err(|err| IngestError::io(path, err))?;
     drop(file);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -181,7 +203,7 @@ pub fn rename(from: &Path, to: &Path) -> Result<(), IngestError> {
     fs::rename(&from_opened, &to_opened).map_err(|err| IngestError::io(to, err))
 }
 
-/// `file:stream` for one named NTFS stream. The file portion uses `\\?\` when needed.
+/// `file:stream` for one named NTFS stream. The file portion uses `\\?` when needed.
 pub fn stream_path(file: &Path, stream: &str) -> PathBuf {
     let mut name = opened(file).into_os_string();
     name.push(":");
@@ -230,7 +252,7 @@ pub fn sync_dir(path: &Path) -> Result<(), IngestError> {
 
 #[cfg(not(windows))]
 pub fn sync_dir(path: &Path) -> Result<(), IngestError> {
-    let synced = File::open(opened(path)).and_then(|dir| dir.sync_all());
+    let synced = File::open(opened(path)).and_then(|dir| sync_file(&dir));
     if let Err(err) = synced {
         count(&DIR_SYNC_FAILED);
         return Err(IngestError::io(path, err));
@@ -249,6 +271,16 @@ fn sync_dir_windows(path: &Path) -> Result<(), IngestError> {
         Ok(()) => {
             count(&DIR_FLUSH_OK);
             note_dir_sync(DirSyncKind::Flush);
+            Ok(())
+        }
+        // An SMB share answers a directory flush with ERROR_INVALID_FUNCTION (1) or
+        // ERROR_NOT_SUPPORTED (50): the filesystem has no directory flush. File
+        // data is still synced with sync_all and renames use write-through.
+        Err(err) if matches!(err.raw_os_error(), Some(1) | Some(50)) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!("albumen: this destination has no directory flush ({err}); file data is still synced");
+            });
             Ok(())
         }
         Err(err) => {
@@ -307,7 +339,7 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
     }
     let mut file = open_new(path)?;
     std::io::Write::write_all(&mut file, bytes).map_err(|err| IngestError::io(path, err))?;
-    file.sync_all().map_err(|err| IngestError::io(path, err))?;
+    sync_file(&file).map_err(|err| IngestError::io(path, err))?;
     drop(file);
     #[cfg(unix)]
     {
@@ -351,13 +383,42 @@ pub fn publish_noreplace(from: &Path, to: &Path) -> Result<(), IngestError> {
                 destination: to.display().to_string(),
             });
         }
+        Err(err) if link_unsupported(&err) => publish_by_rename(from, to)?,
         Err(err) => return Err(IngestError::io(to, err)),
     }
-    remove_file(from)?;
+    if from.exists() {
+        remove_file(from)?;
+    }
     if let Some(parent) = to.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// A filesystem that has no hard links answers `hard_link` with "operation not
+/// supported" (an SMB share mounted on macOS, for one).
+fn link_unsupported(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::Unsupported
+        || (cfg!(target_os = "macos") && err.raw_os_error() == Some(45))
+        || (cfg!(target_os = "linux") && err.raw_os_error() == Some(95))
+}
+
+/// The no-replace publish for a filesystem without hard links: refuse when `to`
+/// is already there, then rename `from` onto it. Unlike a link this is two
+/// steps, so it is for the single writer that an archive destination has.
+fn publish_by_rename(from: &Path, to: &Path) -> Result<(), IngestError> {
+    if fs::symlink_metadata(opened(to)).is_ok() {
+        let filename = to
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_string();
+        return Err(IngestError::AlreadyExists {
+            filename,
+            destination: to.display().to_string(),
+        });
+    }
+    fs::rename(opened(from), opened(to)).map_err(|err| IngestError::io(to, err))
 }
 
 /// Set the modification time and fsync that file once.
@@ -370,15 +431,24 @@ pub fn set_mtime(path: &Path, mtime: SystemTime) -> Result<(), IngestError> {
         .open(&opened)
         .map_err(|err| IngestError::io(path, err))?;
     set_mtime_on(&file, path, mtime)?;
-    file.sync_all().map_err(|err| IngestError::io(path, err))?;
+    sync_file(&file).map_err(|err| IngestError::io(path, err))?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{last_dir_sync, sync_dir, DirSyncKind};
+    use super::{last_dir_sync, publish_by_rename, sync_dir, sync_file, DirSyncKind};
     use crate::test_support::Tmp;
     use std::fs;
+    use std::io::Write;
+
+    #[test]
+    fn sync_file_flushes_a_file_on_a_local_disk() {
+        let tmp = Tmp::new();
+        let mut file = fs::File::create(tmp.path().join("a.bin")).unwrap();
+        file.write_all(b"synthetic").unwrap();
+        sync_file(&file).unwrap();
+    }
 
     #[test]
     fn directory_sync_runs_on_this_platform() {
@@ -411,6 +481,26 @@ mod tests {
         }
         let (flushed, _, _) = super::dir_sync_counts();
         assert!(flushed >= flushed_before + 3, "flushes were not counted");
+    }
+
+    #[test]
+    fn publish_by_rename_refuses_an_existing_name_and_moves_a_new_one() {
+        let tmp = Tmp::new();
+        let from = tmp.path().join("from.part");
+        let taken = tmp.path().join("taken.jpg");
+        let fresh = tmp.path().join("fresh.jpg");
+        fs::write(&from, b"new-bytes").unwrap();
+        fs::write(&taken, b"already-there").unwrap();
+        let err = publish_by_rename(&from, &taken).unwrap_err();
+        assert!(
+            matches!(err, crate::IngestError::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(fs::read(&taken).unwrap(), b"already-there");
+        assert_eq!(fs::read(&from).unwrap(), b"new-bytes");
+        publish_by_rename(&from, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"new-bytes");
+        assert!(!from.exists());
     }
 
     #[test]

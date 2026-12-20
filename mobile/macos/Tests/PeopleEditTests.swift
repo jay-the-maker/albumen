@@ -34,7 +34,7 @@ final class PeopleEditTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("albumen-people-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let library = "/Volumes/Original Media target dir"
+        let library = "/Volumes/Photo Archive target dir"
         var ada = cluster("ada", kind: "person", centroid: [1, 0])
         ada.members = ["one.jpg", "two.jpg"]
         ada.coverPath = "one.jpg"
@@ -69,7 +69,7 @@ final class PeopleEditTests: XCTestCase {
         XCTAssertNil(stored.clusters.first { $0.id == "sam" })
         XCTAssertEqual(stored.rejectedPairs, [VisionClusterer.pairKey("ada", "sam")])
         let savedURL = PeopleStore.url(dataRoot: directory, libraryPath: library)
-        XCTAssertFalse(savedURL.path.contains("Original Media"))
+        XCTAssertFalse(savedURL.path.contains("Photo Archive"))
         XCTAssertTrue(savedURL.path.contains("/vision/"))
         XCTAssertTrue(savedURL.lastPathComponent == "people-pets.json")
         try? FileManager.default.removeItem(at: directory)
@@ -80,7 +80,7 @@ final class PeopleEditTests: XCTestCase {
             .appendingPathComponent("albumen-people-index-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let library = "/Volumes/Original Media target dir"
+        let library = "/Volumes/Photo Archive target dir"
         var ada = cluster("ada", kind: "person", centroid: [1, 0])
         ada.members = ["ada.jpg"]
         var sam = cluster("sam", kind: "person", centroid: [0.8, 0.2])
@@ -157,7 +157,7 @@ final class PeopleEditTests: XCTestCase {
         XCTAssertTrue(journal.path.hasPrefix(directory.path))
         XCTAssertTrue(journal.path.contains("/vision/"))
         XCTAssertEqual(journal.lastPathComponent, "people-edits.json")
-        XCTAssertFalse(journal.path.contains("Original Media"))
+        XCTAssertFalse(journal.path.contains("Photo Archive"))
         let text = try String(contentsOf: journal, encoding: .utf8)
         XCTAssertTrue(text.contains("Ada"))
         XCTAssertTrue(text.contains("merge"))

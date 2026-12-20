@@ -12,6 +12,22 @@
 
 use std::path::Path;
 
+/// Plain `fsync(2)` on a file, for a destination that has no `F_FULLFSYNC`.
+///
+/// On macOS `File::sync_all` is `fcntl(F_FULLFSYNC)`, which an SMB share
+/// answers with "operation not supported". `albumen-ingest` forbids unsafe
+/// code, and rustix makes this call without any.
+#[cfg(unix)]
+pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
+    rustix::fs::fsync(file).map_err(std::io::Error::from)
+}
+
+/// Off Unix there is no second flush to fall back to, so this is `sync_all`.
+#[cfg(not(unix))]
+pub fn fsync(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()
+}
+
 #[cfg(windows)]
 mod sys {
     use std::ffi::OsString;
@@ -350,6 +366,70 @@ pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
         total_bytes: total,
         read_only: false,
     })
+}
+
+/// Seconds east of UTC for this computer's local zone. `None` when the zone
+/// cannot be read.
+#[cfg(unix)]
+pub fn local_offset_seconds() -> Option<i32> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: `now` is a valid time_t and `tm` is writable for the call.
+    let ptr = unsafe { libc::localtime_r(&now, tm.as_mut_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: localtime_r wrote a complete `tm` when it returned non-null.
+    let tm = unsafe { tm.assume_init() };
+    Some(tm.tm_gmtoff as i32)
+}
+
+/// Seconds east of UTC for this computer's local zone.
+#[cfg(windows)]
+pub fn local_offset_seconds() -> Option<i32> {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    let mut info = TIME_ZONE_INFORMATION {
+        Bias: 0,
+        StandardName: [0; 32],
+        StandardDate: windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        },
+        StandardBias: 0,
+        DaylightName: [0; 32],
+        DaylightDate: windows_sys::Win32::Foundation::SYSTEMTIME {
+            wYear: 0,
+            wMonth: 0,
+            wDayOfWeek: 0,
+            wDay: 0,
+            wHour: 0,
+            wMinute: 0,
+            wSecond: 0,
+            wMilliseconds: 0,
+        },
+        DaylightBias: 0,
+    };
+    // SAFETY: `info` is a writable TIME_ZONE_INFORMATION.
+    let rc = unsafe { GetTimeZoneInformation(&mut info) };
+    if rc == u32::MAX {
+        return None;
+    }
+    // Bias is minutes west of UTC. An offset east of UTC is the opposite sign.
+    Some(-i32::from(info.Bias) * 60)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn local_offset_seconds() -> Option<i32> {
+    None
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -137,6 +137,43 @@ jobs:
           ALBUMEN_REQUIRE_EXIFTOOL: "1"
         run: scripts/with-minio.sh cargo test --locked --all-targets
 
+  archive-selftest:
+    name: archive self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      # MinIO runs as a container. Samba is mounted when the runner can;
+      # otherwise the filesystem part uses a local directory and the script
+      # says so. A mounted share and a local directory share this writer.
+      - name: Copy synthetic originals to MinIO and a filesystem share
+        run: scripts/ci-archive-selftest.sh
+
+  archive-acceptance:
+    name: archive acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Run archive acceptance on synthetic files
+        run: scripts/archive-acceptance.sh
+
   windows-workspace:
     name: windows workspace
     runs-on: windows-latest

@@ -56,6 +56,9 @@ const FIXTURES: &[Fixture] = &[
 
 #[test]
 fn public_fixtures_round_trip_bytes_and_metadata() {
+    if albumen_ingest::exiftool_gate() != albumen_ingest::ExiftoolGate::Run {
+        return;
+    }
     let licenses = licenses_text();
     for fixture in FIXTURES {
         assert!(

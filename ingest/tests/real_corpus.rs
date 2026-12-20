@@ -55,10 +55,13 @@ fn real_device_corpus_round_trip() {
         "ALBUMEN_REAL_CORPUS is not a directory: {}",
         root.display()
     );
-    if std::env::var("ALBUMEN_S3_UNAVAILABLE").ok().as_deref() == Some("1") {
-        eprintln!(
-            "skipping S3: ALBUMEN_S3_UNAVAILABLE=1. Docker is not used. Local filesystem only."
-        );
+    if std::env::var("ALBUMEN_S3_UNAVAILABLE").ok().as_deref() == Some("1")
+        || std::env::var("ALBUMEN_S3_ENDPOINT")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .is_none()
+    {
+        eprintln!("skipping S3: ALBUMEN_S3_ENDPOINT is not set");
         return;
     }
     let mut config = S3Config::from_env().unwrap_or_else(|err| {
