@@ -92,9 +92,9 @@ Partial. Pass: every original will be the camera bytes, in a plain dated folder 
 
 `copy_verify` stores the bytes it read and leaves the source unchanged (`ingest/src/store.rs`). The receiver keeps the camera filename and records the camera directory in a `.albumen.json` sidecar (`receive/src/store.rs`). `albumen export` keeps the relative paths of the library it copies (`ingest/src/export.rs`). `cli/tests/offline_restore.rs` reads that export with a cleared environment. The default import-destination layout `{YYYY}/{YYYY-MM-DD}` is on the integration branch, not yet merged (`ingest/src/import_dest/layout.rs`). The receiver library on that branch still stores by camera filename.
 
-### LN1. Edits in XMP sidecars
+### LN1. User metadata outside the photo folders
 
-Partial. Pass: a rating, a crop, or a caption Albumen records will be an XMP sidecar beside the original, and the original bytes will stay as they were.
+Partial. Pass: user edits, tags, ratings, and date corrections that Albumen records will be stored as plain-text day-packed metadata outside the photo folders, which will scale to petabytes without touching the originals. Standard per-file `.xmp` sidecars will be generated on export or through an opt-in setting, and the original bytes will stay as they were.
 
 Existing `.xmp` and `.aae` sidecars are copied with the original (`ingest/src/discover.rs`). `albumen import-takeout --derive-xmp` writes a new XMP from Takeout JSON and leaves the original untouched (`ingest/src/takeout.rs`). The flag is off unless it is passed. A rating, flag, or favorite set in Albumen is stored in `notes.json` in the data folder (`mcp/src/notes.rs`).
 
