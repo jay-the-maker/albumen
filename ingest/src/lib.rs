@@ -30,6 +30,7 @@ mod icloud;
 pub mod import_dest;
 pub mod index;
 pub mod ledger;
+pub mod library_lock;
 mod local;
 mod mtime;
 mod photos_library;

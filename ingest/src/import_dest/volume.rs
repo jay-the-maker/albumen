@@ -5,7 +5,9 @@
 //! The probe only reads. A dry run uses the same probe and writes nothing.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 

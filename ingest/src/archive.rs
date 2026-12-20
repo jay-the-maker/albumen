@@ -1032,6 +1032,62 @@ fn stem_is_marked(stem: &str, marks: &[&str]) -> bool {
     false
 }
 
+/// Folders that an operating system keeps at the root of a volume for its
+/// own bookkeeping. They hold no user photos and are often unreadable.
+const SYSTEM_DIRS: &[&str] = &[
+    ".Trashes",
+    ".Trash",
+    ".Trash-1000",
+    ".Spotlight-V100",
+    ".fseventsd",
+    ".DocumentRevisions-V100",
+    ".TemporaryItems",
+    ".PKInstallSandboxManager",
+    ".PKInstallSandboxManager-SystemSoftware",
+    ".vol",
+    ".cleverfiles",
+    "$RECYCLE.BIN",
+    "$Recycle.Bin",
+    "System Volume Information",
+    "lost+found",
+];
+
+fn is_system_dir(name: &str) -> bool {
+    SYSTEM_DIRS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+        || name
+            .strip_prefix(".Trash-")
+            .is_some_and(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The last component of a `/`-joined relative path starts with a dot.
+fn is_dot_name(relative: &str) -> bool {
+    relative
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with('.'))
+}
+
+fn is_permission_denied(err: &IngestError) -> bool {
+    matches!(err, IngestError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+fn skipped_dir_item(relative: &str, reason: &'static str) -> Item {
+    let name = relative.rsplit('/').next().unwrap_or(relative).to_string();
+    Item {
+        relative: relative.to_string(),
+        stem: name.clone(),
+        name,
+        len: 0,
+        parent: relative
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default(),
+        force_skip: Some(reason),
+    }
+}
+
 fn collect(source: &SourceRoot) -> Result<Vec<Item>, IngestError> {
     let mut out = Vec::new();
     walk_collect(source, source.canonical(), "", &mut out)?;
@@ -1045,7 +1101,17 @@ fn walk_collect(
     prefix: &str,
     out: &mut Vec<Item>,
 ) -> Result<(), IngestError> {
-    let read = source.read_dir(dir)?;
+    let read = match source.read_dir(dir) {
+        Ok(read) => read,
+        // A dot-directory the OS will not let us list (a volume's private
+        // folder, for one) is recorded and left alone instead of stopping
+        // the whole archive run.
+        Err(err) if is_dot_name(prefix) && is_permission_denied(&err) => {
+            out.push(skipped_dir_item(prefix, "unreadable-dir"));
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     for entry in read {
         let entry = entry.map_err(|err| IngestError::io(dir, err))?;
         let path = entry.path();
@@ -1067,7 +1133,19 @@ fn walk_collect(
         match source.metadata_nofollow(&path) {
             Ok(meta) if meta.is_dir() => {
                 let relative = join_rel(prefix, name);
+                // Volume and OS bookkeeping folders are never descended
+                // into, whether or not they can be read.
+                if is_system_dir(name) {
+                    out.push(skipped_dir_item(&relative, "system-dir"));
+                    continue;
+                }
                 walk_collect(source, &path, &relative, out)?;
+            }
+            Err(err)
+                if (name.starts_with('.') || is_system_dir(name)) && is_permission_denied(&err) =>
+            {
+                let relative = join_rel(prefix, name);
+                out.push(skipped_dir_item(&relative, "unreadable-dir"));
             }
             Ok(meta) if meta.is_file() => {
                 let relative = join_rel(prefix, name);

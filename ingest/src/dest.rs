@@ -128,9 +128,18 @@ pub fn open_append(path: &Path) -> Result<File, IngestError> {
 /// it asks the server to commit the file, and the SHA-256 read-back still
 /// proves the bytes. A warning is printed once. Any other error is returned.
 pub fn sync_file(file: &File) -> std::io::Result<()> {
-    match file.sync_all() {
-        #[cfg(target_os = "macos")]
-        Err(err) if matches!(err.raw_os_error(), Some(25) | Some(45)) => {
+    sync_file_with(file, File::sync_all, cfg!(target_os = "macos"))
+}
+
+/// `sync_file` with the full-flush call and the platform choice passed in, so
+/// the macOS network-share fallback can be tested on every platform.
+fn sync_file_with(
+    file: &File,
+    full_sync: impl FnOnce(&File) -> std::io::Result<()>,
+    macos: bool,
+) -> std::io::Result<()> {
+    match full_sync(file) {
+        Err(err) if macos && full_flush_unsupported(&err) => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 eprintln!("albumen: this destination has no full flush ({err}); using fsync");
@@ -139,6 +148,36 @@ pub fn sync_file(file: &File) -> std::io::Result<()> {
         }
         other => other,
     }
+}
+
+/// Open (creating if needed) a lock file in Albumen's data folder for reading
+/// and writing. The file's contents are only a note for people and messages;
+/// the lock itself is the OS advisory lock on the open handle.
+pub fn open_lock_file(path: &Path) -> Result<File, IngestError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            create_dir_all(parent)?;
+        }
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(opened(path))
+        .map_err(|err| IngestError::io(path, err))
+}
+
+/// Replace the note inside a held lock file.
+pub fn write_lock_note(file: &mut File, path: &Path, note: &str) -> Result<(), IngestError> {
+    use std::io::{Seek, Write};
+    let mut write = || -> std::io::Result<()> {
+        file.set_len(0)?;
+        file.seek(std::io::SeekFrom::Start(0))?;
+        file.write_all(note.as_bytes())?;
+        file.flush()
+    };
+    write().map_err(|err| IngestError::io(path, err))
 }
 
 /// Append one line to a log beside a library. The line is fsynced.
@@ -430,6 +469,12 @@ pub fn publish_noreplace(from: &Path, to: &Path) -> Result<(), IngestError> {
     Ok(())
 }
 
+/// macOS answers `F_FULLFSYNC` with `ENOTTY` (25) or `ENOTSUP` (45) on a
+/// filesystem that has no full flush, such as an SMB share.
+fn full_flush_unsupported(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(25) | Some(45))
+}
+
 /// A filesystem that has no hard links answers `hard_link` with "operation not
 /// supported" (an SMB share mounted on macOS, for one).
 fn link_unsupported(err: &std::io::Error) -> bool {
@@ -575,6 +620,137 @@ mod tests {
         assert!(sync_dir(&tmp.path().join("missing")).is_err());
         let (_, _, failed) = super::dir_sync_counts();
         assert!(failed > failed_before);
+    }
+
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_atomic_creates_parents_writes_exact_bytes_and_replaces_cleanly() {
+        let tmp = Tmp::new();
+        let path = tmp
+            .path()
+            .join("data")
+            .join("archives")
+            .join("location.json");
+        super::write_atomic(&path, b"{\"first\":true}").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{\"first\":true}");
+        assert_eq!(names_in(path.parent().unwrap()), vec!["location.json"]);
+
+        super::write_atomic(&path, b"{}").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        super::write_atomic(&path, b"a longer replacement body").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"a longer replacement body");
+        assert_eq!(
+            names_in(path.parent().unwrap()),
+            vec!["location.json"],
+            "a temp file was left behind"
+        );
+    }
+
+    #[test]
+    fn write_atomic_leaves_no_temp_file_when_the_target_is_a_directory() {
+        let tmp = Tmp::new();
+        let path = tmp.path().join("occupied");
+        fs::create_dir(&path).unwrap();
+        assert!(super::write_atomic(&path, b"bytes").is_err());
+        assert!(path.is_dir(), "the existing directory must stay");
+        assert_eq!(
+            names_in(tmp.path()),
+            vec!["occupied"],
+            "a temp file was left behind"
+        );
+    }
+
+    #[test]
+    fn publish_by_rename_refuses_a_dangling_or_existing_target() {
+        let tmp = Tmp::new();
+        let from = tmp.path().join("staged.part");
+        fs::write(&from, b"new-bytes").unwrap();
+        let taken = tmp.path().join("taken.jpg");
+        fs::write(&taken, b"already-there").unwrap();
+        let err = publish_by_rename(&from, &taken).unwrap_err();
+        assert!(
+            matches!(err, crate::IngestError::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(fs::read(&taken).unwrap(), b"already-there");
+        assert_eq!(fs::read(&from).unwrap(), b"new-bytes");
+    }
+
+    #[test]
+    fn publish_noreplace_fallback_refuses_an_existing_file_and_moves_a_new_one() {
+        // What publish_noreplace does when hard links are unsupported (an SMB
+        // share mounted on macOS): the rename fallback.
+        assert!(super::link_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::Unsupported
+        )));
+        #[cfg(target_os = "linux")]
+        assert!(super::link_unsupported(&std::io::Error::from_raw_os_error(
+            95
+        )));
+        #[cfg(target_os = "macos")]
+        assert!(super::link_unsupported(&std::io::Error::from_raw_os_error(
+            45
+        )));
+        assert!(!super::link_unsupported(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+
+        let tmp = Tmp::new();
+        let from = tmp.path().join(".photo.jpg.albumen-partial-0123abcd");
+        let taken = tmp.path().join("taken.jpg");
+        let fresh = tmp.path().join("fresh.jpg");
+        fs::write(&from, b"verified-bytes").unwrap();
+        fs::write(&taken, b"already-there").unwrap();
+        let err = publish_by_rename(&from, &taken).unwrap_err();
+        assert!(
+            matches!(err, crate::IngestError::AlreadyExists { .. }),
+            "{err}"
+        );
+        assert_eq!(fs::read(&taken).unwrap(), b"already-there");
+        publish_by_rename(&from, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"verified-bytes");
+        assert!(!from.exists());
+    }
+
+    #[test]
+    fn sync_file_falls_back_to_fsync_only_for_macos_unsupported_full_flush() {
+        let tmp = Tmp::new();
+        let mut file = fs::File::create(tmp.path().join("share.bin")).unwrap();
+        file.write_all(b"synthetic").unwrap();
+
+        // macOS on a share: ENOTSUP and ENOTTY fall back to plain fsync.
+        for code in [45, 25] {
+            super::sync_file_with(
+                &file,
+                |_| Err(std::io::Error::from_raw_os_error(code)),
+                true,
+            )
+            .unwrap_or_else(|err| panic!("fallback fsync failed for {code}: {err}"));
+        }
+        // The same codes off macOS are returned, not hidden.
+        let err =
+            super::sync_file_with(&file, |_| Err(std::io::Error::from_raw_os_error(45)), false)
+                .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(45));
+        // Any other macOS error is returned.
+        let err = super::sync_file_with(
+            &file,
+            |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // A successful full flush is used as is.
+        super::sync_file_with(&file, fs::File::sync_all, true).unwrap();
+        sync_file(&file).unwrap();
     }
 
     #[cfg(windows)]
