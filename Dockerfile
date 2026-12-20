@@ -1,8 +1,12 @@
-# Multi-stage build for albumen-mcp.
-# Search shells out to ExifTool, so the runtime image installs the same
-# pinned Image-ExifTool 13.59 release as CI, not a distro package.
+# Albumen for Linux and NAS hosts, plus the stdio MCP server image.
+#
+# Default target: albumen browse on port 47820. The photo folder is /library
+# and is meant to be mounted read-only. Albumen state lives in /data.
+# MCP target: docker build --target mcp
+#
+# Both images build on linux/amd64 and linux/arm64.
 
-FROM rust:1.99.1-bookworm AS build
+FROM rust:1-bookworm AS build
 
 WORKDIR /src
 RUN apt-get update \
@@ -15,10 +19,12 @@ COPY mcp ./mcp
 COPY receive ./receive
 COPY bench ./bench
 COPY win ./win
-RUN cargo build --release --locked -p albumen-mcp
+RUN cargo build --release --locked -p albumen -p albumen-mcp
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS runtime
 
+# Search shells out to ExifTool, so the runtime image installs the same
+# pinned Image-ExifTool 13.59 release as CI, not a distro package.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl perl \
     && rm -rf /var/lib/apt/lists/*
@@ -29,9 +35,26 @@ RUN dir="$(bash /tmp/install-exiftool.sh)" \
     && ln -sf /opt/Image-ExifTool/exiftool /usr/local/bin/exiftool \
     && exiftool -ver \
     && rm -rf /tmp/install-exiftool.sh /root/.cache
+COPY --from=build /src/target/release/albumen /usr/local/bin/albumen
 COPY --from=build /src/target/release/albumen-mcp /usr/local/bin/albumen-mcp
+
+FROM runtime AS mcp
 
 LABEL io.modelcontextprotocol.server.name="io.github.jay-the-maker/albumen"
 RUN mkdir -p /library
 WORKDIR /library
 ENTRYPOINT ["albumen-mcp","--library","/library"]
+
+FROM runtime AS browse
+
+RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin albumen \
+    && mkdir -p /library /data \
+    && chown albumen:albumen /data
+ENV ALBUMEN_HOME=/data
+EXPOSE 47820
+USER albumen
+WORKDIR /data
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:47820/ >/dev/null || exit 1
+ENTRYPOINT ["albumen"]
+CMD ["browse", "--library", "/library", "--bind", "0.0.0.0", "--port", "47820", "--no-open"]

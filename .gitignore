@@ -1,4 +1,5 @@
 /target
+.env
 /build/
 mobile/macos/.build/
 mobile/macos/build/

@@ -374,7 +374,7 @@ jobs:
           /tmp/schema/bin/python scripts/check-mcp-release.py
 
       - name: Build the albumen-mcp image
-        run: docker build -t albumen-mcp:ci .
+        run: docker build --target mcp -t albumen-mcp:ci .
 
       - name: Check the entrypoint, label, and ExifTool
         run: |

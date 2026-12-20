@@ -1,0 +1,26 @@
+# One-command Albumen library on a NAS or Linux host:
+#   docker compose up -d
+#
+# Set ALBUMEN_LIBRARY_DIR to the folder that holds the photos. That folder
+# is mounted at /library read-only, so originals are never modified.
+# Albumen writes catalogs, thumbnails, and other state to /data
+# (ALBUMEN_HOME=/data). Leave ALBUMEN_DATA_DIR unset to keep that state in
+# the named volume albumen_data, or set it to a directory on the host.
+
+services:
+  albumen:
+    build: .
+    image: albumen:local
+    restart: unless-stopped
+    ports:
+      - "47820:47820"
+    environment:
+      ALBUMEN_HOME: /data
+    volumes:
+      # Photo folder, read-only. Albumen never writes into photo folders.
+      - ${ALBUMEN_LIBRARY_DIR:-./library}:/library:ro
+      # Albumen state. Named volume by default; a host path is a bind mount.
+      - ${ALBUMEN_DATA_DIR:-albumen_data}:/data
+
+volumes:
+  albumen_data:

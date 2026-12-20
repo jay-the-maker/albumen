@@ -1,0 +1,24 @@
+[Unit]
+Description=Albumen library browser
+Documentation=https://github.com/jay-the-maker/albumen/blob/main/docs/linux-nas.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=albumen
+Group=albumen
+EnvironmentFile=/etc/albumen/albumen.env
+Environment=ALBUMEN_HOME=/var/lib/albumen
+ExecStart=/usr/local/bin/albumen browse --library ${ALBUMEN_LIBRARY} --bind 0.0.0.0 --port 47820 --no-open
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/albumen
+StateDirectory=albumen
+
+[Install]
+WantedBy=multi-user.target
