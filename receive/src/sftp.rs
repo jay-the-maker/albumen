@@ -132,7 +132,7 @@ struct SftpSession {
 }
 
 enum OpenHandle {
-    Writing { spool: Spool, arrival: Arrival },
+    Writing { spool: Box<Spool>, arrival: Arrival },
     Reading(File),
 }
 
@@ -173,11 +173,19 @@ impl russh_sftp::server::Handler for SftpSession {
                     .set_mtime(u64::from(mtime))
                     .map_err(|_| StatusCode::Failure)?;
             }
-            self.handles
-                .insert(handle.clone(), OpenHandle::Writing { spool, arrival });
+            self.handles.insert(
+                handle.clone(),
+                OpenHandle::Writing {
+                    spool: Box::new(spool),
+                    arrival,
+                },
+            );
         } else if pflags.contains(OpenFlags::READ) {
-            let file = File::open(self.library.root().join(&arrival.camera_filename))
-                .map_err(|_| StatusCode::NoSuchFile)?;
+            let path = self
+                .library
+                .stored_file(&arrival.camera_filename)
+                .ok_or(StatusCode::NoSuchFile)?;
+            let file = File::open(path).map_err(|_| StatusCode::NoSuchFile)?;
             self.handles
                 .insert(handle.clone(), OpenHandle::Reading(file));
         } else {
@@ -262,8 +270,8 @@ impl russh_sftp::server::Handler for SftpSession {
         *listed = true;
         let mut files = Vec::new();
         for name in self.library.files().map_err(|_| StatusCode::Failure)? {
-            let meta = std::fs::metadata(self.library.root().join(&name))
-                .map_err(|_| StatusCode::Failure)?;
+            let path = self.library.root().join(&name);
+            let meta = std::fs::metadata(path).map_err(|_| StatusCode::Failure)?;
             files.push(SftpFile::new(&name, FileAttributes::from(&meta)));
         }
         Ok(Name { id, files })
@@ -373,8 +381,11 @@ impl SftpSession {
         let name = Arrival::parse(path)
             .map_err(|_| StatusCode::NoSuchFile)?
             .camera_filename;
-        let meta = std::fs::metadata(self.library.root().join(name))
-            .map_err(|_| StatusCode::NoSuchFile)?;
+        let path = self
+            .library
+            .stored_file(&name)
+            .ok_or(StatusCode::NoSuchFile)?;
+        let meta = std::fs::metadata(path).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(Attrs {
             id,
             attrs: FileAttributes::from(&meta),

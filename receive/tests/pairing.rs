@@ -183,7 +183,7 @@ fn qr_pairs_a_client_and_a_wrong_fingerprint_is_refused() {
     assert!(refused.contains("fingerprint"), "{refused}");
     assert!(refused.contains("The copy did not start."), "{refused}");
     assert!(!refused.contains(PASSWORD), "{refused}");
-    assert!(!library.join("source.jpg").exists());
+    assert!(find_named(&library, "source.jpg").is_none());
 
     let created = tls_exchange(
         addr,
@@ -200,7 +200,7 @@ fn qr_pairs_a_client_and_a_wrong_fingerprint_is_refused() {
         header(&created, "X-Albumen-Sha256").as_deref(),
         Some(source_sha.as_str())
     );
-    let stored = library.join("source.jpg");
+    let stored = find_named(&library, "source.jpg").expect("stored source.jpg");
     assert_eq!(fs::read(&stored).unwrap(), body);
     assert_eq!(sha256_hex(&stored).unwrap(), source_sha);
 
@@ -215,7 +215,7 @@ fn qr_pairs_a_client_and_a_wrong_fingerprint_is_refused() {
     )
     .expect("second token attempt reaches the receiver");
     assert!(again.starts_with("HTTP/1.1 401"), "{again}");
-    assert!(!library.join("again.jpg").exists());
+    assert!(find_named(&library, "again.jpg").is_none());
     assert_eq!(fs::read(&stored).unwrap(), body);
 
     let with_password = tls_exchange(
@@ -229,7 +229,8 @@ fn qr_pairs_a_client_and_a_wrong_fingerprint_is_refused() {
     )
     .expect("camera password");
     assert!(with_password.starts_with("HTTP/1.1 201"), "{with_password}");
-    let camera_sha = sha256_hex(&library.join("camera.jpg")).unwrap();
+    let camera_sha =
+        sha256_hex(&find_named(&library, "camera.jpg").expect("stored camera.jpg")).unwrap();
     assert_eq!(
         header(&with_password, "X-Albumen-Sha256").as_deref(),
         Some(camera_sha.as_str())
@@ -315,11 +316,11 @@ fn paired_member_upload_leaves_the_other_member() {
     );
     let wrong = wrong.expect_err("wrong fingerprint");
     assert!(wrong.contains("fingerprint"), "{wrong}");
-    assert!(!library
-        .join("members")
-        .join(phone.member_id())
-        .join("phone.jpg")
-        .exists());
+    assert!(find_named(
+        &library.join("members").join(phone.member_id()),
+        "phone.jpg"
+    )
+    .is_none());
 
     let created = tls_exchange(
         addr,
@@ -336,10 +337,11 @@ fn paired_member_upload_leaves_the_other_member() {
         header(&created, "X-Albumen-Sha256").as_deref(),
         Some(source_sha.as_str())
     );
-    let stored = library
-        .join("members")
-        .join(phone.member_id())
-        .join("phone.jpg");
+    let stored = find_named(
+        &library.join("members").join(phone.member_id()),
+        "phone.jpg",
+    )
+    .expect("stored phone.jpg");
     assert_eq!(fs::read(&stored).unwrap(), body);
     assert_eq!(sha256_hex(&stored).unwrap(), source_sha);
 
@@ -385,7 +387,17 @@ struct Receiver {
 
 impl Receiver {
     fn start(args: &[&str]) -> Self {
+        let home = std::env::temp_dir().join(format!(
+            "albumen-receive-home-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&home);
         let mut child = Command::new(env!("CARGO_BIN_EXE_albumen-receive"))
+            .env("ALBUMEN_HOME", &home)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -663,6 +675,27 @@ impl ServerCertVerifier for PinVerifier {
             .signature_verification_algorithms
             .supported_schemes()
     }
+}
+
+fn find_named(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.ok()?.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

@@ -128,6 +128,8 @@ fn receiver_hide_on_copy_a_leaves_copy_b_and_a_originals() {
     ] {
         stamp(&copy_a.join(name), bytes);
     }
+    let home = isolated_home();
+    std::env::set_var("ALBUMEN_HOME", &home);
     let library = albumen_receive::Library::open(&copy_a).unwrap();
 
     let m1 = manifests.join("b1.txt");
@@ -153,7 +155,15 @@ fn receiver_hide_on_copy_a_leaves_copy_b_and_a_originals() {
         .into_keys()
         .filter(|name| name.ends_with(".albumen-tombstone"))
         .collect();
-    assert_eq!(tombstones.len(), 2, "{tombstones:?}");
+    assert!(
+        tombstones.is_empty(),
+        "hide records stay in the data folder: {tombstones:?}"
+    );
+    let recorded = snapshot(&home)
+        .into_keys()
+        .filter(|name| name.ends_with(".albumen-tombstone"))
+        .count();
+    assert_eq!(recorded, 2);
 
     // Sync A to B again: B loses nothing, and B still verifies.
     let m2 = manifests.join("b2.txt");
@@ -173,8 +183,8 @@ fn receiver_hide_on_copy_a_leaves_copy_b_and_a_originals() {
         &copy_b,
         |_| true,
     );
-    // The re-export adds A's tombstone files to B (additive) and B verifies
-    // against the new manifest; the originals listed in the first manifest stay.
+    // Hide records stay in the data folder, so the re-export leaves B with
+    // the same originals. The originals listed in the first manifest stay.
     ok(&[
         "verify-manifest",
         "--manifest",

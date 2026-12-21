@@ -149,8 +149,8 @@ fn printed_settings_upload_a_hundred_megabyte_raw_within_five_seconds() {
         camera_setup::MAX_SHA256_VERIFY_MS
     );
 
-    let stored_webdav = library.join("SYNTHETIC-WEBDAV.RAW");
-    let stored_ftp = library.join("SYNTHETIC-FTP.RAW");
+    let stored_webdav = find_named(&library, "SYNTHETIC-WEBDAV.RAW").expect("webdav raw");
+    let stored_ftp = find_named(&library, "SYNTHETIC-FTP.RAW").expect("ftp raw");
     assert_files_identical(&webdav_source, &stored_webdav);
     assert_files_identical(&ftp_source, &stored_ftp);
     assert_eq!(sha256_hex(&stored_webdav).unwrap(), webdav_line.sha256);
@@ -182,7 +182,17 @@ struct Running {
 
 impl Running {
     fn start(args: &[&str]) -> Self {
+        let home = std::env::temp_dir().join(format!(
+            "albumen-receive-home-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&home);
         let mut child = Command::new(env!("CARGO_BIN_EXE_albumen-receive"))
+            .env("ALBUMEN_HOME", &home)
             .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -555,6 +565,27 @@ fn ftp_line(control: &mut TcpStream) -> String {
         }
     }
     String::from_utf8_lossy(&buf).trim().to_string()
+}
+
+fn find_named(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.ok()?.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn parse_pasv(line: &str) -> std::net::SocketAddr {

@@ -2,8 +2,9 @@
 
 //! Camera-to-cloud receiver. The user runs it on their own machine.
 //! WebDAV, SFTP, and FTP accept a finished upload and then call `copy_verify`.
-//! Nothing is overwritten, and nothing already in the library is deleted.
-//! A hide or a failed receipt writes a tombstone and leaves the original.
+//! Originals land in `YYYY/YYYY-MM-DD/` or `_undated/`. Nothing is overwritten,
+//! and nothing already in the library is deleted. A hide or a failed receipt
+//! writes a tombstone in the data folder and leaves the original.
 
 pub mod camera_setup;
 mod destinations;

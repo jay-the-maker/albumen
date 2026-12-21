@@ -210,7 +210,10 @@ async fn handle_line(
             if session.require_login().await? {
                 match Arrival::parse(arg).map(|arrival| arrival.camera_filename) {
                     Ok(name) if session.library.has(&name) => {
-                        let len = std::fs::metadata(session.library.root().join(&name))
+                        let len = session
+                            .library
+                            .stored_file(&name)
+                            .and_then(|path| std::fs::metadata(path).ok())
                             .map(|meta| meta.len())
                             .unwrap_or(0);
                         session.reply(213, &len.to_string()).await?;
@@ -361,7 +364,9 @@ impl Session {
                 Ok(arrival) => arrival,
                 Err(err) => return self.reply(550, &err).await,
             };
-            let path = self.library.root().join(&arrival.camera_filename);
+            let Some(path) = self.library.stored_file(&arrival.camera_filename) else {
+                return self.reply(550, "not found").await;
+            };
             let modified = match std::fs::metadata(&path).and_then(|meta| meta.modified()) {
                 Ok(modified) => modified,
                 Err(_) => return self.reply(550, "not found").await,

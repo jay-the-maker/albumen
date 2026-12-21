@@ -3,7 +3,7 @@
 //! `albumen receive hide|unhide`: copy-local hide records in a receiver
 //! library (#196).
 //!
-//! A hide writes `{name}.albumen-tombstone` beside the stored original. An
+//! A hide writes `{name}.albumen-tombstone` in Albumen's data folder. An
 //! unhide rewrites that tombstone with `"hidden":false`. Neither unlinks,
 //! renames or rewrites the original, and neither removes the tombstone.
 //! Without `--apply` or `--execute` the command prints the plan and writes

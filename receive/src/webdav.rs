@@ -460,7 +460,9 @@ async fn get(
         Ok(name) => name,
         Err(_) => return write_status(socket, 404, "not found", &[]).await,
     };
-    let path = library.root().join(&name);
+    let Some(path) = library.stored_file(&name) else {
+        return write_status(socket, 404, "not found", &[]).await;
+    };
     let mut file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
         Err(_) => return write_status(socket, 404, "not found", &[]).await,
@@ -480,8 +482,8 @@ async fn get(
 }
 
 async fn propfind(socket: &mut impl Stream, library: &Library) -> std::io::Result<()> {
-    let entries = match std::fs::read_dir(library.root()) {
-        Ok(entries) => entries,
+    let names = match library.files() {
+        Ok(names) => names,
         Err(err) => return write_status(socket, 500, &err.to_string(), &[]).await,
     };
     socket
@@ -494,22 +496,7 @@ async fn propfind(socket: &mut impl Stream, library: &Library) -> std::io::Resul
         r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"#,
     )
     .await?;
-    for entry in entries {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_file() {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if !Library::is_listed_file(&name) {
-            continue;
-        }
+    for name in names {
         let mut xml = String::from("<d:response><d:href>/");
         xml.push_str(&xml_escape(&name));
         xml.push_str("</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
@@ -585,11 +572,12 @@ const HIDE_BODY_MAX: u64 = 4096;
 /// `{"name": "<stored name>", "apply": false}`.
 ///
 /// The default is a dry run: only `"apply": true` writes. A hide writes or
-/// renames `{name}.albumen-tombstone`; an unhide rewrites it with
-/// `"hidden":false`. The original is never unlinked, renamed or rewritten.
-/// The name must be a stored original in this library's own root, which in
-/// a member namespace is `members/<id>/`; anything else is refused before
-/// any write. The reply is JSON with the plan and whether it was applied.
+/// writes `{name}.albumen-tombstone` in Albumen's data folder; an unhide
+/// rewrites it with `"hidden":false`. The original is never unlinked, renamed
+/// or rewritten. The name must be a stored original in this library's own
+/// tree, which in a member namespace is `members/<id>/`; anything else is
+/// refused before any write. The reply is JSON with the plan and whether it
+/// was applied.
 async fn hide_route(
     socket: &mut impl Stream,
     library: &Library,

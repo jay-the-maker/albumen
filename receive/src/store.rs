@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A received upload is a temporary file until `copy_verify_file` accepts it.
-//! A different file with the same camera filename is stored under another name.
-//! The camera filename and its directory are written to a sidecar. An identical
-//! byte string is not stored twice. A failed upload deletes only the spool.
-//! If the receipt sidecar cannot be written, the verified original stays and a
-//! tombstone is written beside it. `hide` does the same: the original is not
-//! unlinked.
+//! Originals land in `YYYY/YYYY-MM-DD/` from the embedded capture day, or in
+//! `_undated/` when that day is missing. A different file with the same camera
+//! filename is stored under another name. The camera filename and its directory
+//! are written to a receipt in Albumen's data folder. An identical byte string
+//! is not stored twice. A failed upload deletes only the spool.
+//! If the receipt cannot be written, the verified original stays and a
+//! tombstone is written in the data folder. `hide` does the same: the original
+//! is not unlinked.
 //!
 //! `source_mtime` and the stored file's mtime are written once, inside the
 //! upload that created the file. A later offer is appended to the sidecar and
@@ -19,7 +21,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use albumen_ingest::{copy_verify_file, dest, sha256_hex, VerifiedObject};
+use albumen_ingest::import_dest::{
+    resolve_capture_day, CaptureClocks, CaptureClocksSource, CaptureResolution, CivilDay,
+    ExifToolClocks,
+};
+use albumen_ingest::{copy_verify_file, day_layout, dest, sha256_hex, VerifiedObject};
+use sha2::{Digest, Sha256};
 
 const SIDECAR_SUFFIX: &str = ".albumen.json";
 const TOMBSTONE_SUFFIX: &str = ".albumen-tombstone";
@@ -44,6 +51,8 @@ pub struct HidePlan {
 #[derive(Debug)]
 pub struct Library {
     root: PathBuf,
+    /// Receipts and hide records for this library. Lives under `ALBUMEN_HOME`.
+    meta_dir: PathBuf,
     commit_lock: Mutex<()>,
     /// When set, `root` is `members/<id>/` inside a family library.
     /// A PUT whose directory is not `members/<id>` is refused before any library write.
@@ -62,8 +71,10 @@ impl Library {
                 "library path is not a directory",
             ));
         }
+        let meta_dir = receive_meta_dir(&root)?;
         Ok(Self {
             root,
+            meta_dir,
             commit_lock: Mutex::new(()),
             member_id: None,
         })
@@ -85,8 +96,10 @@ impl Library {
                 "member namespace is not a directory".to_string(),
             ));
         }
+        let meta_dir = receive_meta_dir(&root)?;
         Ok(Self {
             root,
+            meta_dir,
             commit_lock: Mutex::new(()),
             member_id: Some(member),
         })
@@ -109,6 +122,17 @@ impl Library {
         &self.root
     }
 
+    /// Receipts and hide records for this library.
+    pub fn meta_dir(&self) -> &Path {
+        &self.meta_dir
+    }
+
+    /// Path of a stored original named `filename`, including dated folders
+    /// and a legacy file still sitting in the library root.
+    pub fn stored_file(&self, filename: &str) -> Option<PathBuf> {
+        self.find_stored(filename).ok().flatten()
+    }
+
     /// Run `body` while holding the same lock as [`Library::commit`].
     pub fn with_commit_lock<T>(&self, body: impl FnOnce() -> T) -> Result<T, String> {
         let _guard = self
@@ -119,7 +143,7 @@ impl Library {
     }
 
     pub fn has(&self, filename: &str) -> bool {
-        self.root.join(filename).is_file()
+        self.stored_file(filename).is_some()
     }
 
     pub fn is_listed_file(name: &str) -> bool {
@@ -128,13 +152,10 @@ impl Library {
 
     pub fn files(&self) -> io::Result<Vec<String>> {
         let mut names = Vec::new();
-        for entry in fs::read_dir(&self.root)? {
-            let entry = entry?;
-            if entry.file_type()?.is_file() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if Self::is_listed_file(name) {
-                        names.push(name.to_string());
-                    }
+        for (relative, _) in walk_originals(&self.root)? {
+            if let Some(name) = Path::new(&relative).file_name().and_then(|n| n.to_str()) {
+                if Self::is_listed_file(name) {
+                    names.push(relative.replace('\\', "/"));
                 }
             }
         }
@@ -161,7 +182,15 @@ impl Library {
             .lock()
             .map_err(|_| "receive commit lock was poisoned".to_string())?;
         spool.finish()?;
-        let digest = sha256_hex(spool.path()).map_err(|err| err.to_string())?;
+        let digest = spool
+            .digest_hex()
+            .or_else(|_| sha256_hex(spool.path()).map_err(|err| err.to_string()))?;
+        let on_disk = sha256_hex(spool.path()).map_err(|err| err.to_string())?;
+        if on_disk != digest {
+            return Err(format!(
+                "upload hash changed before placement: streamed {digest}, file {on_disk}"
+            ));
+        }
         if let Some(stored_name) = self.matching_store(&digest)? {
             if let Some(seconds) = spool.source_mtime {
                 self.append_mtime_conflict_locked(&stored_name, seconds, protocol)?;
@@ -176,15 +205,20 @@ impl Library {
         if let Some(seconds) = spool.source_mtime {
             spool.set_mtime(seconds)?;
         }
-        let stored_name = self.collision_safe_name(&arrival.camera_filename)?;
+        let folder = capture_folder(spool.path());
+        let dest_dir = self.root.join(&folder);
+        dest::create_dir_all(&dest_dir).map_err(|err| err.to_string())?;
+        let stored_name = self.collision_safe_name(&dest_dir, &arrival.camera_filename)?;
         spool.refile(&stored_name)?;
-        let verified = copy_verify_file(spool.path(), &self.root).map_err(|err| err.to_string())?;
+        let verified = copy_verify_file(spool.path(), &dest_dir).map_err(|err| err.to_string())?;
+        let stored_path = relative_stored(&folder, &verified.filename);
         let source_mtime = spool
             .source_mtime
             .unwrap_or_else(|| file_mtime_secs(&verified));
         let record = Record {
             sha256: verified.sha256.clone(),
             stored_name: verified.filename.clone(),
+            stored_path: stored_path.clone(),
             camera_filename: arrival.camera_filename.clone(),
             directory: arrival.directory.clone(),
             source_mtime,
@@ -194,7 +228,7 @@ impl Library {
         if let Err(err) = self.write_sidecar(&record) {
             // The original is already copy-verified. A failed receipt is a
             // tombstone, not an unlink. The source upload is not removed.
-            let _ = self.write_tombstone(&verified.filename, "receipt sidecar was not written");
+            let _ = self.write_tombstone(&stored_path, "receipt sidecar was not written");
             return Err(err);
         }
         println!(
@@ -217,7 +251,7 @@ impl Library {
             if record.sha256 != digest {
                 continue;
             }
-            let path = self.root.join(&record.stored_name);
+            let path = self.root.join(&record.stored_path);
             if sha256_hex(&path).ok().as_deref() == Some(digest) {
                 return Ok(Some(record.stored_name));
             }
@@ -227,7 +261,13 @@ impl Library {
 
     fn records(&self) -> Result<Vec<Record>, String> {
         let mut found = Vec::new();
-        for entry in fs::read_dir(&self.root).map_err(|err| err.to_string())? {
+        let dir = self.meta_dir.join("receipts");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(found),
+            Err(err) => return Err(err.to_string()),
+        };
+        for entry in entries {
             let entry = entry.map_err(|err| err.to_string())?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
@@ -240,7 +280,7 @@ impl Library {
             let Some(record) = Record::parse(&text) else {
                 continue;
             };
-            if format!("{}{SIDECAR_SUFFIX}", record.stored_name) != name {
+            if receipt_file_name(&record) != name {
                 continue;
             }
             found.push(record);
@@ -248,13 +288,23 @@ impl Library {
         Ok(found)
     }
 
-    fn collision_safe_name(&self, camera_filename: &str) -> Result<String, String> {
+    fn collision_safe_name(
+        &self,
+        dest_dir: &Path,
+        camera_filename: &str,
+    ) -> Result<String, String> {
         let mut taken = std::collections::BTreeSet::new();
-        for entry in fs::read_dir(&self.root).map_err(|err| err.to_string())? {
-            let entry = entry.map_err(|err| err.to_string())?;
-            if let Some(name) = entry.file_name().to_str() {
-                taken.insert(name.to_string());
+        match fs::read_dir(dest_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|err| err.to_string())?;
+                    if let Some(name) = entry.file_name().to_str() {
+                        taken.insert(name.to_string());
+                    }
+                }
             }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.to_string()),
         }
         if name_is_free(&taken, camera_filename) {
             return Ok(camera_filename.to_string());
@@ -271,18 +321,32 @@ impl Library {
     }
 
     fn write_sidecar(&self, record: &Record) -> Result<VerifiedObject, String> {
-        let name = format!("{}{SIDECAR_SUFFIX}", record.stored_name);
-        let dest = self.root.join(&name);
+        let name = receipt_file_name(record);
+        let receipts = self.meta_dir.join("receipts");
+        dest::create_dir_all(&receipts).map_err(|err| err.to_string())?;
+        let dest = receipts.join(&name);
         if sidecar_rename_should_fail(&dest) {
             return Err("injected failure before sidecar rename".to_string());
+        }
+        if dest.is_file() {
+            // A leftover receipt for these bytes can remain after the photo
+            // tree is cleared. Replace that receipt; the original is new.
+            self.replace_sidecar(record)?;
+            return Ok(VerifiedObject {
+                filename: name,
+                sha256: record.sha256.clone(),
+                byte_len: record.json().len() as u64,
+                mtime: std::time::SystemTime::now(),
+                sha256_verify_ms: 0,
+            });
         }
         let dir = tempfile::TempDir::new().map_err(|err| err.to_string())?;
         let path = dir.path().join(&name);
         let mut file = dest::create_file(&path).map_err(|err| err.to_string())?;
-        file.write_all(record.json().as_bytes())
+        dest::write_all(&mut file, &path, record.json().as_bytes())
             .map_err(|err| err.to_string())?;
         file.sync_all().map_err(|err| err.to_string())?;
-        copy_verify_file(&path, &self.root).map_err(|err| err.to_string())
+        copy_verify_file(&path, &receipts).map_err(|err| err.to_string())
     }
 
     /// Mark `stored_name` hidden. The original stays where it is.
@@ -298,8 +362,8 @@ impl Library {
     }
 
     fn hide_locked(&self, stored_name: &str) -> Result<(), String> {
-        self.stored_original(stored_name)?;
-        self.write_tombstone(stored_name, "hide")
+        let stored_path = self.stored_relative(stored_name)?;
+        self.write_tombstone(&stored_path, "hide")
     }
 
     /// Mark `stored_name` visible again. The tombstone is not removed: it is
@@ -315,18 +379,23 @@ impl Library {
         if !plan.change {
             return Ok(false);
         }
+        let stored_path = self.stored_relative(stored_name)?;
         let body = format!(
             "{{\"hidden\":false,\"reason\":\"unhide\",\"stored_name\":{}}}\n",
             json_string(stored_name)
         );
-        self.write_atomic(&format!("{stored_name}{TOMBSTONE_SUFFIX}"), &body)?;
+        self.write_atomic(&tombstone_file_name(&stored_path), &body)?;
         Ok(true)
     }
 
     /// What a hide (`hidden = true`) or unhide would do. Reads only.
     pub fn plan_hide(&self, stored_name: &str, hidden: bool) -> Result<HidePlan, String> {
         let original = self.stored_original(stored_name)?;
-        let tombstone = self.root.join(format!("{stored_name}{TOMBSTONE_SUFFIX}"));
+        let stored_path = self.stored_relative(stored_name)?;
+        let tombstone = self
+            .meta_dir
+            .join("tombstones")
+            .join(tombstone_file_name(&stored_path));
         let current = match fs::read_to_string(&tombstone) {
             Ok(text) if text.contains("\"hidden\":true") => HideState::Hidden,
             Ok(_) => HideState::Visible,
@@ -342,23 +411,25 @@ impl Library {
         })
     }
 
-    /// The stored original for `stored_name`, which must be a regular file
-    /// directly in this library's root. In a member namespace the root is
-    /// `members/<id>/`, so a name that resolves anywhere else (another
-    /// member's namespace included) is refused before any write.
+    /// The stored original for `stored_name`. The file may sit in a dated
+    /// folder, in `_undated`, or at the library root from an earlier receive.
+    /// In a member namespace the root is `members/<id>/`, so a name that
+    /// resolves anywhere else is refused before any write.
     fn stored_original(&self, stored_name: &str) -> Result<PathBuf, String> {
         check_stored_name(stored_name)?;
         if stored_name.ends_with(TOMBSTONE_SUFFIX) || stored_name.ends_with(SIDECAR_SUFFIX) {
             return Err(format!("{stored_name} is not a stored original"));
         }
-        let original = self.root.join(stored_name);
+        let original = self
+            .find_stored(stored_name)?
+            .ok_or_else(|| format!("{stored_name} is not a stored original"))?;
         let meta = fs::symlink_metadata(&original).map_err(|err| err.to_string())?;
         if !meta.is_file() {
             return Err(format!("{stored_name} is not a stored original"));
         }
         let root = self.root.canonicalize().map_err(|err| err.to_string())?;
         let resolved = original.canonicalize().map_err(|err| err.to_string())?;
-        if resolved.parent() != Some(root.as_path()) {
+        if !resolved.starts_with(&root) || resolved == root {
             return Err(format!(
                 "refusing {stored_name}: it is not in this library's own namespace"
             ));
@@ -366,45 +437,91 @@ impl Library {
         Ok(original)
     }
 
-    fn write_tombstone(&self, stored_name: &str, reason: &str) -> Result<(), String> {
-        let name = format!("{stored_name}{TOMBSTONE_SUFFIX}");
+    fn stored_relative(&self, stored_name: &str) -> Result<String, String> {
+        let original = self.stored_original(stored_name)?;
+        let root = self.root.canonicalize().map_err(|err| err.to_string())?;
+        let resolved = original.canonicalize().map_err(|err| err.to_string())?;
+        let relative = resolved
+            .strip_prefix(&root)
+            .map_err(|err| err.to_string())?;
+        Ok(relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/"))
+    }
+
+    fn find_stored(&self, stored_name: &str) -> Result<Option<PathBuf>, String> {
+        check_stored_name(stored_name)?;
+        let legacy = self.root.join(stored_name);
+        if fs::symlink_metadata(&legacy)
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+        {
+            return Ok(Some(legacy));
+        }
+        let mut matches = Vec::new();
+        for (relative, path) in walk_originals(&self.root).map_err(|err| err.to_string())? {
+            if Path::new(&relative)
+                .file_name()
+                .and_then(|name| name.to_str())
+                == Some(stored_name)
+            {
+                matches.push(path);
+            }
+        }
+        match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches.remove(0))),
+            _ => Err(format!(
+                "{stored_name} is stored in more than one folder; pass one name that is unique"
+            )),
+        }
+    }
+
+    fn write_tombstone(&self, stored_path: &str, reason: &str) -> Result<(), String> {
+        let name = tombstone_file_name(stored_path);
+        let stored_name = Path::new(stored_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(stored_path);
         let body = format!(
             "{{\"hidden\":true,\"reason\":{},\"stored_name\":{}}}\n",
             json_string(reason),
             json_string(stored_name)
         );
-        let dest = self.root.join(&name);
+        let tombstones = self.meta_dir.join("tombstones");
+        dest::create_dir_all(&tombstones).map_err(|err| err.to_string())?;
+        let dest = tombstones.join(&name);
         if fs::symlink_metadata(&dest).is_ok() {
             return self.write_atomic(&name, &body);
         }
         let dir = tempfile::TempDir::new().map_err(|err| err.to_string())?;
         let path = dir.path().join(&name);
         let mut file = dest::create_file(&path).map_err(|err| err.to_string())?;
-        file.write_all(body.as_bytes())
-            .map_err(|err| err.to_string())?;
+        dest::write_all(&mut file, &path, body.as_bytes()).map_err(|err| err.to_string())?;
         file.sync_all().map_err(|err| err.to_string())?;
         drop(file);
-        copy_verify_file(&path, &self.root).map_err(|err| err.to_string())?;
+        copy_verify_file(&path, &tombstones).map_err(|err| err.to_string())?;
         Ok(())
     }
 
     fn write_atomic(&self, name: &str, bytes: &str) -> Result<(), String> {
-        let dest = self.root.join(name);
+        let tombstones = self.meta_dir.join("tombstones");
+        dest::create_dir_all(&tombstones).map_err(|err| err.to_string())?;
+        let dest = tombstones.join(name);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let tmp = self
-            .root
-            .join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+        let tmp = tombstones.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
         let result = (|| {
             let mut file = dest::create_file(&tmp).map_err(|err| err.to_string())?;
-            file.write_all(bytes.as_bytes())
-                .map_err(|err| err.to_string())?;
+            dest::write_all(&mut file, &tmp, bytes.as_bytes()).map_err(|err| err.to_string())?;
             file.sync_all().map_err(|err| err.to_string())?;
             drop(file);
             dest::rename(&tmp, &dest).map_err(|err| err.to_string())?;
-            sync_dir(&self.root)?;
+            sync_dir(&tombstones)?;
             let again = fs::read(&dest).map_err(|err| err.to_string())?;
             if again != bytes.as_bytes() {
                 return Err(format!("{name} bytes changed during replace"));
@@ -464,18 +581,18 @@ impl Library {
     /// fsynced. A failure before the rename leaves the previous sidecar in
     /// place and removes the temporary file.
     fn replace_sidecar(&self, record: &Record) -> Result<(), String> {
-        let name = format!("{}{SIDECAR_SUFFIX}", record.stored_name);
-        let dest = self.root.join(&name);
+        let name = receipt_file_name(record);
+        let receipts = self.meta_dir.join("receipts");
+        dest::create_dir_all(&receipts).map_err(|err| err.to_string())?;
+        let dest = receipts.join(&name);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
-        let tmp = self
-            .root
-            .join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
+        let tmp = receipts.join(format!(".{name}.{}.{nanos}.tmp", std::process::id()));
         let result = (|| {
             let mut file = dest::create_file(&tmp).map_err(|err| err.to_string())?;
-            file.write_all(record.json().as_bytes())
+            dest::write_all(&mut file, &tmp, record.json().as_bytes())
                 .map_err(|err| err.to_string())?;
             file.sync_all().map_err(|err| err.to_string())?;
             drop(file);
@@ -483,7 +600,7 @@ impl Library {
                 return Err("injected failure before sidecar rename".to_string());
             }
             dest::rename(&tmp, &dest).map_err(|err| err.to_string())?;
-            sync_dir(&self.root)?;
+            sync_dir(&receipts)?;
             Ok(())
         })();
         if result.is_err() {
@@ -526,6 +643,22 @@ fn file_mtime_secs(verified: &VerifiedObject) -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn lock_test_home() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
 }
 
 fn unix_now() -> u64 {
@@ -577,7 +710,114 @@ fn sidecar_rename_should_fail(dest: &Path) -> bool {
 }
 
 fn name_is_free(taken: &std::collections::BTreeSet<String>, stored_name: &str) -> bool {
-    !taken.contains(stored_name) && !taken.contains(&format!("{stored_name}{SIDECAR_SUFFIX}"))
+    !taken.contains(stored_name)
+}
+
+fn receipt_file_name(record: &Record) -> String {
+    format!("{}{SIDECAR_SUFFIX}", record.sha256)
+}
+
+fn tombstone_file_name(stored_path: &str) -> String {
+    format!("{}{TOMBSTONE_SUFFIX}", stored_path.replace('/', "__"))
+}
+
+fn relative_stored(folder: &Path, filename: &str) -> String {
+    let folder = folder
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if folder.is_empty() {
+        filename.to_string()
+    } else {
+        format!("{folder}/{filename}")
+    }
+}
+
+fn capture_folder(path: &Path) -> PathBuf {
+    let clocks = ExifToolClocks
+        .clocks(path)
+        .unwrap_or_else(|_| CaptureClocks::empty());
+    match resolve_capture_day(&clocks, CivilDay::today_utc(), None) {
+        CaptureResolution::Day { day, .. } => {
+            day_layout::day_relative(Some((i64::from(day.year), day.month, day.day)))
+        }
+        CaptureResolution::Undated { .. } => day_layout::day_relative(None),
+    }
+}
+
+fn receive_meta_dir(library: &Path) -> io::Result<PathBuf> {
+    let home = crate::destinations::data_dir();
+    let canonical = library
+        .canonicalize()
+        .unwrap_or_else(|_| library.to_path_buf());
+    let name = canonical
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "library".to_string());
+    let digest = {
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_os_str().to_string_lossy().as_bytes());
+        hasher.finalize()
+    };
+    let key: String = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let dir = home.join("receive").join(format!("{name}-{key}"));
+    dest::create_dir_all(&dir).map_err(|err| io::Error::other(err.to_string()))?;
+    dest::create_dir_all(&dir.join("receipts")).map_err(|err| io::Error::other(err.to_string()))?;
+    dest::create_dir_all(&dir.join("tombstones"))
+        .map_err(|err| io::Error::other(err.to_string()))?;
+    Ok(dir)
+}
+
+fn walk_originals(root: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let mut found = Vec::new();
+    walk_originals_into(root, root, &mut found)?;
+    Ok(found)
+}
+
+fn walk_originals_into(
+    root: &Path,
+    dir: &Path,
+    found: &mut Vec<(String, PathBuf)>,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_originals_into(root, &path, found)?;
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if name.ends_with(SIDECAR_SUFFIX) || name.ends_with(TOMBSTONE_SUFFIX) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        found.push((relative, path));
+    }
+    Ok(())
 }
 
 fn disambiguated(camera_filename: &str, n: u32) -> String {
@@ -693,6 +933,7 @@ impl Commit {
 struct Record {
     sha256: String,
     stored_name: String,
+    stored_path: String,
     camera_filename: String,
     directory: String,
     source_mtime: u64,
@@ -703,7 +944,7 @@ struct Record {
 impl Record {
     fn json(&self) -> String {
         format!(
-            "{{\"camera_filename\":{},\"directory\":{},\"mtime_conflicts\":{},\"received_at\":{},\"sha256\":{},\"source_mtime\":{},\"stored_name\":{}}}\n",
+            "{{\"camera_filename\":{},\"directory\":{},\"mtime_conflicts\":{},\"received_at\":{},\"sha256\":{},\"source_mtime\":{},\"stored_name\":{},\"stored_path\":{}}}\n",
             json_string(&self.camera_filename),
             json_string(&self.directory),
             conflicts_json(&self.mtime_conflicts),
@@ -711,10 +952,13 @@ impl Record {
             json_string(&self.sha256),
             json_string(&self.source_mtime.to_string()),
             json_string(&self.stored_name),
+            json_string(&self.stored_path),
         )
     }
 
     fn parse(text: &str) -> Option<Self> {
+        let stored_name = json_field(text, "stored_name")?;
+        let stored_path = json_field(text, "stored_path").unwrap_or_else(|| stored_name.clone());
         Some(Self {
             camera_filename: json_field(text, "camera_filename")?,
             directory: json_field(text, "directory")?,
@@ -722,7 +966,8 @@ impl Record {
             received_at: json_field(text, "received_at")?.parse().ok()?,
             sha256: json_field(text, "sha256")?,
             source_mtime: json_field(text, "source_mtime")?.parse().ok()?,
-            stored_name: json_field(text, "stored_name")?,
+            stored_name,
+            stored_path,
         })
     }
 }
@@ -944,6 +1189,9 @@ pub struct Spool {
     file: File,
     len: u64,
     source_mtime: Option<u64>,
+    hasher: Sha256,
+    hashed_len: u64,
+    sequential: bool,
 }
 
 impl Spool {
@@ -958,6 +1206,9 @@ impl Spool {
             file,
             len: 0,
             source_mtime: None,
+            hasher: Sha256::new(),
+            hashed_len: 0,
+            sequential: true,
         })
     }
 
@@ -968,12 +1219,25 @@ impl Spool {
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(|err| err.to_string())?;
-        self.file.write_all(data).map_err(|err| err.to_string())?;
+        dest::write_all(&mut self.file, &self.path, data).map_err(|err| err.to_string())?;
         let end = offset + data.len() as u64;
         if end > self.len {
             self.len = end;
         }
+        if self.sequential && offset == self.hashed_len {
+            self.hasher.update(data);
+            self.hashed_len = end;
+        } else {
+            self.sequential = false;
+        }
         Ok(())
+    }
+
+    fn digest_hex(&self) -> Result<String, String> {
+        if !self.sequential || self.hashed_len != self.len {
+            return Err("upload was not sequential".to_string());
+        }
+        Ok(hex_digest(self.hasher.clone().finalize().as_slice()))
     }
 
     pub fn set_mtime(&mut self, seconds: u64) -> Result<(), String> {
@@ -1065,6 +1329,7 @@ mod tests {
         let record = Record {
             sha256: "ab".into(),
             stored_name: "a.jpg".into(),
+            stored_path: "a.jpg".into(),
             camera_filename: "a.jpg".into(),
             directory: "DCIM".into(),
             source_mtime: 1,
@@ -1079,8 +1344,22 @@ mod tests {
         assert_eq!(parsed, record);
     }
 
+    fn isolated_home() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+        let guard = crate::store::lock_test_home();
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("ALBUMEN_HOME", home.path());
+        (guard, home)
+    }
+
+    fn stored(library: &Library, name: &str) -> std::path::PathBuf {
+        library
+            .stored_file(name)
+            .unwrap_or_else(|| panic!("missing stored file {name}"))
+    }
+
     #[test]
     fn injected_rename_failure_leaves_a_valid_sidecar() {
+        let _home = isolated_home();
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
         let mut spool = Spool::create("IMG_0001.JPG").unwrap();
@@ -1096,8 +1375,14 @@ mod tests {
                 MtimeProtocol::Ftp,
             )
             .unwrap();
-        let photo = root.path().join("IMG_0001.JPG");
-        let sidecar = root.path().join("IMG_0001.JPG.albumen.json");
+        let photo = stored(&library, "IMG_0001.JPG");
+        let sidecar = {
+            let sha = albumen_ingest::sha256_hex(&photo).unwrap();
+            library
+                .meta_dir()
+                .join("receipts")
+                .join(format!("{sha}.albumen.json"))
+        };
         let before = std::fs::read(&sidecar).unwrap();
         let mtime_before = std::fs::metadata(&photo).unwrap().modified().unwrap();
         assert_eq!(
@@ -1109,6 +1394,7 @@ mod tests {
             .note_source_mtime("DCIM/IMG_0001.JPG", 1_000_000_000, MtimeProtocol::Ftp)
             .unwrap();
         assert_eq!(std::fs::read(&sidecar).unwrap(), before);
+        assert!(!root.path().join("IMG_0001.JPG.albumen.json").exists());
 
         arm_fail_before_sidecar_rename(sidecar.clone());
         let err = library.note_source_mtime("IMG_0001.JPG", 1_000_000_060, MtimeProtocol::Ftp);
@@ -1118,7 +1404,7 @@ mod tests {
             std::fs::metadata(&photo).unwrap().modified().unwrap(),
             mtime_before
         );
-        let names: Vec<String> = std::fs::read_dir(root.path())
+        let names: Vec<String> = std::fs::read_dir(library.meta_dir().join("receipts"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
@@ -1153,12 +1439,20 @@ mod tests {
 
     #[test]
     fn sidecar_failure_and_hide_keep_the_original() {
+        let _home = isolated_home();
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
         let mut spool = Spool::create("IMG_0001.JPG").unwrap();
         spool.write_at(0, b"original-bytes").unwrap();
         spool.set_mtime(1_000_000_000).unwrap();
-        let sidecar = root.path().join("IMG_0001.JPG.albumen.json");
+        let sha = {
+            spool.finish().unwrap();
+            albumen_ingest::sha256_hex(spool.path()).unwrap()
+        };
+        let sidecar = library
+            .meta_dir()
+            .join("receipts")
+            .join(format!("{sha}.albumen.json"));
         arm_fail_before_sidecar_rename(sidecar);
         let err = library
             .commit(
@@ -1171,11 +1465,16 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("injected failure"), "{err}");
-        let photo = root.path().join("IMG_0001.JPG");
+        let photo = stored(&library, "IMG_0001.JPG");
         let inode = file_id(&photo);
         assert_eq!(std::fs::read(&photo).unwrap(), b"original-bytes");
-        let tombstone =
-            std::fs::read_to_string(root.path().join("IMG_0001.JPG.albumen-tombstone")).unwrap();
+        let tombstone = std::fs::read_to_string(
+            library
+                .meta_dir()
+                .join("tombstones")
+                .join("_undated__IMG_0001.JPG.albumen-tombstone"),
+        )
+        .unwrap();
         assert!(tombstone.contains("\"hidden\":true"), "{tombstone}");
         assert!(
             tombstone.contains("receipt sidecar was not written"),
@@ -1185,8 +1484,13 @@ mod tests {
         library.hide("IMG_0001.JPG").unwrap();
         assert_eq!(file_id(&photo), inode);
         assert_eq!(std::fs::read(&photo).unwrap(), b"original-bytes");
-        let hidden =
-            std::fs::read_to_string(root.path().join("IMG_0001.JPG.albumen-tombstone")).unwrap();
+        let hidden = std::fs::read_to_string(
+            library
+                .meta_dir()
+                .join("tombstones")
+                .join("_undated__IMG_0001.JPG.albumen-tombstone"),
+        )
+        .unwrap();
         assert!(hidden.contains("\"reason\":\"hide\""), "{hidden}");
         library.hide("IMG_0001.JPG").unwrap();
         assert_eq!(std::fs::read(&photo).unwrap(), b"original-bytes");
@@ -1226,12 +1530,16 @@ mod tests {
 
     #[test]
     fn hide_unhide_hide_keeps_the_original_and_never_removes_the_tombstone() {
+        let _home = isolated_home();
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
         let photo = stored_original(root.path(), "IMG_0002.JPG", b"synthetic-original");
         let inode = file_id(&photo);
         let mtime = std::fs::metadata(&photo).unwrap().modified().unwrap();
-        let tombstone = root.path().join("IMG_0002.JPG.albumen-tombstone");
+        let tombstone = library
+            .meta_dir()
+            .join("tombstones")
+            .join("IMG_0002.JPG.albumen-tombstone");
         let unchanged = |step: &str| {
             assert_eq!(
                 std::fs::read(&photo).unwrap(),
@@ -1282,14 +1590,13 @@ mod tests {
             .into_iter()
             .map(|entry| entry.0)
             .collect();
-        assert_eq!(
-            names,
-            vec!["IMG_0002.JPG", "IMG_0002.JPG.albumen-tombstone"]
-        );
+        assert_eq!(names, vec!["IMG_0002.JPG"]);
+        assert!(tombstone.is_file());
     }
 
     #[test]
     fn unhide_and_plans_write_nothing_when_there_is_nothing_to_change() {
+        let _home = isolated_home();
         let root = tempfile::tempdir().unwrap();
         let library = Library::open(root.path()).unwrap();
         stored_original(root.path(), "IMG_0003.JPG", b"visible");
@@ -1302,6 +1609,7 @@ mod tests {
 
     #[test]
     fn hide_and_unhide_refuse_names_outside_this_library() {
+        let _home = isolated_home();
         let parent = tempfile::tempdir().unwrap();
         let root = parent.path().join("library");
         std::fs::create_dir(&root).unwrap();

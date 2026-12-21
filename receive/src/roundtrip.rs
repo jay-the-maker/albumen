@@ -20,8 +20,91 @@ fn fixtures() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fixtures")
 }
 
+fn isolate_home() -> (std::sync::MutexGuard<'static, ()>, tempfile::TempDir) {
+    let guard = crate::store::lock_test_home();
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("ALBUMEN_HOME", home.path());
+    (guard, home)
+}
+
+fn stored(root: &Path, name: &str) -> std::path::PathBuf {
+    find_named(root, name).unwrap_or_else(|| panic!("missing {name} under {}", root.display()))
+}
+
+fn find_named(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).ok()? {
+            let path = entry.ok()?.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn receipt_text(stored_name: &str) -> String {
+    let home = std::path::PathBuf::from(std::env::var("ALBUMEN_HOME").expect("ALBUMEN_HOME"));
+    let receive = home.join("receive");
+    let mut stack = vec![receive];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let text = fs::read_to_string(&path).unwrap();
+            if text.contains(&format!("\"stored_name\":\"{stored_name}\"")) {
+                return text;
+            }
+        }
+    }
+    panic!("no receipt for {stored_name}");
+}
+
+fn tombstone_text(stored_name: &str) -> String {
+    let home = std::path::PathBuf::from(std::env::var("ALBUMEN_HOME").expect("ALBUMEN_HOME"));
+    let receive = home.join("receive");
+    let mut stack = vec![receive];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(&format!("{stored_name}.albumen-tombstone"))
+                || name.ends_with(&format!("__{stored_name}.albumen-tombstone"))
+            {
+                return fs::read_to_string(&path).unwrap();
+            }
+        }
+    }
+    panic!("no tombstone for {stored_name}");
+}
+
 #[tokio::test]
 async fn synthetic_live_photo_survives_the_webdav_receiver() {
+    let _home = isolate_home();
     let generated = tempfile::tempdir().unwrap();
     let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../scripts/synthetic-live-photo.sh");
@@ -64,8 +147,8 @@ async fn synthetic_live_photo_survives_the_webdav_receiver() {
     http_put(webdav, "/IMG_LIVE.heic", &heic_bytes, "201", &heic_sha).await;
     http_put(webdav, "/IMG_LIVE.mov", &mov_bytes, "201", &mov_sha).await;
 
-    let stored_heic = root.path().join("IMG_LIVE.heic");
-    let stored_mov = root.path().join("IMG_LIVE.mov");
+    let stored_heic = stored(root.path(), "IMG_LIVE.heic");
+    let stored_mov = stored(root.path(), "IMG_LIVE.mov");
     assert_eq!(sha256_hex(&stored_heic).unwrap(), heic_sha);
     assert_eq!(sha256_hex(&stored_mov).unwrap(), mov_sha);
     assert_eq!(std::fs::read(&heic).unwrap(), heic_bytes);
@@ -89,11 +172,11 @@ async fn synthetic_live_photo_survives_the_webdav_receiver() {
     )
     .unwrap();
     assert_eq!(
-        sha256_hex(&exported.path().join("IMG_LIVE.heic")).unwrap(),
+        sha256_hex(&stored(exported.path(), "IMG_LIVE.heic")).unwrap(),
         heic_sha
     );
     assert_eq!(
-        sha256_hex(&exported.path().join("IMG_LIVE.mov")).unwrap(),
+        sha256_hex(&stored(exported.path(), "IMG_LIVE.mov")).unwrap(),
         mov_sha
     );
 }
@@ -130,6 +213,7 @@ fn identifier(path: &std::path::Path, key: &str) -> Option<String> {
 
 #[tokio::test]
 async fn webdav_sftp_and_ftp_store_raw_and_video_without_overwrite() {
+    let _home = isolate_home();
     let raw = std::fs::read(fixtures().join("raw-jpeg/IMG_0003.dng")).unwrap();
     let video = std::fs::read(fixtures().join("video/IMG_0006.mp4")).unwrap();
     let raw_hash = sha256_hex(&fixtures().join("raw-jpeg/IMG_0003.dng")).unwrap();
@@ -157,24 +241,22 @@ async fn webdav_sftp_and_ftp_store_raw_and_video_without_overwrite() {
     http_put(webdav, "/DCIM/IMG_0003.dng", &raw, "201", &raw_hash).await;
     http_put(webdav, "/IMG_0006.mp4", &video, "201", &video_hash).await;
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_0003.dng")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_0003.dng")).unwrap(),
         raw_hash
     );
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_0006.mp4")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_0006.mp4")).unwrap(),
         video_hash
     );
-    let kept = std::fs::read(root.path().join("IMG_0003.dng")).unwrap();
+    let original = root.path().join("2015/2015-09-03/IMG_0003.dng");
+    let kept = std::fs::read(&original).unwrap();
     let other_hash = hash_bytes(b"different");
     http_put(webdav, "/IMG_0003.dng", b"different", "201", &other_hash).await;
     http_put(webdav, "/DCIM/IMG_0003.dng", &raw, "409", &raw_hash).await;
     http_request(webdav, "DELETE", "/IMG_0003.dng", b"", "405").await;
+    assert_eq!(std::fs::read(&original).unwrap(), kept);
     assert_eq!(
-        std::fs::read(root.path().join("IMG_0003.dng")).unwrap(),
-        kept
-    );
-    assert_eq!(
-        std::fs::read(root.path().join("IMG_0003__2.dng")).unwrap(),
+        std::fs::read(root.path().join("_undated/IMG_0003.dng")).unwrap(),
         b"different"
     );
 
@@ -183,20 +265,20 @@ async fn webdav_sftp_and_ftp_store_raw_and_video_without_overwrite() {
     sftp_put(sftp, "IMG_0003.dng", &raw).await;
     sftp_put(sftp, "folder/IMG_0006.mp4", &video).await;
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_0003.dng")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_0003.dng")).unwrap(),
         raw_hash
     );
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_0006.mp4")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_0006.mp4")).unwrap(),
         video_hash
     );
     sftp_put(sftp, "IMG_0003.dng", b"nope").await;
     assert_eq!(
-        std::fs::read(root.path().join("IMG_0003.dng")).unwrap(),
+        std::fs::read(root.path().join("2015/2015-09-03/IMG_0003.dng")).unwrap(),
         raw
     );
     assert_eq!(
-        std::fs::read(root.path().join("IMG_0003__2.dng")).unwrap(),
+        std::fs::read(root.path().join("_undated/IMG_0003.dng")).unwrap(),
         b"nope"
     );
 
@@ -205,11 +287,11 @@ async fn webdav_sftp_and_ftp_store_raw_and_video_without_overwrite() {
     ftp_put(ftp, "IMG_0003.dng", &raw).await;
     ftp_put(ftp, "/DCIM/IMG_0006.mp4", &video).await;
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_0003.dng")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_0003.dng")).unwrap(),
         raw_hash
     );
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_0006.mp4")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_0006.mp4")).unwrap(),
         video_hash
     );
     let reply = ftp_command(ftp, "DELE IMG_0003.dng").await;
@@ -217,11 +299,11 @@ async fn webdav_sftp_and_ftp_store_raw_and_video_without_overwrite() {
     let reply = ftp_store_again(ftp, "IMG_0003.dng", b"nope").await;
     assert!(reply.starts_with("226"), "{reply}");
     assert_eq!(
-        std::fs::read(root.path().join("IMG_0003.dng")).unwrap(),
+        std::fs::read(root.path().join("2015/2015-09-03/IMG_0003.dng")).unwrap(),
         raw
     );
     assert_eq!(
-        std::fs::read(root.path().join("IMG_0003__2.dng")).unwrap(),
+        std::fs::read(root.path().join("_undated/IMG_0003.dng")).unwrap(),
         b"nope"
     );
     assert_eq!(
@@ -229,11 +311,12 @@ async fn webdav_sftp_and_ftp_store_raw_and_video_without_overwrite() {
         raw_hash
     );
     assert!(!root.path().join("DCIM").exists());
-    assert!(root.path().join("IMG_0006.mp4").is_file());
+    assert!(stored(root.path(), "IMG_0006.mp4").is_file());
 }
 
 #[tokio::test]
 async fn same_camera_filename_keeps_both_files_and_an_identical_retry_dedupes() {
+    let _home = isolate_home();
     let first = b"camera-roll-a";
     let second = b"camera-roll-b";
     let first_hash = hash_bytes(first);
@@ -293,11 +376,11 @@ async fn same_camera_filename_keeps_both_files_and_an_identical_retry_dedupes() 
         &second_hash,
     );
     assert_eq!(
-        std::fs::read(root.path().join("IMG_9999.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_9999.JPG")).unwrap(),
         first
     );
     assert_eq!(
-        std::fs::read(root.path().join("IMG_9999__2.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_9999__2.JPG")).unwrap(),
         second
     );
     assert_eq!(copies_of(root.path(), first), 1);
@@ -308,11 +391,11 @@ async fn same_camera_filename_keeps_both_files_and_an_identical_retry_dedupes() 
     sftp_put(sftp, "/DCIM/101CANON/IMG_9999.JPG", second).await;
     sftp_put(sftp, "/DCIM/100CANON/IMG_9999.JPG", first).await;
     assert_eq!(
-        std::fs::read(root.path().join("IMG_9999.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_9999.JPG")).unwrap(),
         first
     );
     assert_eq!(
-        std::fs::read(root.path().join("IMG_9999__2.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_9999__2.JPG")).unwrap(),
         second
     );
     assert_eq!(copies_of(root.path(), first), 1);
@@ -321,7 +404,7 @@ async fn same_camera_filename_keeps_both_files_and_an_identical_retry_dedupes() 
         "IMG_9999.JPG",
         "IMG_9999.JPG",
         "DCIM/100CANON",
-        &sha256_hex(&root.path().join("IMG_9999.JPG")).unwrap(),
+        &sha256_hex(&stored(root.path(), "IMG_9999.JPG")).unwrap(),
     );
 
     clear_library(root.path());
@@ -330,20 +413,20 @@ async fn same_camera_filename_keeps_both_files_and_an_identical_retry_dedupes() 
     ftp_put(ftp, "/DCIM/101CANON/IMG_9999.JPG", second).await;
     ftp_put(ftp, "/DCIM/100CANON/IMG_9999.JPG", first).await;
     assert_eq!(
-        std::fs::read(root.path().join("IMG_9999.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_9999.JPG")).unwrap(),
         first
     );
     assert_eq!(
-        std::fs::read(root.path().join("IMG_9999__2.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_9999__2.JPG")).unwrap(),
         second
     );
     assert_eq!(copies_of(root.path(), first), 1);
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_9999.JPG")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_9999.JPG")).unwrap(),
         first_hash
     );
     assert_eq!(
-        sha256_hex(&root.path().join("IMG_9999__2.JPG")).unwrap(),
+        sha256_hex(&stored(root.path(), "IMG_9999__2.JPG")).unwrap(),
         second_hash
     );
     assert_sidecar(
@@ -361,6 +444,7 @@ const CAMERA_FTP_TIME: &str = "20010909014640";
 
 #[tokio::test]
 async fn mtime_round_trips_on_webdav_ftp_and_sftp() {
+    let _home = isolate_home();
     let web_body = b"mtime-web";
     let mfmt_body = b"mtime-mfmt";
     let mdtm_body = b"mtime-mdtm";
@@ -392,7 +476,7 @@ async fn mtime_round_trips_on_webdav_ftp_and_sftp() {
     )
     .await;
     assert_eq!(
-        std::fs::read(root.path().join("IMG_WEB.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_WEB.JPG")).unwrap(),
         web_body
     );
     assert_mtime(root.path(), "IMG_WEB.JPG", CAMERA_MTIME);
@@ -402,7 +486,7 @@ async fn mtime_round_trips_on_webdav_ftp_and_sftp() {
     let mdtm = ftp_command(ftp, "MDTM IMG_MFMT.JPG").await;
     assert_eq!(mdtm, format!("213 {CAMERA_FTP_TIME}"));
     assert_eq!(
-        std::fs::read(root.path().join("IMG_MFMT.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_MFMT.JPG")).unwrap(),
         mfmt_body
     );
     assert_mtime(root.path(), "IMG_MFMT.JPG", CAMERA_MTIME);
@@ -433,7 +517,7 @@ async fn mtime_round_trips_on_webdav_ftp_and_sftp() {
         .unwrap();
     assert_eq!(remote.mtime, Some(u32::try_from(CAMERA_MTIME).unwrap()));
     assert_eq!(
-        std::fs::read(root.path().join("IMG_SFTP.JPG")).unwrap(),
+        std::fs::read(stored(root.path(), "IMG_SFTP.JPG")).unwrap(),
         sftp_body
     );
     assert_mtime(root.path(), "IMG_SFTP.JPG", CAMERA_MTIME);
@@ -444,6 +528,7 @@ const LATER_FTP_TIME: &str = "20010909014740";
 
 #[tokio::test]
 async fn a_later_mtime_is_appended_and_does_not_replace_the_first() {
+    let _home = isolate_home();
     let body = b"mtime-conflict";
     let root = tempfile::tempdir().unwrap();
     let listening = listen(
@@ -551,7 +636,7 @@ async fn a_later_mtime_is_appended_and_does_not_replace_the_first() {
 }
 
 fn assert_mtime(root: &std::path::Path, stored_name: &str, seconds: u64) {
-    let modified = std::fs::metadata(root.join(stored_name))
+    let modified = std::fs::metadata(stored(root, stored_name))
         .unwrap()
         .modified()
         .unwrap()
@@ -559,7 +644,7 @@ fn assert_mtime(root: &std::path::Path, stored_name: &str, seconds: u64) {
         .unwrap()
         .as_secs();
     assert_eq!(modified, seconds);
-    let text = std::fs::read_to_string(root.join(format!("{stored_name}.albumen.json"))).unwrap();
+    let text = receipt_text(stored_name);
     assert!(
         text.contains(&format!("\"source_mtime\":\"{seconds}\"")),
         "{text}"
@@ -580,7 +665,8 @@ fn assert_conflict(
     seconds: u64,
     count: usize,
 ) {
-    let text = std::fs::read_to_string(root.join(format!("{stored_name}.albumen.json"))).unwrap();
+    let _ = root;
+    let text = receipt_text(stored_name);
     assert!(
         text.contains(&format!("\"source_mtime\":\"{CAMERA_MTIME}\"")),
         "{text}"
@@ -602,7 +688,14 @@ fn assert_sidecar(
     directory: &str,
     sha256: &str,
 ) {
-    let text = std::fs::read_to_string(root.join(format!("{stored_name}.albumen.json"))).unwrap();
+    let _ = root;
+    let text = receipt_text(stored_name);
+    assert!(
+        !Path::new(root)
+            .join(format!("{stored_name}.albumen.json"))
+            .exists(),
+        "receipt stayed out of the photo folder"
+    );
     assert!(
         text.contains(&format!("\"camera_filename\":\"{camera_filename}\"")),
         "{text}"
@@ -619,17 +712,29 @@ fn assert_sidecar(
 }
 
 fn copies_of(root: &std::path::Path, bytes: &[u8]) -> usize {
-    std::fs::read_dir(root)
-        .unwrap()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| std::fs::read(entry.path()).ok().as_deref() == Some(bytes))
-        .count()
+    let mut count = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if std::fs::read(&path).ok().as_deref() == Some(bytes) {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 fn clear_library(root: &std::path::Path) {
     for entry in std::fs::read_dir(root).unwrap() {
         let path = entry.unwrap().path();
-        if path.is_file() {
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else if path.is_file() {
             std::fs::remove_file(path).unwrap();
         }
     }
@@ -644,6 +749,7 @@ fn hash_bytes(bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn webdav_answers_100_continue_before_the_body() {
+    let _home = isolate_home();
     let body = b"synthetic-continue";
     let hash = hash_bytes(body);
     let root = tempfile::tempdir().unwrap();
@@ -677,21 +783,21 @@ async fn webdav_answers_100_continue_before_the_body() {
         "expected 100 Continue, got {interim}"
     );
     socket.write_all(body).await.unwrap();
-    let stored = tokio::time::timeout(Duration::from_secs(5), read_until_close(&mut socket))
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_until_close(&mut socket))
         .await
         .expect("timed out waiting for the stored response")
         .unwrap();
     assert!(
-        stored.starts_with("HTTP/1.1 201"),
-        "PUT continue.jpg: interim={interim} stored={stored}"
+        reply.starts_with("HTTP/1.1 201"),
+        "PUT continue.jpg: interim={interim} stored={reply}"
     );
     assert_eq!(
-        header_value(&stored, "X-Albumen-Sha256").as_deref(),
+        header_value(&reply, "X-Albumen-Sha256").as_deref(),
         Some(hash.as_str()),
-        "{stored}"
+        "{reply}"
     );
     assert_eq!(
-        std::fs::read(root.path().join("continue.jpg")).unwrap(),
+        std::fs::read(stored(root.path(), "continue.jpg")).unwrap(),
         body
     );
 }
@@ -933,6 +1039,7 @@ async fn ftp_read_line(control: &mut TcpStream) -> String {
 
 #[tokio::test]
 async fn phone_backup_writes_only_the_joined_member_namespace() {
+    let _home = isolate_home();
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().join("parent");
     fs::create_dir(&parent).unwrap();
@@ -993,7 +1100,7 @@ async fn phone_backup_writes_only_the_joined_member_namespace() {
         &phone_sha,
     )
     .await;
-    let stored = library.join("members").join(member).join("phone.jpg");
+    let stored = stored(&library.join("members").join(member), "phone.jpg");
     assert_eq!(fs::read(&stored).unwrap(), body);
     assert_eq!(albumen_ingest::sha256_hex(&stored).unwrap(), phone_sha);
 
@@ -1099,6 +1206,7 @@ fn reply_json(response: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn hide_route_is_dry_run_by_default_reversible_and_stays_in_the_member_namespace() {
+    let _home = isolate_home();
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().join("parent");
     fs::create_dir(&parent).unwrap();
@@ -1143,11 +1251,10 @@ async fn hide_route_is_dry_run_by_default_reversible_and_stays_in_the_member_nam
     )
     .await;
     let ns = library.join("members").join(member);
-    let stored = ns.join("phone.jpg");
-    let tombstone = ns.join("phone.jpg.albumen-tombstone");
+    let stored_path = stored(&ns, "phone.jpg");
     let stored_meta = || {
-        let meta = fs::metadata(&stored).unwrap();
-        (fs::read(&stored).unwrap(), meta.modified().unwrap())
+        let meta = fs::metadata(&stored_path).unwrap();
+        (fs::read(&stored_path).unwrap(), meta.modified().unwrap())
     };
     let original = stored_meta();
 
@@ -1174,18 +1281,20 @@ async fn hide_route_is_dry_run_by_default_reversible_and_stays_in_the_member_nam
     let hidden = reply_json(&http_hide(webdav, "/albumen/hide", "phone.jpg", true).await);
     assert_eq!(hidden["applied"], true);
     assert_eq!(hidden["hidden"], true);
-    assert!(fs::read_to_string(&tombstone)
-        .unwrap()
-        .contains("\"hidden\":true"));
+    assert!(tombstone_text("phone.jpg").contains("\"hidden\":true"));
     assert_eq!(stored_meta(), original);
+    assert!(!ns.join("phone.jpg.albumen-tombstone").exists());
+    assert!(!stored_path
+        .parent()
+        .unwrap()
+        .join("phone.jpg.albumen-tombstone")
+        .exists());
 
     // Unhide is a record: the tombstone stays, with hidden:false.
     let shown = reply_json(&http_hide(webdav, "/albumen/unhide", "phone.jpg", true).await);
     assert_eq!(shown["applied"], true);
     assert_eq!(shown["hidden"], false);
-    assert!(fs::read_to_string(&tombstone)
-        .unwrap()
-        .contains("\"hidden\":false"));
+    assert!(tombstone_text("phone.jpg").contains("\"hidden\":false"));
     assert_eq!(stored_meta(), original);
     let again = reply_json(&http_hide(webdav, "/albumen/unhide", "phone.jpg", true).await);
     assert_eq!(again["change"], false);
@@ -1240,8 +1349,6 @@ async fn hide_route_is_dry_run_by_default_reversible_and_stays_in_the_member_nam
     let mut response = Vec::new();
     let _ = socket.read_to_end(&mut response).await;
     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 401"));
-    assert!(fs::read_to_string(&tombstone)
-        .unwrap()
-        .contains("\"hidden\":false"));
+    assert!(tombstone_text("phone.jpg").contains("\"hidden\":false"));
     assert_eq!(stored_meta(), original);
 }

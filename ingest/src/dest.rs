@@ -87,6 +87,14 @@ pub fn create_file(path: &Path) -> Result<File, IngestError> {
     File::create(&opened).map_err(|err| IngestError::io(path, err))
 }
 
+/// Write `bytes` to an open destination file. Callers stream a large upload
+/// through this in fixed-size chunks so memory stays constant.
+pub fn write_all(file: &mut File, path: &Path, bytes: &[u8]) -> Result<(), IngestError> {
+    use std::io::Write;
+    file.write_all(bytes)
+        .map_err(|err| IngestError::io(path, err))
+}
+
 /// Link `from` onto `to` only when `to` does not exist.
 ///
 /// An existing destination is left untouched. A link that cannot be made
