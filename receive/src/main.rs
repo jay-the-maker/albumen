@@ -199,9 +199,31 @@ fn run() -> Result<(), String> {
         }
         print_camera_settings(&listening, &user, cli.pair);
         let _ = std::io::Write::flush(&mut std::io::stdout());
-        std::future::pending::<()>().await;
+        wait_for_shutdown().await;
         Ok(())
     })
+}
+
+async fn wait_for_shutdown() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = ctrl_c.await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = ctrl_c.await;
+    }
 }
 
 fn print_camera_settings(listening: &Listening, user: &str, paired: bool) {

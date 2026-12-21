@@ -1,15 +1,24 @@
 # One-command Albumen library on a NAS or Linux host:
 #   docker compose up -d
 #
-# Set ALBUMEN_LIBRARY_DIR to the folder that holds the photos. That folder
-# is mounted at /library read-only, so originals are never modified.
-# Albumen writes catalogs, thumbnails, and other state to /data
+# Set ALBUMEN_LIBRARY_DIR to the folder that holds the photos.
+#
+# browse mounts that folder at /library read-only, so originals are never
+# modified. Albumen writes catalogs, thumbnails, and other state to /data
 # (ALBUMEN_HOME=/data). Leave ALBUMEN_DATA_DIR unset to keep that state in
 # the named volume albumen_data, or set it to a directory on the host.
+#
+# receive mounts the same folder at /library writable. It is the append-only
+# verified writer: each finished upload is stored with copy_verify, and an
+# existing original is never overwritten. Receipts, ledgers, and the camera
+# password stay in /data (albumen_receive_data unless ALBUMEN_RECEIVE_DATA_DIR
+# is set). The library folder needs to be writable by uid 10001.
 
 services:
   albumen:
-    build: .
+    build:
+      context: .
+      target: browse
     image: albumen:local
     restart: unless-stopped
     ports:
@@ -25,5 +34,26 @@ services:
       # Albumen state. Named volume by default; a host path is a bind mount.
       - ${ALBUMEN_DATA_DIR:-albumen_data}:/data
 
+  receive:
+    build:
+      context: .
+      target: receive
+    image: albumen-receive:local
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ALBUMEN_HOME: /data
+      ALBUMEN_LIBRARY: /library
+      ALBUMEN_RECEIVE_USER: camera
+      ALBUMEN_RECEIVE_WEBDAV: 0.0.0.0:8080
+      ALBUMEN_RECEIVE_PASSWORD: ${ALBUMEN_RECEIVE_PASSWORD:-}
+    volumes:
+      # Append-only destination. Existing originals stay in place.
+      - ${ALBUMEN_LIBRARY_DIR:-./library}:/library
+      # Receiver state, receipts, and the camera password.
+      - ${ALBUMEN_RECEIVE_DATA_DIR:-albumen_receive_data}:/data
+
 volumes:
   albumen_data:
+  albumen_receive_data:

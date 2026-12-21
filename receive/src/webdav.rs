@@ -154,6 +154,23 @@ async fn handle(
             }
         }
     }
+    let length = content_length.unwrap_or(0);
+    // Health is unauthenticated so a container or NAS probe can see that the
+    // listener is up. The reply writes nothing.
+    if (method == "GET" || method == "HEAD") && target == "/health" {
+        if leftover.len() as u64 > length {
+            return write_status(&mut socket, 400, "bad body", &[]).await;
+        }
+        if let Err(err) = discard_body(&mut socket, &leftover, length).await {
+            return write_status(&mut socket, 400, &err, &[]).await;
+        }
+        let body = if method == "HEAD" {
+            ""
+        } else {
+            "{\"status\":\"ok\"}"
+        };
+        return write_response(&mut socket, 200, "OK", body, &[]).await;
+    }
     if !authorized(authorization.as_deref(), &auth) {
         return write_status(
             &mut socket,
@@ -163,7 +180,6 @@ async fn handle(
         )
         .await;
     }
-    let length = content_length.unwrap_or(0);
     // URLSession waits for this before it sends the body. A client that already
     // sent the bytes is left alone.
     if method == "PUT" && expects_continue(&head) && (leftover.len() as u64) < length {

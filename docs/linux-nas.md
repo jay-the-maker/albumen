@@ -53,7 +53,22 @@ export ALBUMEN_LIBRARY_DIR=/path/to/photos
 docker compose up -d
 ```
 
-`ALBUMEN_LIBRARY_DIR` is mounted at `/library` read-only. Leave `ALBUMEN_DATA_DIR` unset to keep Albumen state in the named volume `albumen_data`, or set it to a directory outside the photo folder.
+The browse service mounts `ALBUMEN_LIBRARY_DIR` at `/library` read-only. Leave `ALBUMEN_DATA_DIR` unset to keep Albumen state in the named volume `albumen_data`, or set it to a directory outside the photo folder.
+
+The same Compose file also starts the headless `albumen-receive` service. That service mounts `ALBUMEN_LIBRARY_DIR` at `/library` writable. It is the append-only verified writer: each finished camera upload is stored with `copy_verify`, and an existing original is never overwritten. Receipts, ledgers, and the camera password stay in `/data`. Leave `ALBUMEN_RECEIVE_DATA_DIR` unset to keep that state in the named volume `albumen_receive_data`. The library folder needs to be writable by uid 10001, the user inside the receive container.
+
+A camera talks to WebDAV on port 8080 as user `camera`. When `ALBUMEN_RECEIVE_PASSWORD` is unset, the container writes a password to `/data/receive-password` on first start and reads that file on later starts. `GET /health` returns `{"status":"ok"}` while the listener is up.
+
+The published receive image is `ghcr.io/jay-the-maker/albumen-receive`. A tag `v0.1.0` publishes `ghcr.io/jay-the-maker/albumen-receive:0.1.0` for `linux/amd64` and `linux/arm64`. From a clone, `docker compose up -d` builds that image locally as `albumen-receive:local`. To run the published image:
+
+```bash
+docker pull ghcr.io/jay-the-maker/albumen-receive:0.1.0
+docker run -d --name albumen-receive \
+  -p 8080:8080 \
+  -v /path/to/photos:/library \
+  -v albumen_receive_data:/data \
+  ghcr.io/jay-the-maker/albumen-receive:0.1.0
+```
 
 The same Compose file runs on Ubuntu, Debian, Raspberry Pi OS, TrueNAS SCALE, and Synology Container Manager. Point the library path at the dataset or shared folder that already holds the photos.
 

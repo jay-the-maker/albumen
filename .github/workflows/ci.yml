@@ -386,6 +386,48 @@ jobs:
       - name: Prove the default library mount cannot change originals
         run: scripts/check-library-mount.sh albumen-mcp:ci
 
+  receive-image:
+    name: albumen-receive image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build the albumen-receive image
+        run: docker build --target receive -t albumen-receive:ci .
+
+      - name: Check the entrypoint, user, healthcheck, and ExifTool
+        run: |
+          docker run --rm albumen-receive:ci --help
+          docker image inspect albumen-receive:ci --format '{{.Config.User}}' | grep -Fxq 'albumen'
+          docker image inspect albumen-receive:ci --format '{{json .Config.Entrypoint}}' | grep -Fxq '["albumen-receive-entrypoint"]'
+          docker image inspect albumen-receive:ci --format '{{json .Config.Healthcheck.Test}}' | grep -Fq 'http://127.0.0.1:8080/health'
+          docker image inspect albumen-receive:ci --format '{{json .Config.ExposedPorts}}' | grep -Fq '8080/tcp'
+          docker run --rm --entrypoint exiftool albumen-receive:ci -ver
+
+      - name: Start the receiver and read /health
+        run: |
+          work="$(mktemp -d)"
+          mkdir -p "$work/library" "$work/data"
+          sudo chown 10001:10001 "$work/library" "$work/data"
+          cid="$(docker run -d --name albumen-receive-ci \
+            -p 18080:8080 \
+            -v "$work/library:/library" \
+            -v "$work/data:/data" \
+            albumen-receive:ci)"
+          trap 'docker rm -f albumen-receive-ci >/dev/null 2>&1 || true; sudo rm -rf "$work"' EXIT
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/health | grep -Fq '"status":"ok"'; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ok" -eq 1
+          docker stop "$cid" >/dev/null
+          test -z "$(find "$work/library" -mindepth 1 -print -quit)"
+
   soak-plan:
     name: soak plan self-test
     runs-on: ubuntu-24.04

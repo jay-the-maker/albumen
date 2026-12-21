@@ -102,7 +102,7 @@ export PATH="$(scripts/install-exiftool.sh):$PATH"
 
 That build produces `albumen-mcp`, `albumen`, and `albumen-receive`.
 
-The default container serves the library page. `docker compose up -d` mounts the photo folder at `/library` read-only and keeps Albumen state in `/data`. The MCP image is `docker build --target mcp`. That image entrypoint is `albumen-mcp --library /library`, and the image contains the pinned ExifTool. Search and browse only read the mounted directory. Append `--enable-export` or `--enable-upload` to turn those tools on. There is still no delete tool. Linux and NAS setup is in [docs/linux-nas.md](docs/linux-nas.md).
+The default container serves the library page. `docker compose up -d` mounts the photo folder at `/library` read-only for browse, starts the append-only `albumen-receive` writer on port 8080, and keeps Albumen state in `/data`. The MCP image is `docker build --target mcp`. The receive image is `docker build --target receive`. That image entrypoint is `albumen-mcp --library /library`, and the image contains the pinned ExifTool. Search and browse only read the mounted directory. Append `--enable-export` or `--enable-upload` to turn those tools on. There is still no delete tool. Linux and NAS setup is in [docs/linux-nas.md](docs/linux-nas.md).
 
 ```bash
 docker build --target mcp -t albumen-mcp .
