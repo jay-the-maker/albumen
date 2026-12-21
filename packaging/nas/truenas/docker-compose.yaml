@@ -1,0 +1,34 @@
+# TrueNAS SCALE Electric Eel and later: Apps → Discover → Install via YAML,
+# or place this compose file beside app.yaml in a custom catalog.
+# Point the library bind at the dataset that already holds the photos.
+# Browse mounts that dataset read-only. Receive is the append-only writer.
+# Albumen state stays in the data datasets.
+
+services:
+  albumen:
+    image: ghcr.io/jay-the-maker/albumen:latest
+    restart: unless-stopped
+    ports:
+      - "47820:47820"
+    environment:
+      ALBUMEN_HOME: /data
+      ALBUMEN_LIBRARY: /library
+      ALBUMEN_BIND: 0.0.0.0
+      ALBUMEN_PORT: "47820"
+    volumes:
+      - /mnt/tank/photos:/library:ro
+      - /mnt/tank/apps/albumen:/data
+
+  receive:
+    image: ghcr.io/jay-the-maker/albumen-receive:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ALBUMEN_HOME: /data
+      ALBUMEN_LIBRARY: /library
+      ALBUMEN_RECEIVE_USER: camera
+      ALBUMEN_RECEIVE_WEBDAV: 0.0.0.0:8080
+    volumes:
+      - /mnt/tank/photos:/library
+      - /mnt/tank/apps/albumen-receive:/data

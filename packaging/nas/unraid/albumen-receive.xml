@@ -1,0 +1,32 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>AlbumenReceive</Name>
+  <Repository>ghcr.io/jay-the-maker/albumen-receive:latest</Repository>
+  <Registry>https://ghcr.io/jay-the-maker/albumen-receive</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/jay-the-maker/albumen</Support>
+  <Project>https://github.com/jay-the-maker/albumen</Project>
+  <Overview>Albumen Receive stores each finished camera upload with copy_verify. Originals land in YYYY/YYYY-MM-DD/ from the capture day, or in _undated/ when that day is missing. An existing original is never overwritten. Receipts, ledgers, and the camera password stay in the data folder.</Overview>
+  <Category>MediaApp:Photos</Category>
+  <WebUI>http://[IP]:[PORT:8080]/health</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/jay-the-maker/albumen/main/packaging/nas/unraid/albumen-receive.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="WebDAV" Target="8080" Default="8080" Mode="tcp" Description="Camera WebDAV port. Sign in as user camera." Type="Port" Display="always" Required="true" Mask="false">8080</Config>
+  <Config Name="Photo library" Target="/library" Default="/mnt/user/photos" Mode="rw" Description="Append-only destination for verified originals. Existing files stay in place." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/photos</Config>
+  <Config Name="Albumen data" Target="/data" Default="/mnt/user/appdata/albumen-receive" Mode="rw" Description="Receiver state, receipts, and the camera password." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/albumen-receive</Config>
+  <Config Name="ALBUMEN_HOME" Target="ALBUMEN_HOME" Default="/data" Description="Receiver data folder inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">/data</Config>
+  <Config Name="ALBUMEN_LIBRARY" Target="ALBUMEN_LIBRARY" Default="/library" Description="Library folder inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">/library</Config>
+  <Config Name="ALBUMEN_RECEIVE_USER" Target="ALBUMEN_RECEIVE_USER" Default="camera" Description="Username the camera sends." Type="Variable" Display="always" Required="true" Mask="false">camera</Config>
+  <Config Name="ALBUMEN_RECEIVE_PASSWORD" Target="ALBUMEN_RECEIVE_PASSWORD" Default="" Description="Camera password. Leave empty to keep a generated password in /data/receive-password." Type="Variable" Display="always" Required="false" Mask="true"/>
+  <Config Name="ALBUMEN_RECEIVE_WEBDAV" Target="ALBUMEN_RECEIVE_WEBDAV" Default="0.0.0.0:8080" Description="WebDAV listen address inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">0.0.0.0:8080</Config>
+</Container>

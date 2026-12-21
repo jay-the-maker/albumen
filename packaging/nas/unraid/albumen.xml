@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<Container version="2">
+  <Name>Albumen</Name>
+  <Repository>ghcr.io/jay-the-maker/albumen:latest</Repository>
+  <Registry>https://ghcr.io/jay-the-maker/albumen</Registry>
+  <Network>bridge</Network>
+  <MyIP/>
+  <Shell>sh</Shell>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/jay-the-maker/albumen</Support>
+  <Project>https://github.com/jay-the-maker/albumen</Project>
+  <Overview>Albumen opens a photo library in the browser. Originals stay in the folder you already keep. Catalogs, thumbnails, and other Albumen state stay in the data folder. The photo folder is mounted read-only.</Overview>
+  <Category>MediaApp:Photos</Category>
+  <WebUI>http://[IP]:[PORT:47820]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/jay-the-maker/albumen/main/packaging/nas/unraid/albumen.xml</TemplateURL>
+  <Icon/>
+  <ExtraParams/>
+  <PostArgs/>
+  <CPUset/>
+  <DateInstalled/>
+  <DonateText/>
+  <DonateLink/>
+  <Requires/>
+  <Config Name="Library page" Target="47820" Default="47820" Mode="tcp" Description="Port for the library page. Open http://[IP]:[PORT:47820]/ on the local network." Type="Port" Display="always" Required="true" Mask="false">47820</Config>
+  <Config Name="Photo library" Target="/library" Default="/mnt/user/photos" Mode="ro" Description="Photo folder. Mounted read-only. Originals stay as they are." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/photos</Config>
+  <Config Name="Albumen data" Target="/data" Default="/mnt/user/appdata/albumen" Mode="rw" Description="Albumen state: catalogs, thumbnails, manifests, and the saved library folder." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/appdata/albumen</Config>
+  <Config Name="ALBUMEN_HOME" Target="ALBUMEN_HOME" Default="/data" Description="Albumen data folder inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">/data</Config>
+  <Config Name="ALBUMEN_LIBRARY" Target="ALBUMEN_LIBRARY" Default="/library" Description="Photo folder inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">/library</Config>
+  <Config Name="ALBUMEN_BIND" Target="ALBUMEN_BIND" Default="0.0.0.0" Description="Listen address inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">0.0.0.0</Config>
+  <Config Name="ALBUMEN_PORT" Target="ALBUMEN_PORT" Default="47820" Description="Listen port inside the container." Type="Variable" Display="advanced" Required="true" Mask="false">47820</Config>
+</Container>

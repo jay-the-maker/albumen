@@ -1,0 +1,35 @@
+# Synology DSM Container Manager project.
+# Paste this file as a new project. Create the folders first:
+#   /volume1/photo
+#   /volume1/docker/albumen
+#   /volume1/docker/albumen-receive
+# Browse mounts the photo share read-only. Receive is the append-only writer.
+
+services:
+  albumen:
+    image: ghcr.io/jay-the-maker/albumen:latest
+    restart: unless-stopped
+    ports:
+      - "47820:47820"
+    environment:
+      ALBUMEN_HOME: /data
+      ALBUMEN_LIBRARY: /library
+      ALBUMEN_BIND: 0.0.0.0
+      ALBUMEN_PORT: "47820"
+    volumes:
+      - /volume1/photo:/library:ro
+      - /volume1/docker/albumen:/data
+
+  receive:
+    image: ghcr.io/jay-the-maker/albumen-receive:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      ALBUMEN_HOME: /data
+      ALBUMEN_LIBRARY: /library
+      ALBUMEN_RECEIVE_USER: camera
+      ALBUMEN_RECEIVE_WEBDAV: 0.0.0.0:8080
+    volumes:
+      - /volume1/photo:/library
+      - /volume1/docker/albumen-receive:/data

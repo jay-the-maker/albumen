@@ -1,0 +1,41 @@
+annotations:
+  min_scale_version: 24.10.0
+app_version: "0.1.0"
+categories:
+  - media
+  - storage
+changelog_url: https://github.com/jay-the-maker/albumen/releases
+date_added: "2026-12-21"
+description: Albumen opens a photo library in the browser and receives camera uploads. Originals stay in the dataset you already keep.
+home: https://github.com/jay-the-maker/albumen
+host_mounts: []
+icon: https://github.com/jay-the-maker.png
+keywords:
+  - photos
+  - library
+  - backup
+  - nas
+lib_version: 2.3.22
+maintainers:
+  - email: jay-the-maker@users.noreply.github.com
+    name: jay-the-maker
+    url: https://github.com/jay-the-maker
+name: albumen
+run_as_context:
+  - description: Container albumen runs as uid 10001, the albumen user.
+    gid: 10001
+    group_name: albumen
+    uid: 10001
+    user_name: albumen
+  - description: Container albumen-receive runs as uid 10001, the albumen user.
+    gid: 10001
+    group_name: albumen
+    uid: 10001
+    user_name: albumen
+screenshots: []
+sources:
+  - https://github.com/jay-the-maker/albumen
+  - https://github.com/jay-the-maker/albumen/blob/main/docs/linux-nas.md
+title: Albumen
+train: community
+version: 1.0.0

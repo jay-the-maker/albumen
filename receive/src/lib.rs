@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use store::{HidePlan, HideState, Library};
+pub use store::{Arrival, Commit, HidePlan, HideState, Library, MtimeProtocol, Spool};
 
 #[derive(Clone)]
 pub struct Settings {

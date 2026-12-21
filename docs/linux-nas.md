@@ -72,6 +72,16 @@ docker run -d --name albumen-receive \
 
 The same Compose file runs on Ubuntu, Debian, Raspberry Pi OS, TrueNAS SCALE, and Synology Container Manager. Point the library path at the dataset or shared folder that already holds the photos.
 
+### Application catalogs
+
+Each NAS catalog installs the same two images. Browse mounts the photo folder at `/library` read-only and keeps Albumen state in `/data`. Receive listens on port 8080 and stores verified originals in the library.
+
+- Unraid Community Applications: [`packaging/nas/unraid/albumen.xml`](../packaging/nas/unraid/albumen.xml) for the library page (`ghcr.io/jay-the-maker/albumen:latest`) and [`packaging/nas/unraid/albumen-receive.xml`](../packaging/nas/unraid/albumen-receive.xml) for the camera receiver (`ghcr.io/jay-the-maker/albumen-receive:latest`).
+- TrueNAS SCALE Electric Eel and later: [`packaging/nas/truenas/app.yaml`](../packaging/nas/truenas/app.yaml) and [`packaging/nas/truenas/docker-compose.yaml`](../packaging/nas/truenas/docker-compose.yaml). Paste the compose file under **Apps → Discover → Install via YAML**, then point the library bind at the dataset that already holds the photos.
+- Synology DSM Container Manager: [`packaging/nas/synology/docker-compose.yml`](../packaging/nas/synology/docker-compose.yml) and [`packaging/nas/synology/README.md`](../packaging/nas/synology/README.md). The project mounts `/volume1/photo` at `/library` and keeps browse state in `/volume1/docker/albumen`.
+
+A ZFS or Btrfs snapshot of the library stays bit-exact: [`scripts/check-snapshot-invariance.sh`](../scripts/check-snapshot-invariance.sh) compares each original in the snapshot with the stored file. Scan, search, and verify finish on a library mounted read-only.
+
 ### systemd install
 
 On Ubuntu, Debian, or Raspberry Pi OS:
