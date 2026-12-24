@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import CoreGraphics
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+#if canImport(ImageIO)
 import ImageIO
+#endif
 
 /// One detected face or animal. The embedding is a feature print, not a photo.
 struct FaceEmbedding: Equatable, Sendable {
@@ -276,11 +280,7 @@ enum PeopleStore {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporary = directory.appendingPathComponent(".people-pets.\(UUID().uuidString).tmp")
         try payload.write(to: temporary, options: .atomic)
-        if FileManager.default.fileExists(atPath: destination.path) {
-            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: destination)
-        }
+        try AlbumenDataFolder.replaceFile(at: destination, with: temporary)
     }
 
     static func decode(_ data: Data) -> File {
@@ -381,6 +381,7 @@ struct PeopleFocus: Equatable, Sendable {
     }
 }
 
+#if canImport(CoreGraphics)
 final class FaceImageBox: @unchecked Sendable {
     let image: CGImage
     init(_ image: CGImage) { self.image = image }
@@ -517,3 +518,4 @@ enum FaceThumbStore {
         return text.isEmpty ? "cluster" : text
     }
 }
+#endif

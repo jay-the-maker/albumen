@@ -34,6 +34,13 @@ final class BrowserStateTests: XCTestCase {
         XCTAssertTrue(plan.walksLibrary)
     }
 
+    func testACachedLaunchDoesNotWalkWhenTheCatalogIsFinished() {
+        XCTAssertFalse(LibraryLaunchPlan.choose(hasCatalog: true).walksLibrary)
+        XCTAssertTrue(LibraryLaunchPlan.choose(hasCatalog: false).walksLibrary)
+        XCTAssertEqual(McpArguments.serveLan(library: "/photos/library"), ["--library", "/photos/library", "--serve-lan"])
+        XCTAssertFalse(McpArguments.serveLan(library: "/photos/library").contains("--scan-stream"))
+    }
+
     func testSwitchingLibrariesDropsThePreviousList() {
         var session = LibrarySession(libraryPath: "/volumes/raid/a")
         session.showCached(["a/one.jpg", "a/two.jpg"])

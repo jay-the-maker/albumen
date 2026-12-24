@@ -3,6 +3,12 @@
 
 import PackageDescription
 
+var normieExclude: [String] = []
+#if os(Linux)
+// Face-crop tests use CoreGraphics, which Linux Swift does not ship.
+normieExclude = ["FaceCropTests.swift"]
+#endif
+
 let package = Package(
     name: "AlbumenDataFolderCheck",
     targets: [
@@ -43,7 +49,8 @@ let package = Package(
         .testTarget(
             name: "AlbumenNormieTests",
             dependencies: ["AlbumenFolder"],
-            path: "Tests"
+            path: "Tests",
+            exclude: normieExclude
         ),
     ]
 )

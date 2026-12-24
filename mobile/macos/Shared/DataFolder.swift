@@ -85,6 +85,22 @@ enum AlbumenDataFolder {
             throw Failure.insideLibrary
         }
     }
+
+    /// Put `temporary` at `destination`. Linux Foundation's `replaceItemAt`
+    /// reports a missing file, so that platform removes the old file and
+    /// moves the new one into place.
+    static func replaceFile(at destination: URL, with temporary: URL) throws {
+        if FileManager.default.fileExists(atPath: destination.path) {
+            #if os(Linux)
+            try FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            #else
+            _ = try FileManager.default.replaceItemAt(destination, withItemAt: temporary)
+            #endif
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: destination)
+        }
+    }
 }
 
 /// Remembers the folder the person chose. The record lives in the data folder.

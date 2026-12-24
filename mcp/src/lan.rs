@@ -72,7 +72,8 @@ pub struct LanOptions {
     pub max_devices: usize,
     pub max_pairing_codes: usize,
     pub max_connections: usize,
-    /// A finished older catalog is walked again so videos, RAW, and 3D join it.
+    /// Fill media facts on a finished catalog. The library server does not walk
+    /// the photo folder. A later Rescan is what adds files the catalog skipped.
     pub media_pass: bool,
 }
 
@@ -1017,19 +1018,37 @@ fn geo_backfill_enabled() -> bool {
 
 fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
     let catalog = catalog_path(&home, &library);
-    if !crate::media_kind::catalog_needs_pass(&catalog) {
-        let _ = crate::media_kind::enrich(&library, &catalog, &shutdown);
-        return;
+    // An unfinished catalog belongs to the scan already walking. This server
+    // waits for that walk and then reads files the catalog already lists.
+    while catalog_still_scanning(&catalog) {
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(400));
     }
-    thread::sleep(Duration::from_millis(400));
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    let _ = crate::library_scan::scan(&library, None);
-    if shutdown.load(Ordering::Relaxed) {
-        return;
+    let _ = crate::media_kind::enrich(&library, &catalog, &shutdown);
+}
+
+/// True while the saved catalog is a snapshot of a walk that has not finished.
+fn catalog_still_scanning(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
     }
-    let _ = crate::media_kind::enrich(&library, &catalog_path(&home, &library), &shutdown);
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok().unwrap_or(0) == 0 {
+        return false;
+    }
+    let Ok(header) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    header.get("complete") == Some(&Value::Bool(false))
 }
 
 fn media_types_get(state: &State) -> Out {

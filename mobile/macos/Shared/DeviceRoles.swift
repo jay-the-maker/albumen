@@ -100,11 +100,7 @@ enum DeviceRoleStore {
         let file = directory.appendingPathComponent(fileName)
         let temporary = directory.appendingPathComponent(".\(fileName).\(UUID().uuidString).tmp")
         try data.write(to: temporary, options: .atomic)
-        if FileManager.default.fileExists(atPath: file.path) {
-            _ = try FileManager.default.replaceItemAt(file, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: file)
-        }
+        try AlbumenDataFolder.replaceFile(at: file, with: temporary)
     }
 }
 

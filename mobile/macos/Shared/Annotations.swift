@@ -126,11 +126,7 @@ enum AnnotationStore {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporary = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         try data.write(to: temporary, options: .atomic)
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: temporary)
-        } else {
-            try FileManager.default.moveItem(at: temporary, to: url)
-        }
+        try AlbumenDataFolder.replaceFile(at: url, with: temporary)
     }
 
     private static func insideLibrary(dataRoot: URL, libraryPath: String) -> Bool {

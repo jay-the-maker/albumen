@@ -133,8 +133,12 @@ struct LibraryScreen: View {
         }
         #endif
         .task(id: model.catalogRevision) {
-            mediaCounts = MediaKind.counts(model.catalog.photos)
-            mediaMixed = MediaKind.isMixed(model.catalog.photos)
+            let photos = model.catalog.photos
+            let counted = await Task.detached(priority: .utility) {
+                (MediaKind.counts(photos), MediaKind.isMixed(photos))
+            }.value
+            mediaCounts = counted.0
+            mediaMixed = counted.1
         }
         .onChange(of: model.peopleFilter?.id) { _, id in
             guard id != nil else { return }
@@ -211,9 +215,7 @@ struct LibraryScreen: View {
                         if model.showingPeople {
                             model.showingPeople = false
                         } else {
-                            model.peopleFilter = nil
-                            model.showingPeople = true
-                            model.showingPlaces = false
+                            model.revealPeople()
                         }
                     }
                     .buttonStyle(.bordered)
@@ -425,10 +427,8 @@ struct LibraryScreen: View {
             #endif
         }()
         return Button {
-            model.showingPeople = true
-            model.showingPlaces = false
+            model.revealPeople()
             model.openDay = nil
-            model.peopleFilter = nil
             mediaSlug = nil
             #if os(macOS)
             sidebarSelection.select(.people)

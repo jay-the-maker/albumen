@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import CoreGraphics
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
+#if canImport(ImageIO)
 import ImageIO
+#endif
 #if canImport(Vision)
 import Vision
 #endif

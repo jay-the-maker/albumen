@@ -618,6 +618,43 @@ fn the_published_port_can_be_used_again() {
 }
 
 #[test]
+fn serve_lan_does_not_walk_the_library_to_refresh_media() {
+    let home = tempfile::tempdir().unwrap();
+    let library = tempfile::tempdir().unwrap();
+    fs::create_dir_all(library.path().join("roll")).unwrap();
+    fs::write(library.path().join("roll/one.jpg"), b"one").unwrap();
+    let catalog_dir = home
+        .path()
+        .join("catalog")
+        .join(albumen_mcp::library_scan::library_key(library.path()));
+    fs::create_dir_all(&catalog_dir).unwrap();
+    let catalog = catalog_dir.join("photos.jsonl");
+    let header = json!({
+        "v": 1,
+        "library": albumen_mcp::library_scan::library_identity(library.path()),
+        "count": 1,
+        "complete": true,
+    });
+    let line = json!({"path": "roll/one.jpg", "name": "one.jpg", "day": "", "mtime": 1});
+    fs::write(&catalog, format!("{header}\n{line}\n")).unwrap();
+    fs::write(library.path().join("later.jpg"), b"later").unwrap();
+
+    let mut options = LanOptions::testing(vec![]);
+    options.media_pass = true;
+    let server = albumen_mcp::lan::start(library.path(), home.path(), options).unwrap();
+    std::thread::sleep(Duration::from_millis(800));
+    drop(server);
+
+    let saved = fs::read_to_string(&catalog).unwrap();
+    assert!(
+        !saved.contains("later.jpg"),
+        "the library server walked the folder: {saved}"
+    );
+    assert!(saved.contains("roll/one.jpg"), "{saved}");
+    assert!(library.path().join("later.jpg").is_file());
+}
+
+#[test]
 fn serve_lan_stops_when_stdin_closes() {
     let home = tempfile::tempdir().unwrap();
     let library = tempfile::tempdir().unwrap();

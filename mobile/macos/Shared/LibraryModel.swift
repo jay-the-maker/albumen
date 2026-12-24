@@ -231,7 +231,6 @@ final class LibraryModel: ObservableObject {
         macNeedsPairing = false
         #if os(macOS)
         libraryURL = url
-        LanHost.shared.start(library: url)
         if !switched {
             storeCatalog(.empty)
             openDay = nil
@@ -248,6 +247,7 @@ final class LibraryModel: ObservableObject {
             generation: generation
         )
         guard generation == scanGeneration else { return }
+        LanHost.shared.start(library: url)
         if !LibraryLaunchPlan.choose(hasCatalog: listed == .cached).walksLibrary {
             busy = false
             return
@@ -446,7 +446,9 @@ final class LibraryModel: ObservableObject {
         status = count == 0 ? "No photos in this folder yet." : "\(count) \(noun). Read only."
         reloadPlaces()
         reloadPeople()
-        beginPeopleIndex()
+        if showingPeople {
+            beginPeopleIndex()
+        }
     }
 
     private struct PlacesKey: Equatable {
@@ -636,9 +638,21 @@ final class LibraryModel: ObservableObject {
         favoritesOnly = false
     }
 
+    func revealPeople() {
+        peopleFilter = nil
+        showingPeople = true
+        showingPlaces = false
+        #if os(macOS)
+        beginPeopleIndex()
+        #endif
+    }
+
     func closePerson() {
         peopleFilter = nil
         showingPeople = true
+        #if os(macOS)
+        beginPeopleIndex()
+        #endif
     }
 
     func faceThumb(for focus: PeopleFocus) async -> CGImage? {
