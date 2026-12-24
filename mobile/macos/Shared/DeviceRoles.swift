@@ -468,3 +468,93 @@ enum ClientKeychain {
     }
 }
 #endif
+
+/// The card a paired phone shows for itself. Its saved profile lives in
+/// device-roles.json in Albumen's data folder, so it is there before any
+/// network call and survives relaunches and updates.
+enum PhoneDeviceCard {
+    static let pendingFileName = "device-roles-pending.json"
+    static let archiveFolderName = "archive"
+
+    /// The phone's own profile: the saved one, with the real device id.
+    static func ownProfile(directory: URL, deviceID: String) -> DeviceProfile {
+        var profile = DeviceRoleStore.loadProfile(directory: directory, fallback: .pairedPhone)
+        profile.id = deviceID
+        profile.isLocal = true
+        if profile.deviceType.isEmpty || profile.deviceType == "mac" {
+            profile.deviceType = DeviceIdentity.machineType
+        }
+        if profile.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            profile.deviceName = DeviceIdentity.machineName
+        }
+        return profile
+    }
+
+    /// Merge the Mac's record of this phone. The roles saved on the phone win,
+    /// because they are what the person last chose here.
+    static func merge(local: DeviceProfile, remote: DeviceProfile?) -> DeviceProfile {
+        var merged = local
+        guard let remote else { return merged }
+        if merged.deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            merged.deviceName = remote.deviceName
+        }
+        if merged.sourceDirectory == nil { merged.sourceDirectory = remote.sourceDirectory }
+        if !remote.id.isEmpty && remote.id != "this" { merged.id = remote.id }
+        merged.isLocal = true
+        return merged
+    }
+
+    /// The id shown under the name. The sentinel "this" is never shown.
+    static func shownID(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "this" { return "" }
+        return DeviceFingerprint.shortID(trimmed)
+    }
+
+    /// Where a phone keeps archive copies: inside Albumen's own data folder.
+    static func archiveFolder(in directory: URL) -> URL {
+        directory.appendingPathComponent(archiveFolderName, isDirectory: true)
+    }
+
+    static func prepareArchive(in directory: URL) throws -> URL {
+        let folder = archiveFolder(in: directory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    static func freeBytes(at url: URL) -> Int64? {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let important = values?.volumeAvailableCapacityForImportantUsage { return important }
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        return (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
+    static func markPending(_ profile: DeviceProfile, directory: URL) throws {
+        var body = profile.object()
+        body["device_id"] = profile.id
+        let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        try data.write(to: directory.appendingPathComponent(pendingFileName), options: .atomic)
+    }
+
+    static func pending(directory: URL) -> DeviceProfile? {
+        let file = directory.appendingPathComponent(pendingFileName)
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let id = (object["device_id"] as? String) ?? ""
+        return DeviceProfile.parse(
+            object,
+            id: id,
+            fallbackType: DeviceIdentity.machineType,
+            fallbackName: DeviceIdentity.machineName,
+            fallbackRoles: .pairedPhone
+        )
+    }
+
+    static func clearPending(directory: URL) {
+        let file = directory.appendingPathComponent(pendingFileName)
+        if FileManager.default.fileExists(atPath: file.path) {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+}

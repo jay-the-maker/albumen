@@ -2600,3 +2600,57 @@ fn a_mac_with_a_bad_saved_id_gets_a_new_one_and_tells_phones_the_old_one() {
     let again = get(fix.server.port, "/v1/library", Some(&token)).json();
     assert_eq!(again["host_id"], info["host_id"]);
 }
+
+#[test]
+fn a_paired_phone_cannot_change_the_mac_roles_through_the_this_alias() {
+    let fix = Fixture::boot(LanOptions::testing(vec![]));
+    let minted = mint(&fix);
+    let paired = post(
+        fix.server.port,
+        "/v1/pair/claim",
+        None,
+        &json!({"token": minted["token"], "device_name": "iPhone"}).to_string(),
+    );
+    assert_eq!(paired.status, 200, "{}", paired.text());
+    let token = paired.json()["token"].as_str().unwrap().to_string();
+    let device_id = paired.json()["device_id"].as_str().unwrap().to_string();
+
+    let before = get(fix.server.port, "/v1/devices", Some(&token)).json();
+    assert_eq!(before["device"]["roles"]["archive"], true);
+
+    for alias in ["this", ""] {
+        let reply = post(
+            fix.server.port,
+            "/v1/devices/roles",
+            Some(&token),
+            &json!({"device_id": alias, "roles": {"archive": true, "source": false, "viewer": true}})
+                .to_string(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let after = reply.json();
+        assert_eq!(
+            after["device"]["roles"]["archive"], true,
+            "the Mac keeps its own archive role"
+        );
+        assert_eq!(after["device"]["roles"]["source"], false);
+        let phone = after["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["device_id"] == device_id.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(phone["roles"]["archive"], true, "the alias means the phone itself");
+        assert_eq!(phone["roles"]["source"], false);
+    }
+
+    // The Mac's own admin call still uses "this" for the Mac.
+    let admin = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&fix.server.admin_token),
+        &json!({"device_id": "this", "roles": {"archive": false}}).to_string(),
+    );
+    assert_eq!(admin.status, 200, "{}", admin.text());
+    assert_eq!(admin.json()["device"]["roles"]["archive"], false);
+}

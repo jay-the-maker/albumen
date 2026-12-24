@@ -2453,6 +2453,7 @@ final class LibraryModel: ObservableObject {
     private func applyReach(_ step: ReconnectStep) {
         if step.presence == .online, linkState != .online {
             previewSync.nudge()
+            syncPendingDeviceRoles()
         }
         linkState = step.presence
         connectionPill = step.pill
@@ -2997,5 +2998,30 @@ final class PlacePins: ObservableObject {
 
     func setMessage(_ text: String) {
         message = text
+    }
+}
+
+extension LibraryModel {
+    /// Send roles this phone saved while its Mac was away.
+    func syncPendingDeviceRoles() {
+        #if !os(macOS)
+        guard let paired = pairedDevice,
+              let directory = try? AlbumenDataFolder.root(),
+              var pending = PhoneDeviceCard.pending(directory: directory)
+        else { return }
+        pending.id = paired.deviceID
+        pending.archiveDirectory = nil
+        guard let request = RemoteLibraryRequest.updateDevice(
+            base: paired.baseURL,
+            token: paired.token,
+            profile: pending
+        ) else { return }
+        Task {
+            guard let (_, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse, http.statusCode == 200
+            else { return }
+            PhoneDeviceCard.clearPending(directory: directory)
+        }
+        #endif
     }
 }

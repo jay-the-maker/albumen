@@ -200,5 +200,30 @@ final class AlbumenUITests: XCTestCase {
         app.buttons["Close"].tap(); sleep(2)
         snap("44-back-to-grid")
     }
-}
 
+    func testDevicesRolesCard() {
+        launch()
+        step("devices sheet") {
+            openMore("Devices")
+            sleep(3)
+        }
+        snap("60-devices-roles")
+        XCTAssertTrue(app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8), "Devices & Roles missing")
+        XCTAssertFalse(app.staticTexts["ID this"].exists, "the sentinel id is shown")
+        let ids = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'ID '"))
+        for i in 0..<ids.count { print("DEVICE ID ROW " + ids.element(boundBy: i).label) }
+        let archive = app.switches.element(boundBy: 0)
+        if archive.exists {
+            print("ARCHIVE value \(archive.value ?? "")")
+            step("turn archive on") { archive.tap(); sleep(2) }
+            snap("61-devices-archive-on")
+            XCTAssertFalse(app.staticTexts["Albumen could not save that folder."].exists, "folder error shown")
+            print("ARCHIVE after \(archive.value ?? "")")
+            step("turn archive off") { archive.tap(); sleep(2) }
+            snap("62-devices-archive-off")
+        } else {
+            XCTFail("no Archive location toggle")
+        }
+        for t in app.staticTexts.allElementsBoundByIndex.prefix(40) { print("TEXT " + t.label) }
+    }
+}

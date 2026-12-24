@@ -2808,14 +2808,17 @@ fn dispatch_devices(
     body: &[u8],
     state: &State,
 ) -> Out {
-    let allowed = (is_loopback(peer) && require_admin(headers, state).is_ok())
-        || require_device(headers, state).is_ok();
-    if !allowed {
+    let admin = is_loopback(peer) && require_admin(headers, state).is_ok();
+    let device = require_device(headers, state).ok();
+    if !admin && device.is_none() {
         return unauthorized();
     }
+    // Only this computer's own admin calls may use the "this" alias for the
+    // Mac. A paired device is always itself.
+    let caller = if admin { None } else { device };
     match (route, method) {
         ("/v1/devices", "GET") => devices_get(state),
-        ("/v1/devices/roles", "POST") => devices_roles_post(body, state),
+        ("/v1/devices/roles", "POST") => devices_roles_post(body, state, caller.as_ref()),
         ("/v1/devices/remove", "POST") => devices_remove(body, state),
         ("/v1/devices", _) => fail(405, "devices use GET"),
         ("/v1/devices/remove", _) => fail(405, "removing a device uses POST"),
@@ -2866,7 +2869,7 @@ fn device_json(device: &Device, library: &str) -> Value {
     })
 }
 
-fn devices_roles_post(body: &[u8], state: &State) -> Out {
+fn devices_roles_post(body: &[u8], state: &State, caller: Option<&Device>) -> Out {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => return fail(400, "device roles need JSON"),
@@ -2883,7 +2886,19 @@ fn devices_roles_post(body: &[u8], state: &State) -> Out {
         .and_then(Value::as_str)
         .unwrap_or("this");
     let local_id = crate::roles::local_device_id(&state.home);
-    if id.is_empty() || id == "this" || id == local_id {
+    // A paired phone that sends "this" (or no id) means itself, never the Mac.
+    let mapped;
+    let id = if let Some(caller) = caller {
+        if id.is_empty() || id == "this" || id == local_id {
+            mapped = caller.id.clone();
+            mapped.as_str()
+        } else {
+            id
+        }
+    } else {
+        id
+    };
+    if caller.is_none() && (id.is_empty() || id == "this" || id == local_id) {
         let host = crate::roles::load_profile(&state.home);
         let profile = crate::roles::apply_profile(&host, &value);
         if let Err(err) = crate::roles::save_profile(&state.home, &profile) {
