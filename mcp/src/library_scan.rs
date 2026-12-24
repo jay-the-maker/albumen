@@ -3,6 +3,7 @@
 //! A read-only library walk that can stop and continue.
 //!
 //! The checkpoint and the saved library path live in the data folder.
+//! The saved path is `paths.json`, the same record the Mac app writes.
 //! The library itself is only read.
 //!
 //! A checkpointed directory whose mtime still matches is reused from that
@@ -70,20 +71,23 @@ pub struct ScanSummary {
     pub read_dirs: u64,
 }
 
+/// Remember `library` in `paths.json`, the same record the Mac app writes.
+///
+/// A data folder inside the photo folder is refused. The library is only read.
 pub fn remember_library(library: &Path) -> Result<(), String> {
-    if library.as_os_str().is_empty() {
-        return Err("library path is empty".to_string());
-    }
-    let data = import::data_folder(library)?;
-    let text = format!("{}\n", library.display());
-    write_text(&data.join("library-path.txt"), &text)
+    crate::paths::remember_library(library).map(|_| ())
 }
 
 pub fn watch_parent_process() {
     scan_lock::watch_parent_process();
 }
 
+/// The photo folder saved in `paths.json`, or the older `library-path.txt`
+/// when that record is the only one present.
 pub fn remembered_library(library: &Path) -> Result<Option<String>, String> {
+    if let Some(path) = crate::paths::saved_library() {
+        return Ok(Some(path.display().to_string()));
+    }
     let file = import::data_folder(library)?.join("library-path.txt");
     if !file.is_file() {
         return Ok(None);

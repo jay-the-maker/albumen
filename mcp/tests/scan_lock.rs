@@ -262,6 +262,7 @@ fn assert_quiet(home: &Path) {
     assert!(!home.join("diagnostics/activity.jsonl").exists());
     assert!(!home.join("diagnostics/status.json").exists());
     assert!(!home.join("library-path.txt").exists());
+    assert!(!home.join("paths.json").exists());
 }
 
 fn wait_exit(child: &mut Child, limit: Duration) -> std::process::ExitStatus {

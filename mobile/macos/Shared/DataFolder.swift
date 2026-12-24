@@ -207,8 +207,7 @@ enum LibraryPaths {
     }
 
     /// An older Mac build stored one path in `library-path.txt`. `paths.json`
-    /// wins when it names a folder. The text file is left in place; the scan
-    /// still writes it.
+    /// wins when it names a folder. The text file is left in place.
     static func legacyLibraryPath(dataDirectory: URL) -> String? {
         let files = [
             dataDirectory.appendingPathComponent("library-path.txt"),

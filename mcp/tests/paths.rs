@@ -219,7 +219,11 @@ fn a_record_without_a_version_opens_the_same_folder() {
     let canonical = library.canonicalize().unwrap();
     let body = format!(
         "{{\n  \"library\": \"{}\",\n  \"data_dir\": null,\n  \"staging\": null\n}}\n",
-        canonical.display().to_string().replace('\\', "\\\\").replace('"', "\\\"")
+        canonical
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
     );
     fs::write(home.join("paths.json"), body).unwrap();
     let _env = EnvGuard::set(&home, dir.path());
@@ -229,11 +233,9 @@ fn a_record_without_a_version_opens_the_same_folder() {
     let read = open.call("paths", &json!({})).unwrap();
     assert_eq!(read["library"]["from"], "saved");
     assert_eq!(read["library"]["path"], canonical.display().to_string());
-    assert!(
-        !fs::read_to_string(home.join("paths.json"))
-            .unwrap()
-            .contains("version")
-    );
+    assert!(!fs::read_to_string(home.join("paths.json"))
+        .unwrap()
+        .contains("version"));
     assert_eq!(fingerprint(&library), before);
     assert!(!library.join("paths.json").exists());
 }

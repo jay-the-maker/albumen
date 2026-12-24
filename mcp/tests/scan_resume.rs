@@ -31,7 +31,10 @@ fn a_relaunch_keeps_the_library_and_skips_finished_directories() {
 
     library_scan::remember_library(&library).unwrap();
     let saved = library_scan::remembered_library(&library).unwrap().unwrap();
-    assert_eq!(saved, library.display().to_string());
+    assert_eq!(saved, library.canonicalize().unwrap().display().to_string());
+    assert!(home.join("paths.json").is_file());
+    assert!(!home.join("library-path.txt").exists());
+    assert!(!library.join("paths.json").exists());
 
     let partial = library_scan::scan(&library, Some(1)).unwrap();
     assert!(!partial.finished);
@@ -70,6 +73,37 @@ fn a_relaunch_keeps_the_library_and_skips_finished_directories() {
     assert_eq!(names(&resumed.photos), names(&full.photos));
     assert_eq!(fingerprint(&library), before);
     assert!(!library.join("scan").exists());
+    assert!(!library.join("paths.json").exists());
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn a_legacy_library_path_is_still_remembered() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("one.jpg"), b"one").unwrap();
+    let before = fingerprint(&library);
+    std::env::set_var("ALBUMEN_HOME", &home);
+    fs::write(
+        home.join("library-path.txt"),
+        format!("{}\n", library.display()),
+    )
+    .unwrap();
+
+    let saved = library_scan::remembered_library(&library).unwrap().unwrap();
+    assert_eq!(saved, library.display().to_string());
+    assert!(!home.join("paths.json").exists());
+
+    library_scan::remember_library(&library).unwrap();
+    let again = library_scan::remembered_library(&library).unwrap().unwrap();
+    assert_eq!(again, library.canonicalize().unwrap().display().to_string());
+    assert!(home.join("paths.json").is_file());
+    assert_eq!(fingerprint(&library), before);
+    assert!(!library.join("paths.json").exists());
     std::env::remove_var("ALBUMEN_HOME");
 }
 
