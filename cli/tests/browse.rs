@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Ipv6Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -123,8 +123,7 @@ fn browse_binds_loopback_requires_a_token_and_leaves_the_library_unchanged() {
     assert!(side_body.contains("Synthetic caption"), "{side_body}");
     assert!(side_body.contains("sha256"), "{side_body}");
 
-    let probe = TcpListener::bind(("127.0.0.2", port));
-    assert!(probe.is_ok(), "browse held more than 127.0.0.1: {probe:?}");
+    assert_not_held_outside_loopback(port);
     let v6 = TcpStream::connect((Ipv6Addr::LOCALHOST, port));
     assert!(v6.is_err(), "browse accepted an IPv6 connection");
 
@@ -311,6 +310,45 @@ fn read_url(stdout: &mut impl Read) -> String {
         "browse did not print a url: {}",
         String::from_utf8_lossy(&buf)
     );
+}
+
+/// Checks that browse does not hold `port` on any address other than 127.0.0.1.
+/// Binding the address succeeds only when nothing listens there. macOS configures
+/// only 127.0.0.1 on lo0, so binding 127.0.0.2 fails with EADDRNOTAVAIL; then the
+/// host's first non-loopback IPv4 address is checked instead. If neither address
+/// can be bound, only this sub-check is skipped.
+fn assert_not_held_outside_loopback(port: u16) {
+    let mut candidates = vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))];
+    candidates.extend(first_non_loopback_ipv4().map(IpAddr::V4));
+    for address in candidates {
+        match TcpListener::bind((address, port)) {
+            Ok(_probe) => return,
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                panic!("browse held {address}:{port}: {err:?}");
+            }
+            Err(err) => {
+                eprintln!(
+                    "browse check: cannot bind {address}:{port} ({err:?}), trying the next address"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "browse check skipped: neither 127.0.0.2 nor a non-loopback address could be bound on this host"
+    );
+}
+
+/// The local IPv4 address the host would use to reach the outside, if it is not loopback.
+fn first_non_loopback_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // UDP connect sends nothing; it only selects the route and the local address.
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(addr) if !addr.ip().is_loopback() && !addr.ip().is_unspecified() => {
+            Some(*addr.ip())
+        }
+        _ => None,
+    }
 }
 
 fn host_of(url: &str) -> &str {
