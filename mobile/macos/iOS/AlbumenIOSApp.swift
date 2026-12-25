@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 
 @main
 struct AlbumenIOSApp: App {
+    @UIApplicationDelegateAdaptor(AlbumenPhoneAppDelegate.self) private var appDelegate
     var body: some Scene {
         WindowGroup {
             IOSRoot()
@@ -55,6 +56,9 @@ struct IOSRoot: View {
         }
         .task { await restoreAndWatch() }
         .task { await openVerificationScreen() }
+        .onReceive(NotificationCenter.default.publisher(for: PhoneBackupRunner.changed)) { _ in
+            Task { await phone.refresh(force: true) }
+        }
         .task { await forceVerificationRefresh() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             model.wakeReach()
@@ -80,7 +84,7 @@ struct IOSRoot: View {
             Text("Albumen")
                 .font(.largeTitle.weight(.semibold))
                 .foregroundStyle(AlbumenTheme.ink)
-            Text("Browse the photos on your Mac, or the photos on this iPhone.")
+            Text("Browse the photos on \(ConnectionCopy.host(LibraryHostName.paired())), or the photos on this iPhone.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(AlbumenTheme.mute)
             Button {
@@ -164,6 +168,7 @@ struct IOSRoot: View {
     private func restoreAndWatch() async {
         await restore()
         phone.attach(model)
+        PhoneBackupRunner.shared.attach(model: model)
         Task { await phone.start() }
         let library = model
         browser.onFound = { base, hostID, legacy in
@@ -264,7 +269,7 @@ struct IOSRoot: View {
             if !outcome.message.isEmpty {
                 failure = outcome.message
             }
-            if !failure.contains("Couldn't reach your Mac") {
+            if !failure.hasPrefix("Couldn't reach ") {
                 break
             }
         }
@@ -461,7 +466,7 @@ struct ConnectMacSheet: View {
                 TextField("Name", text: $deviceName)
                     .textFieldStyle(.roundedBorder)
                 DeviceRoleToggles(roles: $roles) { _ in }
-                Text("You can paste the pairing link from your Mac.")
+                Text("You can paste the pairing link from \(ConnectionCopy.host(LibraryHostName.paired())).")
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -126,13 +126,13 @@ final class OfflineLibraryTests: XCTestCase {
         let launch = machine.launch(paired: true, hasCache: true)
         XCTAssertFalse(launch.showsBlockingError)
         XCTAssertEqual(launch.presence, .showingCache)
-        XCTAssertEqual(launch.pill, ConnectionCopy.connecting)
+        XCTAssertEqual(launch.pill, ConnectionCopy.connecting(nil))
         XCTAssertEqual(launch.delaySeconds, 0)
 
         let offline = machine.unreachable()
         XCTAssertFalse(offline.showsBlockingError)
         XCTAssertEqual(offline.presence, .showingCache)
-        XCTAssertEqual(offline.pill, ConnectionCopy.offline)
+        XCTAssertEqual(offline.pill, ConnectionCopy.offline(nil))
         XCTAssertEqual(offline.delaySeconds, 1)
 
         let again = machine.unreachable()
@@ -160,7 +160,7 @@ final class OfflineLibraryTests: XCTestCase {
         let looking = empty.unreachable()
         XCTAssertFalse(looking.showsBlockingError)
         XCTAssertEqual(looking.presence, .connecting)
-        XCTAssertEqual(looking.pill, ConnectionCopy.looking)
+        XCTAssertEqual(looking.pill, ConnectionCopy.looking(nil))
     }
 
     func testThumbnailCacheEvictsTheLeastRecentlyUsed() throws {

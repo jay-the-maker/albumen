@@ -29,7 +29,7 @@ struct StatusScreen: View {
                 if let line = backup.configure(
                     source: roles.source,
                     archive: true,
-                    macName: "your Mac",
+                    macName: "your library computer",
                     archiveDirectory: endpoint.isEmpty ? nil : endpoint
                 ) {
                     Text("Backup").font(.headline)
@@ -108,7 +108,7 @@ struct StatusScreen: View {
     private func backUpNow() async {
         let directory = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !directory.isEmpty else {
-            _ = backup.configure(source: roles.source, archive: true, macName: "your Mac", archiveDirectory: nil)
+            _ = backup.configure(source: roles.source, archive: true, macName: "your library computer", archiveDirectory: nil)
             return
         }
         let scratch = BackupContainer.directory().appendingPathComponent("backup-scratch", isDirectory: true)

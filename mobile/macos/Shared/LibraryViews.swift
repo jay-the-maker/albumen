@@ -225,6 +225,14 @@ struct LibraryScreen: View {
         .sheet(isPresented: $showDevices) {
             DevicesRolesSheet(model: model)
         }
+        .task {
+            // Verification only: open one sheet when a launch asks for it.
+            switch ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] {
+            case "devices": showDevices = true
+            case "previews": model.showConnectionDetail = true
+            default: break
+            }
+        }
         #if os(macOS)
         .sheet(isPresented: $showSettings) {
             LibrarySettingsSheet(model: model, chooseFolder: chooseFolder)
@@ -525,10 +533,10 @@ struct LibraryScreen: View {
                     Button("Photos on this iPhone", action: chooseLibrary)
                 }
                 if let openMac {
-                    Button("Photos on your Mac", action: openMac)
+                    Button("Photos on \(ConnectionCopy.host(model.libraryHostName))", action: openMac)
                 }
                 if let connectMac {
-                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                    Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
                 }
                 if let reconnectMac {
                     Button("Retry", action: reconnectMac)
@@ -668,11 +676,11 @@ struct LibraryScreen: View {
                         .buttonStyle(.bordered)
                 }
                 if let openMac {
-                    Button("Photos on your Mac", action: openMac)
+                    Button("Photos on \(ConnectionCopy.host(model.libraryHostName))", action: openMac)
                         .buttonStyle(.bordered)
                 }
                 if let connectMac {
-                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                    Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
                         .buttonStyle(.bordered)
                 }
                 if let reconnectMac {
@@ -1175,7 +1183,7 @@ struct LibraryScreen: View {
                 ),
                 loadingText: LibraryContent.loadingText(libraryName: model.sourceLabel, photoCount: model.savedPhotoCount),
                 emptyText: model.pairedDevice != nil && model.linkState != .online
-                    ? "Your library will show here when your Mac is reachable."
+                    ? "Your library will show here when \(ConnectionCopy.host(model.libraryHostName)) is reachable."
                     : "No events yet.",
                 thumbs: model.thumbs,
                 selected: selectedEvents,
@@ -2067,8 +2075,7 @@ struct PhoneStatusLine: View {
                     Text(text)
                         .font(.caption)
                         .foregroundStyle(AlbumenTheme.mute)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
@@ -2201,7 +2208,13 @@ struct BackupCaption: View {
 
     var body: some View {
         if let status = board.badge(for: photo) {
-            Label("\(status.title). \(status.detail)", systemImage: status.symbol)
+            let words = PhoneBackupLabel.caption(
+                status: status,
+                item: photo.assetLocalID == nil ? nil : board.phoneBackup.items[photo.id],
+                automatic: board.phoneBackup.automatic,
+                problem: board.phoneBackup.problem
+            )
+            Label("\(words.title). \(words.detail)", systemImage: status.symbol)
                 .font(.caption)
                 .foregroundStyle(BackupBadge.tint(status))
                 .multilineTextAlignment(.center)
@@ -2334,7 +2347,7 @@ struct PhotoViewer: View {
                             .foregroundStyle(AlbumenTheme.mute)
                     }
                     if full == nil, model.previewOnly(current) {
-                        Text(ConnectionCopy.originalInline)
+                        Text(ConnectionCopy.originalInline(model.libraryHostName))
                             .font(.caption)
                             .foregroundStyle(AlbumenTheme.mute)
                             .multilineTextAlignment(.center)
@@ -3787,7 +3800,7 @@ struct PairingPanel: View {
         else { return false }
         link = minted.link
         if minted.payload.urls.isEmpty {
-            note = "This code is ready once your Mac has a Wi-Fi address."
+            note = "This code is ready once \(ConnectionCopy.host(LibraryHostName.paired())) has a Wi-Fi address."
         } else {
             let minutes = max(minted.expiresIn / 60, 1)
             note = "This code works for \(minutes) minutes and is used once."
@@ -3839,24 +3852,33 @@ struct PairingPanel: View {
 }
 #endif
 
+private struct ConnectionSheetHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct ConnectionDetailSheet: View {
     @ObservedObject var model: LibraryModel
     var connectMac: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    /// The height of everything in the sheet, so the sheet can end where its content ends.
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 let connected = model.connectionPill.isEmpty && model.previewSync.macTarget > 0
-                Text(connected ? ConnectionCopy.connected : (model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance : model.connectionPill))
+                Text(connected ? ConnectionCopy.connected(model.libraryHostName) : (model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance(model.libraryHostName) : model.connectionPill))
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
-                Text(connected ? ConnectionCopy.connectedDetail : ConnectionCopy.detail)
+                Text(connected ? ConnectionCopy.connectedDetail(model.libraryHostName) : ConnectionCopy.detail(model.libraryHostName))
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
                 PreviewSettingsSection(sync: model.previewSync)
                 if let connectMac {
-                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                    Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
                         .buttonStyle(.borderedProminent)
                 }
                 Button("Close") { dismiss() }
@@ -3864,8 +3886,21 @@ struct ConnectionDetailSheet: View {
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: ConnectionSheetHeightKey.self, value: proxy.size.height)
+                }
+            )
         }
+        .scrollBounceBehavior(.basedOnSize)
         .background(AlbumenTheme.canvas)
+        .onPreferenceChange(ConnectionSheetHeightKey.self) { height in
+            if height > 0 { contentHeight = height }
+        }
+        #if os(iOS)
+        .presentationDetents(contentHeight > 0 ? [.height(contentHeight)] : [.medium])
+        .presentationDragIndicator(.visible)
+        #endif
         .onAppear { model.refreshPreviewCacheSize() }
     }
 }
@@ -3904,10 +3939,6 @@ struct PreviewSettingsSection: View {
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
                 .accessibilityIdentifier("preview-rebuilds")
-            Text("Previews are small pictures your Mac already made. Photos and videos open from your Mac when you tap them.")
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -4078,6 +4109,34 @@ enum MacFolderPanel {
 }
 #endif
 
+/// How the phone backup is going, including a visible reason when it cannot run.
+struct PhoneBackupSummary: View {
+    @ObservedObject var board: BackupBoard
+
+    var body: some View {
+        let record = board.phoneBackup
+        let states = Array(record.items.values)
+        let queued = states.filter { if case .queued = $0 { return true } else { return false } }.count
+        let sending = states.filter { $0 == .backingUp }.count
+        let failed = states.filter { if case .failed = $0 { return true } else { return false } }.count
+        VStack(alignment: .leading, spacing: 4) {
+            if let problem = record.problem, !problem.isEmpty {
+                Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
+                    .accessibilityIdentifier("backup-problem")
+            }
+            if queued + sending + failed > 0 {
+                Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .accessibilityIdentifier("backup-progress")
+            }
+        }
+        .font(.caption)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 struct DevicesRolesSheet: View {
     @ObservedObject var model: LibraryModel
     var showsChrome = true
@@ -4135,7 +4194,6 @@ struct DevicesRolesSheet: View {
     }
     @State private var paired: [DeviceProfile] = []
     @State private var backedUp = false
-    @State private var automaticOnWifi = true
     @State private var nameDrafts: [String: String] = [:]
     @State private var directoryError: String?
 
@@ -4253,22 +4311,23 @@ struct DevicesRolesSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     Text(line)
                         .foregroundStyle(AlbumenTheme.ink)
+                    PhoneBackupSummary(board: model.backup)
                     if host.roles.archive, let folder = host.archiveDirectory, !folder.isEmpty {
                         Button("Back up now") {
                             #if os(iOS)
                             if let paired = model.pairedDevice {
-                                let base = paired.baseURL
-                                let token = paired.token
-                                Task {
-                                    await PhoneBackup.start(base: base, token: token) { text in
-                                        model.status = text
-                                    }
-                                }
+                                PhoneBackupRunner.shared.backUpNow()
                             }
                             #endif
                         }
                         .buttonStyle(.bordered)
-                        Toggle("Automatic backup on Wi-Fi", isOn: $automaticOnWifi)
+                        #if os(iOS)
+                        Toggle("Automatic backup on Wi-Fi", isOn: Binding(
+                            get: { model.backup.phoneBackup.automatic },
+                            set: { PhoneBackupRunner.shared.setAutomatic($0) }
+                        ))
+                        .accessibilityIdentifier("automatic-backup")
+                        #endif
                     }
                 }
             }
@@ -4348,7 +4407,10 @@ struct DevicesRolesSheet: View {
                             profile.archiveDirectory,
                             library: profile.viewerLibrary
                         ),
-                    hint: "Originals are saved in year and day folders, YYYY/YYYY-MM-DD. Your browsed library stays read-only until you choose an archive directory.",
+                    hint: DeviceCardText.archiveHint(
+                        directory: profile.archiveDirectory,
+                        phoneArchive: ownPhone?.id == profile.id
+                    ),
                     choose: archiveChooser(local: local)
                 )
                 if let own = ownPhone, own.id == profile.id {
@@ -4370,9 +4432,19 @@ struct DevicesRolesSheet: View {
             if profile.roles.viewer {
                 directoryRow(
                     title: "Viewer",
-                    value: profile.viewerLibrary ?? "Paired library",
-                    hint: "This library is read only.",
-                    choose: nil
+                    value: DeviceCardText.viewerValue(
+                        library: profile.viewerLibrary,
+                        deviceType: profile.deviceType,
+                        hostName: pairedHostName
+                    ),
+                    hint: DeviceCardText.viewerHint(
+                        deviceType: profile.deviceType,
+                        archiveDirectory: profile.archiveDirectory,
+                        viewerLibrary: profile.viewerLibrary,
+                        hostName: pairedHostName
+                    ),
+                    choose: nil,
+                    monospaced: !DeviceCardText.isHandheld(profile.deviceType)
                 )
             }
         }
@@ -4434,14 +4506,23 @@ struct DevicesRolesSheet: View {
         return "Not chosen yet"
     }
 
-    private func directoryRow(title: String, value: String, hint: String, choose: (() -> Void)?) -> some View {
+    /// The name of the Mac (or other device) whose library a paired phone browses.
+    private var pairedHostName: String? {
+        guard model.pairedDevice != nil else { return nil }
+        if macAnswered, !host.deviceName.isEmpty { return host.deviceName }
+        if let away = offlineMac, !away.deviceName.isEmpty { return away.deviceName }
+        if let name = model.pairedDevice?.libraryName, !name.isEmpty { return name }
+        return nil
+    }
+
+    private func directoryRow(title: String, value: String, hint: String, choose: (() -> Void)?, monospaced: Bool = true) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AlbumenTheme.ink)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text(value)
-                .font(.caption.monospaced())
+                .font(monospaced ? .caption.monospaced() : .caption)
                 .foregroundStyle(AlbumenTheme.mute)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -4621,7 +4702,7 @@ struct DevicesRolesSheet: View {
         }
         func queueEdit() {
             guard let directory else {
-                directoryError = "Your Mac could not be reached to save these roles."
+                directoryError = "\(ConnectionCopy.hostAtStart(model.libraryHostName)) could not be reached to save these roles."
                 return
             }
             let edit = PendingRoleEdit(
@@ -4632,7 +4713,7 @@ struct DevicesRolesSheet: View {
                 deviceType: profile.deviceType
             )
             try? PendingRoleEdits.enqueue(edit, directory: directory)
-            syncNote = "Saved on this device. It will sync when your Mac is available."
+            syncNote = "Saved on this device. It will sync when \(ConnectionCopy.host(model.libraryHostName)) is available."
         }
         guard let (base, token) = credentials(),
               let request = RemoteLibraryRequest.updateDevice(
@@ -4779,7 +4860,7 @@ struct DevicesRolesSheet: View {
                 return trimmed
             }
         }
-        return "Your Mac could not save these roles."
+        return "\(ConnectionCopy.hostAtStart(LibraryHostName.paired())) could not save these roles."
     }
 
     private func credentials() -> (String, String)? {

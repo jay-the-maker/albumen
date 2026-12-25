@@ -92,6 +92,8 @@ final class LibraryModel: ObservableObject {
     private(set) var browsingPhonePhotos = false
     private var pairedMac: PairedMac?
     var pairedDevice: PairedMac? { pairedMac }
+    /// The library computer's display name, as Devices & Roles shows it.
+    var libraryHostName: String? { LibraryHostName.paired() }
 
     var savedPreviewLabel: String { ByteCountText.line(savedPreviewBytes) }
 
@@ -129,11 +131,13 @@ final class LibraryModel: ObservableObject {
     }
 
     func bootReach(paired: Bool, hasCache: Bool) {
+        reach.hostName = libraryHostName
         applyReach(reach.launch(paired: paired, hasCache: hasCache))
     }
 
     func wakeReach() {
         wakeRequested = true
+        reach.hostName = libraryHostName
         applyReach(reach.wake())
     }
 
@@ -303,10 +307,10 @@ final class LibraryModel: ObservableObject {
             }
             applyMarkLocal(path: photo.id, favorite: favorite, rating: rating, flagged: flagged)
             enqueue(edit)
-            status = ConnectionCopy.editSaved
+            status = ConnectionCopy.editSaved(libraryHostName)
             if linkState == .online || linkState == .connecting {
                 noteUnreachable()
-                status = ConnectionCopy.editSaved
+                status = ConnectionCopy.editSaved(libraryHostName)
             }
             return
         }
@@ -1277,13 +1281,13 @@ final class LibraryModel: ObservableObject {
         if keep {
             session.switchLibrary(to: paired.baseURL)
             if linkState != .online {
-                connectionPill = ConnectionCopy.connecting
+                connectionPill = ConnectionCopy.connecting(libraryHostName)
                 linkState = .showingCache
             }
         } else {
             busy = true
             status = "Opening \(paired.libraryName)…"
-            connectionPill = ConnectionCopy.looking
+            connectionPill = ConnectionCopy.looking(libraryHostName)
             linkState = .connecting
             session.switchLibrary(to: paired.baseURL)
             storeCatalog(.empty)
@@ -1445,7 +1449,7 @@ final class LibraryModel: ObservableObject {
         status = "\(PhotoCountText.line(summary.photoCount)) in \(sourceLabel). Loading photos…"
         if linkState == .connecting {
             linkState = .showingCache
-            connectionPill = ConnectionCopy.connecting
+            connectionPill = ConnectionCopy.connecting(libraryHostName)
         }
     }
 
@@ -1475,7 +1479,7 @@ final class LibraryModel: ObservableObject {
         busy = false
         if linkState == .connecting {
             linkState = .showingCache
-            connectionPill = ConnectionCopy.connecting
+            connectionPill = ConnectionCopy.connecting(libraryHostName)
         }
         // Showing the saved library is a refresh, not a new place. Keep the day and photo the user opened.
         let previousDay = openDay
@@ -2302,7 +2306,7 @@ final class LibraryModel: ObservableObject {
     private func withPhone(_ base: LibraryCatalogSnapshot, detail: LibraryDetail) -> LibraryCatalogSnapshot {
         guard !phonePhotos.isEmpty, !browsingPhonePhotos else { return base }
         // A photo already in the Mac archive stays as the Mac copy. The phone copy stays in phonePhotos for Source.
-        let shown = CatalogMerge.phoneCopiesNotInArchive(phonePhotos, statuses: backup.statuses)
+        let shown = CatalogMerge.phoneCopiesNotInArchive(phonePhotos, statuses: backup.statuses, shownByMac: phoneShownByMac)
         return CatalogMerge.adding(shown, to: base, detail: detail)
     }
 
@@ -2318,6 +2322,19 @@ final class LibraryModel: ObservableObject {
         backup.set(showsBadges: !photos.isEmpty)
         recountBackup()
         scheduleArrange()
+    }
+
+    /// Phone photo ids the Mac's library index holds. Nil until the phone has said.
+    private var phoneShownByMac: Set<String>?
+
+    func setPhoneShownByMac(_ ids: Set<String>) {
+        guard ids != phoneShownByMac else { return }
+        phoneShownByMac = ids
+        if !phonePhotos.isEmpty, !browsingPhonePhotos {
+            catalog = withPhone(macBase, detail: detail)
+            catalogRevision += 1
+            scheduleArrange()
+        }
     }
 
     func setPhoneStatuses(_ statuses: [String: BackupStatus]) {
@@ -2439,10 +2456,11 @@ final class LibraryModel: ObservableObject {
         busy = false
         macNeedsPairing = false
         viewingPaused = false
+        reach.hostName = libraryHostName
         let step = reach.unreachable()
         applyReach(step)
         if macBase.photos.isEmpty && macBase.events.isEmpty {
-            status = ConnectionCopy.looking
+            status = ConnectionCopy.looking(libraryHostName)
         } else {
             status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: macBase.photos.count)
         }
@@ -2453,8 +2471,9 @@ final class LibraryModel: ObservableObject {
         busy = false
         macNeedsPairing = true
         viewingPaused = false
+        reach.hostName = libraryHostName
         applyReach(reach.unauthorized())
-        status = ConnectionCopy.pairing
+        status = ConnectionCopy.pairing(libraryHostName)
     }
 
     func show(assets: [LibraryPhoto], label: String) {
@@ -2571,7 +2590,7 @@ final class LibraryModel: ObservableObject {
         if linkState == .online || linkState == .connecting {
             noteUnreachable()
         }
-        status = ConnectionCopy.editSaved
+        status = ConnectionCopy.editSaved(libraryHostName)
         return nil
     }
 

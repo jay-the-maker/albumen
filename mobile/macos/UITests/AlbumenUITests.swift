@@ -171,7 +171,7 @@ final class AlbumenUITests: XCTestCase {
         while Date() < deadline {
             status = app.staticTexts["preview-status"].exists ? app.staticTexts["preview-status"].label : ""
             print("PREVIEW \(usage.label) | \(status)")
-            if status.hasPrefix("All previews") || status.hasPrefix("Paused") || status.hasPrefix("Your Mac is still") { break }
+            if status.hasPrefix("All previews") || status.hasPrefix("Paused") || status.contains("is still preparing previews") { break }
             sleep(10)
         }
         snap("51-settings-previews-synced")

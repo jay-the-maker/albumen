@@ -54,7 +54,7 @@ public struct SourceBackupController: Equatable, Sendable {
             phase = .hidden
             return nil
         }
-        let name = macName.isEmpty ? "your Mac" : macName
+        let name = macName.isEmpty ? "your library computer" : macName
         let directory = archiveDirectory?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if directory.isEmpty {
             phase = .needsArchive(macName: name)

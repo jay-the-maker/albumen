@@ -776,6 +776,8 @@ struct ReconnectStep: Equatable {
 
 /// Offline, then online, without a full-screen error when a saved library exists.
 struct ReconnectMachine: Equatable {
+    /// The library computer's display name, for the connection lines.
+    var hostName: String?
     var presence: LibraryPresence = .starting
     var hasCache = false
     var paired = false
@@ -793,10 +795,10 @@ struct ReconnectMachine: Equatable {
         }
         if hasCache {
             presence = .showingCache
-            return step(pill: ConnectionCopy.connecting)
+            return step(pill: ConnectionCopy.connecting(hostName))
         }
         presence = .connecting
-        return step(pill: ConnectionCopy.looking)
+        return step(pill: ConnectionCopy.looking(hostName))
     }
 
     mutating func unreachable() -> ReconnectStep {
@@ -805,10 +807,10 @@ struct ReconnectMachine: Equatable {
         delaySeconds = min(pow(2.0, Double(exponent)), 30)
         if hasCache {
             presence = .showingCache
-            return step(pill: ConnectionCopy.offline)
+            return step(pill: ConnectionCopy.offline(hostName))
         }
         presence = paired ? .connecting : .localPhotos
-        return step(pill: paired ? ConnectionCopy.looking : "")
+        return step(pill: paired ? ConnectionCopy.looking(hostName) : "")
     }
 
     mutating func reached() -> ReconnectStep {
@@ -823,7 +825,7 @@ struct ReconnectMachine: Equatable {
         failures = 0
         delaySeconds = 30
         presence = .needsPairing
-        return step(pill: ConnectionCopy.pairing)
+        return step(pill: ConnectionCopy.pairing(hostName))
     }
 
     /// The app came forward, or the network changed. The next try is immediate.
@@ -835,13 +837,13 @@ struct ReconnectMachine: Equatable {
         case .online:
             pill = ""
         case .showingCache:
-            pill = ConnectionCopy.connecting
+            pill = ConnectionCopy.connecting(hostName)
         case .needsPairing:
-            pill = ConnectionCopy.pairing
+            pill = ConnectionCopy.pairing(hostName)
         case .localPhotos:
             pill = ""
         case .starting, .connecting:
-            pill = hasCache ? ConnectionCopy.connecting : (paired ? ConnectionCopy.looking : "")
+            pill = hasCache ? ConnectionCopy.connecting(hostName) : (paired ? ConnectionCopy.looking(hostName) : "")
         }
         return step(pill: pill)
     }
@@ -857,17 +859,50 @@ struct ReconnectMachine: Equatable {
 }
 
 /// The line the phone shows while it reconnects on its own.
+/// The paired library computer's display name, as Devices & Roles shows it.
+enum LibraryHostName {
+    /// The placeholder older versions saved when the computer had no name.
+    static let legacyMacFallback = "Your " + "Mac"
+    static func paired() -> String? {
+        guard let directory = try? AlbumenDataFolder.root(),
+              let cached = PairedMacCache.load(directory: directory)
+        else { return nil }
+        let name = cached.deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || name == LibraryHostName.legacyMacFallback { return nil }
+        return name
+    }
+}
+
+/// The lines the phone shows about its connection to the library computer.
+/// Each takes the library computer's display name, because the library can live
+/// on any computer. An unknown name reads "your library computer".
 enum ConnectionCopy {
-    static let offline = "Mac offline · showing saved library"
-    static let connecting = "Connecting to your Mac · showing saved library"
-    static let looking = "Looking for your Mac"
-    static let pairing = "Scan the code on your Mac to pair this iPhone again."
-    static let detail = "Albumen is showing the library it last saved on this iPhone. It reconnects when your Mac is on the same Wi-Fi with Albumen open. Favorites, flags, ratings, and album edits wait here and sync when the connection returns."
-    static let originalInline = "This is the saved preview. The full photo is on your Mac."
-    static let editSaved = "Saved on this iPhone. It will sync when your Mac is available."
-    static let connectAffordance = "Connect to your Mac"
-    static let connected = "Connected to your Mac"
-    static let connectedDetail = "Browsing reads from previews saved on this iPhone, so it stays quick and works offline. Photos and videos open from your Mac when you tap them."
+    static func host(_ name: String?) -> String {
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty || trimmed == LibraryHostName.legacyMacFallback { return "your library computer" }
+        return trimmed
+    }
+
+    /// Starts a sentence with the host phrase when the name is unknown.
+    static func hostAtStart(_ name: String?) -> String {
+        let text = host(name)
+        return text == "your library computer" ? "Your library computer" : text
+    }
+
+    static func offline(_ name: String?) -> String { "\(hostAtStart(name)) offline · showing saved library" }
+    static func connecting(_ name: String?) -> String { "Connecting to \(host(name)) · showing saved library" }
+    static func looking(_ name: String?) -> String { "Looking for \(host(name))" }
+    static func pairing(_ name: String?) -> String { "Scan the code on \(host(name)) to pair this iPhone again." }
+    static func detail(_ name: String?) -> String {
+        "Albumen is showing the library it last saved on this iPhone. It reconnects when \(host(name)) is on the same Wi-Fi with Albumen open. Favorites, flags, ratings, and album edits wait here and sync when the connection returns."
+    }
+    static func originalInline(_ name: String?) -> String { "This is the saved preview. The full photo is on \(host(name))." }
+    static func editSaved(_ name: String?) -> String { "Saved on this iPhone. It will sync when \(host(name)) is available." }
+    static func connectAffordance(_ name: String?) -> String { "Connect to \(host(name))" }
+    static func connected(_ name: String?) -> String { "Connected to \(host(name))" }
+    static func connectedDetail(_ name: String?) -> String {
+        "Browsing reads from previews saved on this iPhone, so it stays quick and works offline. Photos and videos open from \(host(name)) when you tap them."
+    }
     static let cacheSizeTitle = "Saved previews"
 }
 

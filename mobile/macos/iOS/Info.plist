@@ -37,6 +37,14 @@
 	<string>Albumen connects to your Mac over your local network to show your photo library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Albumen shows the photos on this iPhone. It does not change them.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>photos.albumen.browse.backup</string>
+	</array>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>processing</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>

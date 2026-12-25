@@ -46,7 +46,11 @@ final class BackupStatusTests: XCTestCase {
         let prints = ["a": fp(sha), "b": fp(other), "c": fp(nil), "d": fp(nil, onPhone: false)]
         let ledger = BackupLedgerKnowledge(present: [sha], absent: [other])
         XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: false), [])
-        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true), [other])
+        // The periodic check asks again about a ledger copy until the library index holds it.
+        XCTAssertEqual(Set(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true)), [sha, other])
+        var indexed = ledger
+        indexed.recordLibraryIndex(asked: [sha], indexed: [sha])
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: indexed, includeAbsent: true), [other])
     }
 
     func testCountsAndSummaryLine() {
@@ -126,7 +130,8 @@ final class BackupStatusTests: XCTestCase {
         let archived = phone("2026-12-08", "p1")
         let onlyPhone = phone("2026-12-09", "p2")
         let statuses: [String: BackupStatus] = [archived.id: .backedUp, onlyPhone.id: .onlyOnPhone]
-        let shown = CatalogMerge.phoneCopiesNotInArchive([archived, onlyPhone], statuses: statuses)
+        // The Mac's library index holds the archived copy, so the Mac copy stands in for it.
+        let shown = CatalogMerge.phoneCopiesNotInArchive([archived, onlyPhone], statuses: statuses, shownByMac: [archived.id])
         XCTAssertEqual(shown.map(\.id), [onlyPhone.id])
         let merged = CatalogMerge.adding(shown, to: base, detail: .full)
         XCTAssertEqual(merged.photos.count, 2)

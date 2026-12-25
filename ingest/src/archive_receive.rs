@@ -231,6 +231,647 @@ fn hex_of(bytes: &[u8]) -> String {
     out
 }
 
+/// Folder for an archive copy whose capture day cannot be resolved.
+///
+/// The archive on disk and the receipts already use this name, so it stays.
+pub const UNDATED_FOLDER: &str = "undated";
+
+/// Dates a person, a file, a device, or a folder offers for one archive copy.
+///
+/// Each value is a civil date or date-time whose first ten characters are
+/// YYYY-MM-DD. An empty or malformed value is skipped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureHints<'a> {
+    /// A date the person set for this photo.
+    pub user_override: Option<&'a str>,
+    /// The capture time recorded inside the file: EXIF, or QuickTime.
+    pub embedded: Option<&'a str>,
+    /// The capture time the sending device recorded, such as a phone's
+    /// photo library creation date, with its UTC offset.
+    pub device_supplied: Option<&'a str>,
+    /// A date suggested by the folder the file came from.
+    pub folder_hint: Option<&'a str>,
+}
+
+/// Capture day by precedence: user override, then EXIF/QuickTime, then the
+/// device-supplied capture time, then the folder hint.
+pub fn resolve_capture_day(hints: &CaptureHints<'_>) -> Option<String> {
+    [
+        hints.user_override,
+        hints.embedded,
+        hints.device_supplied,
+        hints.folder_hint,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(civil_day)
+}
+
+fn civil_day(text: &str) -> Option<String> {
+    let text = text.trim();
+    let day = text.get(..10)?;
+    let bytes = day.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    if !(digits(0..4) && bytes[4] == b'-' && digits(5..7) && bytes[7] == b'-' && digits(8..10)) {
+        return None;
+    }
+    if let Some(next) = text.as_bytes().get(10) {
+        if !matches!(next, b'T' | b' ') {
+            return None;
+        }
+    }
+    let year: i32 = day[0..4].parse().ok()?;
+    let month: u32 = day[5..7].parse().ok()?;
+    let date: u32 = day[8..10].parse().ok()?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if year < 1900 || date < 1 || date > days {
+        return None;
+    }
+    Some(day.to_string())
+}
+
+/// Archive path for one original: YYYY/YYYY-MM-DD/<name>, or undated/<name>.
+pub fn archive_relative(day: Option<&str>, filename: &str) -> String {
+    match day.and_then(civil_day) {
+        Some(day) => format!("{}/{day}/{filename}", &day[..4]),
+        None => format!("{UNDATED_FOLDER}/{filename}"),
+    }
+}
+
+/// Place a staged original by its capture day, resolved from the hints.
+///
+/// The copy is written only through the dest module and checked by SHA-256.
+pub fn place_staged_by_capture(
+    staged: &StagedUpload,
+    archive: &Path,
+    filename: &str,
+    hints: &CaptureHints<'_>,
+) -> Result<PlacedOriginal, PlaceError> {
+    // A file that resolves to its own capture day is filed on that day. A Live
+    // Photo movie or .AAE sidecar can resolve to the day beside its still when
+    // the two clocks fall on different sides of midnight, so a dated companion
+    // joins its still when exactly one adjacent day holds it.
+    let day = resolve_capture_day(hints);
+    let relative = match day.as_deref() {
+        Some(day) => {
+            let filed = companion_day_beside_still(archive, filename, day)
+                .unwrap_or_else(|| day.to_string());
+            archive_relative(Some(&filed), filename)
+        }
+        // Only a companion with no date of its own looks for its still, and
+        // only when exactly one folder holds a still with its name.
+        None => match companion_folder(archive, filename) {
+            Some(folder) => format!("{folder}/{filename}"),
+            None => archive_relative(None, filename),
+        },
+    };
+    place_staged(staged, archive, &relative)
+}
+
+/// The day a dated companion is filed on when that differs from its own day.
+///
+/// When the companion's own day folder already holds its still, or the file
+/// is not a companion, this returns `None` and the companion keeps its day.
+/// Otherwise only the day before and the day after are checked. When exactly
+/// one of those two folders holds a matching still, that day is returned, so
+/// a Live Photo movie or `.AAE` whose clock crossed midnight lands beside its
+/// still. A still farther away never pulls the companion off its own day, and
+/// neither do two adjacent matches. Nothing is written.
+fn companion_day_beside_still(archive: &Path, filename: &str, day: &str) -> Option<String> {
+    if companion_still_names(filename).is_empty() {
+        return None;
+    }
+    if day_folder_holds_still(archive, day, filename) {
+        return None;
+    }
+    let mut hits: Vec<String> = [-1, 1]
+        .into_iter()
+        .filter_map(|delta| shift_civil_day(day, delta))
+        .filter(|adjacent| day_folder_holds_still(archive, adjacent, filename))
+        .collect();
+    match hits.len() {
+        1 => hits.pop(),
+        _ => None,
+    }
+}
+
+/// Whether `YYYY/YYYY-MM-DD` already holds a still this companion belongs to.
+fn day_folder_holds_still(archive: &Path, day: &str, filename: &str) -> bool {
+    let Some(year) = day.get(..4) else {
+        return false;
+    };
+    let folder = archive.join(year).join(day);
+    companion_still_names(filename).iter().any(|still| {
+        std::fs::symlink_metadata(folder.join(still))
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+    })
+}
+
+/// The civil day `delta` days from `day` (`YYYY-MM-DD`), across month and year ends.
+fn shift_civil_day(day: &str, delta: i64) -> Option<String> {
+    let day = civil_day(day)?;
+    let year: i64 = day[0..4].parse().ok()?;
+    let month: u32 = day[5..7].parse().ok()?;
+    let date: u32 = day[8..10].parse().ok()?;
+    let (year, month, date, _, _, _) =
+        civil_from_unix((days_from_civil(year, month, date) + delta).checked_mul(86_400)?);
+    civil_day(&format!("{year:04}-{month:02}-{date:02}"))
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The still a companion belongs to, by filename.
+///
+/// An `.AAE` adjustment sidecar is named `<still name>.AAE`. A Live Photo
+/// movie shares the still's stem, such as `IMG_0001.MOV` beside
+/// `IMG_0001.HEIC`. Any other file is not a companion.
+fn companion_still_names(filename: &str) -> Vec<String> {
+    let lower = filename.to_ascii_lowercase();
+    if let Some(still) = filename.get(..filename.len().saturating_sub(4)) {
+        if lower.ends_with(".aae") && !still.is_empty() {
+            return vec![still.to_string()];
+        }
+    }
+    if lower.ends_with(".mov") {
+        if let Some(stem) = filename.get(..filename.len() - 4) {
+            if !stem.is_empty() {
+                return ["HEIC", "heic", "JPG", "jpg", "JPEG", "jpeg", "PNG", "png"]
+                    .iter()
+                    .map(|ext| format!("{stem}.{ext}"))
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The folder (`YYYY/YYYY-MM-DD` or `undated`) that already holds the still
+/// this companion belongs to, if exactly one folder in the archive has it.
+///
+/// Used only for a companion whose capture day cannot be resolved. When no
+/// folder, or more than one folder, holds a still with its name, this returns
+/// `None` rather than guessing, and the companion is filed in `undated`.
+/// Only folders directly under the archive are read; nothing is written.
+pub fn companion_folder(archive: &Path, filename: &str) -> Option<String> {
+    let stills = companion_still_names(filename);
+    if stills.is_empty() {
+        return None;
+    }
+    let mut folders: Vec<String> = Vec::new();
+    let undated = archive.join(UNDATED_FOLDER);
+    if undated.is_dir() {
+        folders.push(UNDATED_FOLDER.to_string());
+    }
+    let mut years: Vec<String> = std::fs::read_dir(archive)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_year = name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit());
+            (is_year && entry.path().is_dir()).then_some(name)
+        })
+        .collect();
+    years.sort();
+    for year in years {
+        let mut days: Vec<String> = std::fs::read_dir(archive.join(&year))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (civil_day(&name).as_deref() == Some(name.as_str()) && entry.path().is_dir())
+                    .then_some(name)
+            })
+            .collect();
+        days.sort();
+        folders.extend(days.into_iter().map(|day| format!("{year}/{day}")));
+    }
+    let mut matches: Vec<String> = Vec::new();
+    for folder in folders {
+        let holds_still = stills.iter().any(|still| {
+            let path = archive.join(&folder).join(still);
+            std::fs::symlink_metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        });
+        if holds_still {
+            matches.push(folder);
+        }
+    }
+    match matches.len() {
+        1 => matches.pop(),
+        _ => None,
+    }
+}
+
+/// The capture time recorded inside a staged original, as YYYY-MM-DDTHH:MM:SS.
+///
+/// Reads EXIF DateTimeOriginal, then DateTimeDigitized, then DateTime, from
+/// JPEG and PNG, and for QuickTime movies the creationdate key with its
+/// offset, then the movie header. A movie header time is UTC: it is moved to
+/// the offset in the device-supplied time when the device sent one, and
+/// otherwise gives no day. The file is only read.
+pub fn embedded_capture_time(path: &Path, device_supplied: Option<&str>) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head).ok()?;
+    if head.starts_with(&[0xFF, 0xD8]) {
+        let bytes = std::fs::read(path).ok()?;
+        return jpeg_exif_time(&bytes);
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return png_exif_time(&mut file);
+    }
+    if &head[4..8] == b"ftyp" {
+        return quicktime_capture_time(&mut file, device_supplied);
+    }
+    None
+}
+
+fn jpeg_exif_time(bytes: &[u8]) -> Option<String> {
+    let mut index = 2;
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xFF {
+            return None;
+        }
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        let marker = *bytes.get(index)?;
+        index += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([
+            *bytes.get(index)?,
+            *bytes.get(index + 1)?,
+        ]));
+        if len < 2 {
+            return None;
+        }
+        let payload = bytes.get(index + 2..index + len)?;
+        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
+            return tiff_capture_time(&payload[6..]);
+        }
+        index += len;
+    }
+    None
+}
+
+fn png_exif_time(file: &mut File) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut at = 8u64;
+    loop {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header).ok()?;
+        let len = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        if &header[4..8] == b"eXIf" {
+            if len > 16 * 1024 * 1024 {
+                return None;
+            }
+            let mut tiff = vec![0u8; len as usize];
+            file.read_exact(&mut tiff).ok()?;
+            let tiff = tiff.strip_prefix(b"Exif\0\0").unwrap_or(&tiff);
+            return tiff_capture_time(tiff);
+        }
+        if &header[4..8] == b"IEND" {
+            return None;
+        }
+        at = at.checked_add(12)?.checked_add(len)?;
+    }
+}
+
+fn tiff_capture_time(tiff: &[u8]) -> Option<String> {
+    let little = match tiff.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if tiff_u16(tiff, 2, little)? != 42 {
+        return None;
+    }
+    let ifd0 = tiff_u32(tiff, 4, little)? as usize;
+    let mut original = None;
+    let mut digitized = None;
+    let mut datetime = None;
+    let mut exif_ptr = None;
+    for (tag, kind, count, field) in tiff_entries(tiff, ifd0, little) {
+        match tag {
+            0x8769 => exif_ptr = tiff_u32(tiff, field, little).map(|value| value as usize),
+            0x0132 if kind == 2 => datetime = tiff_ascii(tiff, field, count, little),
+            _ => {}
+        }
+    }
+    if let Some(ptr) = exif_ptr {
+        for (tag, kind, count, field) in tiff_entries(tiff, ptr, little) {
+            if kind != 2 {
+                continue;
+            }
+            match tag {
+                0x9003 => original = tiff_ascii(tiff, field, count, little),
+                0x9004 => digitized = tiff_ascii(tiff, field, count, little),
+                _ => {}
+            }
+        }
+    }
+    original
+        .or(digitized)
+        .or(datetime)
+        .and_then(|text| exif_civil(&text))
+}
+
+fn tiff_entries(tiff: &[u8], ifd: usize, little: bool) -> Vec<(u16, u16, usize, usize)> {
+    let Some(count) = tiff_u16(tiff, ifd, little) else {
+        return Vec::new();
+    };
+    (0..usize::from(count))
+        .filter_map(|index| {
+            let entry = ifd.checked_add(2 + index * 12)?;
+            Some((
+                tiff_u16(tiff, entry, little)?,
+                tiff_u16(tiff, entry + 2, little)?,
+                tiff_u32(tiff, entry + 4, little)? as usize,
+                entry + 8,
+            ))
+        })
+        .collect()
+}
+
+fn tiff_u16(bytes: &[u8], at: usize, little: bool) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
+    Some(if little {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    })
+}
+
+fn tiff_u32(bytes: &[u8], at: usize, little: bool) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(raw)
+    } else {
+        u32::from_be_bytes(raw)
+    })
+}
+
+fn tiff_ascii(tiff: &[u8], field: usize, count: usize, little: bool) -> Option<String> {
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let bytes = if count <= 4 {
+        tiff.get(field..field + count)?
+    } else {
+        let offset = tiff_u32(tiff, field, little)? as usize;
+        tiff.get(offset..offset.checked_add(count)?)?
+    };
+    Some(
+        String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string(),
+    )
+}
+
+/// YYYY:MM:DD HH:MM:SS to YYYY-MM-DDTHH:MM:SS.
+fn exif_civil(text: &str) -> Option<String> {
+    let text = text.get(..19)?;
+    let bytes = text.as_bytes();
+    if bytes[4] != b':' || bytes[7] != b':' || !matches!(bytes[10], b' ' | b'T') {
+        return None;
+    }
+    let iso = format!(
+        "{}-{}-{}T{}",
+        &text[0..4],
+        &text[5..7],
+        &text[8..10],
+        &text[11..19]
+    );
+    civil_day(&iso)?;
+    Some(iso)
+}
+
+struct QtBox {
+    kind: [u8; 4],
+    body: u64,
+    end: u64,
+}
+
+fn qt_boxes(file: &mut File, start: u64, end: u64) -> Vec<QtBox> {
+    use std::io::{Seek, SeekFrom};
+    let mut out = Vec::new();
+    let mut at = start;
+    while at + 8 <= end && out.len() < 4096 {
+        if file.seek(SeekFrom::Start(at)).is_err() {
+            break;
+        }
+        let mut header = [0u8; 8];
+        if file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let mut body = at + 8;
+        if size == 1 {
+            let mut large = [0u8; 8];
+            if file.read_exact(&mut large).is_err() {
+                break;
+            }
+            size = u64::from_be_bytes(large);
+            body = at + 16;
+        } else if size == 0 {
+            size = end - at;
+        }
+        if size < body - at || at + size > end {
+            break;
+        }
+        out.push(QtBox {
+            kind: [header[4], header[5], header[6], header[7]],
+            body,
+            end: at + size,
+        });
+        at += size;
+    }
+    out
+}
+
+fn qt_read(file: &mut File, start: u64, len: u64, cap: u64) -> Option<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    if len > cap {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn quicktime_capture_time(file: &mut File, device_supplied: Option<&str>) -> Option<String> {
+    let file_end = file.metadata().ok()?.len();
+    let moov = qt_boxes(file, 0, file_end)
+        .into_iter()
+        .find(|item| &item.kind == b"moov")?;
+    let children = qt_boxes(file, moov.body, moov.end);
+    // The Apple creation date carries the local offset, so its civil day is
+    // the day the person saw.
+    for meta in children.iter().filter(|item| &item.kind == b"meta") {
+        if let Some(text) = qt_meta_creation_date(file, meta) {
+            if let Some(day) = iso_civil_with_offset(&text) {
+                return Some(day);
+            }
+        }
+    }
+    let mvhd = children.iter().find(|item| &item.kind == b"mvhd")?;
+    let body = qt_read(file, mvhd.body, mvhd.end - mvhd.body, 256)?;
+    let seconds = match body.first()? {
+        0 => u64::from(u32::from_be_bytes(body.get(4..8)?.try_into().ok()?)),
+        1 => u64::from_be_bytes(body.get(4..12)?.try_into().ok()?),
+        _ => return None,
+    };
+    // QuickTime movie header times count from 1904-01-01 in UTC, and 0 means unset.
+    if seconds == 0 {
+        return None;
+    }
+    let unix = i64::try_from(seconds).ok()?.checked_sub(2_082_844_800)?;
+    let offset = device_supplied.and_then(offset_seconds)?;
+    let (year, month, day, hour, minute, second) = civil_from_unix(unix.checked_add(offset)?);
+    let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    civil_day(&iso)?;
+    Some(iso)
+}
+
+fn qt_meta_creation_date(file: &mut File, meta: &QtBox) -> Option<String> {
+    // A QuickTime meta box has no version and flags; an ISO one has them.
+    for skip in [0u64, 4] {
+        let children = qt_boxes(file, meta.body + skip, meta.end);
+        let Some(keys) = children.iter().find(|item| &item.kind == b"keys") else {
+            continue;
+        };
+        let Some(ilst) = children.iter().find(|item| &item.kind == b"ilst") else {
+            continue;
+        };
+        let keys_body = qt_read(file, keys.body, keys.end - keys.body, 1024 * 1024)?;
+        let count = u32::from_be_bytes(keys_body.get(4..8)?.try_into().ok()?);
+        let mut want = None;
+        let mut at = 8usize;
+        for index in 1..=count {
+            let size = u32::from_be_bytes(keys_body.get(at..at + 4)?.try_into().ok()?) as usize;
+            if size < 8 {
+                return None;
+            }
+            if keys_body.get(at + 8..at + size)? == b"com.apple.quicktime.creationdate" {
+                want = Some(index);
+                break;
+            }
+            at += size;
+        }
+        let want = want?;
+        for item in qt_boxes(file, ilst.body, ilst.end) {
+            if u32::from_be_bytes(item.kind) != want {
+                continue;
+            }
+            let data = qt_boxes(file, item.body, item.end)
+                .into_iter()
+                .find(|part| &part.kind == b"data")?;
+            if data.end < data.body + 8 {
+                return None;
+            }
+            let bytes = qt_read(file, data.body + 8, data.end - data.body - 8, 64)?;
+            return String::from_utf8(bytes).ok();
+        }
+        return None;
+    }
+    None
+}
+
+/// Civil date-time of an ISO 8601 value that carries its own offset.
+fn iso_civil_with_offset(text: &str) -> Option<String> {
+    let text = text.trim();
+    offset_seconds(text)?;
+    let civil = text.get(..19)?.replacen(' ', "T", 1);
+    civil_day(&civil)?;
+    Some(civil)
+}
+
+/// Seconds east of UTC from the offset at the end of an ISO 8601 value.
+fn offset_seconds(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.len() < 20 {
+        return None;
+    }
+    if text.ends_with('Z') || text.ends_with('z') {
+        return Some(0);
+    }
+    // Byte 19 can fall inside a multi-byte character in a malformed value.
+    let tail = text.get(19..)?;
+    let sign_at = tail.rfind(['+', '-'])?;
+    let sign = if tail.as_bytes()[sign_at] == b'-' {
+        -1
+    } else {
+        1
+    };
+    let digits: String = tail[sign_at + 1..]
+        .chars()
+        .filter(|ch| *ch != ':')
+        .collect();
+    if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i64 = digits[..2].parse().ok()?;
+    let minutes: i64 = digits[2..].parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +920,470 @@ mod tests {
                 .and_then(|item| item.file_name().into_string().ok())
                 .is_some_and(|name| name.contains("partial"))
         }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn scratch(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "albumen-capture-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        root
+    }
+
+    fn place(root: &Path, name: &str, bytes: &[u8], hints: &CaptureHints<'_>) -> String {
+        let sha = hex_of(&crate::checksum::sha256_slice(bytes));
+        let staged = stage_upload(bytes, &root.join("home").join("incoming"), &sha).unwrap();
+        let placed = place_staged_by_capture(&staged, &root.join("archive"), name, hints).unwrap();
+        assert_eq!(placed.sha256, sha);
+        assert_eq!(
+            sha256_hex(&root.join("archive").join(&placed.relative)).unwrap(),
+            sha,
+            "the archive copy is fingerprint-verified"
+        );
+        placed.relative
+    }
+
+    /// Little-endian TIFF with DateTimeOriginal in the EXIF IFD.
+    fn tiff_with_original(stamp: &str) -> Vec<u8> {
+        let mut text = stamp.as_bytes().to_vec();
+        text.push(0);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8: one entry pointing at the EXIF IFD at 26.
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // EXIF IFD at 26: DateTimeOriginal stored at 44.
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&44u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 44);
+        tiff.extend_from_slice(&text);
+        tiff
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out
+    }
+
+    fn png_with_exif(stamp: Option<&str>) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0; 13]));
+        if let Some(stamp) = stamp {
+            png.extend(png_chunk(b"eXIf", &tiff_with_original(stamp)));
+        }
+        png.extend(png_chunk(b"IDAT", &[0; 4]));
+        png.extend(png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn qt_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A QuickTime movie with an optional Apple creationdate key and a movie header time.
+    fn mov_with(creation_date: Option<&str>, mvhd_unix: Option<i64>) -> Vec<u8> {
+        let mut moov = Vec::new();
+        if let Some(seconds) = mvhd_unix {
+            let mut mvhd = vec![0u8; 4];
+            mvhd.extend_from_slice(&((seconds + 2_082_844_800) as u32).to_be_bytes());
+            mvhd.extend_from_slice(&[0; 16]);
+            moov.extend(qt_box(b"mvhd", &mvhd));
+        }
+        if let Some(date) = creation_date {
+            let mut keys = vec![0, 0, 0, 0];
+            keys.extend_from_slice(&1u32.to_be_bytes());
+            let key = b"com.apple.quicktime.creationdate";
+            keys.extend_from_slice(&((key.len() + 8) as u32).to_be_bytes());
+            keys.extend_from_slice(b"mdta");
+            keys.extend_from_slice(key);
+            let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+            data.extend_from_slice(date.as_bytes());
+            let item_body = qt_box(b"data", &data);
+            let mut item = ((item_body.len() + 8) as u32).to_be_bytes().to_vec();
+            item.extend_from_slice(&1u32.to_be_bytes());
+            item.extend_from_slice(&item_body);
+            let mut meta = qt_box(b"keys", &keys);
+            meta.extend(qt_box(b"ilst", &item));
+            moov.extend(qt_box(b"meta", &meta));
+        }
+        let mut file = qt_box(b"ftyp", b"qt  \0\0\0\0");
+        file.extend(qt_box(b"mdat", &[0; 32]));
+        file.extend(qt_box(b"moov", &moov));
+        file
+    }
+
+    #[test]
+    fn dest_placement_uses_the_device_supplied_capture_time() {
+        let root = scratch("hint");
+        let hints = CaptureHints {
+            device_supplied: Some("2026-12-24T20:45:10-08:00"),
+            ..CaptureHints::default()
+        };
+        let relative = place(&root, "IMG_0001.PNG", b"synthetic-screenshot", &hints);
+        assert_eq!(relative, "2026/2026-12-24/IMG_0001.PNG");
+        assert!(root.join("archive/2026/2026-12-24/IMG_0001.PNG").is_file());
+        let none = place(
+            &root,
+            "IMG_0002.PNG",
+            b"no-date-anywhere",
+            &CaptureHints::default(),
+        );
+        assert_eq!(none, "undated/IMG_0002.PNG");
+        let bad = CaptureHints {
+            device_supplied: Some("2026-02-30T10:00:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0003.PNG", b"bad-date", &bad),
+            "undated/IMG_0003.PNG"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capture_day_precedence_is_override_then_embedded_then_device_then_folder() {
+        let all = CaptureHints {
+            user_override: Some("2020-01-02"),
+            embedded: Some("2021-02-03T04:05:06"),
+            device_supplied: Some("2022-03-04T05:06:07-08:00"),
+            folder_hint: Some("2023-04-05"),
+        };
+        assert_eq!(resolve_capture_day(&all).as_deref(), Some("2020-01-02"));
+        let no_override = CaptureHints {
+            user_override: None,
+            ..all
+        };
+        assert_eq!(
+            resolve_capture_day(&no_override).as_deref(),
+            Some("2021-02-03")
+        );
+        let device = CaptureHints {
+            embedded: Some("not a date"),
+            ..no_override
+        };
+        assert_eq!(resolve_capture_day(&device).as_deref(), Some("2022-03-04"));
+        let folder = CaptureHints {
+            device_supplied: None,
+            ..device
+        };
+        assert_eq!(resolve_capture_day(&folder).as_deref(), Some("2023-04-05"));
+        assert_eq!(
+            archive_relative(Some("2023-04-05"), "a.jpg"),
+            "2023/2023-04-05/a.jpg"
+        );
+        assert_eq!(UNDATED_FOLDER, "undated");
+    }
+
+    #[test]
+    fn embedded_exif_and_quicktime_dates_are_read_and_win_over_the_device_time() {
+        let root = scratch("embedded");
+        let png = png_with_exif(Some("2026:12:25 08:25:29"));
+        let png_path = root.join("shot.png");
+        std::fs::write(&png_path, &png).unwrap();
+        assert_eq!(
+            embedded_capture_time(&png_path, None).as_deref(),
+            Some("2026-12-25T08:25:29")
+        );
+        let device = "2026-12-20T01:02:03-08:00";
+        let embedded = embedded_capture_time(&png_path, Some(device));
+        let hints = CaptureHints {
+            embedded: embedded.as_deref(),
+            device_supplied: Some(device),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "shot.png", &png, &hints),
+            "2026/2026-12-25/shot.png"
+        );
+
+        let bare = png_with_exif(None);
+        let bare_path = root.join("bare.png");
+        std::fs::write(&bare_path, &bare).unwrap();
+        assert_eq!(embedded_capture_time(&bare_path, Some(device)), None);
+        let hints = CaptureHints {
+            device_supplied: Some(device),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "bare.png", &bare, &hints),
+            "2026/2026-12-20/bare.png"
+        );
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let tiff = tiff_with_original("2019:07:04 18:30:00");
+        jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let jpeg_path = root.join("photo.jpg");
+        std::fs::write(&jpeg_path, &jpeg).unwrap();
+        assert_eq!(
+            embedded_capture_time(&jpeg_path, None).as_deref(),
+            Some("2019-07-04T18:30:00")
+        );
+
+        let mov = mov_with(Some("2026-02-28T16:43:55-0500"), Some(1_772_318_636));
+        let mov_path = root.join("clip.mov");
+        std::fs::write(&mov_path, &mov).unwrap();
+        assert_eq!(
+            embedded_capture_time(&mov_path, None).as_deref(),
+            Some("2026-02-28T16:43:55")
+        );
+
+        // 2026-12-25 03:50 UTC is still 2026-12-24 in UTC-8.
+        let utc_evening = 1_798_170_600;
+        let plain = mov_with(None, Some(utc_evening));
+        let plain_path = root.join("plain.mov");
+        std::fs::write(&plain_path, &plain).unwrap();
+        assert_eq!(
+            embedded_capture_time(&plain_path, Some("2026-12-24T19:50:00-08:00")).as_deref(),
+            Some("2026-12-24T19:50:00")
+        );
+        assert_eq!(embedded_capture_time(&plain_path, None), None);
+        let hints = CaptureHints {
+            device_supplied: Some("2026-12-24T19:50:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            embedded_capture_time(&plain_path, hints.device_supplied),
+            Some("2026-12-24T19:50:00".to_string())
+        );
+        let embedded = embedded_capture_time(&plain_path, None);
+        let hints = CaptureHints {
+            embedded: embedded.as_deref(),
+            device_supplied: hints.device_supplied,
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "plain.mov", &plain, &hints),
+            "2026/2026-12-24/plain.mov"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_malformed_capture_offset_inside_a_character_is_ignored() {
+        // Byte 19 falls inside the multi-byte character, which used to panic.
+        assert_eq!(offset_seconds("2026-12-24T19:50:0é+1"), None);
+        assert_eq!(offset_seconds("2026-12-24T19:50:00é"), None);
+        assert_eq!(iso_civil_with_offset("2026-12-24T19:50:0é:00Z"), None);
+        assert_eq!(offset_seconds("2026-12-24T19:50:00-08:00"), Some(-8 * 3600));
+        assert_eq!(offset_seconds("2026-12-24T19:50:00Z"), Some(0));
+    }
+
+    #[test]
+    fn companions_are_filed_beside_their_still() {
+        let root = std::env::temp_dir().join(format!("albumen-companion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2026/2026-12-20")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-20/IMG_0001.HEIC"), b"still").unwrap();
+        assert_eq!(
+            companion_folder(&archive, "IMG_0001.MOV").as_deref(),
+            Some("2026/2026-12-20")
+        );
+        assert_eq!(
+            companion_folder(&archive, "IMG_0001.HEIC.AAE").as_deref(),
+            Some("2026/2026-12-20")
+        );
+        // Not a companion, or its still is not in the archive yet.
+        assert_eq!(companion_folder(&archive, "IMG_0001.HEIC"), None);
+        assert_eq!(companion_folder(&archive, "IMG_0002.MOV"), None);
+
+        // A movie with no date of its own lands beside its still.
+        let staged_path = root.join("movie.part");
+        std::fs::write(&staged_path, b"movie").unwrap();
+        let staged = StagedUpload {
+            path: staged_path.clone(),
+            sha256: sha256_hex(&staged_path).unwrap(),
+            bytes: 5,
+        };
+        let placed =
+            place_staged_by_capture(&staged, &archive, "IMG_0001.MOV", &CaptureHints::default())
+                .unwrap();
+        assert_eq!(placed.relative, "2026/2026-12-20/IMG_0001.MOV");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dated_companion_one_day_off_lands_beside_its_still() {
+        let root = scratch("adjacent-companion");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.HEIC"), b"still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0002.JPG"), b"still").unwrap();
+        // The movie clock reads just after midnight, one day after the still.
+        let next_day = CaptureHints {
+            device_supplied: Some("2026-12-26T00:10:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &next_day),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        // The sidecar clock reads just before midnight, one day before the still.
+        std::fs::create_dir_all(archive.join("2026/2026-12-26")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-26/IMG_0003.HEIC"), b"still").unwrap();
+        let day_before = CaptureHints {
+            embedded: Some("2026-12-25T23:50:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0003.HEIC.AAE", b"adjustments", &day_before),
+            "2026/2026-12-26/IMG_0003.HEIC.AAE"
+        );
+        // Across a year end: 2027-01-01 is one day after 2026-12-31.
+        std::fs::create_dir_all(archive.join("2026/2026-12-31")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-31/IMG_0004.JPG"), b"still").unwrap();
+        let new_year = CaptureHints {
+            device_supplied: Some("2027-01-01T00:05:00+00:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0004.MOV", b"live movie", &new_year),
+            "2026/2026-12-31/IMG_0004.MOV"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dated_companion_keeps_its_own_day_when_its_still_is_there_or_farther_away() {
+        let root = scratch("dated-companion-own-day");
+        let archive = root.join("archive");
+        // Its own day holds the still, so an adjacent still does not move it.
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::create_dir_all(archive.join("2026/2026-12-26")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.HEIC"), b"still").unwrap();
+        std::fs::write(
+            archive.join("2026/2026-12-26/IMG_0001.HEIC"),
+            b"other still",
+        )
+        .unwrap();
+        let own = CaptureHints {
+            device_supplied: Some("2026-12-25T21:00:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &own),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        // A still five days away, or years away, never pulls a dated movie.
+        std::fs::create_dir_all(archive.join("2026/2026-12-20")).unwrap();
+        std::fs::create_dir_all(archive.join("2016/2016-05-01")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-20/IMG_0002.JPG"), b"still").unwrap();
+        std::fs::write(archive.join("2016/2016-05-01/IMG_0003.JPG"), b"older still").unwrap();
+        assert_eq!(
+            place(&root, "IMG_0002.MOV", b"ordinary video", &own),
+            "2026/2026-12-25/IMG_0002.MOV"
+        );
+        assert_eq!(
+            place(&root, "IMG_0003.MOV", b"ordinary video", &own),
+            "2026/2026-12-25/IMG_0003.MOV"
+        );
+        // Both adjacent days hold a still with its name: do not guess.
+        std::fs::create_dir_all(archive.join("2026/2026-12-24")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-24/IMG_0005.JPG"), b"still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-26/IMG_0005.JPG"), b"still").unwrap();
+        assert_eq!(
+            place(&root, "IMG_0005.MOV", b"ordinary video", &own),
+            "2026/2026-12-25/IMG_0005.MOV"
+        );
+        assert_eq!(
+            shift_civil_day("2026-03-01", -1).as_deref(),
+            Some("2026-02-28")
+        );
+        assert_eq!(
+            shift_civil_day("2024-03-01", -1).as_deref(),
+            Some("2024-02-29")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dated_movie_keeps_its_own_day_beside_an_older_still_of_the_same_name() {
+        let root = scratch("dated-movie");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2016/2016-05-01")).unwrap();
+        std::fs::write(archive.join("2016/2016-05-01/IMG_0001.JPG"), b"older still").unwrap();
+        let hints = CaptureHints {
+            device_supplied: Some("2026-12-25T09:59:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"ordinary video", &hints),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_undated_companion_joins_its_still_when_exactly_one_folder_holds_it() {
+        let root = scratch("undated-companion");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::create_dir_all(archive.join("undated")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.HEIC"), b"still").unwrap();
+        let none = CaptureHints::default();
+        assert_eq!(
+            place(&root, "IMG_0001.HEIC.AAE", b"adjustments", &none),
+            "2026/2026-12-25/IMG_0001.HEIC.AAE"
+        );
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &none),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_undated_companion_is_not_guessed_when_two_folders_hold_its_still() {
+        let root = scratch("ambiguous-companion");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2016/2016-05-01")).unwrap();
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::write(archive.join("2016/2016-05-01/IMG_0001.JPG"), b"older still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.JPG"), b"newer still").unwrap();
+        assert_eq!(companion_folder(&archive, "IMG_0001.MOV"), None);
+        assert_eq!(companion_folder(&archive, "IMG_0001.JPG.AAE"), None);
+        let none = CaptureHints::default();
+        assert_eq!(
+            place(&root, "IMG_0001.JPG.AAE", b"adjustments", &none),
+            "undated/IMG_0001.JPG.AAE"
+        );
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &none),
+            "undated/IMG_0001.MOV"
+        );
+
+        // undated counts as a folder too: a still there and a dated still is
+        // still two folders.
+        std::fs::create_dir_all(archive.join("undated")).unwrap();
+        std::fs::write(archive.join("undated/IMG_0002.JPG"), b"undated still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0002.JPG"), b"dated still").unwrap();
+        assert_eq!(companion_folder(&archive, "IMG_0002.MOV"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

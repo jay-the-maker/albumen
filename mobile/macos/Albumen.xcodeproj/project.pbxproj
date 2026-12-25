@@ -34,6 +34,8 @@
 		B2000000000000000000001B /* LibraryOrganize.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001B /* LibraryOrganize.swift */; };
 		B2000000000000000000001E /* OfflineLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001E /* OfflineLibrary.swift */; };
 		B2000000000000000000009A /* BackupStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009A /* BackupStatus.swift */; };
+		B2000000000000000000009C /* PhoneBackupState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009C /* PhoneBackupState.swift */; };
+		B200000000000000000000D7 /* PhoneCaptureTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000D7 /* PhoneCaptureTime.swift */; };
 		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
 		B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		B30000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
@@ -63,6 +65,8 @@
 		B3000000000000000000001B /* LibraryOrganize.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001B /* LibraryOrganize.swift */; };
 		B3000000000000000000001E /* OfflineLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001E /* OfflineLibrary.swift */; };
 		B3000000000000000000009A /* BackupStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009A /* BackupStatus.swift */; };
+		B3000000000000000000009C /* PhoneBackupState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009C /* PhoneBackupState.swift */; };
+		B300000000000000000000D7 /* PhoneCaptureTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000D7 /* PhoneCaptureTime.swift */; };
 		B3000000000000000000009B /* PhoneLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009B /* PhoneLibrary.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
 		B3000000000000000000000A /* PhoneBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000019 /* PhoneBackup.swift */; };
@@ -99,6 +103,8 @@
 		F1000000000000000000001B /* LibraryOrganize.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryOrganize.swift; sourceTree = "<group>"; };
 		F1000000000000000000001E /* OfflineLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineLibrary.swift; sourceTree = "<group>"; };
 		F1000000000000000000009A /* BackupStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupStatus.swift; sourceTree = "<group>"; };
+		F1000000000000000000009C /* PhoneBackupState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBackupState.swift; sourceTree = "<group>"; };
+		F100000000000000000000D7 /* PhoneCaptureTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneCaptureTime.swift; sourceTree = "<group>"; };
 		F1000000000000000000009B /* PhoneLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLibrary.swift; sourceTree = "<group>"; };
 		F10000000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
@@ -159,6 +165,8 @@
 				F1000000000000000000001B /* LibraryOrganize.swift */,
 				F1000000000000000000001E /* OfflineLibrary.swift */,
 				F1000000000000000000009A /* BackupStatus.swift */,
+				F1000000000000000000009C /* PhoneBackupState.swift */,
+				F100000000000000000000D7 /* PhoneCaptureTime.swift */,
 				F10000000000000000000003 /* DataFolder.swift */,
 				F10000000000000000000004 /* FolderLibrary.swift */,
 				F10000000000000000000005 /* ThumbnailStore.swift */,
@@ -318,6 +326,8 @@
 				B2000000000000000000001B /* LibraryOrganize.swift in Sources */,
 				B2000000000000000000001E /* OfflineLibrary.swift in Sources */,
 				B2000000000000000000009A /* BackupStatus.swift in Sources */,
+				B2000000000000000000009C /* PhoneBackupState.swift in Sources */,
+				B200000000000000000000D7 /* PhoneCaptureTime.swift in Sources */,
 				B20000000000000000000003 /* DataFolder.swift in Sources */,
 				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
@@ -353,6 +363,8 @@
 				B3000000000000000000001B /* LibraryOrganize.swift in Sources */,
 				B3000000000000000000001E /* OfflineLibrary.swift in Sources */,
 				B3000000000000000000009A /* BackupStatus.swift in Sources */,
+				B3000000000000000000009C /* PhoneBackupState.swift in Sources */,
+				B300000000000000000000D7 /* PhoneCaptureTime.swift in Sources */,
 				B30000000000000000000003 /* DataFolder.swift in Sources */,
 				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,

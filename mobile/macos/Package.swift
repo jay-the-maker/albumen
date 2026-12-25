@@ -33,6 +33,8 @@ let package = Package(
                 "MediaPlayback.swift",
                 "FileThumbnail.swift",
                 "OfflineLibrary.swift",
+                "PhoneBackupState.swift",
+                "PhoneCaptureTime.swift",
                 "PeoplePetsIndexer.swift",
                 "PlaceCluster.swift",
                 "PreviewStore.swift",

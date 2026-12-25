@@ -301,10 +301,10 @@ extension PreviewSync.Phase {
                 : "Saving previews on this iPhone"
         case .caughtUp:
             return wanted > saved
-                ? "Your Mac is still preparing previews: \(PreviewNumbers.grouped(saved)) of \(PreviewNumbers.grouped(wanted)) saved"
+                ? "\(ConnectionCopy.hostAtStart(LibraryHostName.paired())) is still preparing previews: \(PreviewNumbers.grouped(saved)) of \(PreviewNumbers.grouped(wanted)) saved"
                 : "All previews are saved on this iPhone"
         case .paused: return "Paused at the size limit"
-        case .offline: return saved > 0 ? "Your Mac is off. Everything saved here still works." : nil
+        case .offline: return saved > 0 ? "\(ConnectionCopy.hostAtStart(LibraryHostName.paired())) is off. Everything saved here still works." : nil
         }
     }
 }

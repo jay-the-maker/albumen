@@ -37,7 +37,9 @@ mod store;
 mod takeout;
 
 pub use archive_receive::{
-    place_staged, stage_upload, PlaceError, PlaceStatus, PlacedOriginal, StageError, StagedUpload,
+    archive_relative, companion_folder, embedded_capture_time, place_staged,
+    place_staged_by_capture, resolve_capture_day, stage_upload, CaptureHints, PlaceError,
+    PlaceStatus, PlacedOriginal, StageError, StagedUpload, UNDATED_FOLDER,
 };
 pub use checksum::{sha256_file, sha256_hex};
 pub use copy_profile::{

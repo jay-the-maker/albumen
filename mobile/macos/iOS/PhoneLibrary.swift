@@ -12,7 +12,29 @@ import UniformTypeIdentifiers
 /// uploads anything. It reads each original once, in the background, to make
 /// a SHA-256, and asks the Mac's ledger which fingerprints it already holds.
 @MainActor
-final class PhoneLibrary {
+final class PhoneLibrary: NSObject, @unchecked Sendable, PHPhotoLibraryChangeObserver {
+    private var watchingPhotos = false
+    private var changeDebounce: Task<Void, Never>?
+
+    /// A new photo or video, while the app is open, is read and fingerprinted soon after it appears.
+    nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
+        Task { @MainActor in
+            self.changeDebounce?.cancel()
+            self.changeDebounce = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                await self.refresh(force: true)
+            }
+        }
+    }
+
+    private func watchPhotosIfAllowed() {
+        guard !watchingPhotos else { return }
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard status == .authorized || status == .limited else { return }
+        PHPhotoLibrary.shared().register(self)
+        watchingPhotos = true
+    }
     private weak var model: LibraryModel?
     private var photos: [LibraryPhoto] = []
     private var entries: [Entry] = []
@@ -57,6 +79,7 @@ final class PhoneLibrary {
     /// Called once the first frame is up. Reading Photos never blocks launch.
     func start() async {
         guard let model else { return }
+        watchPhotosIfAllowed()
         switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
         case .authorized, .limited:
             model.setPhoneAccess(.allowed)
@@ -118,6 +141,7 @@ final class PhoneLibrary {
         let known = fingerprints
         let answers = ledger
         model?.setPhoneStatuses(BackupClassifier.statuses(ids: ids, fingerprints: known, ledger: answers))
+        model?.setPhoneShownByMac(CatalogMerge.shownByMac(ids: ids, fingerprints: known, ledger: answers))
     }
 
     private func startHashing() {
@@ -202,6 +226,9 @@ final class PhoneLibrary {
                     indexComplete: answer.index?.complete ?? false,
                     at: Int64(Date().timeIntervalSince1970 * 1000)
                 )
+                if let indexed = answer.indexed {
+                    ledger.recordLibraryIndex(asked: slice, indexed: indexed)
+                }
                 changed = true
                 model.setBackupNote("")
             case let .refused(note):
@@ -217,6 +244,7 @@ final class PhoneLibrary {
             publishStatuses()
             await save()
         }
+        PhoneBackupRunner.shared.schedule(reason: "ledger checked", delay: 1)
     }
 
     // MARK: Photos reads
@@ -310,6 +338,8 @@ final class PhoneLibrary {
         /// The subset the upload ledger holds. Nil when the Mac does not say.
         var ledger: Set<String>?
         var index: FingerprintProgress?
+        /// The subset the Mac's library index holds. Nil when the Mac does not say.
+        var indexed: Set<String>?
     }
 
     enum LedgerAnswer {
@@ -340,15 +370,20 @@ final class PhoneLibrary {
             if let sources = object["sources"] as? [String: [String]] {
                 ledgerHeld = Set(sources.filter { $0.value.contains("ledger") }.keys.map { $0.lowercased() })
             }
+            var indexedHeld: Set<String>?
+            if let sources = object["sources"] as? [String: [String]] {
+                indexedHeld = Set(sources.filter { $0.value.contains("index") }.keys.map { $0.lowercased() })
+            }
             return .answered(Answer(
                 present: Set(rows.map { $0.lowercased() }),
                 ledger: ledgerHeld,
-                index: FingerprintProgress(json: object["index"] as? [String: Any])
+                index: FingerprintProgress(json: object["index"] as? [String: Any]),
+                indexed: indexedHeld
             ))
         case 403:
-            return .refused("This iPhone is not a Source in Devices & Roles, so it cannot ask your Mac what is backed up.")
+            return .refused("This iPhone is not a Source in Devices & Roles, so it cannot ask \(ConnectionCopy.host(LibraryHostName.paired())) what is backed up.")
         default:
-            return .refused("Your Mac's archive is not available right now, so backup status is not checked yet.")
+            return .refused("The archive on \(ConnectionCopy.host(LibraryHostName.paired())) is not available right now, so backup status is not checked yet.")
         }
     }
 
