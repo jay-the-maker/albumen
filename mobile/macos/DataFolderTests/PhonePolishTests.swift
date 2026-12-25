@@ -212,6 +212,41 @@ final class PhonePolishTests: XCTestCase {
         XCTAssertTrue(backup.contains("record.incompleteCompanions.remove(item.photoID)"))
     }
 
+    /// A companion the archive rejects for good is not retried on every later pass.
+    func testAPermanentCompanionFailureIsNotRetriedForever() throws {
+        // Permanent per-photo rejections: bad request, name collision, fingerprint mismatch.
+        XCTAssertTrue(PhoneBackupRules.companionFailureIsPermanent(code: 400, stopsAll: false))
+        XCTAssertTrue(PhoneBackupRules.companionFailureIsPermanent(code: 409, stopsAll: false))
+        XCTAssertTrue(PhoneBackupRules.companionFailureIsPermanent(code: 422, stopsAll: false))
+        // Answers that can change later keep the companion queued for another pass.
+        XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 409, stopsAll: true))
+        XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 401, stopsAll: true))
+        XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 403, stopsAll: true))
+        XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 500, stopsAll: false))
+        XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 0, stopsAll: true))
+
+        // After a permanent failure the photo leaves the missing-companion list,
+        // so the next pass skips it once its still is in the ledger, while the
+        // item keeps its failed state for the person to see.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-companion-permanent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var record = PhoneBackupRecord()
+        record.incompleteCompanions = ["phone:live"]
+        record.items["phone:live"] = .failed("A different original already uses that name.")
+        if PhoneBackupRules.companionFailureIsPermanent(code: 409, stopsAll: false) {
+            record.incompleteCompanions.remove("phone:live")
+        }
+        try PhoneBackupRecordStore.save(record, directory: dir)
+        let loaded = PhoneBackupRecordStore.load(directory: dir)
+        XCTAssertFalse(loaded.incompleteCompanions.contains("phone:live"), "a permanently rejected companion is not queued for the next pass")
+        XCTAssertEqual(loaded.items["phone:live"], .failed("A different original already uses that name."))
+
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("PhoneBackupRules.companionFailureIsPermanent(code: code, stopsAll: stopsAll)"))
+        XCTAssertTrue(backup.contains("} else if permanentCompanionFailure {\n                // The archive rejected"), "a permanent companion failure clears the missing-companion entry")
+    }
+
     /// Bugbot 4: "Back up now" tapped before pairing is kept.
     func testAManualBackupRequestWaitsForPairing() throws {
         XCTAssertFalse(PhoneBackupRules.manualRequestConsumed(paired: false))

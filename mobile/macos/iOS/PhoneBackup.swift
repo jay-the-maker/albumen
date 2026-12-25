@@ -231,6 +231,9 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             // A Live Photo whose still is stored but whose movie or .AAE is not
             // stays a candidate, so the missing companion is sent again.
             for item in candidates where held.contains(item.sha) && !record.incompleteCompanions.contains(item.photoID) {
+                // A photo whose companion the archive rejected for good keeps
+                // its failed state visible instead of being shown as backed up.
+                if case .failed = record.items[item.photoID] { continue }
                 record.items[item.photoID] = .backedUp
             }
             candidates.removeAll { held.contains($0.sha) && !record.incompleteCompanions.contains($0.photoID) }
@@ -266,6 +269,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             var stopReason: String?
             var cancelled = false
             var storedCount = 0
+            var permanentCompanionFailure = false
             if exported.count > 1 {
                 // Remember a Live Photo or edited photo until every companion is stored.
                 record.incompleteCompanions.insert(item.photoID)
@@ -282,9 +286,12 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     }
                 case .cancelled:
                     cancelled = true
-                case let .failed(reason, stopsAll):
+                case let .failed(reason, stopsAll, code):
                     itemFailure = reason
                     if stopsAll { stopReason = reason }
+                    if PhoneBackupRules.companionFailureIsPermanent(code: code, stopsAll: stopsAll) {
+                        permanentCompanionFailure = true
+                    }
                 }
                 if itemFailure != nil { break }
             }
@@ -294,6 +301,12 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 try? FileManager.default.removeItem(at: file.url)
             }
             if storedCount == exported.count {
+                record.incompleteCompanions.remove(item.photoID)
+            } else if permanentCompanionFailure {
+                // The archive rejected a file of this photo for good (a name
+                // collision, a bad request, or a fingerprint mismatch), so
+                // later passes do not export and upload it again. The item
+                // keeps its .failed(reason) state so the person still sees it.
                 record.incompleteCompanions.remove(item.photoID)
             }
             if cancelled {
@@ -369,7 +382,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     enum UploadOutcome {
         case stored(String)
         case cancelled
-        case failed(reason: String, stopsAll: Bool)
+        case failed(reason: String, stopsAll: Bool, code: Int)
     }
 
     private func check(base: String, token: String, hashes: [String]) async -> CheckOutcome {
@@ -401,7 +414,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     }
 
     private func upload(base: String, token: String, filename: String, sha: String, file: URL, capturedAt: Date?) async -> UploadOutcome {
-        guard let url = Self.endpoint(base, "/v1/originals") else { return .failed(reason: "The paired Mac's address is not valid.", stopsAll: true) }
+        guard let url = Self.endpoint(base, "/v1/originals") else { return .failed(reason: "The paired Mac's address is not valid.", stopsAll: true, code: 0) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 600
@@ -422,10 +435,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             }
             let server = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
             let stops = PhoneBackupRules.uploadStopsAll(code: code, serverError: server)
-            return .failed(reason: Self.reason(code: code, data: data), stopsAll: stops)
+            return .failed(reason: Self.reason(code: code, data: data), stopsAll: stops, code: code)
         } catch {
             if Self.isCancellation(error) { return .cancelled }
-                return .failed(reason: "\(Self.hostName()) could not be reached: \(error.localizedDescription)", stopsAll: true)
+                return .failed(reason: "\(Self.hostName()) could not be reached: \(error.localizedDescription)", stopsAll: true, code: 0)
         }
     }
 

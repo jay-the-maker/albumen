@@ -314,9 +314,18 @@ pub fn place_staged_by_capture(
     filename: &str,
     hints: &CaptureHints<'_>,
 ) -> Result<PlacedOriginal, PlaceError> {
-    let relative = match companion_folder(archive, filename) {
-        Some(folder) => format!("{folder}/{filename}"),
-        None => archive_relative(resolve_capture_day(hints).as_deref(), filename),
+    // A file that resolves to its own capture day is filed on that day. A Live
+    // Photo movie or .AAE sidecar sent with the phone's capture time resolves
+    // to its still's day, so it lands beside the still without searching.
+    let day = resolve_capture_day(hints);
+    let relative = match day.as_deref() {
+        Some(day) => archive_relative(Some(day), filename),
+        // Only a companion with no date of its own looks for its still, and
+        // only when exactly one folder holds a still with its name.
+        None => match companion_folder(archive, filename) {
+            Some(folder) => format!("{folder}/{filename}"),
+            None => archive_relative(None, filename),
+        },
     };
     place_staged(staged, archive, &relative)
 }
@@ -347,11 +356,11 @@ fn companion_still_names(filename: &str) -> Vec<String> {
 }
 
 /// The folder (`YYYY/YYYY-MM-DD` or `undated`) that already holds the still
-/// this companion belongs to, if the archive has it.
+/// this companion belongs to, if exactly one folder in the archive has it.
 ///
-/// A companion carries no capture date of its own that can be trusted to
-/// match the still: an `.AAE` has none, and a Live Photo movie can carry a
-/// different QuickTime day. Filing it beside its still keeps them together.
+/// Used only for a companion whose capture day cannot be resolved. When no
+/// folder, or more than one folder, holds a still with its name, this returns
+/// `None` rather than guessing, and the companion is filed in `undated`.
 /// Only folders directly under the archive are read; nothing is written.
 pub fn companion_folder(archive: &Path, filename: &str) -> Option<String> {
     let stills = companion_still_names(filename);
@@ -387,18 +396,22 @@ pub fn companion_folder(archive: &Path, filename: &str) -> Option<String> {
         days.sort();
         folders.extend(days.into_iter().map(|day| format!("{year}/{day}")));
     }
+    let mut matches: Vec<String> = Vec::new();
     for folder in folders {
-        for still in &stills {
+        let holds_still = stills.iter().any(|still| {
             let path = archive.join(&folder).join(still);
-            if std::fs::symlink_metadata(&path)
+            std::fs::symlink_metadata(&path)
                 .map(|m| m.is_file())
                 .unwrap_or(false)
-            {
-                return Some(folder);
-            }
+        });
+        if holds_still {
+            matches.push(folder);
         }
     }
-    None
+    match matches.len() {
+        1 => matches.pop(),
+        _ => None,
+    }
 }
 
 /// The capture time recorded inside a staged original, as YYYY-MM-DDTHH:MM:SS.
@@ -1133,7 +1146,7 @@ mod tests {
         assert_eq!(companion_folder(&archive, "IMG_0001.HEIC"), None);
         assert_eq!(companion_folder(&archive, "IMG_0002.MOV"), None);
 
-        // A movie whose own day differs still lands beside its still.
+        // A movie with no date of its own lands beside its still.
         let staged_path = root.join("movie.part");
         std::fs::write(&staged_path, b"movie").unwrap();
         let staged = StagedUpload {
@@ -1141,12 +1154,75 @@ mod tests {
             sha256: sha256_hex(&staged_path).unwrap(),
             bytes: 5,
         };
+        let placed =
+            place_staged_by_capture(&staged, &archive, "IMG_0001.MOV", &CaptureHints::default())
+                .unwrap();
+        assert_eq!(placed.relative, "2026/2026-12-20/IMG_0001.MOV");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dated_movie_keeps_its_own_day_beside_an_older_still_of_the_same_name() {
+        let root = scratch("dated-movie");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2016/2016-05-01")).unwrap();
+        std::fs::write(archive.join("2016/2016-05-01/IMG_0001.JPG"), b"older still").unwrap();
         let hints = CaptureHints {
-            device_supplied: Some("2026-12-25T09:00:00-08:00"),
+            device_supplied: Some("2026-12-25T09:59:00-08:00"),
             ..CaptureHints::default()
         };
-        let placed = place_staged_by_capture(&staged, &archive, "IMG_0001.MOV", &hints).unwrap();
-        assert_eq!(placed.relative, "2026/2026-12-20/IMG_0001.MOV");
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"ordinary video", &hints),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_undated_companion_joins_its_still_when_exactly_one_folder_holds_it() {
+        let root = scratch("undated-companion");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::create_dir_all(archive.join("undated")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.HEIC"), b"still").unwrap();
+        let none = CaptureHints::default();
+        assert_eq!(
+            place(&root, "IMG_0001.HEIC.AAE", b"adjustments", &none),
+            "2026/2026-12-25/IMG_0001.HEIC.AAE"
+        );
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &none),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_undated_companion_is_not_guessed_when_two_folders_hold_its_still() {
+        let root = scratch("ambiguous-companion");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2016/2016-05-01")).unwrap();
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::write(archive.join("2016/2016-05-01/IMG_0001.JPG"), b"older still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.JPG"), b"newer still").unwrap();
+        assert_eq!(companion_folder(&archive, "IMG_0001.MOV"), None);
+        assert_eq!(companion_folder(&archive, "IMG_0001.JPG.AAE"), None);
+        let none = CaptureHints::default();
+        assert_eq!(
+            place(&root, "IMG_0001.JPG.AAE", b"adjustments", &none),
+            "undated/IMG_0001.JPG.AAE"
+        );
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &none),
+            "undated/IMG_0001.MOV"
+        );
+
+        // undated counts as a folder too: a still there and a dated still is
+        // still two folders.
+        std::fs::create_dir_all(archive.join("undated")).unwrap();
+        std::fs::write(archive.join("undated/IMG_0002.JPG"), b"undated still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0002.JPG"), b"dated still").unwrap();
+        assert_eq!(companion_folder(&archive, "IMG_0002.MOV"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

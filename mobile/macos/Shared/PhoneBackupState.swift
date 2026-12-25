@@ -158,6 +158,23 @@ enum PhoneBackupRules {
         }
     }
 
+    /// Whether a failed upload of a Live Photo or edited photo will fail the
+    /// same way on every later pass: a bad request (400), a fingerprint
+    /// mismatch (422), or a 409 because a different original already uses
+    /// that name. Such a photo leaves the missing-companion list, so it is
+    /// not exported and uploaded again forever. Answers that stop the whole
+    /// pass (pairing, roles, no archive chosen) and server or network errors
+    /// can change later, so those companions stay queued for another pass.
+    static func companionFailureIsPermanent(code: Int, stopsAll: Bool) -> Bool {
+        if stopsAll { return false }
+        switch code {
+        case 400, 409, 422:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Whether a photo is still waiting for its turn, with or without a note
     /// such as "Waiting for Wi-Fi.".
     static func isQueued(_ state: PhoneBackupItemState?) -> Bool {
