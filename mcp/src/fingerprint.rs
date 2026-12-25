@@ -239,9 +239,7 @@ impl Index {
         let lib = crate::library_scan::library_identity(library);
         let data = crate::library_scan::library_identity(dir);
         // Windows paths separate folders with a backslash.
-        if data == lib
-            || data.starts_with(&format!("{lib}/"))
-            || data.starts_with(&format!("{lib}\\"))
+        if data == lib || data.starts_with(&format!("{lib}/")) || data.starts_with(&format!("{lib}\\"))
         {
             return Err(
                 "Albumen keeps the fingerprint index in its data folder, outside the photo folder"

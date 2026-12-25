@@ -359,9 +359,7 @@ fn refuse_inside(library: &Path, home: &Path) -> Result<(), String> {
     let lib = library_identity(library);
     let data = library_identity(home);
     // Windows paths separate folders with a backslash.
-    if data == lib
-        || data.starts_with(&format!("{lib}/"))
-        || data.starts_with(&format!("{lib}\\"))
+    if data == lib || data.starts_with(&format!("{lib}/")) || data.starts_with(&format!("{lib}\\"))
     {
         return Err("Albumen keeps people and pets in its data folder".to_string());
     }
