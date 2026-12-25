@@ -530,6 +530,8 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+type RenderedPreview = (Vec<u8>, u32, u32);
+
 /// Makes a preview with a tool the computer already has. The original is only
 /// read. Returns None when this computer has no way to decode it.
 fn render_external(
@@ -537,7 +539,7 @@ fn render_external(
     relative: &str,
     scratch: &Path,
     id: u64,
-) -> Option<Result<(Vec<u8>, u32, u32), String>> {
+) -> Option<Result<RenderedPreview, String>> {
     let ext = extension(relative);
     let out = scratch.join(format!("{id}.jpg"));
     let edge = (GRID_SHORT_EDGE * 2).to_string();
@@ -628,7 +630,7 @@ fn quicklook_video(
     let mut ok = false;
     if ran {
         if let Ok(read) = std::fs::read_dir(&dir) {
-            for item in read.flatten() {
+            if let Some(item) = read.flatten().next() {
                 let png = item.path();
                 ok = run_with_timeout(
                     Command::new(&sips)
@@ -640,7 +642,6 @@ fn quicklook_video(
                 )
                 .is_some_and(|output| output.status.success());
                 dest::remove_file_best_effort(&png);
-                break;
             }
         }
     }

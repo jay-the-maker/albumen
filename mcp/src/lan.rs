@@ -415,7 +415,7 @@ fn start_bonjour(
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        return command.spawn().ok();
+        command.spawn().ok()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1233,7 +1233,6 @@ fn previews_pack(query: &str, state: &State) -> Out {
 }
 
 /// One saved preview by photo path. A phone asks when it dropped that preview to stay under its size limit.
-
 /// A screen-resolution preview, built once on the server and kept in the data folder.
 fn previews_screen(query: &str, state: &State) -> Out {
     let relative = match query_path(query) {
