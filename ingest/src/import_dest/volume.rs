@@ -112,7 +112,7 @@ fn directory_mode_read_only(meta: &fs::Metadata) -> bool {
 }
 
 fn identity_of(path: &Path, meta: &fs::Metadata) -> VolumeIdentity {
-    let device_id = device_id(meta);
+    let device_id = device_id(path, meta);
     let (mount_point, volume_uuid) = mount_of(path);
     VolumeIdentity {
         device_id,
@@ -122,19 +122,20 @@ fn identity_of(path: &Path, meta: &fs::Metadata) -> VolumeIdentity {
 }
 
 #[cfg(unix)]
-fn device_id(meta: &fs::Metadata) -> Option<u64> {
+fn device_id(_path: &Path, meta: &fs::Metadata) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
     Some(meta.dev())
 }
 
 #[cfg(windows)]
-fn device_id(meta: &fs::Metadata) -> Option<u64> {
-    use std::os::windows::fs::MetadataExt;
-    Some(u64::from(meta.volume_serial_number()))
+fn device_id(path: &Path, _meta: &fs::Metadata) -> Option<u64> {
+    // `MetadataExt::volume_serial_number` is unstable (`windows_by_handle`),
+    // and this crate forbids unsafe code. `albumen-win` reads the same serial.
+    albumen_win::volume_serial_number(path).ok()
 }
 
 #[cfg(not(any(unix, windows)))]
-fn device_id(_meta: &fs::Metadata) -> Option<u64> {
+fn device_id(_path: &Path, _meta: &fs::Metadata) -> Option<u64> {
     None
 }
 

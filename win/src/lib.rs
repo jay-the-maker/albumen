@@ -360,3 +360,47 @@ pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
         "volume space is not available on this platform",
     ))
 }
+
+/// Volume serial number of the volume that holds `path`.
+#[cfg(windows)]
+pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut volume = vec![0u16; 32768];
+    let named = unsafe {
+        GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32)
+    };
+    if named == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut serial = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            volume.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u64::from(serial))
+}
+
+/// Volume serial number of the volume that holds `path`.
+#[cfg(not(windows))]
+pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "volume serial number is not available on this platform",
+    ))
+}
