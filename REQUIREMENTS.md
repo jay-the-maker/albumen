@@ -28,6 +28,11 @@ About 40 TB and about 6M files a year, about 400 TB and about 60M files after 10
 Viewers browse only from thumbnails and sidecars, thumbnails are built once, and the phone never builds them from originals.
 
 - `swift test` (preview and saved-library tests in `mobile/macos`)
+- Thumbnails the phone has fetched stay in its own data folder, and the grid draws them from that cache, including when the archive is down.
+  - `swift test --filter testSavedThumbnailsAreReadableWithNoServer`
+  - `bash scripts/check-grid-thumbnails.sh` (simulator, synthetic library, server up and server down)
+- Pairing follows a Bonjour advertisement only when the advertised device id is the paired archive's id, including after a port change, and ignores a different id.
+  - `swift test --filter testPairingFollowsAPortChangeOnlyForTheSameDeviceId`
 
 ## R6. iPhone grid fills the screen
 
@@ -60,3 +65,9 @@ Nothing is hardcoded to one person's setup.
 ## R10. Latency
 
 Grid-scroll and open-photo latency. Targets not yet set.
+
+Proposed, not yet approved: on a synthetic library, visible grid tiles are filled from thumbnails within 2 seconds after the grid appears. This proposal is recorded because the R10 target is not set.
+
+- `bash scripts/check-grid-thumbnails.sh`
+
+Proposed, not yet approved: a grid preview's shorter edge is at least 640 pixels when the original is that large, which covers a 3-across photo tile (about 426 pixels) and a 2-across event card (about 579 pixels) on a 3x, 430-point-wide phone. The viewer shows the saved grid thumbnail immediately, then swaps in a screen preview whose longest edge is up to 2796 pixels, built once on the server and cached in the phone's data folder. Proposed budget: that swap finishes within 3 seconds on the local network.

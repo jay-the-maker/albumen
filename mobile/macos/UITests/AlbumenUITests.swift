@@ -295,4 +295,101 @@ final class AlbumenUITests: XCTestCase {
         let second = snapshotRoles()
         XCTAssertEqual(first, second, "roles changed across a relaunch")
     }
+
+    /// Visible grid tiles should show saved thumbnails within the proposed budget.
+    func testGridThumbnailsFillFromCache() {
+        let budget = 2.0
+        app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        let tiles = app.buttons.matching(identifier: "tile")
+        XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 20), "grid tiles did not appear")
+        let started = Date()
+        var filled = 0
+        var seen = 0
+        let deadline = started.addingTimeInterval(budget + 8)
+        while Date() < deadline {
+            filled = app.descendants(matching: .any).matching(identifier: "thumb-filled").count
+            seen = filled + app.descendants(matching: .any).matching(identifier: "thumb-empty").count
+            if seen > 0 && filled == seen { break }
+            if filled >= 4 { break }
+            usleep(100_000)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        print(String(format: "GRID FILL filled=%d seen=%d elapsed=%.2fs budget=%.2fs", filled, seen, elapsed, budget))
+        snap("grid-fill")
+        XCTAssertGreaterThan(filled, 0, "no grid tile showed a thumbnail")
+        XCTAssertLessThanOrEqual(elapsed, budget, "grid thumbnails took \(elapsed) s, budget \(budget) s")
+    }
+
+    func testDayStaysOpenAfterRefresh() {
+        app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
+        app.launchEnvironment["ALBUMEN_FORCE_REFRESH_AFTER"] = "8"
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        sleep(6)
+        let tiles = app.buttons.matching(identifier: "tile")
+        XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 20), "event tiles did not appear")
+        var target = tiles.firstMatch
+        for i in 0..<tiles.count {
+            let tile = tiles.element(boundBy: i)
+            if tile.label.contains("2026-12-24") || tile.label.contains("2026-11-26") {
+                target = tile
+                if tile.label.contains("2026-12-24") { break }
+            }
+        }
+        let label = target.label
+        target.tap()
+        let back = app.buttons["Events"]
+        XCTAssertTrue(back.waitForExistence(timeout: 8), "tapping an event did not open the day")
+        snap("day-opened")
+        sleep(14)
+        snap("day-after-refresh")
+        print("DAY OPEN after tap=\(back.exists) label=\(label)")
+        XCTAssertTrue(app.buttons["Events"].exists, "the day closed after the library refresh")
+
+        let photos = app.buttons.matching(identifier: "tile")
+        if photos.firstMatch.waitForExistence(timeout: 5) {
+            photos.firstMatch.tap()
+            let close = app.buttons["Close"]
+            XCTAssertTrue(close.waitForExistence(timeout: 8), "viewer did not open")
+            sleep(10)
+            print("VIEWER OPEN after refresh=\(close.exists)")
+            XCTAssertTrue(app.buttons["Close"].exists, "the viewer closed after the library refresh")
+            snap("viewer-after-refresh")
+            app.buttons["Close"].tap()
+        }
+        if app.buttons["Events"].exists {
+            app.buttons["Events"].tap()
+        }
+        sleep(2)
+        let events = app.buttons.matching(identifier: "tile")
+        XCTAssertTrue(events.firstMatch.waitForExistence(timeout: 10), "events did not return")
+        var mac = events.firstMatch
+        var foundMac = false
+        for i in 0..<events.count {
+            let tile = events.element(boundBy: i)
+            if tile.label.contains("2026-11-26") {
+                mac = tile
+                foundMac = true
+                break
+            }
+        }
+        XCTAssertTrue(foundMac, "Mac catalog event 2026-11-26 was not on screen")
+        mac.tap()
+        XCTAssertTrue(app.buttons["Events"].waitForExistence(timeout: 8), "tapping the Mac event did not open the day")
+        sleep(8)
+        print("MAC DAY OPEN after refresh=\(app.buttons["Events"].exists)")
+        XCTAssertTrue(app.buttons["Events"].exists, "the Mac day closed after the library refresh")
+        snap("mac-day-after-refresh")
+        let macPhotos = app.buttons.matching(identifier: "tile")
+        if macPhotos.firstMatch.waitForExistence(timeout: 5) {
+            macPhotos.firstMatch.tap()
+            XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 8), "Mac viewer did not open")
+            sleep(8)
+            print("MAC VIEWER OPEN after refresh=\(app.buttons["Close"].exists)")
+            XCTAssertTrue(app.buttons["Close"].exists, "the Mac viewer closed after the library refresh")
+            snap("mac-viewer-after-refresh")
+        }
+    }
 }

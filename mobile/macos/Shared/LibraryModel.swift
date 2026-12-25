@@ -611,12 +611,12 @@ final class LibraryModel: ObservableObject {
         let previousViewer = viewer
         storeCatalog(snapshot)
         if refreshing {
-            if let previousDay, snapshot.byDay[previousDay] != nil || previousDay.hasPrefix("e") {
+            if let previousDay, dayStillShown(previousDay, arranged: arrangedEvents) {
                 openDay = previousDay
             } else {
                 openDay = nil
             }
-            if let previousViewer, snapshot.photos(on: previousViewer.day).contains(previousViewer) {
+            if let previousViewer, catalog.photos.contains(where: { $0.id == previousViewer.id }) {
                 viewer = previousViewer
             } else {
                 viewer = nil
@@ -1255,6 +1255,11 @@ final class LibraryModel: ObservableObject {
         placePins.refresh()
     }
 
+    /// Verification only: make the next library read apply the catalog again.
+    func forgetCatalogTextForVerification() {
+        latestCatalog = ""
+    }
+
     func connectMac(_ paired: PairedMac) async {
         remoteGeneration += 1
         let generation = remoteGeneration
@@ -1327,12 +1332,12 @@ final class LibraryModel: ObservableObject {
                             let previousDay = openDay
                             let previousViewer = viewer
                             storeCatalog(snapshot)
-                            if let previousDay, snapshot.byDay[previousDay] != nil || previousDay.hasPrefix("e") {
+                            if let previousDay, dayStillShown(previousDay, arranged: arrangedEvents) {
                                 openDay = previousDay
                             } else {
                                 openDay = nil
                             }
-                            if let previousViewer, snapshot.photos.contains(previousViewer) {
+                            if let previousViewer, catalog.photos.contains(where: { $0.id == previousViewer.id }) {
                                 viewer = previousViewer
                             } else {
                                 viewer = nil
@@ -1472,8 +1477,19 @@ final class LibraryModel: ObservableObject {
             linkState = .showingCache
             connectionPill = ConnectionCopy.connecting
         }
-        openDay = nil
-        viewer = nil
+        // Showing the saved library is a refresh, not a new place. Keep the day and photo the user opened.
+        let previousDay = openDay
+        let previousViewer = viewer
+        if let previousDay, dayStillShown(previousDay, arranged: arrangedEvents) || previousDay.hasPrefix("e") {
+            openDay = previousDay
+        } else {
+            openDay = nil
+        }
+        if let previousViewer, catalog.photos.contains(where: { $0.id == previousViewer.id }) {
+            viewer = previousViewer
+        } else {
+            viewer = nil
+        }
         status = MacLibraryStatus.saved(libraryName: sourceLabel, photoCount: macBase.photos.count)
         scheduleArrange()
         refreshPreviewCacheSize()
@@ -2079,11 +2095,23 @@ final class LibraryModel: ObservableObject {
             await MainActor.run {
                 guard generation == self.arrangeGeneration else { return }
                 self.arrangedEvents = events
-                if let open = self.openDay, !events.contains(where: { $0.id == open }) {
+                if let open = self.openDay, !self.dayStillShown(open, arranged: events) {
                     self.openDay = nil
                 }
             }
         }
+    }
+
+
+    /// A day stays open while it is still in the library on screen, from the Mac or this iPhone.
+    private func dayStillShown(_ open: String, arranged: [LibraryEvent]) -> Bool {
+        if arranged.contains(where: { $0.id == open || $0.day == open }) { return true }
+        if events.contains(where: { $0.id == open || $0.day == open }) { return true }
+        if catalog.events.contains(where: { $0.id == open || $0.day == open }) { return true }
+        if catalog.byDay[open] != nil { return true }
+        if catalog.photos.contains(where: { $0.day == open }) { return true }
+        if phonePhotos.contains(where: { $0.day == open }) { return true }
+        return false
     }
 
     private func scheduleSmart() {

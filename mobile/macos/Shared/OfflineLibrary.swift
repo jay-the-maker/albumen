@@ -186,7 +186,7 @@ struct SavedEventsSummary: Equatable, Sendable {
                 date: dates.date(for: row.day),
                 day: row.day,
                 fileURL: nil,
-                assetLocalID: nil,
+                assetLocalID: PhoneAssetInfo.localID(fromPhotoID: row.coverID),
                 kind: row.coverKind
             )
             return LibraryEvent(day: row.day, cover: cover, count: row.count, mixed: row.mixed)
@@ -1001,9 +1001,27 @@ enum LanDiscovery {
     /// A discovered Mac is this phone's Mac when both ids are present and equal,
     /// or when the Mac says the id this phone saved is one it used before.
     static func accept(advertisedHostID: String, savedHostID: String, legacyHostIDs: [String] = []) -> Bool {
-        guard !savedHostID.isEmpty else { return false }
-        if !advertisedHostID.isEmpty, advertisedHostID == savedHostID { return true }
-        return legacyHostIDs.contains(savedHostID)
+        // Follow a Bonjour record only when its device id is the paired archive's id.
+        // A different id, or a record with no id, is never followed, even if it lists an older id.
+        _ = legacyHostIDs
+        guard !savedHostID.isEmpty, !advertisedHostID.isEmpty else { return false }
+        return advertisedHostID == savedHostID
+    }
+
+    /// True when this address answers as the paired archive. A dead port, or a different device, returns false.
+    static func answersAsArchive(base: String, token: String, hostID: String) async -> Bool {
+        guard !hostID.isEmpty,
+              let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/v1/library")
+        else { return false }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 3
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let answered = object["host_id"] as? String
+        else { return false }
+        return answered == hostID
     }
 
     /// The ids a Mac lists under "legacy" in its Bonjour record, separated by commas.

@@ -1762,10 +1762,20 @@ struct EventGrid: View {
 struct EventTile: View {
     let event: LibraryEvent
     @ObservedObject var thumbs: ThumbnailStore
+    private var fillValue: String {
+        guard let id = event.photos.first?.id, thumbs.image(for: id) != nil else { return "empty" }
+        return "filled"
+    }
     /// Set on a phone: one measured square card, no stacked edge, so cards never overlap.
     var metrics: PhoneGridLayout.Metrics? = nil
 
     var body: some View {
+        eventBody
+            .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+    }
+
+    @ViewBuilder
+    private var eventBody: some View {
         if let metrics {
             VStack(alignment: .leading, spacing: metrics.captionGap) {
                 tileImage
@@ -1826,6 +1836,12 @@ struct EventTile: View {
                     PlatformImage.view(image)
                         .resizable()
                         .scaledToFill()
+                } else if let id = event.photos.first?.id, thumbs.isUnavailable(id) {
+                    Text("Preview not saved")
+                        .font(.caption2)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .multilineTextAlignment(.center)
+                        .padding(4)
                 }
             }
     }
@@ -1921,6 +1937,9 @@ struct PhotoGrid: View {
 struct PhotoTile: View {
     let photo: LibraryPhoto
     @ObservedObject var thumbs: ThumbnailStore
+    private var fillValue: String {
+        thumbs.image(for: photo.id) == nil ? "empty" : "filled"
+    }
     var board: BackupBoard? = nil
     var favorite = false
     var flagged = false
@@ -1930,6 +1949,11 @@ struct PhotoTile: View {
     var side: CGFloat? = nil
 
     var body: some View {
+        photoBody
+            .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+    }
+
+    private var photoBody: some View {
         VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 Group {
@@ -1949,6 +1973,15 @@ struct PhotoTile: View {
                             Image(systemName: "cube.transparent")
                                 .font(.title2)
                                 .foregroundStyle(AlbumenTheme.ink)
+                        }
+                    } else if thumbs.isUnavailable(photo.id) {
+                        ZStack {
+                            AlbumenTheme.line
+                            Text("Preview not saved")
+                                .font(.caption2)
+                                .foregroundStyle(AlbumenTheme.mute)
+                                .multilineTextAlignment(.center)
+                                .padding(4)
                         }
                     } else {
                         AlbumenTheme.line
@@ -2320,9 +2353,25 @@ struct PhotoViewer: View {
             showOriginal = false
             report = nil
             guard let current = model.viewer else { return }
+            let opened = Date()
             if MediaKind.kind(of: current) != "video", MediaKind.kind(of: current) != "model3d",
                !MediaPlayback.isVideo(name: current.name) {
                 full = await model.thumbs.fullImage(current)
+            }
+            if ProcessInfo.processInfo.environment["ALBUMEN_VIEWER_TIMING"] != nil {
+                let elapsed = Date().timeIntervalSince(opened)
+                let pixels = full.map { "\($0.width)x\($0.height)" } ?? "none"
+                let line = String(format: "VIEWER SWAP %.2fs pixels=%@\n", elapsed, pixels)
+                if let dir = PreviewStore.standard()?.directory {
+                    let url = dir.appendingPathComponent("viewer-timing.log")
+                    if let handle = try? FileHandle(forWritingTo: url) {
+                        handle.seekToEndOfFile()
+                        handle.write(Data(line.utf8))
+                        try? handle.close()
+                    } else {
+                        try? Data(line.utf8).write(to: url)
+                    }
+                }
             }
             report = await model.sidecarReport(for: current)
             if let full, let report, model.viewer?.id == current.id {
@@ -2417,6 +2466,8 @@ struct PhotoViewer: View {
             #if os(iOS)
             ZoomableImage(image: image, zoomScale: $zoom.scale)
                 .id(current.id)
+                .accessibilityIdentifier(full == nil ? "viewer-thumb" : "viewer-preview")
+                .accessibilityValue("\(image.width)x\(image.height)")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24).onEnded { drag in

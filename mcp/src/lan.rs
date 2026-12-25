@@ -195,8 +195,22 @@ impl RunningLan {
     pub fn shutdown(&mut self) {
         self.shutdown.store(true, Ordering::SeqCst);
         if let Some(mut bonjour) = self.bonjour.take() {
-            let _ = bonjour.kill();
-            let _ = bonjour.wait();
+            // Closing stdin tells the watcher shell to stop dns-sd.
+            drop(bonjour.stdin.take());
+            let started = std::time::Instant::now();
+            loop {
+                match bonjour.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if started.elapsed() < std::time::Duration::from_secs(2) => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    _ => {
+                        let _ = bonjour.kill();
+                        let _ = bonjour.wait();
+                        break;
+                    }
+                }
+            }
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -389,13 +403,19 @@ fn start_bonjour(
             args.push(format!("legacy={}", legacy_ids.join(",")));
         }
         let program = args.remove(0);
-        return std::process::Command::new(program)
+        // The shell holds dns-sd and watches this server's stdin pipe.
+        // When the server exits for any reason, including process::exit and SIGKILL,
+        // the pipe closes, the shell kills dns-sd, and no advertisement is left behind.
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap 'kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null' EXIT; \"$0\" \"$@\" >/dev/null 2>&1 & pid=$!; cat >/dev/null")
+            .arg(program)
             .args(&args)
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok();
+            .stderr(std::process::Stdio::null());
+        return command.spawn().ok();
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -788,6 +808,7 @@ fn dispatch(
         | "/v1/thumb"
         | "/v1/previews/pack"
         | "/v1/previews/blob"
+        | "/v1/previews/screen"
         | "/v1/previews/geo"
         | "/v1/media"
         | "/v1/sidecars"
@@ -853,6 +874,7 @@ fn dispatch_library(
         ("/v1/thumb", "GET") => thumb(query, state),
         ("/v1/previews/pack", "GET") => previews_pack(query, state),
         ("/v1/previews/blob", "GET") => previews_blob(query, state),
+        ("/v1/previews/screen", "GET") => previews_screen(query, state),
         ("/v1/previews/geo", "GET") => previews_geo(headers, state),
         ("/v1/media", "GET" | "HEAD") => media(query, headers, method == "HEAD", state),
         ("/v1/sidecars", "GET") => sidecars(query, state),
@@ -1203,6 +1225,19 @@ fn previews_pack(query: &str, state: &State) -> Out {
 }
 
 /// One saved preview by photo path. A phone asks when it dropped that preview to stay under its size limit.
+
+/// A screen-resolution preview, built once on the server and kept in the data folder.
+fn previews_screen(query: &str, state: &State) -> Out {
+    let relative = match query_path(query) {
+        Ok(relative) => relative,
+        Err(status) => return fail(status, "that path is not in the library"),
+    };
+    match crate::grid_previews::screen_preview(&state.library, &state.home, &relative) {
+        Ok(bytes) => plain(200, "image/jpeg", bytes),
+        Err(_) => fail(404, "no screen preview for that photo yet"),
+    }
+}
+
 fn previews_blob(query: &str, state: &State) -> Out {
     let relative = match query_path(query) {
         Ok(relative) => relative,
@@ -2534,6 +2569,7 @@ fn wants_viewer(route: &str, method: &str) -> bool {
             | ("/v1/thumb", "GET")
             | ("/v1/previews/pack", "GET")
             | ("/v1/previews/blob", "GET")
+            | ("/v1/previews/screen", "GET")
             | ("/v1/previews/geo", "GET")
             | ("/v1/media", "GET" | "HEAD")
             | ("/v1/sidecars", "GET")

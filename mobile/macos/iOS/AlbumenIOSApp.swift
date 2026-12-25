@@ -54,6 +54,8 @@ struct IOSRoot: View {
             MainStallMonitor.startIfRequested()
         }
         .task { await restoreAndWatch() }
+        .task { await openVerificationScreen() }
+        .task { await forceVerificationRefresh() }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             model.wakeReach()
             Task { await phone.refresh(force: false) }
@@ -120,6 +122,45 @@ struct IOSRoot: View {
         }
     }
 
+    /// Opens a day or the viewer only when a verification launch asks for it.
+
+    /// Verification only: reload the library once, without changing navigation.
+    private func forceVerificationRefresh() async {
+        let env = ProcessInfo.processInfo.environment
+        guard let raw = env["ALBUMEN_FORCE_REFRESH_AFTER"], let delay = Double(raw), delay > 0 else { return }
+        var count = 0
+        for _ in 0..<6 {
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let paired = model.pairedDevice ?? paired else { return }
+            model.forgetCatalogTextForVerification()
+            await model.connectMac(paired)
+            count += 1
+            if let root = try? AlbumenDataFolder.root() {
+                let marker = root.appendingPathComponent("verification-refresh.txt")
+                try? "refreshed \(count)\n".write(to: marker, atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    private func openVerificationScreen() async {
+        let env = ProcessInfo.processInfo.environment
+        guard env["ALBUMEN_OPEN_DAY"] != nil || env["ALBUMEN_OPEN_VIEWER"] != nil else { return }
+        for _ in 0..<40 {
+            if !model.photos.isEmpty { break }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if let day = env["ALBUMEN_OPEN_DAY"], !day.isEmpty {
+            model.openDay = day
+        }
+        if env["ALBUMEN_OPEN_VIEWER"] != nil {
+            let day = env["ALBUMEN_OPEN_DAY"] ?? ""
+            let choices = day.isEmpty ? model.photos : model.photos(on: day)
+            if let photo = choices.first(where: { MediaKind.kind(of: $0) != "video" }) ?? choices.first {
+                model.viewer = photo
+            }
+        }
+    }
+
     private func restoreAndWatch() async {
         await restore()
         phone.attach(model)
@@ -130,6 +171,10 @@ struct IOSRoot: View {
                 guard let saved = library.pairedDevice else { return }
                 guard LanDiscovery.accept(advertisedHostID: hostID, savedHostID: saved.hostID, legacyHostIDs: legacy) else { return }
                 guard saved.baseURL != base else { return }
+                // A stale advertisement can carry the right id and a port nobody is serving.
+                // Follow it only when that address answers as the paired archive.
+                guard await LanDiscovery.answersAsArchive(base: base, token: saved.token, hostID: saved.hostID) else { return }
+                guard let latest = library.pairedDevice, latest.baseURL != base else { return }
                 library.retarget(baseURL: base)
                 library.wakeReach()
             }
@@ -254,10 +299,10 @@ struct IOSRoot: View {
             model.status = "Reading photos…"
             let photos = Self.loadAssets()
             model.thumbs.assetThumbnail = { photo in
-                await Self.image(photo, maxPixel: 480)
+                await Self.image(photo, maxPixel: 1920, sharp: true)
             }
             model.thumbs.assetFull = { photo in
-                await Self.image(photo, maxPixel: 2400)
+                await Self.image(photo, maxPixel: 2400, sharp: true)
             }
             let label = status == .limited ? "Photos this iPhone allows Albumen to read" : "Photos on this iPhone"
             model.show(assets: photos, label: label)
@@ -297,14 +342,14 @@ struct IOSRoot: View {
     }
 
     /// A preview for the grid or the viewer. The asset is not changed.
-    private static func image(_ photo: LibraryPhoto, maxPixel: CGFloat) async -> CGImage? {
+    private static func image(_ photo: LibraryPhoto, maxPixel: CGFloat, sharp: Bool = false) async -> CGImage? {
         guard let id = photo.assetLocalID else { return nil }
         let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
         guard let asset else { return nil }
         return await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
-            options.deliveryMode = .highQualityFormat
-            options.resizeMode = .fast
+            options.deliveryMode = sharp ? .highQualityFormat : .opportunistic
+            options.resizeMode = sharp ? .exact : .fast
             options.isNetworkAccessAllowed = true
             options.isSynchronous = false
             var resumed = false
@@ -313,10 +358,21 @@ struct IOSRoot: View {
                 targetSize: CGSize(width: maxPixel, height: maxPixel),
                 contentMode: .aspectFit,
                 options: options
-            ) { image, _ in
+            ) { image, info in
                 guard !resumed else { return }
-                resumed = true
-                continuation.resume(returning: image?.cgImage)
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if sharp, degraded {
+                    return
+                }
+                if let image, let cg = image.cgImage {
+                    resumed = true
+                    continuation.resume(returning: cg)
+                    return
+                }
+                if !degraded {
+                    resumed = true
+                    continuation.resume(returning: image?.cgImage)
+                }
             }
         }
     }

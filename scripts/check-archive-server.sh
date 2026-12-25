@@ -12,7 +12,7 @@ PORT=63220
 if [[ ! -x "$APP/AlbumenMac" ]] || [[ "$ROOT/mobile/macos/Mac/AlbumenMacApp.swift" -nt "$APP/AlbumenMac" ]]; then
   xcodebuild build -project "$ROOT/mobile/macos/Albumen.xcodeproj" -scheme AlbumenMac -destination platform=macOS -derivedDataPath "$RUNS/mac-build" CODE_SIGNING_ALLOWED=NO >/dev/null 2>&1 || { echo "Mac app did not build"; exit 1; }
 fi
-if [[ ! -x "$APP/albumen-mcp" ]]; then
+if [[ -x "$RUNS/wt-cargo/debug/albumen-mcp" ]]; then
   cp "$RUNS/wt-cargo/debug/albumen-mcp" "$APP/albumen-mcp" && codesign --force --sign - "$APP/albumen-mcp" >/dev/null 2>&1
 fi
 if lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then echo "port $PORT is busy"; exit 1; fi
@@ -23,6 +23,8 @@ cleanup() {
   kill "$APP_PID" >/dev/null 2>&1 || true
   sleep 2
   for child in $(pgrep -P "$APP_PID" || true); do kill "$child" >/dev/null 2>&1 || true; done
+  sleep 1
+  for pid in $(ps -ax -o pid=,ppid=,command= | awk '$2==1 && /dns-sd -R/ && / 63220 / {print $1}'); do kill "$pid" >/dev/null 2>&1 || true; done
 }
 trap cleanup EXIT
 listening() { lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; }

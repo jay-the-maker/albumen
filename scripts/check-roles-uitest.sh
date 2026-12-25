@@ -20,8 +20,17 @@ start_synth() {
 }
 stop_synth() {
   for pid in $(lsof -nP -t -iTCP:63200 -sTCP:LISTEN || true); do kill "$pid" >/dev/null 2>&1 || true; done
+  # Wrappers stay after the server exits, because tail keeps their stdin open.
+  for pid in $(pgrep -f 'albumen/runs/synth/home.*--serve-lan' || true); do kill "$pid" >/dev/null 2>&1 || true; done
+  # dns-sd started by the synthetic server is reparented to launchd and keeps advertising.
+  for pid in $(ps -ax -o pid=,ppid=,command= | awk '$2==1 && /dns-sd -R/ && / 63200 / {print $1}'); do kill "$pid" >/dev/null 2>&1 || true; done
   sleep 1
 }
+cleanup_synth() {
+  stop_synth
+  xcrun simctl terminate "$SIM" photos.albumen.browse.ios >/dev/null 2>&1 || true
+}
+trap cleanup_synth EXIT
 run_test() {
   (cd "$MACOS/UITests" && xcodebuild test -project AlbumenUITests.xcodeproj -scheme AlbumenUITests -destination "platform=iOS Simulator,id=$SIM" -derivedDataPath "$RUNS/uitest-build" CODE_SIGNING_ALLOWED=NO -only-testing:AlbumenUITests/AlbumenUITests/testDevicesRolesStayPut) >"$LOG.$1" 2>&1
   if grep -q "TEST SUCCEEDED" "$LOG.$1"; then echo "UITest $1 passed"; grep -E "CARDS |DEVICE " "$LOG.$1" | head -6; return 0; fi

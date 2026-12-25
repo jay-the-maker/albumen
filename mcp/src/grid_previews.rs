@@ -36,8 +36,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// Longest edge of a grid preview, in pixels.
-pub const GRID_EDGE: u32 = 200;
+/// Shortest edge of a grid preview, in pixels.
+/// A 3-across tile on a 3x phone is about 426 pixels, and a 2-across event card
+/// is about 579 pixels. 640 covers both, and stays far smaller than a screen preview.
+pub const GRID_SHORT_EDGE: u32 = 640;
+/// Longest edge used only when a tool can bound the long edge but not the short one.
+pub const GRID_EDGE: u32 = GRID_SHORT_EDGE;
 /// JPEG quality of a grid preview.
 pub const GRID_QUALITY: u8 = 70;
 /// One pack stops after about this many bytes of previews.
@@ -114,6 +118,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
         )
         .map_err(|err| err.to_string())?;
+        let _ = conn.execute(
+            "ALTER TABLE grid ADD COLUMN built_short INTEGER NOT NULL DEFAULT 200",
+            [],
+        );
         Ok(Store {
             root,
             conn: Mutex::new(conn),
@@ -155,8 +163,8 @@ impl Store {
         tx.execute("DELETE FROM skipped WHERE path = ?1", params![path])
             .map_err(|err| err.to_string())?;
         tx.execute(
-            "INSERT INTO grid (path, src_mtime, hash, bytes, width, height) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![path, src_mtime, hash, jpeg.len() as i64, width as i64, height as i64],
+            "INSERT INTO grid (path, src_mtime, hash, bytes, width, height, built_short) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![path, src_mtime, hash, jpeg.len() as i64, width as i64, height as i64, GRID_SHORT_EDGE as i64],
         )
         .map_err(|err| err.to_string())?;
         tx.commit().map_err(|err| err.to_string())?;
@@ -178,15 +186,27 @@ impl Store {
         let conn = self.conn();
         let mut known = HashMap::new();
         for table in ["grid", "skipped"] {
-            let Ok(mut stmt) = conn.prepare(&format!("SELECT path, src_mtime FROM {table}"))
-            else {
+            let sql = if table == "grid" {
+                "SELECT path, src_mtime, built_short FROM grid".to_string()
+            } else {
+                format!("SELECT path, src_mtime, {GRID_SHORT_EDGE} FROM {table}")
+            };
+            let Ok(mut stmt) = conn.prepare(&sql) else {
                 continue;
             };
-            let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
-            else {
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            }) else {
                 continue;
             };
             for row in rows.flatten() {
+                if table == "grid" && row.2 < GRID_SHORT_EDGE as i64 {
+                    continue;
+                }
                 known.insert(row.0, row.1);
             }
         }
@@ -409,8 +429,21 @@ pub fn encode_grid(original: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
     encode_image(&image)
 }
 
+fn scale_short_edge(image: &DynamicImage, short: u32) -> DynamicImage {
+    let width = image.width().max(1);
+    let height = image.height().max(1);
+    let current = width.min(height);
+    if current <= short {
+        return image.clone();
+    }
+    let scale = short as f64 / current as f64;
+    let next_w = ((width as f64) * scale).round().max(1.0) as u32;
+    let next_h = ((height as f64) * scale).round().max(1.0) as u32;
+    image.resize_exact(next_w, next_h, image::imageops::FilterType::Triangle)
+}
+
 fn encode_image(image: &DynamicImage) -> Result<(Vec<u8>, u32, u32), String> {
-    let scaled = image.thumbnail(GRID_EDGE, GRID_EDGE).to_rgb8();
+    let scaled = scale_short_edge(image, GRID_SHORT_EDGE).to_rgb8();
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, GRID_QUALITY)
         .encode_image(&scaled)
@@ -434,6 +467,52 @@ fn extension(path: &str) -> String {
         .unwrap_or_default()
 }
 
+
+/// Hard limit for one external thumbnail tool. A stuck qlmanage, sips, or ffmpeg is killed.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
+    use std::process::Stdio;
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().ok()?;
+    let group = child.id();
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let output = child.wait_with_output().ok();
+                // qlmanage can exit and leave a helper behind in the same process group.
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(group as i32), libc::SIGKILL);
+                }
+                return output;
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::kill(-(group as i32), libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                return None;
+            }
+        }
+    }
+}
+
 fn find_tool(name: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
@@ -451,32 +530,34 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Option<Result<(Vec<u8>, u32, u32), String>> {
     let ext = extension(relative);
     let out = scratch.join(format!("{id}.jpg"));
-    let edge = GRID_EDGE.to_string();
+    let edge = (GRID_SHORT_EDGE * 2).to_string();
     let quality = GRID_QUALITY.to_string();
     let made = if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
         let sips = find_tool("sips")?;
-        Command::new(sips)
-            .args(["-Z", &edge, "-s", "format", "jpeg", "-s", "formatOptions", &quality])
-            .arg(file)
-            .arg("--out")
-            .arg(&out)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .is_some()
+        run_with_timeout(
+            Command::new(sips)
+                .args(["-Z", &edge, "-s", "format", "jpeg", "-s", "formatOptions", &quality])
+                .arg(file)
+                .arg("--out")
+                .arg(&out),
+            TOOL_TIMEOUT,
+        )
+        .filter(|output| output.status.success())
+        .is_some()
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let ffmpeg = find_tool("ffmpeg");
         let ffmpeg_ok = ffmpeg.is_some_and(|ffmpeg| {
-            let filter = format!("scale='if(gt(iw,ih),{GRID_EDGE},-2)':'if(gt(iw,ih),-2,{GRID_EDGE})'");
+            let filter = format!("scale='if(gt(iw,ih),-2,{GRID_SHORT_EDGE})':'if(gt(iw,ih),{GRID_SHORT_EDGE},-2)'");
             ["1", "0"].iter().any(|start| {
-                Command::new(&ffmpeg)
-                    .args(["-nostdin", "-v", "error", "-y", "-ss", start, "-i"])
-                    .arg(file)
-                    .args(["-frames:v", "1", "-vf", &filter, "-q:v", "5"])
-                    .arg(&out)
-                    .output()
-                    .ok()
-                    .is_some_and(|output| output.status.success() && out.is_file())
+                run_with_timeout(
+                    Command::new(&ffmpeg)
+                        .args(["-nostdin", "-v", "error", "-y", "-ss", start, "-i"])
+                        .arg(file)
+                        .args(["-frames:v", "1", "-vf", &filter, "-q:v", "5"])
+                        .arg(&out),
+                    TOOL_TIMEOUT,
+                )
+                .is_some_and(|output| output.status.success() && out.is_file())
             })
         });
         if ffmpeg_ok {
@@ -508,26 +589,28 @@ fn quicklook_video(file: &Path, scratch: &Path, id: u64, out: &Path, edge: &str,
     if dest::create_dir_all(&dir).is_err() {
         return false;
     }
-    let ran = Command::new(qlmanage)
-        .args(["-t", "-s", edge, "-o"])
-        .arg(&dir)
-        .arg(file)
-        .output()
-        .ok()
-        .is_some_and(|output| output.status.success());
+    let ran = run_with_timeout(
+        Command::new(qlmanage)
+            .args(["-t", "-s", edge, "-o"])
+            .arg(&dir)
+            .arg(file),
+        TOOL_TIMEOUT,
+    )
+    .is_some_and(|output| output.status.success());
     let mut ok = false;
     if ran {
         if let Ok(read) = std::fs::read_dir(&dir) {
             for item in read.flatten() {
                 let png = item.path();
-                ok = Command::new(&sips)
-                    .args(["-s", "format", "jpeg", "-s", "formatOptions", quality])
-                    .arg(&png)
-                    .arg("--out")
-                    .arg(out)
-                    .output()
-                    .ok()
-                    .is_some_and(|output| output.status.success());
+                ok = run_with_timeout(
+                    Command::new(&sips)
+                        .args(["-s", "format", "jpeg", "-s", "formatOptions", quality])
+                        .arg(&png)
+                        .arg("--out")
+                        .arg(out),
+                    TOOL_TIMEOUT,
+                )
+                .is_some_and(|output| output.status.success());
                 dest::remove_file_best_effort(&png);
                 break;
             }
@@ -748,6 +831,98 @@ pub fn run_loop(library: &Path, home: &Path, catalog: &Path, shutdown: &AtomicBo
     }
 }
 
+
+/// Longest edge of a screen preview, in pixels. An iPhone screen is up to
+/// about 2796 pixels on the long edge, so this preview stays sharp full screen.
+pub const SCREEN_EDGE: u32 = 2796;
+
+fn scale_long_edge(image: &DynamicImage, edge: u32) -> DynamicImage {
+    let width = image.width().max(1);
+    let height = image.height().max(1);
+    let current = width.max(height);
+    if current <= edge {
+        return image.clone();
+    }
+    image.thumbnail(edge, edge)
+}
+
+fn encode_screen(image: &DynamicImage) -> Result<Vec<u8>, String> {
+    let scaled = scale_long_edge(image, SCREEN_EDGE).to_rgb8();
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, 82)
+        .encode_image(&scaled)
+        .map_err(|err| err.to_string())?;
+    Ok(bytes)
+}
+
+fn screen_file(home: &Path, relative: &str) -> PathBuf {
+    let hash = content_hash(relative.as_bytes());
+    let prefix: String = hash.chars().take(2).collect();
+    home.join("previews").join("screen").join(prefix).join(format!("{hash}.jpg"))
+}
+
+/// A screen-resolution preview, built once on this computer and kept in the data folder.
+pub fn screen_preview(library: &Path, home: &Path, relative: &str) -> Result<Vec<u8>, String> {
+    let saved = screen_file(home, relative);
+    if let Ok(bytes) = std::fs::read(&saved) {
+        if !bytes.is_empty() {
+            return Ok(bytes);
+        }
+    }
+    let root = SourceRoot::open(library).map_err(|err| err.to_string())?;
+    root.refuse_inside(home)
+        .map_err(|_| "the data folder is inside the library".to_string())?;
+    let mut path = root.canonical().to_path_buf();
+    for part in relative.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err("that path is not in the library".to_string());
+        }
+        path.push(part);
+    }
+    let scratch = home.join("previews").join("tmp");
+    dest::create_dir_all(&scratch).map_err(|err| err.to_string())?;
+    let ext = extension(relative);
+    let bytes = if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe") {
+        let mut original = Vec::new();
+        root.open_read(&path)
+            .map_err(|err| err.to_string())?
+            .read_to_end(&mut original)
+            .map_err(|err| err.to_string())?;
+        let reader = ImageReader::with_format(Cursor::new(original), ImageFormat::Jpeg);
+        let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+        let orientation = decoder.orientation().ok();
+        let mut image = DynamicImage::from_decoder(decoder).map_err(|err| err.to_string())?;
+        if let Some(orientation) = orientation {
+            image.apply_orientation(orientation);
+        }
+        encode_screen(&image)?
+    } else {
+        let out = scratch.join(format!("screen-{}.jpg", std::process::id()));
+        let edge = SCREEN_EDGE.to_string();
+        let sips = find_tool("sips").ok_or_else(|| "no way to preview this kind of file here".to_string())?;
+        let ok = run_with_timeout(
+            Command::new(&sips)
+                .args(["-Z", &edge, "-s", "format", "jpeg", "-s", "formatOptions", "82"])
+                .arg(&path)
+                .arg("--out")
+                .arg(&out),
+            TOOL_TIMEOUT,
+        )
+        .is_some_and(|output| output.status.success());
+        if !ok {
+            return Err("this computer could not make a screen preview".to_string());
+        }
+        let bytes = std::fs::read(&out).map_err(|err| err.to_string())?;
+        dest::remove_file_best_effort(&out);
+        bytes
+    };
+    if let Some(parent) = saved.parent() {
+        dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    dest::write_private(&saved, &bytes).map_err(|err| err.to_string())?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,16 +952,60 @@ mod tests {
         bytes
     }
 
+
+    #[test]
+    fn a_grid_preview_is_at_least_a_three_x_tile() {
+        // 3-across photo tile on a 430 pt, 3x phone is 426 px. A 2-across event card is 579 px.
+        let (_, width, height) = encode_grid(&jpeg(4000, 3000, 40)).unwrap();
+        let short = width.min(height);
+        assert!(short >= 579, "short edge {short}");
+        assert_eq!(short, GRID_SHORT_EDGE);
+    }
+
+    #[test]
+    fn a_screen_preview_is_built_once_at_screen_resolution() {
+        let library = temp("screen-lib");
+        let home = temp("screen-home");
+        let rel = "day/photo.jpg";
+        std::fs::create_dir_all(library.join("day")).unwrap();
+        std::fs::write(library.join(rel), jpeg(4000, 3000, 20)).unwrap();
+        let started = std::time::Instant::now();
+        let first = screen_preview(&library, &home, rel).unwrap();
+        let built = started.elapsed();
+        let (width, height) = ImageReader::with_format(Cursor::new(&first), ImageFormat::Jpeg)
+            .into_dimensions()
+            .unwrap();
+        assert_eq!(width.max(height), SCREEN_EDGE);
+        let again = screen_preview(&library, &home, rel).unwrap();
+        assert_eq!(first, again);
+        let cached = std::time::Instant::now();
+        let again_fast = screen_preview(&library, &home, rel).unwrap();
+        assert_eq!(first, again_fast);
+        assert!(cached.elapsed().as_secs_f64() < 3.0, "cached screen preview took {:?}", cached.elapsed());
+        let _ = built;
+        let _ = std::fs::remove_dir_all(&library);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+
+    #[test]
+    fn an_external_tool_that_hangs_is_killed() {
+        let started = std::time::Instant::now();
+        let result = run_with_timeout(Command::new("/bin/sleep").arg("30"), Duration::from_millis(400));
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(5), "timeout took {:?}", started.elapsed());
+    }
+
     #[test]
     fn a_grid_preview_is_small_and_keeps_the_shape() {
         let (bytes, width, height) = encode_grid(&jpeg(1200, 800, 10)).unwrap();
-        assert_eq!((width, height), (200, 133));
-        assert!(bytes.len() < 20_000, "{} bytes", bytes.len());
+        assert_eq!((width, height), (960, 640));
+        assert!(bytes.len() < 400_000, "{} bytes", bytes.len());
         assert_eq!(
             ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Jpeg)
                 .into_dimensions()
                 .unwrap(),
-            (200, 133)
+            (960, 640)
         );
     }
 

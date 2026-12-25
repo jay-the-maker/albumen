@@ -2,7 +2,9 @@
 
 import CryptoKit
 import Foundation
+import ImageIO
 import Photos
+import UniformTypeIdentifiers
 
 /// Brings this iPhone's own Photos library into the library view.
 ///
@@ -45,10 +47,10 @@ final class PhoneLibrary {
             Task { @MainActor in await self?.askLedger(includeAbsent: true, minimumGap: 20) }
         }
         model.thumbs.assetThumbnail = { photo in
-            await Self.image(photo, maxPixel: 480)
+            await Self.image(photo, maxPixel: 1920, sharp: true)
         }
         model.thumbs.assetFull = { photo in
-            await Self.image(photo, maxPixel: 2400)
+            await Self.image(photo, maxPixel: 2400, sharp: true)
         }
     }
 
@@ -102,6 +104,10 @@ final class PhoneLibrary {
             fingerprints = fingerprints.filter { live.contains($0.key) }
         }
         model.setPhonePhotos(photos)
+        let upgrade = photos
+        Task.detached(priority: .utility) {
+            await Self.upgradeSmallPhoneThumbs(upgrade)
+        }
         publishStatuses()
         startHashing()
         await askLedger(includeAbsent: true, minimumGap: 20)
@@ -347,14 +353,36 @@ final class PhoneLibrary {
     }
 
     /// A preview for the grid or the viewer. The asset is not changed.
-    nonisolated static func image(_ photo: LibraryPhoto, maxPixel: CGFloat) async -> CGImage? {
+
+    /// Rewrite saved phone tiles whose shorter side is below a 3x grid tile.
+    /// Photos supplies the thumbnail at the requested size. Originals are not decoded in a loop.
+    nonisolated private static func upgradeSmallPhoneThumbs(_ photos: [LibraryPhoto]) async {
+        guard let store = PreviewStore.standard() else { return }
+        for photo in photos {
+            if Task.isCancelled { return }
+            guard photo.assetLocalID != nil else { continue }
+            guard let data = store.data(space: PreviewStore.phoneSpace, key: photo.id) else { continue }
+            if PreviewImage.pixelShort(data) >= 390 { continue }
+            guard let image = await image(photo, maxPixel: 1920, sharp: true) else { continue }
+            if min(image.width, image.height) < 390, let data = store.data(space: PreviewStore.phoneSpace, key: photo.id), PreviewImage.pixelShort(data) >= min(image.width, image.height) {
+                continue
+            }
+            let encoded = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(encoded as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else { continue }
+            CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { continue }
+            store.put(space: PreviewStore.phoneSpace, key: photo.id, data: encoded as Data)
+        }
+    }
+
+    nonisolated static func image(_ photo: LibraryPhoto, maxPixel: CGFloat, sharp: Bool = false) async -> CGImage? {
         guard let id = photo.assetLocalID,
               let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
         else { return nil }
         return await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
-            options.deliveryMode = .highQualityFormat
-            options.resizeMode = .fast
+            options.deliveryMode = sharp ? .highQualityFormat : .opportunistic
+            options.resizeMode = sharp ? .exact : .fast
             options.isNetworkAccessAllowed = true
             options.isSynchronous = false
             var resumed = false
@@ -363,10 +391,21 @@ final class PhoneLibrary {
                 targetSize: CGSize(width: maxPixel, height: maxPixel),
                 contentMode: .aspectFit,
                 options: options
-            ) { image, _ in
+            ) { image, info in
                 guard !resumed else { return }
-                resumed = true
-                continuation.resume(returning: image?.cgImage)
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                if sharp, degraded {
+                    return
+                }
+                if let image, let cg = image.cgImage {
+                    resumed = true
+                    continuation.resume(returning: cg)
+                    return
+                }
+                if !degraded {
+                    resumed = true
+                    continuation.resume(returning: image?.cgImage)
+                }
             }
         }
     }

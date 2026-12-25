@@ -161,9 +161,26 @@ final class ThumbnailStore: ObservableObject {
         return ThumbImage(image)
     }
 
+    /// Tiles whose preview is not on this device and could not be fetched.
+    @Published private(set) var unavailable: Set<String> = []
+    /// Phone thumbnails already asked for again at the sharper size during this launch.
+    nonisolated(unsafe) private static var upgradedPhoneThumbs: Set<String> = []
+
+    func isUnavailable(_ id: String) -> Bool {
+        unavailable.contains(id)
+    }
+
     func loadThumb(_ photo: LibraryPhoto) async {
         if images[photo.id] != nil { return }
         let id = photo.id
+        // Draw a preview this device already saved before any network or decode slot.
+        if let cached = await Task.detached(priority: .userInitiated, operation: {
+            Self.cachedThumb(photo)
+        }).value {
+            remember(id, cached.image)
+            unavailable.remove(id)
+            return
+        }
         let claim = await gate.claim(id)
         if claim == .duplicate {
             await gate.wait(id)
@@ -171,13 +188,26 @@ final class ThumbnailStore: ObservableObject {
         }
         await gate.enter()
         defer { Task { await gate.leave(id) } }
+        if images[id] != nil { return }
         let box: ThumbImage?
         if let url = photo.fileURL {
-            box = await Task.detached(priority: .utility) {
+            box = await Task.detached(priority: .userInitiated) {
                 Self.loadFileThumb(id: id, url: url)
             }.value
-        } else if let base = remoteBase, let token = remoteToken, photo.assetLocalID == nil {
-            box = await Task.detached(priority: .utility) {
+        } else if photo.assetLocalID != nil {
+            if let rendered = await assetThumbnail?(photo) {
+                box = ThumbImage(rendered)
+                await Task.detached(priority: .utility) {
+                    Self.savePhoneThumb(id: id, image: rendered)
+                    if min(rendered.width, rendered.height) >= 390 {
+                        Self.upgradedPhoneThumbs.insert(id)
+                    }
+                }.value
+            } else {
+                box = nil
+            }
+        } else if let base = remoteBase, let token = remoteToken {
+            box = await Task.detached(priority: .userInitiated) {
                 await Self.fetchRemoteThumb(base: base, token: token, path: id)
             }.value
         } else if let rendered = await assetThumbnail?(photo) {
@@ -187,10 +217,43 @@ final class ThumbnailStore: ObservableObject {
         }
         if let box {
             remember(id, box.image)
-        } else if remoteBase != nil, photo.fileURL == nil, photo.assetLocalID == nil {
-            if waiting.count > 3000 { waiting.removeAll() }
-            waiting.insert(id)
+            unavailable.remove(id)
+        } else {
+            if unavailable.count > 4000 { unavailable.removeAll() }
+            unavailable.insert(id)
+            if remoteBase != nil, photo.fileURL == nil, photo.assetLocalID == nil {
+                if waiting.count > 3000 { waiting.removeAll() }
+                waiting.insert(id)
+            }
         }
+    }
+
+    nonisolated private static func cachedThumb(_ photo: LibraryPhoto) -> ThumbImage? {
+        guard let store = PreviewStore.standard() else { return nil }
+        if photo.assetLocalID != nil || photo.id.hasPrefix("phone:") {
+            if let data = store.data(space: PreviewStore.phoneSpace, key: photo.id),
+               let image = PreviewImage.decode(data, maxPixel: 1280),
+               (PreviewImage.pixelShort(data) >= 390 || upgradedPhoneThumbs.contains(photo.id)) {
+                return ThumbImage(image)
+            }
+            return nil
+        }
+        if photo.fileURL != nil { return nil }
+        if let data = store.data(space: PreviewStore.photoSpace, key: photo.id),
+           let image = PreviewImage.decode(data, maxPixel: 1280) {
+            PreviewMetrics.note("shown")
+            return ThumbImage(image)
+        }
+        return nil
+    }
+
+    nonisolated private static func savePhoneThumb(id: String, image: CGImage) {
+        guard let store = PreviewStore.standard() else { return }
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data as CFMutableData, UTType.jpeg.identifier as CFString, 1, nil) else { return }
+        CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return }
+        store.put(space: PreviewStore.phoneSpace, key: id, data: data as Data)
     }
 
     func fullImage(_ photo: LibraryPhoto) async -> CGImage? {
@@ -214,13 +277,13 @@ final class ThumbnailStore: ObservableObject {
     /// stay under its size limit comes back one at a time.
     nonisolated private static func fetchRemoteThumb(base: String, token: String, path: String) async -> ThumbImage? {
         guard let store = PreviewStore.standard() else { return nil }
-        if let data = store.data(space: PreviewStore.photoSpace, key: path), let image = PreviewImage.decode(data) {
+        if let data = store.data(space: PreviewStore.photoSpace, key: path), let image = PreviewImage.decode(data, maxPixel: 1280) {
             PreviewMetrics.note("shown")
             return ThumbImage(image)
         }
         PreviewMetrics.note("waiting")
         if let data = await PreviewRefetch.data(path: path, base: base, token: token, store: store),
-           let image = PreviewImage.decode(data) {
+           let image = PreviewImage.decode(data, maxPixel: 1280) {
             return ThumbImage(image)
         }
         return nil
@@ -233,33 +296,33 @@ final class ThumbnailStore: ObservableObject {
         let found = await Task.detached(priority: .utility) { () -> [(String, ThumbImage)] in
             ids.compactMap { id in
                 guard let data = store.data(space: PreviewStore.photoSpace, key: id),
-                      let image = PreviewImage.decode(data)
+                      let image = PreviewImage.decode(data, maxPixel: 1280)
                 else { return nil }
                 return (id, ThumbImage(image))
             }
         }.value
         for (id, box) in found {
             waiting.remove(id)
+            unavailable.remove(id)
             remember(id, box.image)
         }
     }
 
+    /// The viewer shows the saved grid thumbnail first, then this screen preview.
+    /// The preview is built on the server and kept in this phone's data folder.
+    /// The phone does not open the original to make it.
     nonisolated private static func fetchRemoteFull(base: String, token: String, path: String) async -> CGImage? {
-        let cacheID = "\(ThumbnailDiskCache.fullPrefix)\(path)"
-        #if os(iOS)
-        if let cached = readPhoneCache(id: cacheID) {
-            return cached
+        guard let store = PreviewStore.standard() else { return nil }
+        if let data = store.data(space: PreviewStore.screenSpace, key: path), let image = PreviewImage.decode(data, maxPixel: 2796) {
+            return image
         }
-        #endif
-        guard let request = RemoteLibraryRequest.media(base: base, token: token, path: path),
+        guard let request = PreviewNetwork.get(base: base, token: token, path: "/v1/previews/screen", query: [("path", path)], timeout: 30),
               let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let source = CGImageSourceCreateWithData(data as CFData, nil)
+              let image = PreviewImage.decode(data, maxPixel: 2796)
         else { return nil }
-        #if os(iOS)
-        writePhoneBytes(id: cacheID, data: data)
-        #endif
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        store.put(space: PreviewStore.screenSpace, key: path, data: data)
+        return image
     }
 
     private func remember(_ id: String, _ image: CGImage) {

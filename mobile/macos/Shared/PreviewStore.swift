@@ -322,6 +322,10 @@ final class PreviewDatabase: @unchecked Sendable {
 final class PreviewStore: @unchecked Sendable {
     static let photoSpace = "g"
     static let faceSpace = "f"
+    /// Thumbnails of this iPhone's own photos, saved in Albumen's data folder after Photos supplies them.
+    static let phoneSpace = "p"
+    /// Screen-resolution previews the server built, saved in Albumen's data folder.
+    static let screenSpace = "s"
 
     let directory: URL
     private let db: PreviewDatabase
@@ -663,6 +667,24 @@ final class PreviewStore: @unchecked Sendable {
 
 /// Draws a saved preview. It only decodes bytes this phone already has.
 enum PreviewImage {
+    static func pixelEdge(_ data: Data) -> Int {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        else { return 0 }
+        let width = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        return max(width, height)
+    }
+
+    static func pixelShort(_ data: Data) -> Int {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        else { return 0 }
+        let width = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        return min(width, height)
+    }
+
     static func decode(_ data: Data, maxPixel: Int = 400) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [

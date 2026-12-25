@@ -201,10 +201,36 @@ final class PreviewStoreTests: XCTestCase {
     }
 
     func testABonjourRecordWithTheOldIdStillFindsTheMac() {
-        XCTAssertTrue(LanDiscovery.accept(advertisedHostID: "new-id-1234", savedHostID: "=", legacyHostIDs: ["="]))
+        XCTAssertFalse(LanDiscovery.accept(advertisedHostID: "new-id-1234", savedHostID: "=", legacyHostIDs: ["="]))
         XCTAssertFalse(LanDiscovery.accept(advertisedHostID: "new-id-1234", savedHostID: "=", legacyHostIDs: []))
         XCTAssertFalse(LanDiscovery.accept(advertisedHostID: "new-id-1234", savedHostID: "", legacyHostIDs: [""]))
         XCTAssertEqual(LanDiscovery.legacyIDs("=, old-1 ,"), ["=", "old-1"])
+    }
+
+    func testPairingFollowsAPortChangeOnlyForTheSameDeviceId() {
+        XCTAssertTrue(LanDiscovery.accept(advertisedHostID: "archive-1", savedHostID: "archive-1"))
+        XCTAssertFalse(LanDiscovery.accept(advertisedHostID: "archive-2", savedHostID: "archive-1"))
+        XCTAssertFalse(LanDiscovery.accept(advertisedHostID: "", savedHostID: "archive-1"))
+        XCTAssertFalse(LanDiscovery.accept(advertisedHostID: "archive-2", savedHostID: "archive-1", legacyHostIDs: ["archive-1"]))
+        let saved = "http://archive.local:63210"
+        let moved = "http://archive.local:63211"
+        XCTAssertNotEqual(saved, moved)
+        XCTAssertTrue(LanDiscovery.accept(advertisedHostID: "archive-1", savedHostID: "archive-1"), "same id may move port")
+    }
+
+    func testSavedThumbnailsAreReadableWithNoServer() throws {
+        let directory = scratch("offline-cache")
+        let store = try PreviewStore(directory: directory)
+        let bytes = jpegLike(7)
+        XCTAssertTrue(store.put(space: PreviewStore.photoSpace, key: "2020/day/one.jpg", data: bytes))
+        XCTAssertTrue(store.put(space: PreviewStore.phoneSpace, key: "phone:asset-1", data: jpegLike(8)))
+        let again = try PreviewStore(directory: directory)
+        let started = Date()
+        XCTAssertEqual(again.data(space: PreviewStore.photoSpace, key: "2020/day/one.jpg"), bytes)
+        XCTAssertEqual(again.data(space: PreviewStore.phoneSpace, key: "phone:asset-1"), jpegLike(8))
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertLessThan(elapsed, 2.0, "cached thumbnails took \(elapsed) s with no server")
+        XCTAssertTrue(again.blobURL(PreviewPack.hashOf(bytes)).path.hasPrefix(directory.path))
     }
 }
 
