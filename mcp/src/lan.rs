@@ -2826,33 +2826,6 @@ fn dispatch_devices(
     }
 }
 
-fn devices_get(state: &State) -> Out {
-    let host = crate::roles::load_profile(&state.home);
-    let library = crate::browser::simplified_path(&state.library.display().to_string());
-    let records = lock(&state.records);
-    let devices: Vec<Value> = records
-        .devices
-        .iter()
-        .map(|device| device_json(device, &library))
-        .collect();
-    json_out(
-        200,
-        json!({
-            "device": {
-                "device_id": crate::roles::local_device_id(&state.home),
-                "name": host.device_name,
-                "device_name": host.device_name,
-                "device_type": host.device_type,
-                "roles": host.roles.to_json(),
-                "archive_directory": host.archive_directory,
-                "source_directory": host.source_directory,
-                "viewer_library": library,
-            },
-            "devices": devices,
-        }),
-    )
-}
-
 fn device_json(device: &Device, library: &str) -> Value {
     json!({
         "device_id": device.id,
@@ -2869,7 +2842,73 @@ fn device_json(device: &Device, library: &str) -> Value {
     })
 }
 
-fn devices_roles_post(body: &[u8], state: &State, caller: Option<&Device>) -> Out {
+const ROLE_VERSIONS_FILE: &str = "device-role-versions.json";
+
+fn load_role_versions(home: &Path) -> serde_json::Map<String, Value> {
+    let Ok(text) = fs::read_to_string(home.join(ROLE_VERSIONS_FILE)) else {
+        return serde_json::Map::new();
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn role_version(home: &Path, id: &str) -> u64 {
+    load_role_versions(home)
+        .get(id)
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
+fn bump_role_version(home: &Path, id: &str) -> Result<u64, String> {
+    let mut versions = load_role_versions(home);
+    let next = versions.get(id).and_then(Value::as_u64).unwrap_or(0) + 1;
+    versions.insert(id.to_string(), json!(next));
+    let bytes = serde_json::to_vec_pretty(&Value::Object(versions)).map_err(|err| err.to_string())?;
+    write_private(&home.join(ROLE_VERSIONS_FILE), &bytes)?;
+    Ok(next)
+}
+
+fn devices_get(state: &State) -> Out {
+    let host = crate::roles::load_profile(&state.home);
+    let host_id = crate::roles::local_device_id(&state.home);
+    let host_known = crate::roles::local_file(&state.home).is_file();
+    let library = crate::browser::simplified_path(&state.library.display().to_string());
+    let records = lock(&state.records);
+    let devices: Vec<Value> = records
+        .devices
+        .iter()
+        .map(|device| {
+            let mut row = device_json(device, &library);
+            row["roles_version"] = json!(role_version(&state.home, &device.id));
+            row
+        })
+        .collect();
+    json_out(
+        200,
+        json!({
+            "device": {
+                "device_id": host_id,
+                "name": host.device_name,
+                "device_name": host.device_name,
+                "device_type": host.device_type,
+                "roles": host.roles.to_json(),
+                "roles_known": host_known,
+                "roles_version": role_version(&state.home, &host_id),
+                "archive_directory": host.archive_directory,
+                "source_directory": host.source_directory,
+                "viewer_library": library,
+            },
+            "devices": devices,
+        }),
+    )
+}
+
+/// Roles change only by an explicit edit addressed to one device's real id.
+/// "this", an empty id, or a missing id is refused rather than guessed, and a
+/// paired device may edit any device by its real id, including the host.
+fn devices_roles_post(body: &[u8], state: &State, _caller: Option<&Device>) -> Out {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
         Err(_) => return fail(400, "device roles need JSON"),
@@ -2884,32 +2923,44 @@ fn devices_roles_post(body: &[u8], state: &State, caller: Option<&Device>) -> Ou
     let id = value
         .get("device_id")
         .and_then(Value::as_str)
-        .unwrap_or("this");
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if id.is_empty() || id == "this" {
+        return fail(400, "a device's real id is required");
+    }
+    let base = value.get("base_version").and_then(Value::as_u64);
     let local_id = crate::roles::local_device_id(&state.home);
-    // A paired phone that sends "this" (or no id) means itself, never the Mac.
-    let mapped;
-    let id = if let Some(caller) = caller {
-        if id.is_empty() || id == "this" || id == local_id {
-            mapped = caller.id.clone();
-            mapped.as_str()
-        } else {
-            id
+    if id == local_id {
+        let current_version = role_version(&state.home, &id);
+        if let Some(base) = base {
+            if base != current_version {
+                let mut out = devices_get(state);
+                out = conflict_out(out);
+                return out;
+            }
         }
-    } else {
-        id
-    };
-    if caller.is_none() && (id.is_empty() || id == "this" || id == local_id) {
         let host = crate::roles::load_profile(&state.home);
         let profile = crate::roles::apply_profile(&host, &value);
         if let Err(err) = crate::roles::save_profile(&state.home, &profile) {
+            return fail(500, &err);
+        }
+        if let Err(err) = bump_role_version(&state.home, &id) {
             return fail(500, &err);
         }
         return devices_get(state);
     }
     let mut records = lock(&state.records);
     let Some(index) = records.devices.iter().position(|device| device.id == id) else {
-        return fail(404, "that device is not paired");
+        return fail(404, "that device is not known");
     };
+    let current_version = role_version(&state.home, &id);
+    if let Some(base) = base {
+        if base != current_version {
+            drop(records);
+            return conflict_out(devices_get(state));
+        }
+    }
     let previous = records.devices[index].clone();
     let current = crate::roles::DeviceProfile {
         roles: previous.roles,
@@ -2928,8 +2979,16 @@ fn devices_roles_post(body: &[u8], state: &State, caller: Option<&Device>) -> Ou
         records.devices[index] = previous;
         return fail(500, &err);
     }
+    if let Err(err) = bump_role_version(&state.home, &id) {
+        return fail(500, &err);
+    }
     drop(records);
     devices_get(state)
+}
+
+fn conflict_out(mut out: Out) -> Out {
+    out.status = 409;
+    out
 }
 
 fn devices_remove(body: &[u8], state: &State) -> Out {

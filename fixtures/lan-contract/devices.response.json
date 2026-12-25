@@ -11,7 +11,9 @@
     },
     "archive_directory": "ALBUMEN_ARCHIVE_PATH",
     "source_directory": null,
-    "viewer_library": "ALBUMEN_LIBRARY_PATH"
+    "viewer_library": "ALBUMEN_LIBRARY_PATH",
+    "roles_known": true,
+    "roles_version": 0
   },
   "devices": [
     {
@@ -29,7 +31,8 @@
       "source_directory": null,
       "viewer_library": "ALBUMEN_LIBRARY_PATH",
       "client_id": "phone-contract-1",
-      "last_seen": "2026-01-02T03:04:05Z"
+      "last_seen": "2026-01-02T03:04:05Z",
+      "roles_version": 0
     }
   ]
 }

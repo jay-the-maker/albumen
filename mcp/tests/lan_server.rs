@@ -197,6 +197,13 @@ fn read_reply(stream: &mut TcpStream, read_body: bool) -> Reply {
     }
 }
 
+fn host_id(fix: &Fixture) -> String {
+    get(fix.server.port, "/v1/devices", Some(&fix.server.admin_token)).json()["device"]["device_id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
 fn mint(fix: &Fixture) -> Value {
     let reply = post(
         fix.server.port,
@@ -1250,7 +1257,7 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
         &json!({
-            "device_id": "this",
+            "device_id": host_id(&fix),
             "device_name": "Studio Mac",
             "device_type": "mac",
             "archive_directory": "/archives/photos",
@@ -1283,7 +1290,7 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
         fix.server.port,
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
-        &json!({"device_id": "this", "roles": {"archive": false}}).to_string(),
+        &json!({"device_id": host_id(&fix), "roles": {"archive": false}}).to_string(),
     );
     assert_eq!(closed.status, 200, "{}", closed.text());
     let blocked = post(fix.server.port, "/v1/originals", Some(&token), "{}");
@@ -1294,7 +1301,7 @@ fn device_roles_gate_the_library_and_stay_in_the_data_folder() {
         fix.server.port,
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
-        &json!({"device_id": "this", "roles": {"archive": true}}).to_string(),
+        &json!({"device_id": host_id(&fix), "roles": {"archive": true}}).to_string(),
     );
     assert_eq!(reopened.status, 200, "{}", reopened.text());
     let quiet = post(
@@ -1338,7 +1345,7 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
         fix.server.port,
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
-        &json!({"device_id": "this", "roles": {"archive": false}}).to_string(),
+        &json!({"device_id": host_id(&fix), "roles": {"archive": false}}).to_string(),
     );
     let closed = post_original(&fix, &token, "IMG_0001.jpg", "ab", b"nope");
     assert_eq!(closed.status, 403, "{}", closed.text());
@@ -1347,7 +1354,7 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
         fix.server.port,
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
-        &json!({"device_id": "this", "roles": {"archive": true}}).to_string(),
+        &json!({"device_id": host_id(&fix), "roles": {"archive": true}}).to_string(),
     );
     post(
         fix.server.port,
@@ -1379,7 +1386,7 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
         &json!({
-            "device_id": "this",
+            "device_id": host_id(&fix),
             "roles": {"archive": true, "viewer": true, "source": false},
             "archive_directory": archive.display().to_string()
         })
@@ -1640,7 +1647,7 @@ fn pairing_the_same_phone_updates_one_row_and_a_name_can_change() {
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
         &json!({
-            "device_id": "this",
+            "device_id": host_id(&fix),
             "device_name": "Studio Mac",
             "roles": {"archive": true, "source": false, "viewer": true}
         })
@@ -2286,7 +2293,7 @@ fn originals_check_merges_the_upload_ledger_and_the_fingerprint_index() {
         "/v1/devices/roles",
         Some(&fix.server.admin_token),
         &json!({
-            "device_id": "this",
+            "device_id": host_id(&fix),
             "roles": {"archive": true, "viewer": true, "source": false},
             "archive_directory": archive.path().display().to_string()
         })
@@ -2602,55 +2609,98 @@ fn a_mac_with_a_bad_saved_id_gets_a_new_one_and_tells_phones_the_old_one() {
 }
 
 #[test]
-fn a_paired_phone_cannot_change_the_mac_roles_through_the_this_alias() {
+fn ambiguous_device_ids_are_refused_and_an_edit_lands_only_on_its_target() {
     let fix = Fixture::boot(LanOptions::testing(vec![]));
     let minted = mint(&fix);
     let paired = post(
         fix.server.port,
         "/v1/pair/claim",
         None,
-        &json!({"token": minted["token"], "device_name": "iPhone"}).to_string(),
+        &json!({"token": minted["token"], "device_name": "iPhone", "device_type": "iphone"}).to_string(),
     );
     assert_eq!(paired.status, 200, "{}", paired.text());
     let token = paired.json()["token"].as_str().unwrap().to_string();
     let device_id = paired.json()["device_id"].as_str().unwrap().to_string();
+    let mac_id = host_id(&fix);
 
     let before = get(fix.server.port, "/v1/devices", Some(&token)).json();
-    assert_eq!(before["device"]["roles"]["archive"], true);
-
     for alias in ["this", ""] {
-        let reply = post(
-            fix.server.port,
-            "/v1/devices/roles",
-            Some(&token),
-            &json!({"device_id": alias, "roles": {"archive": true, "source": false, "viewer": true}})
-                .to_string(),
-        );
-        assert_eq!(reply.status, 200, "{}", reply.text());
-        let after = reply.json();
-        assert_eq!(
-            after["device"]["roles"]["archive"], true,
-            "the Mac keeps its own archive role"
-        );
-        assert_eq!(after["device"]["roles"]["source"], false);
-        let phone = after["devices"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["device_id"] == device_id.as_str())
-            .unwrap()
-            .clone();
-        assert_eq!(phone["roles"]["archive"], true, "the alias means the phone itself");
-        assert_eq!(phone["roles"]["source"], false);
+        for caller in [token.as_str(), fix.server.admin_token.as_str()] {
+            let reply = post(
+                fix.server.port,
+                "/v1/devices/roles",
+                Some(caller),
+                &json!({"device_id": alias, "roles": {"archive": true, "source": false, "viewer": true}})
+                    .to_string(),
+            );
+            assert_eq!(reply.status, 400, "{}", reply.text());
+        }
     }
-
-    // The Mac's own admin call still uses "this" for the Mac.
-    let admin = post(
+    let missing = post(
         fix.server.port,
         "/v1/devices/roles",
-        Some(&fix.server.admin_token),
-        &json!({"device_id": "this", "roles": {"archive": false}}).to_string(),
+        Some(&token),
+        &json!({"roles": {"source": false}}).to_string(),
     );
-    assert_eq!(admin.status, 200, "{}", admin.text());
-    assert_eq!(admin.json()["device"]["roles"]["archive"], false);
+    assert_eq!(missing.status, 400, "{}", missing.text());
+    let unknown = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": "no-such-device", "roles": {"source": false}}).to_string(),
+    );
+    assert_eq!(unknown.status, 404, "{}", unknown.text());
+    let after_refusals = get(fix.server.port, "/v1/devices", Some(&token)).json();
+    assert_eq!(after_refusals["device"]["roles"], before["device"]["roles"]);
+    assert_eq!(after_refusals["devices"], before["devices"]);
+
+    // The phone edits the Mac by the Mac's real id: only the Mac changes.
+    let phone_before = before["devices"][0].clone();
+    let edit_mac = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": mac_id, "roles": {"archive": true, "source": true, "viewer": true}})
+            .to_string(),
+    );
+    assert_eq!(edit_mac.status, 200, "{}", edit_mac.text());
+    let edited = edit_mac.json();
+    assert_eq!(edited["device"]["roles"]["source"], true);
+    assert_eq!(edited["devices"][0]["roles"], phone_before["roles"]);
+    assert_eq!(edited["devices"][0]["device_name"], phone_before["device_name"]);
+    assert_eq!(edited["devices"][0]["device_type"], phone_before["device_type"]);
+
+    // The phone edits itself: only the phone changes.
+    let mac_roles = edited["device"]["roles"].clone();
+    let edit_phone = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "roles": {"archive": false, "source": true, "viewer": true}})
+            .to_string(),
+    );
+    assert_eq!(edit_phone.status, 200, "{}", edit_phone.text());
+    assert_eq!(edit_phone.json()["device"]["roles"], mac_roles);
+    assert_eq!(edit_phone.json()["devices"][0]["roles"]["source"], true);
+
+    // A stale queued edit loses to the newer one and is reported as a conflict.
+    let version = edit_phone.json()["devices"][0]["roles_version"].as_u64().unwrap();
+    let newer = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "base_version": version, "roles": {"viewer": false}}).to_string(),
+    );
+    assert_eq!(newer.status, 200, "{}", newer.text());
+    let stale = post(
+        fix.server.port,
+        "/v1/devices/roles",
+        Some(&token),
+        &json!({"device_id": device_id, "base_version": version, "roles": {"viewer": true, "source": false}})
+            .to_string(),
+    );
+    assert_eq!(stale.status, 409, "{}", stale.text());
+    let kept = get(fix.server.port, "/v1/devices", Some(&token)).json();
+    assert_eq!(kept["devices"][0]["roles"]["viewer"], false);
+    assert_eq!(kept["devices"][0]["roles"]["source"], true);
 }

@@ -3864,11 +3864,13 @@ struct PreviewSettingsSection: View {
 struct DeviceRoleToggles: View {
     @Binding var roles: DeviceRoles
     var changed: (DeviceRoles) -> Void
+    /// Shown under Source when this device sends to a named archive.
+    var sourceDetail: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             row(DeviceRoles.archiveTitle, DeviceRoles.archiveDetail, \.archive)
-            row(DeviceRoles.sourceTitle, DeviceRoles.sourceDetail, \.source)
+            row(DeviceRoles.sourceTitle, sourceDetail ?? DeviceRoles.sourceDetail, \.source)
             row(DeviceRoles.viewerTitle, DeviceRoles.viewerDetail, \.viewer)
         }
     }
@@ -4033,6 +4035,9 @@ struct DevicesRolesSheet: View {
     /// This phone's own card, read from device-roles.json before any network call.
     @State private var ownPhone: DeviceProfile?
     @State private var macAnswered = false
+    /// The paired Mac's card while it is away, from the cache or the pairing record.
+    @State private var offlineMac: DeviceProfile?
+    @State private var offlineMacFromCache = false
     @State private var syncNote: String?
     @State private var archiveFree: Int64?
 
@@ -4056,6 +4061,10 @@ struct DevicesRolesSheet: View {
             } else {
                 start = DeviceRoleStore.loadProfile(directory: directory, fallback: .macLibrary)
                 start.isLocal = true
+                if !DeviceRoleTarget.isReal(start.id),
+                   let saved = try? String(contentsOf: directory.appendingPathComponent("device-id"), encoding: .utf8) {
+                    start.id = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
         } else if let paired = model.pairedDevice {
             start.id = paired.deviceID
@@ -4063,6 +4072,15 @@ struct DevicesRolesSheet: View {
         }
         _host = State(initialValue: start)
         _ownPhone = State(initialValue: own)
+        if let paired = model.pairedDevice {
+            let directory = try? AlbumenDataFolder.root()
+            _offlineMac = State(initialValue: PairedMacCache.offlineCard(
+                directory: directory,
+                hostID: paired.hostID,
+                libraryName: paired.libraryName
+            ))
+            _offlineMacFromCache = State(initialValue: directory.flatMap { PairedMacCache.load(directory: $0) } != nil)
+        }
     }
     @State private var paired: [DeviceProfile] = []
     @State private var backedUp = false
@@ -4091,22 +4109,63 @@ struct DevicesRolesSheet: View {
         .task { await reload() }
     }
 
+    /// The Mac card, online or, when the Mac is away, from its last known entry.
+    private var macCardIsArchive: Bool {
+        if macAnswered { return host.roles.archive }
+        return offlineMac?.roles.archive ?? false
+    }
+
+    /// Name of the device that keeps the archive, for the Source row.
+    private var archiveDeviceName: String? {
+        if let own = ownPhone, own.roles.archive { return own.deviceName }
+        if macAnswered, host.roles.archive { return host.deviceName }
+        if !macAnswered, let away = offlineMac, away.roles.archive { return away.deviceName }
+        if let other = paired.first(where: { $0.roles.archive && $0.id != ownPhone?.id }) { return other.deviceName }
+        return nil
+    }
+
+    private func phoneCard(_ own: DeviceProfile) -> some View {
+        deviceCard(profile: own, local: true, archiveName: archiveDeviceName) { updated in
+            ownPhone?.roles = updated
+            if var changed = ownPhone {
+                changed.roles = updated
+                Task { await save(changed) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var macCard: some View {
+        if macAnswered {
+            deviceCard(profile: host, local: false, archiveBadge: host.roles.archive) { updated in
+                host.roles = updated
+                Task { await save(host) }
+            }
+        } else if let away = offlineMac {
+            deviceCard(profile: away, local: false, archiveBadge: away.roles.archive) { updated in
+                var edited = away
+                edited.roles = updated
+                offlineMac = edited
+                Task { await save(edited) }
+            }
+            Text(offlineMacFromCache ? PairedMacCache.offlineNote : PairedMacCache.pairingNote)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("mac-offline-note")
+        }
+    }
+
     private var directoryList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 if let own = ownPhone {
-                    deviceCard(profile: own, local: true) { updated in
-                        ownPhone?.roles = updated
-                        if var changed = ownPhone {
-                            changed.roles = updated
-                            Task { await save(changed) }
-                        }
-                    }
-                    if macAnswered {
-                        deviceCard(profile: host, local: false) { updated in
-                            host.roles = updated
-                            Task { await save(host) }
-                        }
+                    if macCardIsArchive {
+                        macCard
+                        phoneCard(own)
+                    } else {
+                        phoneCard(own)
+                        macCard
                     }
                 } else {
                     deviceCard(profile: host, local: model.pairedDevice == nil) { updated in
@@ -4182,11 +4241,15 @@ struct DevicesRolesSheet: View {
     private func deviceCard(
         profile: DeviceProfile,
         local: Bool,
+        readOnly: Bool = false,
+        archiveBadge: Bool = false,
+        archiveName: String? = nil,
         changed: @escaping (DeviceRoles) -> Void
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 TextField("Name", text: nameDraft(profile))
+                    .disabled(readOnly)
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
                     .textFieldStyle(.plain)
@@ -4198,7 +4261,16 @@ struct DevicesRolesSheet: View {
                     .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
                     .foregroundStyle(AlbumenTheme.ink)
                 Spacer(minLength: 12)
-                if !profile.isLocal {
+                if archiveBadge {
+                    Text("Archive")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AlbumenTheme.select.opacity(0.25), in: Capsule())
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .accessibilityIdentifier("archive-badge")
+                }
+                if !profile.isLocal && !readOnly {
                     Button("Remove") {
                         Task { await remove(profile.id) }
                     }
@@ -4210,7 +4282,12 @@ struct DevicesRolesSheet: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(AlbumenTheme.mute)
             }
-            DeviceRoleToggles(roles: binding(profile, changed: changed)) { _ in }
+            DeviceRoleToggles(
+                roles: binding(profile, changed: changed),
+                changed: { _ in },
+                sourceDetail: sourceRowDetail(profile)
+            )
+                .disabled(readOnly)
             if profile.roles.archive {
                 directoryRow(
                     title: "Archive directory",
@@ -4235,9 +4312,7 @@ struct DevicesRolesSheet: View {
                 directoryRow(
                     title: "Source",
                     value: sourceValue(profile),
-                    hint: profile.deviceType == "iphone" || profile.deviceType == "ipad"
-                        ? "New photos and videos come from the Photos library."
-                        : "Choose the folder that holds new photos and videos.",
+                    hint: sourceHint(profile),
                     choose: sourceChooser(local: local, type: profile.deviceType)
                 )
             }
@@ -4281,6 +4356,23 @@ struct DevicesRolesSheet: View {
         return nil
     }
 
+    /// The Source toggle's own line names the archive this device sends to.
+    private func sourceRowDetail(_ profile: DeviceProfile) -> String? {
+        guard profile.roles.source, !profile.roles.archive,
+              let archiveName = archiveDeviceName, !archiveName.isEmpty
+        else { return nil }
+        return "Sends to \(archiveName)"
+    }
+
+    private func sourceHint(_ profile: DeviceProfile) -> String {
+        let from = profile.deviceType == "iphone" || profile.deviceType == "ipad"
+            ? "New photos and videos come from the Photos library."
+            : "Choose the folder that holds new photos and videos."
+        guard profile.roles.source, !profile.roles.archive, let archiveName = archiveDeviceName, !archiveName.isEmpty
+        else { return from }
+        return "Sends to \(archiveName). \(from)"
+    }
+
     private func sourceValue(_ profile: DeviceProfile) -> String {
         if let path = profile.sourceDirectory, !path.isEmpty {
             return path
@@ -4320,10 +4412,10 @@ struct DevicesRolesSheet: View {
     private func binding(_ profile: DeviceProfile, changed: @escaping (DeviceRoles) -> Void) -> Binding<DeviceRoles> {
         Binding(
             get: {
-                if let own = ownPhone, profile.isLocal {
+                if let own = ownPhone, own.id == profile.id {
                     return own.roles
                 }
-                if profile.isLocal {
+                if host.id == profile.id {
                     return host.roles
                 }
                 return paired.first { $0.id == profile.id }?.roles ?? profile.roles
@@ -4358,9 +4450,14 @@ struct DevicesRolesSheet: View {
 
     private func reload() async {
         if let paired = model.pairedDevice, let directory = try? AlbumenDataFolder.root() {
-            var own = PhoneDeviceCard.ownProfile(directory: directory, deviceID: paired.deviceID)
-            if let shown = ownPhone, shown.roles.archive { own.archiveDirectory = shown.archiveDirectory }
-            ownPhone = own
+            // Until the server answers, show the last record it returned for this phone.
+            if var cached = PairedPhoneCache.load(directory: directory), cached.id == paired.deviceID {
+                if let shown = ownPhone, shown.roles.archive { cached.archiveDirectory = shown.archiveDirectory }
+                ownPhone = cached
+            } else if var own = ownPhone {
+                own.rolesKnown = false
+                ownPhone = own
+            }
             refreshPhoneArchive()
         }
         if model.pairedDevice == nil {
@@ -4375,6 +4472,10 @@ struct DevicesRolesSheet: View {
             if model.pairedDevice == nil {
                 host = stored
                 host.isLocal = true
+                if !DeviceRoleTarget.isReal(host.id),
+                   let saved = try? String(contentsOf: directory.appendingPathComponent("device-id"), encoding: .utf8) {
+                    host.id = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
                 if host.deviceName.isEmpty {
                     host.deviceName = DeviceIdentity.machineName
                 }
@@ -4391,16 +4492,21 @@ struct DevicesRolesSheet: View {
         paired = directory.paired
         if let pairedDevice = model.pairedDevice {
             macAnswered = true
-            let remote = directory.paired.first { $0.id == pairedDevice.deviceID }
-            if let own = ownPhone {
-                ownPhone = PhoneDeviceCard.merge(local: own, remote: remote)
+            if let folder = try? AlbumenDataFolder.root() {
+                try? PairedMacCache.save(directory.host, directory: folder)
+                offlineMac = directory.host
+                offlineMacFromCache = true
+            }
+            if let remote = directory.paired.first(where: { $0.id == pairedDevice.deviceID }) {
+                ownPhone = remote
+                if let folder = try? AlbumenDataFolder.root() {
+                    try? PairedPhoneCache.save(remote, directory: folder)
+                }
+            } else if var own = ownPhone {
+                own.rolesKnown = false
+                ownPhone = own
             }
             await syncPendingRoles()
-        }
-        if model.pairedDevice == nil && host.deviceName.isEmpty {
-            host.deviceName = DeviceIdentity.machineName
-            host.deviceType = "mac"
-            await save(host)
         }
     }
 
@@ -4415,7 +4521,7 @@ struct DevicesRolesSheet: View {
         let name = (nameDrafts[profile.id] ?? profile.deviceName)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        if ownPhone != nil, profile.isLocal {
+        if let own = ownPhone, own.id == profile.id {
             ownPhone?.deviceName = name
             if let own = ownPhone {
                 Task { await save(own) }
@@ -4442,71 +4548,70 @@ struct DevicesRolesSheet: View {
         await reload()
     }
 
+    /// Apply one explicit toggle to the device whose card was toggled.
+    /// The write is addressed by that device's real id and carries the version
+    /// the card was showing, so a stale edit cannot overwrite a newer one.
     private func save(_ profile: DeviceProfile) async {
         var profile = profile
-        let pairedPhone = model.pairedDevice
-        let ownID = pairedPhone?.deviceID ?? host.id
-        let isOwn = profile.isLocal || profile.id == ownID || (pairedPhone != nil && profile.id == "this")
-        if pairedPhone != nil, isOwn {
-            profile.id = ownID
-            profile.isLocal = true
+        guard DeviceRoleTarget.isReal(profile.id) else {
+            directoryError = "This device has no stable id yet, so its roles were not changed."
+            return
         }
-        var savedHere = false
+        let pairedPhone = model.pairedDevice
+        let isOwnPhone = pairedPhone != nil && profile.id == pairedPhone?.deviceID
         let directory = try? AlbumenDataFolder.root()
-        if isOwn, let directory {
-            if pairedPhone != nil, profile.roles.archive {
-                do {
-                    profile.archiveDirectory = try PhoneDeviceCard.prepareArchive(in: directory).path
-                } catch {
-                    directoryError = "Albumen could not create its archive folder on this iPhone."
-                    return
-                }
-            }
+        if isOwnPhone, profile.roles.archive, let directory {
             do {
-                try DeviceRoleStore.saveProfile(profile, directory: directory)
-                savedHere = true
-                directoryError = nil
+                profile.archiveDirectory = try PhoneDeviceCard.prepareArchive(in: directory).path
             } catch {
-                directoryError = "Albumen could not save these roles in its data folder."
+                directoryError = "Albumen could not create its archive folder on this iPhone."
                 return
             }
-            if pairedPhone != nil {
-                ownPhone = profile
-                refreshPhoneArchive()
-            }
         }
-        var outgoing = profile
-        if pairedPhone != nil, isOwn {
-            outgoing.id = ownID
-            // The phone's archive folder is inside its own container; the Mac
-            // does not need that path.
-            outgoing.archiveDirectory = nil
-        }
-        func keepForLater() {
-            guard savedHere, pairedPhone != nil, isOwn, let directory else {
+        func queueEdit() {
+            guard let directory else {
                 directoryError = "Your Mac could not be reached to save these roles."
                 return
             }
-            try? PhoneDeviceCard.markPending(profile, directory: directory)
-            syncNote = "Saved on this iPhone. It will sync when your Mac is available."
+            let edit = PendingRoleEdit(
+                targetID: profile.id,
+                baseVersion: profile.rolesVersion,
+                roles: profile.roles,
+                deviceName: profile.deviceName,
+                deviceType: profile.deviceType
+            )
+            try? PendingRoleEdits.enqueue(edit, directory: directory)
+            syncNote = "Saved on this device. It will sync when your Mac is available."
         }
         guard let (base, token) = credentials(),
               let request = RemoteLibraryRequest.updateDevice(
                 base: base,
                 token: token,
-                profile: outgoing
+                profile: profile,
+                baseVersion: profile.rolesVersion
               )
         else {
-            if pairedPhone != nil { keepForLater() }
+            if pairedPhone != nil { queueEdit() }
             return
         }
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  let answer = DeviceDirectory.parse(data)
-            else {
-                if savedHere, pairedPhone != nil, isOwn {
-                    keepForLater()
+            guard let http = response as? HTTPURLResponse else {
+                if pairedPhone != nil { queueEdit() }
+                return
+            }
+            if http.statusCode == 409 {
+                directoryError = "These roles were changed on another device. The newer roles are shown."
+                if let answer = DeviceDirectory.parse(data) {
+                    applyDirectory(answer)
+                } else {
+                    await reload()
+                }
+                return
+            }
+            guard http.statusCode == 200, let answer = DeviceDirectory.parse(data) else {
+                if pairedPhone != nil, http.statusCode >= 500 {
+                    queueEdit()
                 } else {
                     directoryError = Self.note(from: data)
                 }
@@ -4514,47 +4619,105 @@ struct DevicesRolesSheet: View {
             }
             directoryError = nil
             syncNote = nil
-            host = answer.host
-            paired = answer.paired
-            if let pairedPhone {
-                macAnswered = true
-                if isOwn, let directory {
-                    PhoneDeviceCard.clearPending(directory: directory)
+            applyDirectory(answer)
+            if isOwnPhone, let directory {
+                var own = profile
+                if let remote = answer.paired.first(where: { $0.id == profile.id }) {
+                    own = remote
                 }
-                if let own = ownPhone {
-                    ownPhone = PhoneDeviceCard.merge(
-                        local: own,
-                        remote: answer.paired.first { $0.id == pairedPhone.deviceID }
-                    )
-                    refreshPhoneArchive()
-                }
+                try? DeviceRoleStore.saveProfile(own, directory: directory)
             }
-            if model.pairedDevice != nil, profile.id == ownID {
+            if isOwnPhone {
                 model.viewingPaused = !profile.roles.viewer
                 if !profile.roles.viewer {
                     model.status = RoleGate.viewerOff
                 }
             }
         } catch {
-            keepForLater()
+            if pairedPhone != nil {
+                queueEdit()
+            } else {
+                directoryError = "These roles could not be saved."
+            }
         }
     }
 
-    /// Send a roles change that was saved here while the Mac was away.
+    /// Show exactly the records the server returned.
+    private func applyDirectory(_ answer: DeviceDirectory) {
+        host = answer.host
+        paired = answer.paired
+        guard let pairedDevice = model.pairedDevice else { return }
+        macAnswered = true
+        if let folder = try? AlbumenDataFolder.root() {
+            try? PairedMacCache.save(answer.host, directory: folder)
+        }
+        offlineMac = answer.host
+        offlineMacFromCache = true
+        if let remote = answer.paired.first(where: { $0.id == pairedDevice.deviceID }) {
+            ownPhone = remote
+            if let folder = try? AlbumenDataFolder.root() {
+                try? PairedPhoneCache.save(remote, directory: folder)
+            }
+        } else if var own = ownPhone {
+            own.rolesKnown = false
+            ownPhone = own
+        }
+        refreshPhoneArchive()
+    }
+
+    /// Send edits queued while the Mac was away, each to its own target id
+    /// with the version it was based on. A conflict is shown, not resolved.
     private func syncPendingRoles() async {
-        guard let pairedPhone = model.pairedDevice,
+        guard model.pairedDevice != nil,
               let directory = try? AlbumenDataFolder.root(),
-              var pending = PhoneDeviceCard.pending(directory: directory),
               let (base, token) = credentials()
         else { return }
-        pending.id = pairedPhone.deviceID
-        pending.archiveDirectory = nil
-        guard let request = RemoteLibraryRequest.updateDevice(base: base, token: token, profile: pending) else { return }
-        guard let (_, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200
-        else { return }
-        PhoneDeviceCard.clearPending(directory: directory)
-        syncNote = nil
+        var remaining: [PendingRoleEdit] = []
+        var conflict = false
+        for edit in PendingRoleEdits.load(directory: directory) {
+            guard DeviceRoleTarget.isReal(edit.targetID) else { continue }
+            let profile = DeviceProfile(
+                id: edit.targetID,
+                deviceName: edit.deviceName,
+                deviceType: edit.deviceType,
+                roles: edit.roles,
+                archiveDirectory: nil,
+                sourceDirectory: nil,
+                viewerLibrary: nil
+            )
+            guard let request = RemoteLibraryRequest.updateDevice(
+                base: base,
+                token: token,
+                profile: profile,
+                includeIdentity: false,
+                baseVersion: edit.baseVersion
+            ) else {
+                remaining.append(edit)
+                continue
+            }
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse
+            else {
+                remaining.append(edit)
+                continue
+            }
+            if http.statusCode == 409 {
+                conflict = true
+                if let answer = DeviceDirectory.parse(data) { applyDirectory(answer) }
+                continue
+            }
+            if http.statusCode != 200 {
+                remaining.append(edit)
+            } else if let answer = DeviceDirectory.parse(data) {
+                applyDirectory(answer)
+            }
+        }
+        try? PendingRoleEdits.save(remaining, directory: directory)
+        if conflict {
+            syncNote = "A roles change made while away was not applied, because that device was changed since."
+        } else if remaining.isEmpty {
+            syncNote = nil
+        }
     }
 
     private static func note(from data: Data) -> String {

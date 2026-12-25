@@ -210,6 +210,17 @@ final class AlbumenUITests: XCTestCase {
         snap("60-devices-roles")
         XCTAssertTrue(app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8), "Devices & Roles missing")
         XCTAssertFalse(app.staticTexts["ID this"].exists, "the sentinel id is shown")
+        XCTAssertTrue(app.staticTexts["Mac"].waitForExistence(timeout: 8), "the Mac card is missing")
+        let macLabel = app.staticTexts["Mac"].firstMatch
+        let phoneLabel = app.staticTexts["iPhone"].firstMatch
+        if macLabel.exists && phoneLabel.exists {
+            print("ORDER macY=\(macLabel.frame.minY) phoneY=\(phoneLabel.frame.minY)")
+        }
+        print("ARCHIVE BADGE \(app.staticTexts["archive-badge"].exists)")
+        let sends = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Sends to '"))
+        print("SENDS TO count \(sends.count) \(sends.count > 0 ? sends.element(boundBy: 0).label : "")")
+        let offlineNote = app.staticTexts["mac-offline-note"]
+        print("OFFLINE NOTE \(offlineNote.exists ? offlineNote.label : "none")")
         let ids = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'ID '"))
         for i in 0..<ids.count { print("DEVICE ID ROW " + ids.element(boundBy: i).label) }
         let archive = app.switches.element(boundBy: 0)
@@ -225,5 +236,63 @@ final class AlbumenUITests: XCTestCase {
             XCTFail("no Archive location toggle")
         }
         for t in app.staticTexts.allElementsBoundByIndex.prefix(40) { print("TEXT " + t.label) }
+    }
+
+    /// Devices & Roles lists each synthetic device once, with that device's own roles,
+    /// and a relaunch leaves them as they were.
+    /// The synthetic fixture: the Mac (shown id 0001) is archive on, source off, viewer on;
+    /// the phone (shown id 415212be) is archive off, source off, viewer on.
+    func testDevicesRolesStayPut() {
+        let expected: [(String, [String])] = [("ID 0001", ["1", "0", "1"]), ("ID 415212be", ["0", "0", "1"])]
+        func snapshotRoles() -> [String: [String]] {
+            launch()
+            step("devices sheet") {
+                openMore("Devices")
+                sleep(3)
+            }
+            if !app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8) {
+                step("devices sheet again") {
+                    openMore("Devices")
+                    sleep(3)
+                }
+            }
+            XCTAssertTrue(app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8), "Devices & Roles missing")
+            // Each switch is reported twice by accessibility (two widths, same place).
+            // Count each place once.
+            var places: [CGFloat: String] = [:]
+            for i in 0..<app.switches.count {
+                let sw = app.switches.element(boundBy: i)
+                let y = (sw.frame.minY * 2).rounded() / 2
+                if places[y] == nil { places[y] = "\(sw.value ?? "")" }
+            }
+            let switchRows = places.keys.sorted().map { ($0, places[$0]!) }
+            let ids = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'ID '"))
+            var cards: [(String, CGFloat)] = []
+            for i in 0..<ids.count {
+                let row = ids.element(boundBy: i)
+                if !cards.contains(where: { $0.0 == row.label && abs($0.1 - row.frame.minY) < 1 }) {
+                    cards.append((row.label, row.frame.minY))
+                }
+            }
+            cards.sort { $0.1 < $1.1 }
+            print("CARDS " + cards.map { $0.0 }.joined(separator: ", ") + " SWITCHES " + switchRows.map { $0.1 }.joined(separator: ","))
+            XCTAssertEqual(cards.count, expected.count, "expected one card per device, saw \(cards.map { $0.0 })")
+            XCTAssertEqual(Set(cards.map { $0.0 }).count, cards.count, "a device card is duplicated")
+            XCTAssertEqual(switchRows.count, expected.count * 3, "expected three role switches per device")
+            var result: [String: [String]] = [:]
+            for (index, card) in cards.enumerated() {
+                let nextY = index + 1 < cards.count ? cards[index + 1].1 : CGFloat.greatestFiniteMagnitude
+                let mine = switchRows.filter { $0.0 > card.1 && $0.0 < nextY }.map { $0.1 }
+                result[card.0] = mine
+                print("DEVICE \(card.0) roles \(mine.joined(separator: ","))")
+            }
+            for (id, roles) in expected {
+                XCTAssertEqual(result[id], roles, "\(id) roles")
+            }
+            return result
+        }
+        let first = snapshotRoles()
+        let second = snapshotRoles()
+        XCTAssertEqual(first, second, "roles changed across a relaunch")
     }
 }

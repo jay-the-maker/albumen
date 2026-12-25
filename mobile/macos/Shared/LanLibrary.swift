@@ -634,7 +634,7 @@ enum RemoteLibraryRequest {
         )
     }
 
-    static func updateDevice(base: String, token: String, profile: DeviceProfile, includeIdentity: Bool = true) -> URLRequest? {
+    static func updateDevice(base: String, token: String, profile: DeviceProfile, includeIdentity: Bool = true, baseVersion: Int? = nil) -> URLRequest? {
         guard let url = endpoint(base: base, path: "/v1/devices/roles") else { return nil }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -645,6 +645,9 @@ enum RemoteLibraryRequest {
             "device_id": profile.id,
             "roles": profile.roles.object,
         ]
+        if let baseVersion {
+            body["base_version"] = baseVersion
+        }
         if includeIdentity {
             body["device_name"] = profile.deviceName
             body["device_type"] = profile.deviceType

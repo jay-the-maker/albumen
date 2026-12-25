@@ -3006,21 +3006,47 @@ extension LibraryModel {
     func syncPendingDeviceRoles() {
         #if !os(macOS)
         guard let paired = pairedDevice,
-              let directory = try? AlbumenDataFolder.root(),
-              var pending = PhoneDeviceCard.pending(directory: directory)
+              let directory = try? AlbumenDataFolder.root()
         else { return }
-        pending.id = paired.deviceID
-        pending.archiveDirectory = nil
-        guard let request = RemoteLibraryRequest.updateDevice(
-            base: paired.baseURL,
-            token: paired.token,
-            profile: pending
-        ) else { return }
+        let edits = PendingRoleEdits.load(directory: directory)
+        guard !edits.isEmpty else { return }
+        let base = paired.baseURL
+        let token = paired.token
         Task {
-            guard let (_, response) = try? await URLSession.shared.data(for: request),
-                  let http = response as? HTTPURLResponse, http.statusCode == 200
-            else { return }
-            PhoneDeviceCard.clearPending(directory: directory)
+            var remaining: [PendingRoleEdit] = []
+            for edit in edits {
+                guard DeviceRoleTarget.isReal(edit.targetID) else { continue }
+                let profile = DeviceProfile(
+                    id: edit.targetID,
+                    deviceName: edit.deviceName,
+                    deviceType: edit.deviceType,
+                    roles: edit.roles,
+                    archiveDirectory: nil,
+                    sourceDirectory: nil,
+                    viewerLibrary: nil
+                )
+                guard let request = RemoteLibraryRequest.updateDevice(
+                    base: base,
+                    token: token,
+                    profile: profile,
+                    includeIdentity: false,
+                    baseVersion: edit.baseVersion
+                ) else {
+                    remaining.append(edit)
+                    continue
+                }
+                guard let (_, response) = try? await URLSession.shared.data(for: request),
+                      let http = response as? HTTPURLResponse
+                else {
+                    remaining.append(edit)
+                    continue
+                }
+                // 409: a newer edit won. Drop the stale one rather than overwrite.
+                if http.statusCode != 200 && http.statusCode != 409 {
+                    remaining.append(edit)
+                }
+            }
+            try? PendingRoleEdits.save(remaining, directory: directory)
         }
         #endif
     }

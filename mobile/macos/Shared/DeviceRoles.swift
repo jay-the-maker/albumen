@@ -117,6 +117,10 @@ struct DeviceProfile: Equatable, Identifiable {
     var sourceDirectory: String?
     var viewerLibrary: String?
     var isLocal: Bool = false
+    /// Version of this device's record on the server, for stale-edit checks.
+    var rolesVersion: Int = 0
+    /// False when the server has no stored record for this device.
+    var rolesKnown: Bool = true
 
     var headline: String {
         DeviceCardText.title(name: deviceName)
@@ -178,21 +182,23 @@ struct DeviceDirectory: Equatable {
             fallbackRoles: .macLibrary
         )
         hostProfile.isLocal = true
+        hostProfile.rolesVersion = (host["roles_version"] as? Int) ?? 0
+        if let known = host["roles_known"] as? Bool { hostProfile.rolesKnown = known }
         var paired: [DeviceProfile] = []
         if let rows = object["devices"] as? [Any] {
             for row in rows {
                 guard let item = row as? [String: Any] else { continue }
                 let id = text(item, "device_id") ?? ""
                 guard !id.isEmpty else { continue }
-                paired.append(
-                    DeviceProfile.parse(
+                var row = DeviceProfile.parse(
                         item,
                         id: id,
                         fallbackType: "iphone",
                         fallbackName: "iPhone",
                         fallbackRoles: .pairedPhone
                     )
-                )
+                row.rolesVersion = (item["roles_version"] as? Int) ?? 0
+                paired.append(row)
             }
         }
         return DeviceDirectory(host: hostProfile, paired: paired)
@@ -556,5 +562,181 @@ enum PhoneDeviceCard {
         if FileManager.default.fileExists(atPath: file.path) {
             try? FileManager.default.removeItem(at: file)
         }
+    }
+}
+
+/// The paired Mac's last-known device entry, kept on the phone so the Mac's
+/// card still shows when the Mac is not reachable.
+enum PairedMacCache {
+    static let fileName = "paired-mac-device.json"
+
+    static func save(_ profile: DeviceProfile, directory: URL) throws {
+        var body = profile.object()
+        body["device_id"] = profile.id
+        body["viewer_library"] = profile.viewerLibrary ?? NSNull()
+        let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
+    }
+
+    static func load(directory: URL) -> DeviceProfile? {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let id = (object["device_id"] as? String) ?? ""
+        var profile = DeviceProfile.parse(
+            object,
+            id: id,
+            fallbackType: "mac",
+            fallbackName: "Your Mac",
+            fallbackRoles: .macLibrary
+        )
+        profile.viewerLibrary = DeviceDirectory.text(object, "viewer_library") ?? profile.viewerLibrary
+        profile.isLocal = false
+        return profile
+    }
+
+    /// The Mac card to show while the Mac is away: the cached entry, or a
+    /// card built from the pairing record when nothing is cached yet.
+    static func offlineCard(directory: URL?, hostID: String, libraryName: String) -> DeviceProfile {
+        if let directory, var cached = load(directory: directory) {
+            if cached.id.isEmpty { cached.id = hostID }
+            return cached
+        }
+        let name = libraryName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return DeviceProfile(
+            id: hostID,
+            deviceName: name.isEmpty ? "Your Mac" : name,
+            deviceType: "mac",
+            roles: .macLibrary,
+            archiveDirectory: nil,
+            sourceDirectory: nil,
+            viewerLibrary: nil,
+            isLocal: false
+        )
+    }
+
+    static let offlineNote = "Not reachable right now. Showing its last known roles."
+    static let pairingNote = "Not reachable right now. Showing the roles it had when this iPhone paired."
+}
+
+/// While this Mac is the archive, its library server stays up: it starts with
+/// the app and starts again if it stops on its own.
+enum ArchiveServerPolicy {
+    static func keepsServerRunning(roles: DeviceRoles) -> Bool {
+        roles.archive
+    }
+
+    static func shouldRestart(roles: DeviceRoles, stoppedOnPurpose: Bool) -> Bool {
+        !stoppedOnPurpose && roles.archive
+    }
+
+    /// Seconds to wait before starting the server again, growing with repeats.
+    static func restartDelay(attempt: Int) -> Double {
+        min(30, pow(2, Double(max(0, attempt - 1))))
+    }
+}
+
+
+/// One explicit roles edit made while the server was away.
+/// It keeps the target device's real id and the version it was based on.
+struct PendingRoleEdit: Equatable {
+    var targetID: String
+    var baseVersion: Int
+    var roles: DeviceRoles
+    var deviceName: String
+    var deviceType: String
+}
+
+enum PendingRoleEdits {
+    static let fileName = "device-roles-pending.json"
+
+    static func load(directory: URL) -> [PendingRoleEdit] {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+        else { return [] }
+        return rows.compactMap { row in
+            guard let id = row["device_id"] as? String, !id.isEmpty, id != "this",
+                  let rolesObject = row["roles"] as? [String: Any],
+                  let roles = DeviceDirectory.roles(rolesObject)
+            else { return nil }
+            return PendingRoleEdit(
+                targetID: id,
+                baseVersion: (row["base_version"] as? Int) ?? 0,
+                roles: roles,
+                deviceName: (row["device_name"] as? String) ?? "",
+                deviceType: (row["device_type"] as? String) ?? ""
+            )
+        }
+    }
+
+    static func save(_ edits: [PendingRoleEdit], directory: URL) throws {
+        let file = directory.appendingPathComponent(fileName)
+        if edits.isEmpty {
+            if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+            return
+        }
+        let rows: [[String: Any]] = edits.map { edit in
+            [
+                "device_id": edit.targetID,
+                "base_version": edit.baseVersion,
+                "roles": edit.roles.object,
+                "device_name": edit.deviceName,
+                "device_type": edit.deviceType,
+            ]
+        }
+        let data = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys])
+        try data.write(to: file, options: .atomic)
+    }
+
+    /// A newer edit to the same device replaces the older queued edit for it.
+    static func enqueue(_ edit: PendingRoleEdit, directory: URL) throws {
+        var edits = load(directory: directory).filter { $0.targetID != edit.targetID }
+        edits.append(edit)
+        try save(edits, directory: directory)
+    }
+}
+
+/// The id a roles write may address. "this", empty and blank ids are refused.
+enum DeviceRoleTarget {
+    static func isReal(_ id: String) -> Bool {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed != "this"
+    }
+}
+
+
+/// The last record the server returned for this phone, so the phone's card
+/// shows the same roles while the server is away.
+enum PairedPhoneCache {
+    static let fileName = "paired-phone-device.json"
+
+    static func save(_ profile: DeviceProfile, directory: URL) throws {
+        var body = profile.object()
+        body["device_id"] = profile.id
+        body["roles_version"] = profile.rolesVersion
+        let data = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
+    }
+
+    static func load(directory: URL) -> DeviceProfile? {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["device_id"] as? String, DeviceRoleTarget.isReal(id)
+        else { return nil }
+        var profile = DeviceProfile.parse(
+            object,
+            id: id,
+            fallbackType: DeviceIdentity.machineType,
+            fallbackName: DeviceIdentity.machineName,
+            fallbackRoles: .pairedPhone
+        )
+        profile.rolesVersion = (object["roles_version"] as? Int) ?? 0
+        profile.isLocal = true
+        return profile
     }
 }

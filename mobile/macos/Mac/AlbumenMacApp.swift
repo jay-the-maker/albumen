@@ -3,6 +3,7 @@
 import AppKit
 import Darwin
 import SwiftUI
+import ServiceManagement
 
 @main
 struct AlbumenMacApp: App {
@@ -102,7 +103,30 @@ struct MenuBarLibraryMenu: View {
         }
         Text(LanAvailability.menuLine(stayAvailable: stay))
         Divider()
+        Button(LoginItem.isEnabled ? "Don't Open Albumen at Login" : "Open Albumen at Login") {
+            LoginItem.setEnabled(!LoginItem.isEnabled)
+        }
+        Divider()
         Button("Quit Albumen") { NSApp.terminate(nil) }
+    }
+}
+
+/// A login item is only offered. It stays off until the person turns it on.
+enum LoginItem {
+    static var isEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    static func setEnabled(_ on: Bool) {
+        do {
+            if on {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+        } catch {
+            ActivityLog.append(level: "error", message: "login item could not be changed")
+        }
     }
 }
 
@@ -159,11 +183,13 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        LanHost.shared.noteAppStopping()
         HeldProcesses.stopAll()
         return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        LanHost.shared.noteAppStopping()
         HeldProcesses.stopAll()
     }
 
@@ -360,7 +386,44 @@ final class LanHost {
         }
         HeldProcesses.trackLan(proc, input: input)
         starting = false
+        startedAt = Date()
         ActivityLog.append(level: "info", message: "lan server started")
+        let libraryURL = library
+        proc.terminationHandler = { _ in
+            Task { @MainActor in
+                LanHost.shared.lanStopped(library: libraryURL)
+            }
+        }
+    }
+
+    private var restartAttempt = 0
+    private var stopping = false
+    private var startedAt = Date.distantPast
+
+    /// Quitting stops the library server on purpose, so it is not started again.
+    func noteAppStopping() {
+        stopping = true
+    }
+
+    /// Called when the library server process ends. While this Mac is the
+    /// archive, start it again unless the app stopped it on purpose.
+    func lanStopped(library: URL) {
+        guard !stopping, current == library.path, !HeldProcesses.lanIsRunning() else { return }
+        // A server that ran for a while and then stopped starts the backoff over.
+        if Date().timeIntervalSince(startedAt) > 60 { restartAttempt = 0 }
+        let roles = (try? AlbumenDataFolder.root()).map {
+            DeviceRoleStore.loadProfile(directory: $0, fallback: .macLibrary).roles
+        } ?? .macLibrary
+        guard ArchiveServerPolicy.shouldRestart(roles: roles, stoppedOnPurpose: stopping) else { return }
+        restartAttempt += 1
+        let delay = ArchiveServerPolicy.restartDelay(attempt: restartAttempt)
+        ActivityLog.append(level: "info", message: "lan server stopped; starting it again")
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !self.stopping, !HeldProcesses.lanIsRunning() else { return }
+            self.current = ""
+            self.start(library: library)
+        }
     }
 }
 
