@@ -352,13 +352,21 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("albumen: {err}");
-            ExitCode::from(1)
-        }
-    }
+    // Windows gives the main thread a 1 MiB stack. Clap's parser for this
+    // command list needs more than that in a debug build, and the process
+    // then exits with a stack overflow before it prints help.
+    let worker = std::thread::Builder::new()
+        .name("albumen".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| match run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen: {err}");
+                ExitCode::from(1)
+            }
+        })
+        .expect("start the command thread");
+    worker.join().unwrap_or(ExitCode::from(1))
 }
 
 fn run() -> Result<(), IngestError> {
