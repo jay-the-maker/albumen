@@ -46,7 +46,11 @@ final class BackupStatusTests: XCTestCase {
         let prints = ["a": fp(sha), "b": fp(other), "c": fp(nil), "d": fp(nil, onPhone: false)]
         let ledger = BackupLedgerKnowledge(present: [sha], absent: [other])
         XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: false), [])
-        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true), [other])
+        // The periodic check asks again about a ledger copy until the library index holds it.
+        XCTAssertEqual(Set(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true)), [sha, other])
+        var indexed = ledger
+        indexed.recordLibraryIndex(asked: [sha], indexed: [sha])
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: indexed, includeAbsent: true), [other])
     }
 
     func testCountsAndSummaryLine() {

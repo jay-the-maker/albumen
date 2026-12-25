@@ -56,16 +56,22 @@ fn serve_ready(
 
 fn announce(port: u16, library: Option<&Path>, open: bool) {
     let url = format!("http://127.0.0.1:{port}/");
-    println!("albumen browse: {url}");
+    // A reader that stops after the URL line (a launcher or a test) closes its
+    // end of the pipe. A closed stdout must not stop the server, so a failed
+    // write is ignored instead of ending the process.
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "albumen browse: {url}");
     if let Some(library) = library {
-        println!(
+        let _ = writeln!(
+            stdout,
             "  library: {}",
             albumen_mcp::browser::simplified_path(&library.display().to_string())
         );
     } else {
-        println!("  library: waiting for a folder");
+        let _ = writeln!(stdout, "  library: waiting for a folder");
     }
-    let _ = std::io::stdout().flush();
+    let _ = stdout.flush();
+    drop(stdout);
     if open {
         open_browser(&url);
     }

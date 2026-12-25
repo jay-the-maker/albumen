@@ -71,7 +71,7 @@ enum MediaPlayback {
 
 /// Plain sentences for a video that cannot play.
 enum VideoCopy {
-    static let macUnreachable = "Can't reach \(ConnectionCopy.host(LibraryHostName.paired())) to play this video. Check that it is on and on the same network."
+    static var macUnreachable: String { "Can't reach \(ConnectionCopy.host(LibraryHostName.paired())) to play this video. Check that it is on and on the same network." }
     static let phoneUnavailable = "This video isn't available on this iPhone right now. If it is in iCloud, check your connection."
     static let unsupported = "This video format can't play on iPhone yet."
     static let loading = "Loading video…"

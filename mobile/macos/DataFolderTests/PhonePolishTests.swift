@@ -168,4 +168,105 @@ final class PhonePolishTests: XCTestCase {
         XCTAssertFalse(views.contains("PhoneBackup.start("), "Back up now uses the runner that records each photo's state")
         XCTAssertTrue(views.contains("PhoneBackupRunner.shared.setAutomatic"))
     }
+
+    // MARK: Review fixes
+
+    /// Bugbot 1: a photo the upload ledger holds is asked about again until the
+    /// library computer's index is known to hold it.
+    func testABackedUpPhotoIsAskedAboutUntilTheLibraryIndexHoldsIt() {
+        let sha = String(repeating: "cd", count: 32)
+        let prints = ["phone:a": PhoneFingerprint(sha256: sha, bytes: 10, modifiedMs: 1, originalOnPhone: true)]
+        var ledger = BackupLedgerKnowledge()
+        ledger.record(asked: [sha], present: [sha], ledger: [sha], indexComplete: true, at: 1)
+        ledger.recordLibraryIndex(asked: [sha], indexed: [])
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true), [sha])
+        ledger.recordLibraryIndex(asked: [sha], indexed: [sha])
+        XCTAssertEqual(BackupClassifier.hashesToAsk(fingerprints: prints, ledger: ledger, includeAbsent: true), [])
+        let shown = CatalogMerge.shownByMac(ids: ["phone:a"], fingerprints: prints, ledger: ledger)
+        XCTAssertEqual(shown, ["phone:a"], "once indexed, the phone copy is hidden beside the library copy")
+    }
+
+    /// Bugbot 2: a name collision fails one photo; no archive chosen stops the pass.
+    func testANameCollisionFailsOnlyThatPhoto() {
+        XCTAssertFalse(PhoneBackupRules.uploadStopsAll(code: 409, serverError: "A different original already uses that name."))
+        XCTAssertTrue(PhoneBackupRules.uploadStopsAll(code: 409, serverError: "Choose an archive directory on Studio NAS first"))
+        XCTAssertTrue(PhoneBackupRules.uploadStopsAll(code: 409, serverError: nil))
+        XCTAssertTrue(PhoneBackupRules.uploadStopsAll(code: 401, serverError: nil))
+        XCTAssertTrue(PhoneBackupRules.uploadStopsAll(code: 403, serverError: nil))
+        XCTAssertFalse(PhoneBackupRules.uploadStopsAll(code: 422, serverError: nil))
+        XCTAssertFalse(PhoneBackupRules.uploadStopsAll(code: 500, serverError: nil))
+    }
+
+    /// Bugbot 3: a Live Photo whose companion failed is sent again even though the still is stored.
+    func testALivePhotoWithAMissingCompanionIsSentAgain() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-companions-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var record = PhoneBackupRecord()
+        record.incompleteCompanions = ["phone:live"]
+        record.items["phone:live"] = .failed("The archive refused this file.")
+        try PhoneBackupRecordStore.save(record, directory: dir)
+        XCTAssertEqual(PhoneBackupRecordStore.load(directory: dir).incompleteCompanions, ["phone:live"])
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("!record.incompleteCompanions.contains(photoID)"), "a stored still does not skip a photo whose companion is missing")
+        XCTAssertTrue(backup.contains("record.incompleteCompanions.insert(item.photoID)"))
+        XCTAssertTrue(backup.contains("record.incompleteCompanions.remove(item.photoID)"))
+    }
+
+    /// Bugbot 4: "Back up now" tapped before pairing is kept.
+    func testAManualBackupRequestWaitsForPairing() throws {
+        XCTAssertFalse(PhoneBackupRules.manualRequestConsumed(paired: false))
+        XCTAssertTrue(PhoneBackupRules.manualRequestConsumed(paired: true))
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertFalse(backup.contains("let manual = manualRequested\n        manualRequested = false"), "the request is not cleared before the pairing check")
+    }
+
+    /// Bugbot 5: photos waiting for Wi-Fi are marked failed when the pass stops.
+    func testStoppedPhotosWaitingForWifiAreMarkedFailed() {
+        XCTAssertTrue(PhoneBackupRules.isQueued(.queued(nil)))
+        XCTAssertTrue(PhoneBackupRules.isQueued(.queued("Waiting for Wi-Fi.")))
+        XCTAssertFalse(PhoneBackupRules.isQueued(.backingUp))
+        XCTAssertFalse(PhoneBackupRules.isQueued(.backedUp))
+        XCTAssertFalse(PhoneBackupRules.isQueued(nil))
+    }
+
+    /// Bugbot 8: exported originals are removed when an export or upload fails.
+    func testFailedExportsAndUploadsRemoveTemporaryOriginals() throws {
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("Earlier resources of this asset were already written; remove them too."))
+        XCTAssertTrue(backup.contains("Every exported original leaves the temporary folder"))
+    }
+
+    /// Bugbot 9: the newest explicit Source choice wins over a stale cache.
+    func testTheNewestSourceChoiceDecidesWhetherThePhoneSends() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-source-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let cached = dir.appendingPathComponent(PairedPhoneCache.fileName)
+        let local = dir.appendingPathComponent(DeviceRoleStore.fileName)
+        try Data(#"{"device_id":"PHONE-1","roles":{"source":false,"viewer":true,"archive":false}}"#.utf8).write(to: cached)
+        try Data(#"{"roles":{"source":true,"viewer":true,"archive":false}}"#.utf8).write(to: local)
+        let old = Date(timeIntervalSince1970: 1_000_000)
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: cached.path)
+        XCTAssertEqual(PhoneBackupRules.sourceRole(directory: dir, ownDeviceID: "PHONE-1"), true, "a stale cached Source-off does not block backup")
+
+        // A newer record from the library computer, changed on another device, wins.
+        try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: local.path)
+        try FileManager.default.setAttributes([.modificationDate: old.addingTimeInterval(60)], ofItemAtPath: cached.path)
+        XCTAssertEqual(PhoneBackupRules.sourceRole(directory: dir, ownDeviceID: "PHONE-1"), false)
+
+        // An edit made on this phone that has not synced yet is the latest choice.
+        let edit = PendingRoleEdit(targetID: "PHONE-1", baseVersion: 1, roles: DeviceRoles(archive: false, source: true, viewer: true), deviceName: "", deviceType: "iphone")
+        try PendingRoleEdits.enqueue(edit, directory: dir)
+        XCTAssertEqual(PhoneBackupRules.sourceRole(directory: dir, ownDeviceID: "PHONE-1"), true)
+        XCTAssertEqual(PhoneBackupRules.sourceRole(directory: dir, ownDeviceID: "OTHER"), false, "an edit for another device does not apply")
+    }
+
+    /// Bugbot 10: messages read the library computer's current name.
+    func testUnreachableMessagesFollowTheCurrentLibraryComputerName() throws {
+        for file in ["Shared/MediaPlayback.swift", "Shared/PlaceCluster.swift"] {
+            let text = try source(file)
+            XCTAssertFalse(text.contains("static let macUnreachable"), file)
+            XCTAssertFalse(text.contains("static let photosUnreachable"), file)
+        }
+        XCTAssertTrue(VideoCopy.macUnreachable.contains(ConnectionCopy.host(LibraryHostName.paired())))
+    }
 }

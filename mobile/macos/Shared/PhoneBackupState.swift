@@ -70,6 +70,10 @@ struct PhoneBackupRecord: Equatable, Sendable {
     var lastRunMs: Int64 = 0
     var lastSuccessMs: Int64 = 0
     var items: [String: PhoneBackupItemState] = [:]
+    /// Photos with more than one original (a Live Photo movie, an .AAE sidecar)
+    /// whose companions were not all stored yet. They are sent again even when
+    /// the archive already holds the still.
+    var incompleteCompanions: Set<String> = []
 }
 
 enum PhoneBackupRecordStore {
@@ -91,6 +95,9 @@ enum PhoneBackupRecordStore {
                 if let state = PhoneBackupItemState.decode(text) { record.items[id] = state }
             }
         }
+        if let pending = object["incomplete_companions"] as? [String] {
+            record.incompleteCompanions = Set(pending)
+        }
         return record
     }
 
@@ -105,6 +112,7 @@ enum PhoneBackupRecordStore {
             "items": rows,
         ]
         object["problem"] = record.problem ?? NSNull()
+        object["incomplete_companions"] = record.incompleteCompanions.sorted()
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
     }
@@ -127,5 +135,80 @@ enum PhoneBackupRecordStore {
         } else {
             try? data.write(to: file, options: .atomic)
         }
+    }
+}
+
+/// Decisions the phone backup makes, kept here so they can be tested.
+enum PhoneBackupRules {
+    /// Whether an upload answer stops the whole pass.
+    ///
+    /// Pairing refused (401), a role that may not send (403), and no archive
+    /// chosen (409 "Choose an archive directory ...") stop every photo. A 409
+    /// because a different original already uses that name concerns one file,
+    /// so only that photo fails and the rest of the pass continues.
+    static func uploadStopsAll(code: Int, serverError: String?) -> Bool {
+        switch code {
+        case 0, 401, 403:
+            return true
+        case 409:
+            guard let serverError else { return true }
+            return !serverError.hasPrefix("A different original already uses that name")
+        default:
+            return false
+        }
+    }
+
+    /// Whether a photo is still waiting for its turn, with or without a note
+    /// such as "Waiting for Wi-Fi.".
+    static func isQueued(_ state: PhoneBackupItemState?) -> Bool {
+        if case .queued = state { return true }
+        return false
+    }
+
+    /// Whether "Back up now" is used up by this pass. It stays requested while
+    /// the phone is not paired, so pairing later still runs it.
+    static func manualRequestConsumed(paired: Bool) -> Bool {
+        paired
+    }
+
+    /// Whether this phone is a Source, from its saved role files.
+    ///
+    /// An edit made on this phone that has not reached the library computer yet
+    /// is the latest explicit choice, so it wins. Otherwise the newer of this
+    /// phone's own saved profile and the last record the library computer
+    /// returned wins, so a stale cached value never overrides a newer choice.
+    static func sourceRole(directory: URL, ownDeviceID: String?) -> Bool? {
+        if let ownDeviceID {
+            let pending = PendingRoleEdits.load(directory: directory).filter { $0.targetID == ownDeviceID }
+            if let edit = pending.last { return edit.roles.source }
+        }
+        let local = directory.appendingPathComponent(DeviceRoleStore.fileName)
+        let cached = directory.appendingPathComponent(PairedPhoneCache.fileName)
+        let localSource = sourceValue(in: local)
+        let cachedSource = sourceValue(in: cached)
+        switch (localSource, cachedSource) {
+        case let (localValue?, cachedValue?):
+            let localAt = modified(local)
+            let cachedAt = modified(cached)
+            return localAt >= cachedAt ? localValue : cachedValue
+        case let (localValue?, nil):
+            return localValue
+        case let (nil, cachedValue?):
+            return cachedValue
+        default:
+            return nil
+        }
+    }
+
+    private static func sourceValue(in file: URL) -> Bool? {
+        guard let data = try? Data(contentsOf: file),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        if let roles = object["roles"] as? [String: Any], let source = roles["source"] as? Bool { return source }
+        return object["source"] as? Bool
+    }
+
+    private static func modified(_ file: URL) -> Date {
+        ((try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date) ?? .distantPast
     }
 }

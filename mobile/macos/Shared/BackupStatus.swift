@@ -252,7 +252,11 @@ enum BackupClassifier {
         var out: [String] = []
         for fingerprint in fingerprints.values {
             guard fingerprint.originalOnPhone, let sha = fingerprint.sha256?.lowercased(), sha.count == 64 else { continue }
-            if ledger.present.contains(sha), !(includeAbsent && ledger.indexPresent.contains(sha)) { continue }
+            // A fingerprint the upload ledger holds is asked about again on the
+            // periodic check until the Mac's library index is known to hold it,
+            // so the phone copy is hidden once the Mac shows the same photo.
+            let awaitingIndex = !ledger.inLibraryIndex.contains(sha)
+            if ledger.present.contains(sha), !(includeAbsent && (ledger.indexPresent.contains(sha) || awaitingIndex)) { continue }
             if !includeAbsent, ledger.absent.contains(sha) { continue }
             if seen.insert(sha).inserted { out.append(sha) }
         }

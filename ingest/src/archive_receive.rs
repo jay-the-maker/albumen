@@ -314,8 +314,91 @@ pub fn place_staged_by_capture(
     filename: &str,
     hints: &CaptureHints<'_>,
 ) -> Result<PlacedOriginal, PlaceError> {
-    let relative = archive_relative(resolve_capture_day(hints).as_deref(), filename);
+    let relative = match companion_folder(archive, filename) {
+        Some(folder) => format!("{folder}/{filename}"),
+        None => archive_relative(resolve_capture_day(hints).as_deref(), filename),
+    };
     place_staged(staged, archive, &relative)
+}
+
+/// The still a companion belongs to, by filename.
+///
+/// An `.AAE` adjustment sidecar is named `<still name>.AAE`. A Live Photo
+/// movie shares the still's stem, such as `IMG_0001.MOV` beside
+/// `IMG_0001.HEIC`. Any other file is not a companion.
+fn companion_still_names(filename: &str) -> Vec<String> {
+    let lower = filename.to_ascii_lowercase();
+    if let Some(still) = filename.get(..filename.len().saturating_sub(4)) {
+        if lower.ends_with(".aae") && !still.is_empty() {
+            return vec![still.to_string()];
+        }
+    }
+    if lower.ends_with(".mov") {
+        if let Some(stem) = filename.get(..filename.len() - 4) {
+            if !stem.is_empty() {
+                return ["HEIC", "heic", "JPG", "jpg", "JPEG", "jpeg", "PNG", "png"]
+                    .iter()
+                    .map(|ext| format!("{stem}.{ext}"))
+                    .collect();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The folder (`YYYY/YYYY-MM-DD` or `undated`) that already holds the still
+/// this companion belongs to, if the archive has it.
+///
+/// A companion carries no capture date of its own that can be trusted to
+/// match the still: an `.AAE` has none, and a Live Photo movie can carry a
+/// different QuickTime day. Filing it beside its still keeps them together.
+/// Only folders directly under the archive are read; nothing is written.
+pub fn companion_folder(archive: &Path, filename: &str) -> Option<String> {
+    let stills = companion_still_names(filename);
+    if stills.is_empty() {
+        return None;
+    }
+    let mut folders: Vec<String> = Vec::new();
+    let undated = archive.join(UNDATED_FOLDER);
+    if undated.is_dir() {
+        folders.push(UNDATED_FOLDER.to_string());
+    }
+    let mut years: Vec<String> = std::fs::read_dir(archive)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let is_year = name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit());
+            (is_year && entry.path().is_dir()).then_some(name)
+        })
+        .collect();
+    years.sort();
+    for year in years {
+        let mut days: Vec<String> = std::fs::read_dir(archive.join(&year))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (civil_day(&name).as_deref() == Some(name.as_str()) && entry.path().is_dir())
+                    .then_some(name)
+            })
+            .collect();
+        days.sort();
+        folders.extend(days.into_iter().map(|day| format!("{year}/{day}")));
+    }
+    for folder in folders {
+        for still in &stills {
+            let path = archive.join(&folder).join(still);
+            if std::fs::symlink_metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+            {
+                return Some(folder);
+            }
+        }
+    }
+    None
 }
 
 /// The capture time recorded inside a staged original, as YYYY-MM-DDTHH:MM:SS.
@@ -663,7 +746,8 @@ fn offset_seconds(text: &str) -> Option<i64> {
     if text.ends_with('Z') || text.ends_with('z') {
         return Some(0);
     }
-    let tail = &text[19..];
+    // Byte 19 can fall inside a multi-byte character in a malformed value.
+    let tail = text.get(19..)?;
     let sign_at = tail.rfind(['+', '-'])?;
     let sign = if tail.as_bytes()[sign_at] == b'-' {
         -1
@@ -1017,6 +1101,52 @@ mod tests {
             place(&root, "plain.mov", &plain, &hints),
             "2026/2026-12-24/plain.mov"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_malformed_capture_offset_inside_a_character_is_ignored() {
+        // Byte 19 falls inside the multi-byte character, which used to panic.
+        assert_eq!(offset_seconds("2026-12-24T19:50:0é+1"), None);
+        assert_eq!(offset_seconds("2026-12-24T19:50:00é"), None);
+        assert_eq!(iso_civil_with_offset("2026-12-24T19:50:0é:00Z"), None);
+        assert_eq!(offset_seconds("2026-12-24T19:50:00-08:00"), Some(-8 * 3600));
+        assert_eq!(offset_seconds("2026-12-24T19:50:00Z"), Some(0));
+    }
+
+    #[test]
+    fn companions_are_filed_beside_their_still() {
+        let root = std::env::temp_dir().join(format!("albumen-companion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2026/2026-12-20")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-20/IMG_0001.HEIC"), b"still").unwrap();
+        assert_eq!(
+            companion_folder(&archive, "IMG_0001.MOV").as_deref(),
+            Some("2026/2026-12-20")
+        );
+        assert_eq!(
+            companion_folder(&archive, "IMG_0001.HEIC.AAE").as_deref(),
+            Some("2026/2026-12-20")
+        );
+        // Not a companion, or its still is not in the archive yet.
+        assert_eq!(companion_folder(&archive, "IMG_0001.HEIC"), None);
+        assert_eq!(companion_folder(&archive, "IMG_0002.MOV"), None);
+
+        // A movie whose own day differs still lands beside its still.
+        let staged_path = root.join("movie.part");
+        std::fs::write(&staged_path, b"movie").unwrap();
+        let staged = StagedUpload {
+            path: staged_path.clone(),
+            sha256: sha256_hex(&staged_path).unwrap(),
+            bytes: 5,
+        };
+        let hints = CaptureHints {
+            device_supplied: Some("2026-12-25T09:00:00-08:00"),
+            ..CaptureHints::default()
+        };
+        let placed = place_staged_by_capture(&staged, &archive, "IMG_0001.MOV", &hints).unwrap();
+        assert_eq!(placed.relative, "2026/2026-12-20/IMG_0001.MOV");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

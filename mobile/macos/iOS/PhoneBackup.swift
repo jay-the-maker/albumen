@@ -165,9 +165,15 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             return
         }
         let manual = manualRequested
-        manualRequested = false
-        guard record.automatic || manual else { return }
-        guard let model, let paired = model.pairedDevice else { return }
+        guard record.automatic || manual else {
+            manualRequested = false
+            return
+        }
+        guard let model, let paired = model.pairedDevice else {
+            // Not paired yet: keep a "Back up now" request for when pairing is done.
+            return
+        }
+        if PhoneBackupRules.manualRequestConsumed(paired: true) { manualRequested = false }
         running = true
         defer {
             running = false
@@ -180,7 +186,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         PhoneBackupRecordStore.log("pass-start", directory: directory, fields: ["reason": reason, "manual": manual])
 
         // Roles: only a Source sends, and only to an Archive.
-        let own = PairedPhoneCacheRoles.source(directory: directory)
+        let own = PhoneBackupRules.sourceRole(directory: directory, ownDeviceID: paired.deviceID)
         if own == false {
             stopAll(problem: "This iPhone is not a Source in Devices & Roles, so it does not send photos.")
             return
@@ -196,7 +202,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         var candidates: [Candidate] = []
         for (photoID, print) in prints {
             guard print.originalOnPhone, let sha = print.sha256?.lowercased(), sha.count == 64 else { continue }
-            if ledger.present.contains(sha) { continue }
+            if ledger.present.contains(sha), !record.incompleteCompanions.contains(photoID) { continue }
             guard let localID = PhoneAssetInfo.localID(fromPhotoID: photoID) else { continue }
             candidates.append(Candidate(photoID: photoID, localID: localID, sha: sha, modifiedMs: print.modifiedMs))
         }
@@ -222,10 +228,12 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             rerun = true
             return
         case let .present(held):
-            for item in candidates where held.contains(item.sha) {
+            // A Live Photo whose still is stored but whose movie or .AAE is not
+            // stays a candidate, so the missing companion is sent again.
+            for item in candidates where held.contains(item.sha) && !record.incompleteCompanions.contains(item.photoID) {
                 record.items[item.photoID] = .backedUp
             }
-            candidates.removeAll { held.contains($0.sha) }
+            candidates.removeAll { held.contains($0.sha) && !record.incompleteCompanions.contains($0.photoID) }
         }
         for item in candidates { record.items[item.photoID] = .queued(nil) }
         record.problem = nil
@@ -257,13 +265,20 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             var itemFailure: String?
             var stopReason: String?
             var cancelled = false
+            var storedCount = 0
+            if exported.count > 1 {
+                // Remember a Live Photo or edited photo until every companion is stored.
+                record.incompleteCompanions.insert(item.photoID)
+                save()
+            }
             for file in exported {
                 let outcome = await upload(base: paired.baseURL, token: paired.token, filename: file.filename, sha: file.sha, file: file.url, capturedAt: asset.creationDate)
-                try? FileManager.default.removeItem(at: file.url)
                 switch outcome {
                 case let .stored(serverSha):
                     if serverSha.lowercased() != file.sha.lowercased() {
                         itemFailure = "The archive returned a different fingerprint, so the copy was not accepted."
+                    } else {
+                        storedCount += 1
                     }
                 case .cancelled:
                     cancelled = true
@@ -272,6 +287,14 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     if stopsAll { stopReason = reason }
                 }
                 if itemFailure != nil { break }
+            }
+            // Every exported original leaves the temporary folder, including the
+            // ones not sent because an earlier upload failed or was cancelled.
+            for file in exported {
+                try? FileManager.default.removeItem(at: file.url)
+            }
+            if storedCount == exported.count {
+                record.incompleteCompanions.remove(item.photoID)
             }
             if cancelled {
                 record.items[item.photoID] = .queued(nil)
@@ -294,7 +317,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             publish()
             if let stopReason {
                 record.problem = stopReason
-                for other in candidates where record.items[other.photoID] == .queued(nil) {
+                for other in candidates where PhoneBackupRules.isQueued(record.items[other.photoID]) {
                     record.items[other.photoID] = .failed(stopReason)
                 }
                 save()
@@ -397,7 +420,8 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                let server = object["sha256"] as? String {
                 return .stored(server)
             }
-            let stops = code == 401 || code == 403 || code == 409 || code == 0
+            let server = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
+            let stops = PhoneBackupRules.uploadStopsAll(code: code, serverError: server)
             return .failed(reason: Self.reason(code: code, data: data), stopsAll: stops)
         } catch {
             if Self.isCancellation(error) { return .cancelled }
@@ -461,6 +485,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             }
             guard wrote, let sha = sha256(url) else {
                 try? FileManager.default.removeItem(at: url)
+                // Earlier resources of this asset were already written; remove them too.
+                for file in exported {
+                    try? FileManager.default.removeItem(at: file.url)
+                }
                 return []
             }
             exported.append((filename, sha, url))
@@ -484,21 +512,6 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         var root = base.trimmingCharacters(in: .whitespacesAndNewlines)
         while root.hasSuffix("/") { root.removeLast() }
         return URL(string: root + path)
-    }
-}
-
-/// Reads whether this phone is a Source from its saved card. Nil when unknown.
-enum PairedPhoneCacheRoles {
-    static func source(directory: URL) -> Bool? {
-        for name in ["paired-phone-device.json", "device-roles.json"] {
-            let file = directory.appendingPathComponent(name)
-            guard let data = try? Data(contentsOf: file),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else { continue }
-            if let roles = object["roles"] as? [String: Any], let source = roles["source"] as? Bool { return source }
-            if let source = object["source"] as? Bool { return source }
-        }
-        return nil
     }
 }
 
