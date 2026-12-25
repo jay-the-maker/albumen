@@ -67,7 +67,7 @@ fn the_page_calls_paths_and_shows_a_refusal() {
     );
     assert!(saved.contains(">Saved</p>"), "{saved}");
     assert!(saved.contains("saved"), "{saved}");
-    assert!(saved.contains(&staging.canonicalize().unwrap().display().to_string()));
+    assert!(saved.contains(&shown_path(&staging)));
     assert!(home.join("paths.json").is_file());
 
     let inside = library.join("nested");
@@ -83,7 +83,7 @@ fn the_page_calls_paths_and_shows_a_refusal() {
         "{refused}"
     );
     assert!(
-        refused.contains(&library.canonicalize().unwrap().display().to_string()),
+        refused.contains(&shown_path(&library)),
         "{refused}"
     );
     assert!(refused.contains("The photo folder is unchanged."));
@@ -113,6 +113,12 @@ fn the_page_calls_paths_and_shows_a_refusal() {
         &format!("/?view=paths&data_dir={}", encode(inside.to_str().unwrap())),
         "paths-refused.png",
     );
+}
+
+/// The path as the page shows it. On Windows, canonicalize adds a `\\?\` prefix
+/// that Albumen removes before it shows or remembers a path.
+fn shown_path(path: &Path) -> String {
+    albumen_mcp::browser::simplified_path(&path.canonicalize().unwrap().display().to_string())
 }
 
 fn start(library: &Path, home: &Path, apply: bool) -> Gui {
