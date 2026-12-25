@@ -363,12 +363,20 @@ pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
 
 /// Whether this process may create a file in the directory `path`.
 ///
-/// The directory is opened with the right to add a file and closed again, so
-/// nothing is created. Windows checks the folder's permissions on that open,
-/// which catches a folder whose ACL denies writes. A read-only volume is
-/// reported separately by the volume flags.
+/// The folder's security descriptor is read and checked against this
+/// process's token for the right to add a file. Nothing is opened for writing
+/// and nothing is created. If that check cannot be made, the folder is opened
+/// with the right to add a file and closed again instead.
 #[cfg(windows)]
 pub fn directory_accepts_new_files(path: &Path) -> std::io::Result<bool> {
+    if let Some(allowed) = access_check_add_file(path) {
+        return Ok(allowed);
+    }
+    open_for_add_file(path)
+}
+
+#[cfg(windows)]
+fn open_for_add_file(path: &Path) -> std::io::Result<bool> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_ADD_FILE: u32 = 0x0002;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -381,6 +389,94 @@ pub fn directory_accepts_new_files(path: &Path) -> std::io::Result<bool> {
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// `Some(false)` when the ACL denies adding a file, `Some(true)` when it allows
+/// it, and `None` when the check could not be made.
+#[cfg(windows)]
+fn access_check_add_file(path: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AccessCheck, DuplicateToken, SecurityImpersonation, DACL_SECURITY_INFORMATION,
+        GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const FILE_ADD_FILE: u32 = 0x0002;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    let mut descriptor = std::ptr::null_mut();
+    let read = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if read != 0 || descriptor.is_null() {
+        return None;
+    }
+
+    let mut result = None;
+    let mut process_token: HANDLE = std::ptr::null_mut();
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut process_token,
+        )
+    };
+    if opened != 0 {
+        let mut impersonation: HANDLE = std::ptr::null_mut();
+        let duplicated =
+            unsafe { DuplicateToken(process_token, SecurityImpersonation, &mut impersonation) };
+        if duplicated != 0 {
+            let mapping = GENERIC_MAPPING {
+                GenericRead: 0x0012_0089,
+                GenericWrite: 0x0012_0116,
+                GenericExecute: 0x0012_00A0,
+                GenericAll: 0x001F_01FF,
+            };
+            let mut privileges = [0u8; 1024];
+            let mut privileges_len = privileges.len() as u32;
+            let mut granted = 0u32;
+            let mut status = 0;
+            let checked = unsafe {
+                AccessCheck(
+                    descriptor,
+                    impersonation,
+                    FILE_ADD_FILE,
+                    &mapping,
+                    privileges.as_mut_ptr() as *mut PRIVILEGE_SET,
+                    &mut privileges_len,
+                    &mut granted,
+                    &mut status,
+                )
+            };
+            if checked != 0 {
+                result = Some(status != 0);
+            }
+            unsafe {
+                CloseHandle(impersonation);
+            }
+        }
+        unsafe {
+            CloseHandle(process_token);
+        }
+    }
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
 }
 
 /// Whether the volume that holds `path` is mounted read-only.
