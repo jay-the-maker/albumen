@@ -175,7 +175,7 @@ jobs:
       - name: Test the workspace
         env:
           ALBUMEN_REQUIRE_EXIFTOOL: "1"
-        run: cargo test --locked --workspace
+        run: bash scripts/with-minio.sh cargo test --locked --workspace
 
       - name: Build the release binaries
         run: cargo build --release --locked -p albumen -p albumen-mcp -p albumen-receive
