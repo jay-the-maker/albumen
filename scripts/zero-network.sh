@@ -25,7 +25,7 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 python3 "$checker" --self-test
 
-export PATH="$(scripts/install-exiftool.sh):$PATH"
+export PATH="$(bash scripts/install-exiftool.sh):$PATH"
 if [[ ! -x target/debug/albumen || ! -x target/debug/albumen-mcp ]]; then
   cargo build --locked -p albumen -p albumen-mcp
 fi

@@ -86,7 +86,16 @@ check_sha256 "$SHA256" "$ZIP"
 
 if [[ ! -f "${ROOT}/${EXE}" ]] || [[ "$("${ROOT}/${EXE}" version 2>/dev/null | awk 'NR==1{print $2}')" != "$VERSION" ]]; then
   rm -rf "$ROOT"
-  unzip -q "$ZIP" -d "$CACHE"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q "$ZIP" -d "$CACHE"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -m zipfile -e "$ZIP" "$CACHE"
+  elif command -v python >/dev/null 2>&1; then
+    python -m zipfile -e "$ZIP" "$CACHE"
+  else
+    echo "unzip or python is required to extract rclone" >&2
+    exit 1
+  fi
 fi
 
 chmod +x "${ROOT}/${EXE}"

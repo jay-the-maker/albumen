@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Run every automated requirement check. Exit nonzero if any check fails.
+# On success, record the commit so a device install can confirm the gate passed for it.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+RUNS="${ALBUMEN_RUNS:-$HOME/albumen/runs}"
+BASELINE_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
+STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/requirements-gate.stamp}"
+export PATH="$HOME/.cargo/bin:$HOME/albumen/rust/bin:$PATH"
+FAILED=0
+pass() { echo "GATE PASS $1"; }
+fail() { echo "GATE FAIL $1"; FAILED=1; }
+
+echo "== R2: python3 scripts/check-dest-writes.py"
+if python3 scripts/check-dest-writes.py; then pass "R2 check-dest-writes.py"; else fail "R2 check-dest-writes.py"; fi
+
+echo "== R3: cargo test -p albumen-mcp --test fingerprint_index"
+if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test fingerprint_index; then pass "R3 fingerprint_index"; else fail "R3 fingerprint_index"; fi
+
+echo "== cargo test -p albumen-mcp --locked"
+if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo"; then pass "cargo test albumen-mcp"; else fail "cargo test albumen-mcp"; fi
+
+echo "== combined library shows an archived phone photo once"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testCombinedLibraryShowsAnArchivedPhonePhotoOnce); then pass "combined library dedupe"; else fail "combined library dedupe"; fi
+
+echo "== swift test (mobile/macos)"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles"); then pass "swift test"; else fail "swift test"; fi
+
+echo "== device roles model"
+cargo build -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" || fail "build albumen-mcp"
+if python3 scripts/device-roles-model.py "$RUNS/wt-cargo/debug/albumen-mcp" "${ALBUMEN_MODEL_SEED:-20261224}"; then pass "device-roles model"; else fail "device-roles model"; fi
+
+echo "== R8: archive Mac restarts its library server"
+if bash scripts/check-archive-server.sh; then pass "R8 archive server restart"; else fail "R8 archive server restart"; fi
+
+echo "== R5/R10: grid thumbnails fill from cache, including with the server down"
+if bash scripts/check-grid-thumbnails.sh; then pass "grid thumbnails"; else fail "grid thumbnails"; fi
+
+echo "== R5/R10: grid tile pixels and viewer screen preview"
+if cargo test -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib a_grid_preview_is_at_least_a_three_x_tile && cargo test -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib a_screen_preview_is_built_once_at_screen_resolution; then pass "preview sharpness"; else fail "preview sharpness"; fi
+
+echo "== R5/R10: day and viewer stay open after refresh, phone-local tiles are sharp"
+if bash scripts/check-day-refresh.sh; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
+
+echo "== R5: pairing follows a port change only for the same device id"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testPairingFollowsAPortChangeOnlyForTheSameDeviceId && swift test --scratch-path "$RUNS/swifttest-roles" --filter testSavedThumbnailsAreReadableWithNoServer); then pass "pairing id and offline thumbnail cache"; else fail "pairing id and offline thumbnail cache"; fi
+
+echo "== simulator UITest: Devices & Roles online, offline, online again"
+if bash scripts/check-roles-uitest.sh; then pass "roles UITest"; else fail "roles UITest"; fi
+
+echo "== leftover processes started by this run"
+AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
+LEAKED="$(comm -13 <(printf '%s\n' "$BASELINE_PROCS") <(printf '%s\n' "$AFTER_PROCS") | sed '/^$/d')"
+if [[ -n "$LEAKED" ]]; then
+  echo "leftover albumen-mcp or qlmanage:"
+  ps -p $(echo "$LEAKED" | tr '\n' ',') -o pid,etime,command 2>/dev/null | cat || true
+  fail "leftover processes"
+else
+  pass "leftover processes"
+fi
+
+echo "== orphaned Bonjour advertisements"
+ORPHAN_DNS="$(ps -ax -o pid=,ppid=,command= | awk '$2==1 && /dns-sd -R/ {print}')"
+if [[ -n "$ORPHAN_DNS" ]]; then
+  echo "$ORPHAN_DNS"
+  fail "orphaned Bonjour advertisements"
+else
+  pass "orphaned Bonjour advertisements"
+fi
+
+if [[ "$FAILED" -ne 0 ]]; then
+  echo "REQUIREMENTS GATE FAILED"
+  exit 1
+fi
+SHA="$(git rev-parse HEAD)"
+if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+  SHA="$SHA+dirty"
+fi
+mkdir -p "$(dirname "$STAMP")"
+printf '%s\n' "$SHA" > "$STAMP"
+echo "REQUIREMENTS GATE PASSED $SHA"

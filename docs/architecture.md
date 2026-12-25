@@ -12,15 +12,16 @@ This is the outline of the system. The ingest crate, the export command, and the
 | --- | --- |
 | Charter, license, contribution rules | Here |
 | `albumen-ingest` copy/verify for local files, S3, and rclone (SFTP, WebDAV, B2) | Here |
+| Import destinations | Here. A chosen folder receives add-only originals sorted by capture day. Receipts stay in the data folder. |
 | Fixture corpus and MinIO round-trip CI | Here |
-| Catalog / search index | No on-disk catalog. MCP search reads files and sidecars into a process-local cache |
-| macOS, iOS, and Android apps | iOS is a PhotoKit library. Android `mobile/android/host` backs up the camera roll to `albumen-receive`. It is not published to a store. The macOS library UI is not started |
+| Catalog / search index | The library walk writes `catalog/<library key>/photos.jsonl` in the data folder. It is a cache a later walk can rebuild. MCP search still reads files and sidecars into a process-local cache |
+| macOS, iOS, and Android apps | `mobile/macos` is the library window. iOS is a PhotoKit library and an Xcode host. Android `mobile/android/host` backs up the camera roll and, once paired, browses the Mac library. The debug APK is not published to a store |
 | MCP server (`albumen-mcp`, stdio) | Here |
 | Camera-to-cloud (FTP/SFTP/WebDAV/S3 and USB) | `albumen-receive` speaks WebDAV, SFTP, and FTP into `copy_verify`. `--pair` serves WebDAV over TLS and shows a pairing QR pinned by certificate fingerprint. S3 upload and USB are not started |
 | Export-everything command (`albumen export`) | Here |
 | Google Takeout import (`albumen import-takeout`) | Here. Streams split zip and tgz parts read-only. See [importers/takeout.md](importers/takeout.md) |
 | iCloud Photos import (`albumen import-icloud`) | Here. Reads a download, export, or Photos library copy. See [importers/icloud.md](importers/icloud.md) |
-| rclone-backed SMB, SFTP, WebDAV, B2 | SFTP, WebDAV, and B2 write through `RcloneStore` and `copy_verify`. SMB is not started |
+| rclone-backed SMB, SFTP, WebDAV, B2 | SMB, SFTP, WebDAV, and B2 write through `RcloneStore` and `copy_verify`. A mounted SMB share is a `LocalStore` directory |
 | Family library | `albumen family` namespaces, signed manifest, invite, revoke, per-viewer hide, and `family export` on a local directory or S3. [design/family-sharing.md](design/family-sharing.md). Rotation and sealing are still design |
 
 ## Shape
@@ -103,12 +104,25 @@ Android motion photos and Ultra HDR gain maps are one file each. The motion phot
 
 `BlobStore` is the seam: `put_verified`, `get_verified`, `delete`.
 
-- `LocalStore` is a directory. Synced Google Drive and Dropbox folders are this store. Albumen does not talk to those vendors' APIs.
+- `LocalStore` is a directory. Synced Google Drive and Dropbox folders are this store, and so is a mounted SMB share. Albumen reads and copies that directory as files. Albumen does not talk to those vendors' APIs.
+- `RcloneStore::smb` reaches an SMB share that is not mounted here, through rclone's smb backend. The copy is SHA-256 verified and add-only. An object already stored stays. Removing the source leaves the stored object in place. The exact mtime is kept in a sibling `.{filename}.albumen-verify` object.
 - `S3Store` speaks the S3 API with path-style addressing, so MinIO, AWS S3, and other S3-compatible endpoints work. Checksums on the request are sent only when required, which is what MinIO accepts.
 
 S3 does not have a Unix mtime. `Last-Modified` is the upload instant and must not be shown as the time the photo was taken or the file was last modified. The original mtime is user metadata `albumen-mtime-ns` (signed Unix nanoseconds). The source SHA-256 is `albumen-sha256`. After `PUT`, the object is read back and hashed. If the metadata did not stick, or the body hash differs, the object is deleted and the call fails.
 
 `GET` refuses to restore an object that is missing either metadata field. It writes the body, hashes it, compares it to `albumen-sha256`, then sets the local mtime from `albumen-mtime-ns`.
+
+## Import destinations
+
+A camera-roll import can land in a folder the person chose. That folder is add-only. Albumen stages each original under a hidden partial name, checks the SHA-256 of the bytes it just wrote, and publishes the file with a link that leaves any existing name in place. A different file that already uses the camera filename keeps that name; the new bytes take a free name (`stem__2.ext`). Companions, including a Live Photo movie and an adjustment sidecar, take the same suffix, including a later upload of that same item. The adjustment sidecar is stored as `{stem}.AAE`.
+
+The capture day is the civil date in EXIF `DateTimeOriginal`, then `CreateDate`. The folder date is that civil date. File modification time is not a capture day. The default layout is `{YYYY}/{YYYY-MM-DD}`. A day Albumen cannot trust is placed in the destination's undated folder (`unsorted` unless another folder was chosen).
+
+The destination list, import receipts, session records, and the per-destination fingerprint index stay in the data folder (`ALBUMEN_HOME`). The index records path, size, modification time, and SHA-256 for files already in the folder, including copies placed by another program. Modification time only decides whether a stored digest can be reused. The destination folder holds photographs and their sidecars.
+
+`albumen compare-import` reads a reference folder and a destination and prints the SHA-256 multiset, files that differ, and whether each destination file sits in its capture-day folder. It writes neither tree. `--since` limits the reference to files modified at or after a unix timestamp.
+
+`albumen-receive` answers `GET /albumen/destinations` with that list and a live status. A PUT that names a destination with `X-Albumen-Destination` is placed through the same add-only path. A PUT without that header is still the camera library. DELETE and MOVE stay refused.
 
 ## Edits
 
@@ -116,13 +130,13 @@ Edits never replace the original. A rating, a crop, or a color adjustment is a s
 
 ## Catalog
 
-MCP search does not keep a catalog. It reads capture date, camera, lens, GPS, keywords, and captions from each file and from XMP or AAE sidecars beside it. A process-local cache is reused only while the file's SHA-256 and length are unchanged. Nothing is written next to the originals.
+The library walk writes `catalog/<library key>/photos.jsonl` in the data folder. A finished catalog records path, name, capture day, and mtime. That file is a cache. The originals stay the source of truth, and a later walk can rebuild it. Nothing in that catalog is written next to the originals.
 
-A future catalog may store ids, paths, filenames, mtimes, SHA-256, and extracted metadata so a browser can scroll without reading every file. It would be rebuildable. A hash in that catalog is a hint; a copy still hashes the bytes. The catalog is not allowed to be the only copy of GPS, captions, or dates.
+MCP search reads capture date, camera, lens, GPS, keywords, and captions from each file and from XMP or AAE sidecars beside it. A process-local cache is reused only while the file's SHA-256 and length are unchanged. Search does not write that catalog. A hash in the catalog is a hint; a copy still hashes the bytes. The catalog is not the only copy of GPS, captions, or dates.
 
 ## Apps
 
-- macOS: SwiftUI for the library UI, and AppKit for import panels, drag and drop, and menus. It links or shells out to the ingest core. That UI is not started.
+- macOS: `mobile/macos` is the SwiftUI library window. It reads a folder the person chose and keeps event edits, albums, flags, smart albums, places, people and pets, and media types in the data folder. On macOS it starts the library tools with `Process`. The photo folder is only read.
 - iOS and Android: `mobile/ios` is the PhotoKit package plus the Xcode host and background upload extension. It writes `PHAssetResource` originals, including a Live Photo's paired video, with `isNetworkAccessAllowed` set so an iCloud original is downloaded. It does not call `PHImageManager.requestImage`, and it does not upload a derivative when the full original is missing. The background upload is [mobile-ios-backup.md](mobile-ios-backup.md). `mobile/android/host` is the Android backup app. It requests media and location permission and enqueues only when both are granted. CI does not click that dialog. Android opens MediaStore with `setRequireOriginal` and `ACCESS_MEDIA_LOCATION`. The first WorkManager job runs on a network and is aimed at a verified copy within 5 minutes of setup. Later jobs run while the device is idle, charging, and on a network. The receiver password is in Keystore-backed storage on Android and in the Keychain on iOS. WorkManager input carries the endpoint and the user only. Both PUT the bytes to `albumen-receive` and accept the copy only when `X-Albumen-Sha256` matches the client's SHA-256. A mismatch is retried and shown. The camera-roll original stays. The Android path is [mobile-android-backup.md](mobile-android-backup.md). The apps do not transcode to "save space" on the way in. The Android debug APK is not published to a store.
 
 An iCloud Photos download, export, or Photos library copy imports into the library. Originals stay bit-exact in the directory you choose.
@@ -138,11 +152,13 @@ Both paths refuse to overwrite an existing original. Success is the verified des
 
 ## Agents
 
-The MCP server covers search, browse, ledger, export, and upload/ingest.
+The MCP server covers search, browse, ledger, the library views (events, albums, flags, smart albums, places, people and pets, media types), export, and upload/ingest.
 
-Read tools are the default: search files and sidecars by capture date, camera, lens, GPS box, keyword, and caption; browse by path; and read the ledger. The ledger lists every stored file with its path, SHA-256, size, and member, every ExifTool read and where it ran, and every destination recorded beside the library. It is built from the files and the logs on disk. It does not open a network connection. Export copies to a path the user chose. Export is `copy_verify` out of the library. It is not a move, and it is not a delete.
+Read tools are the default: search files and sidecars by capture date, camera, lens, GPS box, keyword, and caption; browse by path; and read the ledger. The ledger lists every stored file with its path, SHA-256, size, and member, every ExifTool read and where it ran, and every destination recorded beside the library. It is built from the files and the logs on disk. It does not open a network connection. `library_events` reads events with the saved overlay applied. `library_albums`, `library_flags`, `library_smart_albums`, `library_smart_matches`, `library_places`, `library_people`, and `library_media_types` read the same data folder the window uses. Export copies to a path the user chose. Export is `copy_verify` out of the library. It is not a move, and it is not a delete.
 
 Upload and ingest are write tools. They stay off until the user explicitly enables them. A write calls `copy_verify` and reports success only after the destination hash and mtime have been checked. It never overwrites an existing original, and it never recompresses one.
+
+Organizing writes (`organize_create_album`, `organize_add_photos`, `organize_drop_photos`, `organize_set_mark`, `organize_create_smart_album`, `organize_rename_event`) stay off until `--enable-organize`. With that flag they still return a plan until `--apply` or `--execute`. They write Albumen's data folder. The photo folder stays as it is.
 
 There is no delete tool in the default set or in the enabled write set. There is no tool that rewrites an original in place.
 

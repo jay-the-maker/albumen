@@ -100,6 +100,7 @@ if ! codesign --verify --strict "$MAC_APP"; then
   echo "The ad-hoc signature on $MAC_APP did not validate." >&2
   exit 1
 fi
+bash "$ROOT/scripts/check-mac-video-link.sh" "$MAC_APP"
 echo "Mac app: $MAC_APP"
 echo "  bundled: $MACOS_DIR/albumen-mcp"
 if [[ "${ALBUMEN_NO_OPEN:-}" != "1" ]]; then
@@ -169,6 +170,22 @@ fi
 echo "iPhone app: $IOS_APP"
 
 if [[ -n "$UDID" ]]; then
+  # A device install needs scripts/requirements-gate.sh to have passed for this commit.
+  # ALBUMEN_SKIP_REQUIREMENTS_GATE=1 is the emergency override and is off by default.
+  GATE_STAMP="${ALBUMEN_GATE_STAMP:-$DERIVED/requirements-gate.stamp}"
+  HEAD_SHA="$(git -C "$ROOT" rev-parse HEAD)"
+  if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ]]; then
+    HEAD_SHA="$HEAD_SHA+dirty"
+  fi
+  if [[ "${ALBUMEN_SKIP_REQUIREMENTS_GATE:-0}" == "1" ]]; then
+    echo "Requirements gate skipped by ALBUMEN_SKIP_REQUIREMENTS_GATE=1."
+  elif [[ ! -f "$GATE_STAMP" ]] || [[ "$(cat "$GATE_STAMP")" != "$HEAD_SHA" ]]; then
+    echo "Refusing to install on a device: scripts/requirements-gate.sh has not passed for $HEAD_SHA." >&2
+    echo "Run scripts/requirements-gate.sh, then install again." >&2
+    exit 1
+  else
+    echo "Requirements gate passed for $HEAD_SHA."
+  fi
   xcrun devicectl device install app --device "$UDID" "$IOS_APP"
   xcrun devicectl device process launch --device "$UDID" "${PREFIX}.ios" || true
   echo "Installed and launched ${PREFIX}.ios on $UDID"

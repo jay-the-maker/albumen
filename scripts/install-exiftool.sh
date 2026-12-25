@@ -36,6 +36,9 @@ sha256_ok() {
 VERSION="13.59"
 SHA256="668ea3acececb7235fbd0f4900e72d5f12c9b07e5c778fd36cb1e9b5828fd65a"
 URL="https://downloads.sourceforge.net/project/exiftool/Image-ExifTool-${VERSION}.tar.gz"
+# SourceForge no longer serves 13.59. This snapshot is the same tarball;
+# the SHA-256 below still refuses any other bytes.
+FALLBACK_URL="https://web.archive.org/web/20260529235318id_/https://exiftool.org/Image-ExifTool-${VERSION}.tar.gz"
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/albumen"
 ROOT="${CACHE}/Image-ExifTool-${VERSION}"
 TARBALL="${CACHE}/Image-ExifTool-${VERSION}.tar.gz"
@@ -51,13 +54,18 @@ if [[ ! -f "$TARBALL" ]] || ! sha256_ok "$SHA256" "$TARBALL"; then
   # SourceForge sometimes drops the TLS stream mid-body. The SHA-256 check
   # below still refuses a partial or replaced tarball.
   downloaded=0
-  for _ in 1 2 3 4 5; do
-    if curl -fsSL -o "${TARBALL}.partial" "$URL"; then
-      downloaded=1
+  for url in "$URL" "$FALLBACK_URL"; do
+    for _ in 1 2 3 4 5; do
+      if curl -fsSL -o "${TARBALL}.partial" "$url"; then
+        downloaded=1
+        break
+      fi
+      rm -f "${TARBALL}.partial"
+      sleep 2
+    done
+    if [[ "$downloaded" -eq 1 ]]; then
       break
     fi
-    rm -f "${TARBALL}.partial"
-    sleep 2
   done
   if [[ "$downloaded" -ne 1 ]]; then
     echo "ExifTool download failed: ${URL}" >&2

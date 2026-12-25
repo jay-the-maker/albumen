@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! A read-only library walk that can stop and continue.
+//! A read-only library walk that can stop and continue, and a photo catalog
+//! kept in the data folder.
 //!
-//! The checkpoint and the saved library path live in the data folder.
-//! The library itself is only read.
+//! The checkpoint, the catalog, and the saved library path live in the data
+//! folder. The library itself is only read. Each library path has its own
+//! checkpoint and catalog, so opening another folder does not reuse the
+//! previous list.
+//!
+//! A finished walk writes the catalog: path, name, capture day, and mtime.
+//! That file is a cache. The originals stay the source of truth, and a later
+//! walk can rebuild the catalog. Loading the catalog reads the data folder
+//! only. It does not open the library.
+//!
+//! While a walk is still going, a snapshot of the photos found so far is
+//! written to that same catalog about every 500 photos or 3 seconds
+//! (`ALBUMEN_CATALOG_FLUSH_PHOTOS`, `ALBUMEN_CATALOG_FLUSH_SECS`). The write
+//! is a temp file in the data folder renamed into place, so a reader never
+//! sees a half-written line. The header says `"complete": false` until the
+//! walk finishes. A catalog counts as finished when `complete` is true or
+//! absent (older catalogs were written only at the end). An unfinished
+//! catalog does not skip the next scan; the checkpoint resumes it.
 //!
 //! A checkpointed directory whose mtime still matches is reused from that
 //! record. One metadata call reads the directory mtime. That is the check
@@ -11,13 +28,14 @@
 //! files are not stat'ed. The walk descends through the recorded subdirs.
 //! A different mtime means the directory changed, so it is listed again.
 //! New directories are appended as they finish, before cached files are
-//! streamed again.
+//! streamed again. Rescan is that walk. It replaces the catalog when it
+//! finishes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use albumen_ingest::dest;
 use serde_json::{json, Value};
@@ -33,16 +51,14 @@ pub const BUSY_LOG: &str = "albumen-mcp: another scan is already walking this li
 /// Printed when stdin closes, which is how a scan notices its parent left.
 pub const STDIN_CLOSED: &str = "albumen-mcp: stdin closed";
 
-const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp",
-];
-
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ScanPhoto {
     pub relative: String,
     pub name: String,
     pub mtime: i64,
     pub day: String,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,11 +66,15 @@ struct FileNote {
     name: String,
     mtime: i64,
     day: String,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 struct DirNote {
     mtime: i64,
+    /// `1` once this directory was listed with the current media extensions.
+    epoch: i64,
     files: Vec<FileNote>,
     subdirs: Vec<String>,
 }
@@ -75,12 +95,178 @@ pub fn remember_library(library: &Path) -> Result<(), String> {
         return Err("library path is empty".to_string());
     }
     let data = import::data_folder(library)?;
-    let text = format!("{}\n", library.display());
+    let text = format!(
+        "{}\n",
+        crate::browser::simplified_path(&library.display().to_string())
+    );
     write_text(&data.join("library-path.txt"), &text)
 }
 
 pub fn watch_parent_process() {
     scan_lock::watch_parent_process();
+}
+
+/// The library path used as the catalog key. This does not open the library.
+pub fn library_identity(library: &Path) -> String {
+    let absolute = std::path::absolute(library).unwrap_or_else(|_| library.to_path_buf());
+    let mut clean = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(Component::Normal(_)) = clean.components().next_back() {
+                    clean.pop();
+                }
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    let text = clean.to_string_lossy();
+    let trimmed = text.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        text.into_owned()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Directory name for this library's catalog and checkpoint.
+pub fn library_key(library: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(library_identity(library).as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `scan/<library key>/dirs.jsonl` under the data folder.
+pub fn checkpoint_file(data: &Path, library: &Path) -> PathBuf {
+    data.join("scan")
+        .join(library_key(library))
+        .join("dirs.jsonl")
+}
+
+fn catalog_root() -> PathBuf {
+    crate::paths::default_data_dir().0
+}
+
+/// `catalog/<library key>/photos.jsonl` in the data folder (`ALBUMEN_HOME`,
+/// otherwise the platform data directory).
+pub fn catalog_file(library: &Path) -> PathBuf {
+    catalog_root()
+        .join("catalog")
+        .join(library_key(library))
+        .join("photos.jsonl")
+}
+
+fn refuse_catalog_inside(library: &Path, home: &Path) -> Result<(), String> {
+    let lib = library_identity(library);
+    let data = library_identity(home);
+    let prefix = format!("{lib}/");
+    // Windows paths separate folders with a backslash.
+    let windows_prefix = format!("{lib}\\");
+    if data == lib || data.starts_with(&prefix) || data.starts_with(&windows_prefix) {
+        return Err(
+            "Albumen keeps the library catalog in its data folder, outside the photo folder"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// The saved photo list for `library`, or `None` when this folder has no
+/// finished catalog yet. Reads the data folder only.
+pub fn load_catalog(library: &Path) -> Result<Option<Vec<ScanPhoto>>, String> {
+    let path = catalog_file(library);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    parse_catalog(&text, &library_identity(library))
+}
+
+/// The saved photo list for `library` along with whether the walk finished,
+/// or `None` when this folder has no saved catalog yet. Reads the data folder
+/// only.
+pub fn load_saved_catalog(library: &Path) -> Result<Option<(Vec<ScanPhoto>, bool)>, String> {
+    let path = catalog_file(library);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
+    parse_saved_catalog(&text, &library_identity(library), true)
+}
+
+/// Print the saved catalog as scan events. An absent catalog prints
+/// `{"event":"absent"}` and does not open the library.
+pub fn stream_catalog(library: &Path) -> Result<(), String> {
+    match load_saved_catalog(library)? {
+        None => {
+            emit_line(&json!({"event": "absent"}));
+            Ok(())
+        }
+        Some((photos, false)) if photos.is_empty() => {
+            emit_line(&json!({"event": "absent"}));
+            Ok(())
+        }
+        Some((photos, complete)) => {
+            for photo in &photos {
+                emit_line(&photo_event(photo));
+            }
+            emit_line(&json!({
+                "event": "done",
+                "count": photos.len(),
+                "cached": true,
+                "complete": complete,
+            }));
+            Ok(())
+        }
+    }
+}
+
+fn parse_catalog(text: &str, library_id: &str) -> Result<Option<Vec<ScanPhoto>>, String> {
+    Ok(parse_saved_catalog(text, library_id, false)?.map(|(photos, _)| photos))
+}
+
+fn parse_saved_catalog(
+    text: &str,
+    library_id: &str,
+    allow_incomplete: bool,
+) -> Result<Option<(Vec<ScanPhoto>, bool)>, String> {
+    let mut lines = text.lines();
+    let Some(header_line) = lines.next() else {
+        return Ok(None);
+    };
+    if header_line.is_empty() {
+        return Ok(None);
+    }
+    let header: Value = serde_json::from_str(header_line).map_err(|err| err.to_string())?;
+    if header["v"].as_u64() != Some(1) || header["library"].as_str() != Some(library_id) {
+        return Ok(None);
+    }
+    let complete = header.get("complete") != Some(&Value::Bool(false));
+    // An in-progress snapshot is for the iPhone. The next launch resumes
+    // the walk instead of treating that snapshot as the finished catalog.
+    if !complete && !allow_incomplete {
+        return Ok(None);
+    }
+    let mut photos = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line).map_err(|err| err.to_string())?;
+        let Some(path) = value["path"].as_str() else {
+            continue;
+        };
+        photos.push(ScanPhoto {
+            relative: path.to_string(),
+            name: value["name"].as_str().unwrap_or(path).to_string(),
+            mtime: value["mtime"].as_i64().unwrap_or(0),
+            day: value["day"].as_str().unwrap_or("").to_string(),
+            latitude: value.get("latitude").and_then(Value::as_f64),
+            longitude: value.get("longitude").and_then(Value::as_f64),
+        });
+    }
+    Ok(Some((photos, complete)))
 }
 
 pub fn remembered_library(library: &Path) -> Result<Option<String>, String> {
@@ -131,7 +317,7 @@ fn scan_inner(
     if watch_parent {
         remember_library(library)?;
     }
-    let checkpoint = data.join("scan/dirs.jsonl");
+    let checkpoint = checkpoint_file(&data, library);
     let dirs = load_checkpoint(&checkpoint)?;
     let started = Instant::now();
     let mut ctx = Ctx {
@@ -155,20 +341,36 @@ fn scan_inner(
         started,
         last_note: Instant::now(),
         noted: false,
+        inflight: Vec::new(),
+        flushed_at: 0,
+        last_flush: Instant::now(),
+        enriched: crate::media_kind::saved_facts(&catalog_file(library))
+            .into_iter()
+            .collect(),
+        upgrade_seen: 0,
     };
+    if !ctx.dirs.is_empty() {
+        ctx.write_catalog_snapshot(false)?;
+        ctx.flushed_at = photos_from_dirs(&ctx.dirs).len() as u64;
+    }
     diag::begin(library, "scan");
     ctx.walk(library, "")?;
     ctx.note_resumed();
     if ctx.parent_left {
+        ctx.write_catalog_snapshot(false)?;
         return Ok(Outcome::ParentLeft);
     }
     ctx.replay_cached();
     if ctx.parent_left {
+        ctx.write_catalog_snapshot(false)?;
         return Ok(Outcome::ParentLeft);
     }
     let finished = !ctx.stop;
     if finished {
         ctx.compact()?;
+        ctx.write_catalog_snapshot(true)?;
+    } else {
+        ctx.write_catalog_snapshot(false)?;
     }
     diag::finish(
         library,
@@ -209,6 +411,14 @@ struct Ctx {
     started: Instant,
     last_note: Instant,
     noted: bool,
+    /// Directories whose listing is still open, outermost first. Their files
+    /// are not in `dirs` yet. A snapshot includes them.
+    inflight: Vec<(String, Vec<FileNote>)>,
+    flushed_at: u64,
+    last_flush: Instant,
+    /// Width and frame rate already stored on catalog lines.
+    enriched: HashMap<String, crate::media_kind::Facts>,
+    upgrade_seen: u64,
 }
 
 impl Ctx {
@@ -217,8 +427,12 @@ impl Ctx {
             return Ok(());
         }
         let current = mtime_of(path)?;
+        let gentle = self
+            .dirs
+            .get(relative)
+            .is_some_and(|prev| prev.epoch < crate::media_kind::EPOCH);
         if let Some(prev) = self.dirs.get(relative).cloned() {
-            if prev.mtime == current {
+            if prev.mtime == current && prev.epoch >= crate::media_kind::EPOCH {
                 self.emit_cached(relative, &prev);
                 for name in prev.subdirs {
                     let child = path.join(&name);
@@ -227,19 +441,20 @@ impl Ctx {
                 }
                 return Ok(());
             }
+            self.dirs.remove(relative);
         }
         // Write the resume line before listing a changed directory. A long
         // listing must not hold the line until the walk returns.
         self.note_resumed();
         self.listed_dirs.push(relative.to_string());
         self.read_dirs += 1;
+        self.inflight.push((relative.to_string(), Vec::new()));
         let mut names = Vec::new();
         for entry in fs::read_dir(path).map_err(|err| err.to_string())? {
             let entry = entry.map_err(|err| err.to_string())?;
             names.push(entry.file_name());
         }
         names.sort();
-        let mut files = Vec::new();
         let mut subdirs = Vec::new();
         for name in names {
             if self.stop || self.parent_stopped() {
@@ -269,34 +484,54 @@ impl Ctx {
                 }
                 continue;
             }
-            if !meta.is_file() || !is_image(&text) {
+            if !meta.is_file() || !crate::media_kind::indexed(&text) {
                 continue;
             }
             let child_rel = join_rel(relative, &text);
             self.opened_files.push(child_rel.clone());
             let day = capture_day(&child).unwrap_or_default();
+            let point = crate::geo::locate(&child);
             let note = FileNote {
                 name: text.to_string(),
                 mtime: mtime_secs(&meta),
                 day,
+                latitude: point.map(|item| item.0),
+                longitude: point.map(|item| item.1),
             };
             let photo = photo_from(relative, &note);
             self.keep(photo);
-            files.push(note);
+            if let Some((_, files)) = self.inflight.last_mut() {
+                files.push(note);
+            }
             self.seen += 1;
+            if gentle {
+                self.upgrade_seen += 1;
+                if self.upgrade_seen.is_multiple_of(48) {
+                    std::thread::sleep(std::time::Duration::from_millis(upgrade_pause_ms()));
+                }
+            }
             self.note_progress(&child_rel);
+            self.maybe_flush_catalog()?;
         }
         if self.stop {
             return Ok(());
         }
+        let files = self
+            .inflight
+            .pop()
+            .filter(|(dir, _)| dir == relative)
+            .map(|(_, files)| files)
+            .unwrap_or_default();
         let note = DirNote {
             mtime: current,
+            epoch: crate::media_kind::EPOCH,
             files,
             subdirs,
         };
         self.append_dir(relative, &note)?;
         self.dirs.insert(relative.to_string(), note);
         self.completed_dirs.push(relative.to_string());
+        self.maybe_flush_catalog()?;
         if self.stop_after == Some(self.completed_dirs.len()) {
             self.stop = true;
         }
@@ -384,13 +619,7 @@ impl Ctx {
 
     fn keep(&mut self, photo: ScanPhoto) {
         if self.echo {
-            emit_line(&json!({
-                "event": "photo",
-                "path": photo.relative,
-                "name": photo.name,
-                "day": photo.day,
-                "mtime": photo.mtime,
-            }));
+            emit_line(&photo_event(&photo));
         } else {
             self.photos.push(photo);
         }
@@ -403,6 +632,52 @@ impl Ctx {
         let line =
             serde_json::to_string(&dir_json(relative, note)).map_err(|err| err.to_string())?;
         dest::append_line(&self.checkpoint, &line).map_err(|err| err.to_string())
+    }
+
+    fn maybe_flush_catalog(&mut self) -> Result<(), String> {
+        if self.seen == 0 || self.seen == self.flushed_at {
+            return Ok(());
+        }
+        let photos_due = self.seen.saturating_sub(self.flushed_at) >= flush_every();
+        let time_due = self.last_flush.elapsed() >= flush_interval();
+        if !photos_due && !time_due {
+            return Ok(());
+        }
+        self.write_catalog_snapshot(false)?;
+        self.flushed_at = self.seen;
+        self.last_flush = Instant::now();
+        Ok(())
+    }
+
+    /// `complete` is true only when the walk finished. A snapshot uses the
+    /// same atomic replace as the finished catalog, under the data folder.
+    fn write_catalog_snapshot(&self, complete: bool) -> Result<(), String> {
+        let home = catalog_root();
+        refuse_catalog_inside(&self.library, &home)?;
+        let mut photos = photos_from_dirs(&self.dirs);
+        for (dir, files) in &self.inflight {
+            for file in files {
+                photos.push(photo_from(dir, file));
+            }
+        }
+        let path = catalog_file(&self.library);
+        let mut header = json!({
+            "v": 1,
+            "library": library_identity(&self.library),
+            "count": photos.len(),
+            "complete": complete,
+            "scanning": !complete,
+            "seen": photos.len(),
+        });
+        if complete {
+            header["media"] = json!(crate::media_kind::EPOCH);
+        }
+        let mut text = String::new();
+        text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
+        text.push('\n');
+        append_catalog_lines(&mut text, &self.dirs, &self.inflight, &self.enriched)?;
+        let _ = photos;
+        write_text(&path, &text)
     }
 
     fn compact(&self) -> Result<(), String> {
@@ -420,6 +695,57 @@ impl Ctx {
     }
 }
 
+fn append_catalog_lines(
+    text: &mut String,
+    dirs: &BTreeMap<String, DirNote>,
+    inflight: &[(String, Vec<FileNote>)],
+    enriched: &HashMap<String, crate::media_kind::Facts>,
+) -> Result<(), String> {
+    for (relative, note) in dirs {
+        push_dir_files(text, relative, &note.files, enriched)?;
+    }
+    for (relative, files) in inflight {
+        push_dir_files(text, relative, files, enriched)?;
+    }
+    Ok(())
+}
+
+fn push_dir_files(
+    text: &mut String,
+    relative: &str,
+    files: &[FileNote],
+    enriched: &HashMap<String, crate::media_kind::Facts>,
+) -> Result<(), String> {
+    let names: Vec<&str> = files.iter().map(|file| file.name.as_str()).collect();
+    for file in files {
+        let photo = photo_from(relative, file);
+        let mut line = photo_record(&photo);
+        let facts = enriched
+            .get(&photo.relative)
+            .cloned()
+            .unwrap_or(crate::media_kind::Facts {
+                width: None,
+                height: None,
+                fps: None,
+                animated: None,
+            });
+        crate::media_kind::attach(&mut line, &file.name, &names, &facts);
+        text.push_str(&serde_json::to_string(&line).map_err(|err| err.to_string())?);
+        text.push('\n');
+    }
+    Ok(())
+}
+
+fn photos_from_dirs(dirs: &BTreeMap<String, DirNote>) -> Vec<ScanPhoto> {
+    let mut photos = Vec::new();
+    for (relative, note) in dirs {
+        for file in &note.files {
+            photos.push(photo_from(relative, file));
+        }
+    }
+    photos
+}
+
 fn photo_from(relative: &str, file: &FileNote) -> ScanPhoto {
     let path = join_rel(relative, &file.name);
     ScanPhoto {
@@ -427,6 +753,48 @@ fn photo_from(relative: &str, file: &FileNote) -> ScanPhoto {
         name: file.name.clone(),
         mtime: file.mtime,
         day: file.day.clone(),
+        latitude: file.latitude,
+        longitude: file.longitude,
+    }
+}
+
+fn photo_event(photo: &ScanPhoto) -> Value {
+    let mut value = json!({
+        "event": "photo",
+        "path": photo.relative,
+        "name": photo.name,
+        "day": photo.day,
+        "mtime": photo.mtime,
+    });
+    attach_point(&mut value, photo.latitude, photo.longitude);
+    value
+}
+
+fn photo_record(photo: &ScanPhoto) -> Value {
+    let mut value = json!({
+        "path": photo.relative,
+        "name": photo.name,
+        "day": photo.day,
+        "mtime": photo.mtime,
+    });
+    attach_point(&mut value, photo.latitude, photo.longitude);
+    value
+}
+
+fn file_record(file: &FileNote) -> Value {
+    let mut value = json!({
+        "name": file.name,
+        "mtime": file.mtime,
+        "day": file.day,
+    });
+    attach_point(&mut value, file.latitude, file.longitude);
+    value
+}
+
+fn attach_point(value: &mut Value, latitude: Option<f64>, longitude: Option<f64>) {
+    if let (Some(latitude), Some(longitude)) = (latitude, longitude) {
+        value["latitude"] = json!(latitude);
+        value["longitude"] = json!(longitude);
     }
 }
 
@@ -434,12 +802,9 @@ fn dir_json(relative: &str, note: &DirNote) -> Value {
     json!({
         "dir": relative,
         "mtime": note.mtime,
+        "epoch": note.epoch,
         "subdirs": note.subdirs,
-        "files": note.files.iter().map(|file| json!({
-            "name": file.name,
-            "mtime": file.mtime,
-            "day": file.day,
-        })).collect::<Vec<_>>(),
+        "files": note.files.iter().map(file_record).collect::<Vec<_>>(),
     })
 }
 
@@ -472,6 +837,8 @@ fn note_from(value: &Value) -> DirNote {
                 name: file["name"].as_str()?.to_string(),
                 mtime: file["mtime"].as_i64().unwrap_or(0),
                 day: file["day"].as_str().unwrap_or("").to_string(),
+                latitude: file.get("latitude").and_then(Value::as_f64),
+                longitude: file.get("longitude").and_then(Value::as_f64),
             })
         })
         .collect();
@@ -483,6 +850,7 @@ fn note_from(value: &Value) -> DirNote {
         .collect();
     DirNote {
         mtime: value["mtime"].as_i64().unwrap_or(0),
+        epoch: value["epoch"].as_i64().unwrap_or(0),
         files,
         subdirs,
     }
@@ -494,13 +862,6 @@ fn join_rel(parent: &str, name: &str) -> String {
     } else {
         format!("{parent}/{name}")
     }
-}
-
-fn is_image(name: &str) -> bool {
-    let ext = name.rsplit('.').next().unwrap_or("");
-    EXTENSIONS
-        .iter()
-        .any(|known| known.eq_ignore_ascii_case(ext))
 }
 
 fn is_package(name: &str) -> bool {
@@ -541,6 +902,30 @@ fn emit_line(value: &Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{value}");
     let _ = out.flush();
+}
+
+fn upgrade_pause_ms() -> u64 {
+    std::env::var("ALBUMEN_MEDIA_PAUSE_MS")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(20)
+}
+
+fn flush_every() -> u64 {
+    std::env::var("ALBUMEN_CATALOG_FLUSH_PHOTOS")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .filter(|count| *count >= 1)
+        .unwrap_or(500)
+}
+
+fn flush_interval() -> Duration {
+    let secs = std::env::var("ALBUMEN_CATALOG_FLUSH_SECS")
+        .ok()
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|secs| *secs >= 0.0)
+        .unwrap_or(3.0);
+    Duration::from_secs_f64(secs)
 }
 
 fn write_text(path: &Path, text: &str) -> Result<(), String> {

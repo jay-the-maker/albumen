@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `albumen export`, `albumen import-takeout`, `albumen import-icloud`,
-//! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, and `albumen family`.
+//! `albumen scan`, `albumen ledger`, `albumen verify-manifest`, `albumen family`,
+//! `albumen compare-import`, and `albumen browse`.
 //!
 //! Export is `copy_verify` across a library. It does not modify sources and
 //! it does not overwrite a destination that differs. Without `--apply` or
@@ -24,6 +25,7 @@ use albumen_ingest::{
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
+mod browse;
 mod family;
 mod gui;
 mod receive;
@@ -31,7 +33,8 @@ mod receive;
 #[derive(Debug, Parser)]
 #[command(
     name = "albumen",
-    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, and family namespaces. Export, import, and family writes require --apply or --execute. ledger and platform-dirs create nothing."
+    version,
+    about = "Bit-exact photo library export, Takeout import, iCloud import, read-only scan, ledger, family namespaces, a read-only import comparison, and a browser for the library on this computer. Export, import, and family writes require --apply or --execute. ledger, platform-dirs, and compare-import create nothing. browse listens on 127.0.0.1."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -190,6 +193,33 @@ enum Command {
         /// Shell to generate the script for.
         shell: Shell,
     },
+    /// Compare a reference folder with an import destination. Writes neither tree.
+    ///
+    /// The report is a SHA-256 multiset, so a flat reference can match a dated
+    /// destination. `--since` limits the reference to files whose mtime is at
+    /// or after that unix second. The destination is still read in full.
+    CompareImport {
+        /// Reference folder. Opened read-only.
+        #[arg(long)]
+        reference: PathBuf,
+        /// Albumen destination folder. Opened read-only.
+        #[arg(long)]
+        destination: PathBuf,
+        /// Unix seconds. Older reference files stay out of the multiset.
+        #[arg(long)]
+        since: Option<i64>,
+        /// Undated folder name inside the destination.
+        #[arg(long, default_value = "unsorted")]
+        undated_folder: String,
+        /// Fixed offset for a UTC-only video, such as `-07:00` or `Z`.
+        #[arg(long)]
+        timezone: Option<String>,
+    },
+    /// Build or search the visual index kept in the data folder.
+    Semantic {
+        #[command(subcommand)]
+        action: SemanticCommand,
+    },
     /// Show the write gate. Calls `apply_check` and writes nothing in the library.
     ///
     /// Listens on 127.0.0.1. Without `--apply` or `--execute`, the page shows
@@ -211,16 +241,132 @@ enum Command {
         #[arg(long)]
         open: bool,
     },
+    /// Open the library in the browser on this computer.
+    ///
+    /// Listens on 127.0.0.1. A per-session token stays on this machine.
+    /// The page is embedded in this binary. Albumen writes its own files
+    /// in the data folder and leaves the photo folder as it is.
+    Browse {
+        /// Photo folder. When omitted, the folder remembered in the data
+        /// folder is used. When none is remembered, the page asks for one.
+        #[arg(long)]
+        library: Option<PathBuf>,
+        /// Port. 0 picks a free port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Print the address and leave the browser closed.
+        #[arg(long)]
+        no_open: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SemanticCommand {
+    /// Read photos and store vectors in the data folder.
+    ///
+    /// Originals and cached thumbnails are read only. `--download` fetches the
+    /// pinned CLIP weights into the data folder and checks their SHA-256.
+    /// `--limit` embeds at most that many new photos; run the command again
+    /// to continue.
+    Index {
+        /// Library root. Files under it are not modified.
+        #[arg(long)]
+        library: PathBuf,
+        /// Download the pinned CLIP model into the data folder.
+        #[arg(long)]
+        download: bool,
+        /// Embed at most this many new photos, then stop.
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Find photos whose picture is close to these words.
+    Search {
+        /// Words to compare with each indexed photo.
+        query: String,
+        /// Library root. The index is read from the data folder.
+        #[arg(long)]
+        library: PathBuf,
+        /// How many photos to print.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Keep scores at or above this cosine, from 0 to 1.
+        #[arg(long)]
+        threshold: Option<f32>,
+    },
+}
+
+fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
+    match action {
+        SemanticCommand::Index {
+            library,
+            download,
+            limit,
+        } => {
+            let value =
+                albumen_mcp::semantic::index(&library, download, limit, true).map_err(|err| {
+                    IngestError::Store {
+                        operation: "semantic",
+                        filename: library.display().to_string(),
+                        message: err,
+                    }
+                })?;
+            println!("visual index");
+            println!(
+                "  model: {} {}",
+                value["model_id"].as_str().unwrap_or(""),
+                value["model_version"].as_str().unwrap_or("")
+            );
+            println!("  embedded: {}", value["embedded"].as_u64().unwrap_or(0));
+            println!("  kept: {}", value["kept"].as_u64().unwrap_or(0));
+            println!("  remaining: {}", value["remaining"].as_u64().unwrap_or(0));
+            println!("  count: {}", value["count"].as_u64().unwrap_or(0));
+            Ok(())
+        }
+        SemanticCommand::Search {
+            query,
+            library,
+            limit,
+            threshold,
+        } => {
+            let value = albumen_mcp::semantic::search(&library, &query, limit, threshold).map_err(
+                |err| IngestError::Store {
+                    operation: "semantic",
+                    filename: library.display().to_string(),
+                    message: err,
+                },
+            )?;
+            let Some(rows) = value.get("matches").and_then(|matches| matches.as_array()) else {
+                return Ok(());
+            };
+            for row in rows {
+                let score = row
+                    .get("score")
+                    .and_then(|score| score.as_f64())
+                    .unwrap_or(0.0);
+                let path = row.get("path").and_then(|path| path.as_str()).unwrap_or("");
+                println!("{score:.6}\t{path}");
+            }
+            Ok(())
+        }
+    }
 }
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("albumen: {err}");
-            ExitCode::from(1)
-        }
-    }
+    // Windows gives the main thread a 1 MiB stack. Clap's parser for this
+    // command list needs more than that in a debug build, and the process
+    // then exits with a stack overflow before it prints help.
+    let worker = std::thread::Builder::new()
+        .name("albumen".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| match run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen: {err}");
+                ExitCode::from(1)
+            }
+        })
+        .expect("start the command thread");
+    worker.join().unwrap_or(ExitCode::from(1))
 }
 
 fn run() -> Result<(), IngestError> {
@@ -403,11 +549,19 @@ fn run() -> Result<(), IngestError> {
             );
             Ok(())
         }
+        Command::CompareImport {
+            reference,
+            destination,
+            since,
+            undated_folder,
+            timezone,
+        } => compare_import(reference, destination, since, undated_folder, timezone),
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
             clap_complete::generate(shell, &mut cmd, "albumen", &mut std::io::stdout());
             Ok(())
         }
+        Command::Semantic { action } => semantic_command(action),
         Command::Gui {
             library,
             port,
@@ -415,7 +569,56 @@ fn run() -> Result<(), IngestError> {
             execute,
             open,
         } => gui::run(library, port, apply || execute, open),
+        Command::Browse {
+            library,
+            port,
+            no_open,
+        } => browse::run(library, port, !no_open),
     }
+}
+
+fn compare_import(
+    reference: PathBuf,
+    destination: PathBuf,
+    since: Option<i64>,
+    undated_folder: String,
+    timezone: Option<String>,
+) -> Result<(), IngestError> {
+    use albumen_ingest::import_dest::{
+        compare_trees, parse_offset, summary, CivilDay, CompareOptions, ExifToolClocks,
+    };
+    let dest_offset_seconds = match timezone {
+        Some(text) => Some(parse_offset(&text).map_err(|err| IngestError::Store {
+            operation: "compare-import",
+            filename: text,
+            message: err.to_string(),
+        })?),
+        None => None,
+    };
+    let options = CompareOptions {
+        undated_folder,
+        since_unix_secs: since,
+        dest_offset_seconds,
+        today: CivilDay::today_utc(),
+    };
+    let report =
+        compare_trees(&reference, &destination, &options, &ExifToolClocks).map_err(|err| {
+            IngestError::Store {
+                operation: "compare-import",
+                filename: reference.display().to_string(),
+                message: err.to_string(),
+            }
+        })?;
+    print!("{}", summary(&report));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).map_err(|err| IngestError::Store {
+            operation: "compare-import",
+            filename: String::new(),
+            message: err.to_string(),
+        })?
+    );
+    Ok(())
 }
 
 fn refuse_export_targets(from: &Path, to: &str, manifest: &Path) -> Result<(), IngestError> {

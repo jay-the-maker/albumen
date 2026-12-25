@@ -21,6 +21,7 @@ use clap::Parser;
 #[derive(Debug, Parser)]
 #[command(
     name = "albumen-receive",
+    version,
     about = "Receive camera uploads over WebDAV, SFTP, and FTP. Writes only through copy_verify, and only with --apply or --execute."
 )]
 struct Cli {

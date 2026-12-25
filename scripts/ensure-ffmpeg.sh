@@ -43,7 +43,17 @@ case "$os" in
     echo "${sha256}  ${zip}" | sha256sum -c - >&2
     if [[ ! -x "${bin}/ffmpeg.exe" ]]; then
       rm -rf "${cache:?}/${name}"
-      unzip -q "$zip" -d "$cache"
+      # Git Bash on the Windows runners has no unzip, so fall back to Python's zipfile.
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$zip" -d "$cache"
+      elif command -v python3 >/dev/null 2>&1; then
+        python3 -m zipfile -e "$zip" "$cache"
+      elif command -v python >/dev/null 2>&1; then
+        python -m zipfile -e "$zip" "$cache"
+      else
+        echo "unzip or python is required to extract ffmpeg" >&2
+        exit 1
+      fi
     fi
     # Publish the directory that contains ffmpeg.exe as a Windows path.
     export PATH="${bin}:${PATH}"

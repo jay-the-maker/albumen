@@ -1,0 +1,354 @@
+/* Embedded library browser. Colors follow the Mac library window. */
+:root {
+  --canvas: #14171c;
+  --sidebar: #1e2126;
+  --ink: #e8ebf0;
+  --mute: #9ea6b3;
+  --line: #383d47;
+  --select: #47669e;
+  --cell: 128px;
+  --gap: 4px;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+html, body.albumen-browse {
+  margin: 0;
+  height: 100%;
+  background: var(--canvas);
+  color: var(--ink);
+  font: 14px/1.4 "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+}
+
+button, input {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+#shell {
+  display: flex;
+  height: 100%;
+  min-height: 0;
+}
+
+#sidebar {
+  width: 232px;
+  flex: 0 0 232px;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+  overflow: auto;
+  padding-bottom: 16px;
+}
+
+.brand {
+  margin: 16px 16px 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.library-name {
+  margin: 2px 16px 8px;
+  color: var(--mute);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.group {
+  margin: 14px 16px 4px;
+  color: var(--mute);
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+}
+
+.nav, .sub button {
+  display: block;
+  width: calc(100% - 16px);
+  margin: 1px 8px;
+  padding: 6px 12px;
+  border-radius: 6px;
+  color: var(--ink);
+}
+
+.nav.on, .sub button.on {
+  background: var(--select);
+  color: #fff;
+}
+
+.sub .label {
+  margin: 8px 16px 2px;
+  color: var(--mute);
+  font-size: 11px;
+}
+
+.new-album {
+  display: flex;
+  gap: 4px;
+  margin: 4px 12px 8px;
+}
+
+.new-album input {
+  flex: 1;
+  min-width: 0;
+  background: #121418;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+}
+
+.new-album button, .picker-actions button, #back, #info-toggle, #favorite, #flag, .stars button {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 8px;
+  background: #121418;
+}
+
+.library-count {
+  margin: 16px;
+  color: var(--mute);
+  font-size: 12px;
+}
+
+#main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#topbar {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+#topbar h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+#status-line {
+  margin: 0;
+  color: var(--mute);
+  font-size: 12px;
+}
+
+#stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#picker {
+  max-width: 460px;
+  margin: 48px auto;
+  padding: 0 16px;
+}
+
+#picker h2 { margin: 0 0 8px; font-size: 20px; font-weight: 600; }
+
+.hint { color: var(--mute); }
+
+#picker label { display: block; margin-top: 16px; font-size: 12px; color: var(--mute); }
+
+#folder-path {
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px 10px;
+  background: #121418;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.picker-actions { display: flex; gap: 8px; margin-top: 12px; }
+
+#place-map {
+  width: calc(100% - 24px);
+  height: 220px;
+  margin: 12px;
+  background: #101216;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+#scroller {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+}
+
+#spacer { position: relative; width: 100%; }
+
+#window {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: grid;
+  grid-template-columns: repeat(var(--cols, 1), var(--cell));
+  gap: var(--gap);
+  justify-content: start;
+}
+
+#window.rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cell {
+  position: relative;
+  width: var(--cell);
+  height: var(--cell);
+  padding: 0;
+  background: #0c0e12;
+  overflow: hidden;
+}
+
+.cell img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.cell .name {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 14px 6px 4px;
+  font-size: 11px;
+  color: #fff;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.72));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cell .badge, .cell .mark {
+  position: absolute;
+  top: 6px;
+  font-size: 10px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  padding: 2px 5px;
+  border-radius: 3px;
+}
+
+.cell .badge { left: 6px; }
+.cell .mark { right: 6px; color: #f3d27a; text-transform: none; letter-spacing: 0; font-size: 13px; }
+
+.cell.pending { background: #191c22; }
+
+#window.rows .cell {
+  width: 100%;
+  height: 68px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  border-radius: 6px;
+  background: #191c22;
+}
+
+#window.rows .cell img {
+  width: 52px;
+  height: 52px;
+  flex: 0 0 52px;
+}
+
+#window.rows .cell .name {
+  position: static;
+  background: none;
+  color: var(--ink);
+  font-size: 14px;
+  padding: 0;
+  flex: 1;
+}
+
+#window.rows .cell .meta { color: var(--mute); font-size: 12px; }
+
+#empty {
+  margin: 24px;
+  color: var(--mute);
+}
+
+#detail {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+}
+
+#viewer {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #0c0e12;
+}
+
+#detail-image, #detail-video {
+  max-width: 100%;
+  max-height: 100%;
+}
+
+#detail-bar {
+  border-top: 1px solid var(--line);
+  padding: 12px 16px 16px;
+  max-height: 46%;
+  overflow: auto;
+}
+
+#detail-name { margin: 0 0 8px; font-size: 16px; }
+
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+
+.stars { display: inline-flex; gap: 4px; }
+
+.stars button.on, #favorite.on, #flag.on {
+  background: var(--select);
+  border-color: var(--select);
+  color: #fff;
+}
+
+#info {
+  margin-top: 12px;
+  display: grid;
+  grid-template-columns: 140px 1fr;
+  gap: 6px 12px;
+  font-size: 13px;
+}
+
+#info .key { color: var(--mute); }
+#info .val {
+  font-family: ui-monospace, "Cascadia Mono", "Segoe UI Mono", Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+#info .val.prose {
+  font-family: inherit;
+}

@@ -101,11 +101,11 @@ jobs:
 
       - name: Install pinned ExifTool
         shell: bash
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Install pinned rclone
         shell: bash
-        run: scripts/install-rclone.sh
+        run: bash scripts/install-rclone.sh
 
       - name: Ban writes outside the destination module
         shell: bash
@@ -118,6 +118,11 @@ jobs:
         shell: bash
         run: cargo fmt --all -- --check
 
+      - name: Build the desktop library browser
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo build --locked -p albumen --bin albumen
+
       - name: Clippy
         shell: bash
         run: cargo clippy --all-targets --locked -- -D warnings
@@ -128,7 +133,67 @@ jobs:
 
       - name: Round-trip originals through the local filesystem and MinIO
         shell: bash
-        run: scripts/with-minio.sh cargo test --locked --all-targets
+        env:
+          ALBUMEN_REQUIRE_EXIFTOOL: "1"
+        run: bash scripts/with-minio.sh cargo test --locked --all-targets
+
+  windows-workspace:
+    name: windows workspace
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Keep LF checkout on Windows
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install Perl for ExifTool
+        run: |
+          choco install strawberryperl -y --no-progress
+          echo "C:/Strawberry/perl/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned ExifTool
+        run: bash scripts/install-exiftool.sh
+
+      - name: Ban writes outside the destination module
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/check-dest-writes.py --self-test
+          "$PY" scripts/check-dest-writes.py
+
+      - name: ffmpeg for the synthetic Live Photo
+        run: bash scripts/ensure-ffmpeg.sh
+
+      - name: Test the workspace
+        env:
+          ALBUMEN_REQUIRE_EXIFTOOL: "1"
+        run: bash scripts/with-minio.sh cargo test --locked --workspace
+
+      - name: Build the release binaries
+        run: cargo build --release --locked -p albumen -p albumen-mcp -p albumen-receive
+
+      - name: Release binaries print a version
+        run: |
+          ext=".exe"
+          bin="target/release"
+          albumen="$("$bin/albumen$ext" --version)"
+          mcp="$("$bin/albumen-mcp$ext" --version)"
+          receive="$("$bin/albumen-receive$ext" --version)"
+          printf '%s\n' "$albumen" "$mcp" "$receive"
+          printf '%s\n' "$albumen" | grep -q 'albumen 0.1.0'
+          printf '%s\n' "$mcp" | grep -q 'albumen-mcp 0.1.1'
+          printf '%s\n' "$receive" | grep -q 'albumen-receive 0.1.0'
 
   android:
     name: android camera-roll backup
@@ -300,7 +365,7 @@ jobs:
 
       # albumen import-icloud records key metadata with ExifTool.
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # docs/xo-52-soak-plan.md (#166): every command of the real-device
       # soak, run on synthetic files in a temp dir. No real photos.
@@ -322,7 +387,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Compare the scaled run with the stored baseline
         run: cargo run --release --locked -p albumen-bench -- --check
@@ -515,17 +580,17 @@ jobs:
           podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
 
       - name: Strace scan and run it with network syscalls denied
-        run: scripts/scan-no-network.sh
+        run: bash scripts/scan-no-network.sh
 
       - name: Sandbox trial against a copy of the fixtures
-        run: scripts/sandbox-trial.sh
+        run: bash scripts/sandbox-trial.sh
 
       - name: Fail on network connections the command did not name
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          scripts/no-unexpected-egress.sh
+          bash scripts/no-unexpected-egress.sh
 
   commons-corpus:
     name: Commons corpus round-trip
@@ -542,7 +607,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # The runner context is not available in job-level env, so set the path here.
       - name: Corpus directory
@@ -586,7 +651,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # The runner context is not available in job-level env, so set the path here.
       - name: Corpus directory
@@ -630,7 +695,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # The runner context is not available in job-level env, so set the path here.
       - name: Corpus directory
@@ -691,7 +756,7 @@ jobs:
 
       - name: Install pinned ExifTool
         shell: bash
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Install strace
         if: runner.os == 'Linux'
@@ -702,7 +767,7 @@ jobs:
       - name: Prove scan, index, and search make no connections
         if: runner.os != 'Windows'
         shell: bash
-        run: scripts/zero-network.sh
+        run: bash scripts/zero-network.sh
 
       - name: Prove scan, index, and search make no connections
         if: runner.os == 'Windows'
@@ -854,3 +919,45 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'scripts\quickstart.ps1') | Tee-Object -FilePath $out
           if (-not (Select-String -Path $out -Pattern '^verified: ' -Quiet)) { throw 'SHA-256 verification did not print' }
           if (-not (Select-String -Path $out -Pattern '^source unchanged$' -Quiet)) { throw 'source was not reported unchanged' }
+
+  desktop-browser:
+    name: desktop library browser
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Build albumen
+        run: cargo build --locked -p albumen --bin albumen
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Playwright
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm init -y
+          npm install playwright@1.66.0
+          npx playwright install --with-deps chromium
+
+      - name: Open the library grid
+        env:
+          ALBUMEN_BIN: ${{ github.workspace }}/target/debug/albumen
+          SCREENSHOT_DIR: ${{ github.workspace }}/browse-screenshots
+        run: |
+          cp scripts/browse-smoke.mjs "$RUNNER_TEMP/browse-smoke.mjs"
+          cd "$RUNNER_TEMP"
+          node browse-smoke.mjs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-browser-screenshots
+          path: browse-screenshots/
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,0 +1,395 @@
+import XCTest
+
+final class AlbumenUITests: XCTestCase {
+    let app = XCUIApplication(bundleIdentifier: "photos.albumen.browse.ios")
+    var shots: String { (ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? "/tmp") + "/albumen/runs/ux-shots/" }
+    var stallLog: String { shots + "stalls-\(name.split(separator: " ").last?.dropLast() ?? "x").log" }
+
+    override func setUp() {
+        continueAfterFailure = true
+        try? FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(atPath: stallLog)
+    }
+
+    override func tearDown() {
+        let text = (try? String(contentsOfFile: stallLog, encoding: .utf8)) ?? ""
+        let stalls = text.split(separator: "\n").compactMap { Int($0.replacingOccurrences(of: "stall_ms=", with: "")) }
+        print("STALLS \(name) count=\(stalls.count) max=\(stalls.max() ?? 0)ms")
+        XCTAssertLessThan(stalls.max() ?? 0, 2000, "the main thread stalled for \(stalls.max() ?? 0) ms")
+        XCTAssertEqual(app.state, .runningForeground, "app is not running: it crashed or exited")
+    }
+
+    func snap(_ name: String) {
+        let png = XCUIScreen.main.screenshot().pngRepresentation
+        try? png.write(to: URL(fileURLWithPath: shots + "after-\(name).png"))
+    }
+
+    func launch() {
+        app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
+        app.launch()
+        _ = app.wait(for: .runningForeground, timeout: 20)
+        sleep(7)
+    }
+
+    @discardableResult
+    func step(_ label: String, limit: Double = 12, _ block: () -> Void) -> Bool {
+        let t = Date()
+        block()
+        let s = Date().timeIntervalSince(t)
+        let ok = s < limit && app.state == .runningForeground
+        let line = "STEP \(ok ? "PASS" : "FAIL") \(label) \(String(format: "%.2f", s))s"
+        print(line)
+        XCTAssertTrue(ok, line)
+        return ok
+    }
+
+    func swipes(_ label: String, _ n: Int, up: Bool = true) {
+        for i in 0..<n { step("\(label) \(i + 1)/\(n)", limit: 8) { up ? app.swipeUp() : app.swipeDown() } }
+    }
+
+    func firstTile() -> XCUIElement { app.buttons.matching(identifier: "tile").firstMatch }
+
+    func openMore(_ item: String) {
+        app.navigationBars.buttons["More"].tap()
+        let b = app.buttons[item]
+        _ = b.waitForExistence(timeout: 5)
+        b.tap()
+        sleep(3)
+    }
+
+    func testChromeAndGrid() {
+        launch()
+        snap("01-events-launch")
+        let window = app.windows.firstMatch.frame
+        let tile = firstTile()
+        XCTAssertTrue(tile.waitForExistence(timeout: 15), "no tile at launch")
+        let top = tile.frame.minY
+        let safeBottom: CGFloat = 34, statusBar: CGFloat = 59
+        let visible = window.height - safeBottom - top
+        let ofScreen = visible / window.height
+        let ofUsable = visible / (window.height - statusBar - safeBottom)
+        print("LAYOUT window=\(window.width)x\(window.height) firstTileTop=\(top) gridVisible=\(visible) ofScreen=\(String(format: "%.3f", ofScreen)) ofUsable=\(String(format: "%.3f", ofUsable))")
+        XCTAssertGreaterThanOrEqual(ofUsable, 0.75, "grid visible area is \(ofUsable) of the usable screen")
+        swipes("scroll events", 6)
+        snap("02-events-scrolled")
+        swipes("scroll events back", 6, up: false)
+        step("open Photos") { app.segmentedControls.buttons["Photos"].tap(); sleep(3) }
+        snap("03-photos")
+        swipes("scroll photos", 8)
+        snap("04-photos-scrolled")
+        swipes("scroll photos back", 8, up: false)
+        step("filter menu") { app.navigationBars.buttons["Filter"].tap(); sleep(1) }
+        snap("05-filter-menu")
+        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.9)).tap()
+        sleep(1)
+        step("more menu") { app.navigationBars.buttons["More"].tap(); sleep(1) }
+        snap("06-more-menu")
+        step("devices sheet") { app.buttons["Devices"].tap(); sleep(2) }
+        snap("07-devices")
+        XCTAssertTrue(app.navigationBars["Devices & Roles"].exists, "Devices & Roles title missing")
+        XCTAssertEqual(app.staticTexts.matching(identifier: "Devices & Roles").count, 1, "title should appear once")
+        let done = app.navigationBars.buttons["Done"]
+        XCTAssertTrue(done.exists && done.frame.maxX <= window.width && done.frame.minX >= 0, "Done is clipped")
+        for toggle in app.switches.allElementsBoundByIndex { XCTAssertLessThanOrEqual(toggle.frame.maxX, window.width, "a toggle is clipped") }
+        done.tap(); sleep(1)
+    }
+
+    func testPlaces() {
+        launch()
+        step("open Places", limit: 25) { openMore("Places"); sleep(4) }
+        snap("10-places")
+        let w = app.windows.firstMatch
+        step("pan map") {
+            for _ in 0..<3 {
+                w.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.5)).press(forDuration: 0.1, thenDragTo: w.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)))
+            }
+        }
+        step("zoom in map") { w.pinch(withScale: 3, velocity: 2); sleep(2); w.pinch(withScale: 2, velocity: 2); sleep(2) }
+        snap("11-places-zoomed")
+        step("zoom out map") { w.pinch(withScale: 0.2, velocity: -2); sleep(3) }
+        snap("12-places-zoomed-out")
+        step("tap the map") { w.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); sleep(3) }
+        snap("13-places-tap")
+    }
+
+    func testPeople() {
+        launch()
+        step("open People", limit: 25) { openMore("People"); sleep(4) }
+        snap("20-people")
+        let tile = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'photos'")).firstMatch
+        if tile.waitForExistence(timeout: 8) {
+            step("open a person") { tile.tap(); sleep(4) }
+            snap("21-person")
+            swipes("scroll person", 3)
+        } else {
+            snap("21-people-empty")
+            XCTFail("no person to open")
+        }
+    }
+
+    func testVideoAndViewer() {
+        launch()
+        step("Photos mode") { app.segmentedControls.buttons["Photos"].tap(); sleep(3) }
+        step("filter Videos") {
+            app.navigationBars.buttons["Filter"].tap()
+            let v = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Videos'")).firstMatch
+            _ = v.waitForExistence(timeout: 5)
+            v.tap(); sleep(5)
+        }
+        snap("30-videos-grid")
+        step("open video") { firstTile().tap(); sleep(4) }
+        snap("31-video-open")
+        let play = app.buttons["Play"]
+        XCTAssertTrue(play.waitForExistence(timeout: 8), "no Play button")
+        step("tap play") { play.tap(); sleep(3) }
+        snap("32-video-playing")
+        XCTAssertTrue(app.buttons["Pause"].exists, "did not switch to Pause while playing")
+        let slider = app.sliders.firstMatch
+        XCTAssertTrue(slider.exists, "no scrubber")
+        step("scrub") { slider.adjust(toNormalizedSliderPosition: 0.3); sleep(1); slider.adjust(toNormalizedSliderPosition: 0.6); sleep(1) }
+        XCTAssertTrue(app.buttons["Pause"].exists, "playback stopped after scrubbing")
+        snap("33-video-scrubbed")
+        step("pause") { app.buttons["Pause"].tap(); sleep(1) }
+        XCTAssertTrue(app.buttons["Play"].exists)
+        app.buttons["Close"].tap(); sleep(2)
+    }
+
+    func openSettings() {
+        openMore("Settings")
+        _ = app.staticTexts["preview-usage"].waitForExistence(timeout: 8)
+    }
+
+    func testPreviewsLiveOnThePhone() {
+        launch()
+        step("open Settings") { openSettings() }
+        snap("50-settings-previews")
+        let usage = app.staticTexts["preview-usage"]
+        XCTAssertTrue(usage.exists, "Settings shows no preview usage")
+        XCTAssertTrue(app.buttons["preview-cap"].exists || app.otherElements["preview-cap"].exists || app.menuButtons["preview-cap"].exists, "no size limit control")
+        let deadline = Date().addingTimeInterval(300)
+        var status = ""
+        while Date() < deadline {
+            status = app.staticTexts["preview-status"].exists ? app.staticTexts["preview-status"].label : ""
+            print("PREVIEW \(usage.label) | \(status)")
+            if status.hasPrefix("All previews") || status.hasPrefix("Paused") || status.hasPrefix("Your Mac is still") { break }
+            sleep(10)
+        }
+        snap("51-settings-previews-synced")
+        app.buttons["Close"].tap()
+        app.terminate()
+        launch()
+        step("reopen Settings") { openSettings() }
+        snap("52-settings-after-relaunch")
+        let rebuilds = app.staticTexts["preview-rebuilds"].label
+        print("PREVIEW after relaunch \(app.staticTexts["preview-usage"].label) | \(rebuilds)")
+        XCTAssertTrue(rebuilds.hasSuffix(" 0"), "relaunch rebuilt previews: \(rebuilds)")
+    }
+
+    func testSwipeThroughPhotos() {
+        launch()
+        step("Photos mode") { app.segmentedControls.buttons["Photos"].tap(); sleep(3) }
+        step("open photo") { firstTile().tap(); sleep(4) }
+        snap("40-viewer-1")
+        step("swipe next x5") { for _ in 0..<5 { app.swipeLeft(); sleep(1) } }
+        snap("41-viewer-after-5-left")
+        step("swipe back x3") { for _ in 0..<3 { app.swipeRight(); sleep(1) } }
+        snap("42-viewer-after-3-right")
+        step("double tap zoom") { app.windows.firstMatch.doubleTap(); sleep(2) }
+        snap("43-viewer-zoomed")
+        app.windows.firstMatch.doubleTap(); sleep(1)
+        app.buttons["Close"].tap(); sleep(2)
+        snap("44-back-to-grid")
+    }
+
+    func testDevicesRolesCard() {
+        launch()
+        step("devices sheet") {
+            openMore("Devices")
+            sleep(3)
+        }
+        snap("60-devices-roles")
+        XCTAssertTrue(app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8), "Devices & Roles missing")
+        XCTAssertFalse(app.staticTexts["ID this"].exists, "the sentinel id is shown")
+        XCTAssertTrue(app.staticTexts["Mac"].waitForExistence(timeout: 8), "the Mac card is missing")
+        let macLabel = app.staticTexts["Mac"].firstMatch
+        let phoneLabel = app.staticTexts["iPhone"].firstMatch
+        if macLabel.exists && phoneLabel.exists {
+            print("ORDER macY=\(macLabel.frame.minY) phoneY=\(phoneLabel.frame.minY)")
+        }
+        print("ARCHIVE BADGE \(app.staticTexts["archive-badge"].exists)")
+        let sends = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Sends to '"))
+        print("SENDS TO count \(sends.count) \(sends.count > 0 ? sends.element(boundBy: 0).label : "")")
+        let offlineNote = app.staticTexts["mac-offline-note"]
+        print("OFFLINE NOTE \(offlineNote.exists ? offlineNote.label : "none")")
+        let ids = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'ID '"))
+        for i in 0..<ids.count { print("DEVICE ID ROW " + ids.element(boundBy: i).label) }
+        let archive = app.switches.element(boundBy: 0)
+        if archive.exists {
+            print("ARCHIVE value \(archive.value ?? "")")
+            step("turn archive on") { archive.tap(); sleep(2) }
+            snap("61-devices-archive-on")
+            XCTAssertFalse(app.staticTexts["Albumen could not save that folder."].exists, "folder error shown")
+            print("ARCHIVE after \(archive.value ?? "")")
+            step("turn archive off") { archive.tap(); sleep(2) }
+            snap("62-devices-archive-off")
+        } else {
+            XCTFail("no Archive location toggle")
+        }
+        for t in app.staticTexts.allElementsBoundByIndex.prefix(40) { print("TEXT " + t.label) }
+    }
+
+    /// Devices & Roles lists each synthetic device once, with that device's own roles,
+    /// and a relaunch leaves them as they were.
+    /// The synthetic fixture: the Mac (shown id 0001) is archive on, source off, viewer on;
+    /// the phone (shown id 415212be) is archive off, source off, viewer on.
+    func testDevicesRolesStayPut() {
+        let expected: [(String, [String])] = [("ID 0001", ["1", "0", "1"]), ("ID 415212be", ["0", "0", "1"])]
+        func snapshotRoles() -> [String: [String]] {
+            launch()
+            step("devices sheet") {
+                openMore("Devices")
+                sleep(3)
+            }
+            if !app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8) {
+                step("devices sheet again") {
+                    openMore("Devices")
+                    sleep(3)
+                }
+            }
+            XCTAssertTrue(app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8), "Devices & Roles missing")
+            // Each switch is reported twice by accessibility (two widths, same place).
+            // Count each place once.
+            var places: [CGFloat: String] = [:]
+            for i in 0..<app.switches.count {
+                let sw = app.switches.element(boundBy: i)
+                let y = (sw.frame.minY * 2).rounded() / 2
+                if places[y] == nil { places[y] = "\(sw.value ?? "")" }
+            }
+            let switchRows = places.keys.sorted().map { ($0, places[$0]!) }
+            let ids = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'ID '"))
+            var cards: [(String, CGFloat)] = []
+            for i in 0..<ids.count {
+                let row = ids.element(boundBy: i)
+                if !cards.contains(where: { $0.0 == row.label && abs($0.1 - row.frame.minY) < 1 }) {
+                    cards.append((row.label, row.frame.minY))
+                }
+            }
+            cards.sort { $0.1 < $1.1 }
+            print("CARDS " + cards.map { $0.0 }.joined(separator: ", ") + " SWITCHES " + switchRows.map { $0.1 }.joined(separator: ","))
+            XCTAssertEqual(cards.count, expected.count, "expected one card per device, saw \(cards.map { $0.0 })")
+            XCTAssertEqual(Set(cards.map { $0.0 }).count, cards.count, "a device card is duplicated")
+            XCTAssertEqual(switchRows.count, expected.count * 3, "expected three role switches per device")
+            var result: [String: [String]] = [:]
+            for (index, card) in cards.enumerated() {
+                let nextY = index + 1 < cards.count ? cards[index + 1].1 : CGFloat.greatestFiniteMagnitude
+                let mine = switchRows.filter { $0.0 > card.1 && $0.0 < nextY }.map { $0.1 }
+                result[card.0] = mine
+                print("DEVICE \(card.0) roles \(mine.joined(separator: ","))")
+            }
+            for (id, roles) in expected {
+                XCTAssertEqual(result[id], roles, "\(id) roles")
+            }
+            return result
+        }
+        let first = snapshotRoles()
+        let second = snapshotRoles()
+        XCTAssertEqual(first, second, "roles changed across a relaunch")
+    }
+
+    /// Visible grid tiles should show saved thumbnails within the proposed budget.
+    func testGridThumbnailsFillFromCache() {
+        let budget = 2.0
+        app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        let tiles = app.buttons.matching(identifier: "tile")
+        XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 20), "grid tiles did not appear")
+        let started = Date()
+        var filled = 0
+        var seen = 0
+        let deadline = started.addingTimeInterval(budget + 8)
+        while Date() < deadline {
+            filled = app.descendants(matching: .any).matching(identifier: "thumb-filled").count
+            seen = filled + app.descendants(matching: .any).matching(identifier: "thumb-empty").count
+            if seen > 0 && filled == seen { break }
+            if filled >= 4 { break }
+            usleep(100_000)
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        print(String(format: "GRID FILL filled=%d seen=%d elapsed=%.2fs budget=%.2fs", filled, seen, elapsed, budget))
+        snap("grid-fill")
+        XCTAssertGreaterThan(filled, 0, "no grid tile showed a thumbnail")
+        XCTAssertLessThanOrEqual(elapsed, budget, "grid thumbnails took \(elapsed) s, budget \(budget) s")
+    }
+
+    func testDayStaysOpenAfterRefresh() {
+        app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
+        app.launchEnvironment["ALBUMEN_FORCE_REFRESH_AFTER"] = "8"
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        sleep(6)
+        let tiles = app.buttons.matching(identifier: "tile")
+        XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 20), "event tiles did not appear")
+        var target = tiles.firstMatch
+        for i in 0..<tiles.count {
+            let tile = tiles.element(boundBy: i)
+            if tile.label.contains("2026-12-24") || tile.label.contains("2026-11-26") {
+                target = tile
+                if tile.label.contains("2026-12-24") { break }
+            }
+        }
+        let label = target.label
+        target.tap()
+        let back = app.buttons["Events"]
+        XCTAssertTrue(back.waitForExistence(timeout: 8), "tapping an event did not open the day")
+        snap("day-opened")
+        sleep(14)
+        snap("day-after-refresh")
+        print("DAY OPEN after tap=\(back.exists) label=\(label)")
+        XCTAssertTrue(app.buttons["Events"].exists, "the day closed after the library refresh")
+
+        let photos = app.buttons.matching(identifier: "tile")
+        if photos.firstMatch.waitForExistence(timeout: 5) {
+            photos.firstMatch.tap()
+            let close = app.buttons["Close"]
+            XCTAssertTrue(close.waitForExistence(timeout: 8), "viewer did not open")
+            sleep(10)
+            print("VIEWER OPEN after refresh=\(close.exists)")
+            XCTAssertTrue(app.buttons["Close"].exists, "the viewer closed after the library refresh")
+            snap("viewer-after-refresh")
+            app.buttons["Close"].tap()
+        }
+        if app.buttons["Events"].exists {
+            app.buttons["Events"].tap()
+        }
+        sleep(2)
+        let events = app.buttons.matching(identifier: "tile")
+        XCTAssertTrue(events.firstMatch.waitForExistence(timeout: 10), "events did not return")
+        var mac = events.firstMatch
+        var foundMac = false
+        for i in 0..<events.count {
+            let tile = events.element(boundBy: i)
+            if tile.label.contains("2026-11-26") {
+                mac = tile
+                foundMac = true
+                break
+            }
+        }
+        XCTAssertTrue(foundMac, "Mac catalog event 2026-11-26 was not on screen")
+        mac.tap()
+        XCTAssertTrue(app.buttons["Events"].waitForExistence(timeout: 8), "tapping the Mac event did not open the day")
+        sleep(8)
+        print("MAC DAY OPEN after refresh=\(app.buttons["Events"].exists)")
+        XCTAssertTrue(app.buttons["Events"].exists, "the Mac day closed after the library refresh")
+        snap("mac-day-after-refresh")
+        let macPhotos = app.buttons.matching(identifier: "tile")
+        if macPhotos.firstMatch.waitForExistence(timeout: 5) {
+            macPhotos.firstMatch.tap()
+            XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 8), "Mac viewer did not open")
+            sleep(8)
+            print("MAC VIEWER OPEN after refresh=\(app.buttons["Close"].exists)")
+            XCTAssertTrue(app.buttons["Close"].exists, "the Mac viewer closed after the library refresh")
+            snap("mac-viewer-after-refresh")
+        }
+    }
+}

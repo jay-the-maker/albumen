@@ -11,3 +11,4 @@ real-corpus/
 fixtures/real-device/
 *.real-corpus
 *.ledger/
+browse-screenshots/

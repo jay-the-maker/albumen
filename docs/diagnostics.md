@@ -11,7 +11,7 @@ The Diagnostics page shows:
 - how much disk the data folder is using
 - recent log lines, including errors and warnings
 
-The same page is in `albumen gui` and in the Mac app. Saving a report writes a JSON file the person chooses. The report can replace the library path with `<library>` and the data folder path with `<data>`. The page and the report do not open a network connection.
+The same page is in `albumen gui` and in the Mac app. The Mac page lists the current job and the activity lines as time, level, job, and message, newest first. Saving a report writes a JSON file the person chooses. The report can replace the data folder path with `<data>`. The page and the report do not open a network connection.
 
 Albumen does not send telemetry. The optional ONNX Runtime build starts with telemetry turned off.
 

@@ -6,9 +6,7 @@ import ImageIO
 /// Reads stills in a folder. Files are opened for reading. Nothing is created
 /// in the folder, and symbolic links are left alone.
 enum FolderLibrary {
-    static let extensions: Set<String> = [
-        "jpg", "jpeg", "png", "heic", "heif", "tif", "tiff", "gif", "webp",
-    ]
+    static let extensions: Set<String> = MediaKind.extensions
 
     static func photos(in root: URL) throws -> [LibraryPhoto] {
         try AlbumenDataFolder.refuseInsideLibrary(root)
@@ -42,6 +40,14 @@ enum FolderLibrary {
             guard resolved == rootPath || resolved.hasPrefix(rootPrefix) else { continue }
             let captured = captureDate(url: item) ?? values.creationDate ?? values.contentModificationDate
             let day = captured.map(CaptureDate.isoDay) ?? ""
+            let media = MediaKind.resolved(
+                name: item.lastPathComponent,
+                kind: "",
+                types: [],
+                width: nil,
+                height: nil,
+                fps: nil
+            )
             items.append(
                 LibraryPhoto(
                     id: item.path,
@@ -49,26 +55,17 @@ enum FolderLibrary {
                     date: captured,
                     day: day,
                     fileURL: item,
-                    assetLocalID: nil
+                    assetLocalID: nil,
+                    kind: media.kind,
+                    mediaTypes: media.types
                 )
             )
         }
-        return sortNewestFirst(items)
+        return items
     }
 
     static func sortNewestFirst(_ items: [LibraryPhoto]) -> [LibraryPhoto] {
-        items.sorted { left, right in
-            switch (left.date, right.date) {
-            case let (l?, r?) where l != r:
-                return l > r
-            case (_?, nil):
-                return true
-            case (nil, _?):
-                return false
-            default:
-                return left.name.localizedStandardCompare(right.name) == .orderedAscending
-            }
-        }
+        LibraryCatalogOrder.sort(items)
     }
 
     /// DateTimeOriginal, then the TIFF date. The file is only read.

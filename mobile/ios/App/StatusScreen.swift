@@ -13,6 +13,8 @@ struct StatusScreen: View {
     @State private var user = ""
     @State private var password = ""
     @State private var status = BackupReport().text
+    @State private var roles = DeviceRoles.pairedPhone
+    @State private var backup = SourceBackupController()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -21,6 +23,28 @@ struct StatusScreen: View {
                 Text("Albumen")
                     .font(.title)
                 Text("Copies originals to your receiver. Photos stay in the library.")
+                roleRow(DeviceRoles.archiveTitle, DeviceRoles.archiveDetail, archiveBinding)
+                roleRow(DeviceRoles.sourceTitle, DeviceRoles.sourceDetail, sourceBinding)
+                roleRow(DeviceRoles.viewerTitle, DeviceRoles.viewerDetail, viewerBinding)
+                if let line = backup.configure(
+                    source: roles.source,
+                    archive: true,
+                    macName: "your Mac",
+                    archiveDirectory: endpoint.isEmpty ? nil : endpoint
+                ) {
+                    Text("Backup").font(.headline)
+                    Text(line)
+                    if case .needsArchive = backup.phase {
+                        EmptyView()
+                    } else {
+                        Button("Back up now") {
+                            Task { await backUpNow() }
+                        }
+                        .buttonStyle(.bordered)
+                        Toggle("Automatic backup on Wi-Fi", isOn: $backup.automaticOnWifi)
+                    }
+                }
+                if roles.source {
                 TextField("Receiver", text: $endpoint)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -34,6 +58,7 @@ struct StatusScreen: View {
                 Text(status)
                     .font(.body.monospaced())
                     .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding()
         }
@@ -45,8 +70,90 @@ struct StatusScreen: View {
         }
     }
 
+    private func roleRow(_ title: String, _ detail: String, _ isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(detail).font(.caption)
+            }
+            Spacer(minLength: 12)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+
+    private var archiveBinding: Binding<Bool> {
+        binding(\.archive)
+    }
+
+    private var sourceBinding: Binding<Bool> {
+        binding(\.source)
+    }
+
+    private var viewerBinding: Binding<Bool> {
+        binding(\.viewer)
+    }
+
+    private func binding(_ key: WritableKeyPath<DeviceRoles, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { roles[keyPath: key] },
+            set: { value in
+                roles[keyPath: key] = value
+                try? DeviceRoleStore.save(roles, directory: BackupContainer.directory())
+            }
+        )
+    }
+
+    private func backUpNow() async {
+        let directory = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !directory.isEmpty else {
+            _ = backup.configure(source: roles.source, archive: true, macName: "your Mac", archiveDirectory: nil)
+            return
+        }
+        let scratch = BackupContainer.directory().appendingPathComponent("backup-scratch", isDirectory: true)
+        let assets = SourceLibrary.assets()
+        var files: [BackupFile] = []
+        var locations: [String: URL] = [:]
+        for asset in assets {
+            let exported = (try? await SourceLibrary.export(asset, scratch: scratch)) ?? []
+            for item in exported {
+                files.append(item.file)
+                locations[item.file.sha256.lowercased()] = item.url
+            }
+        }
+        let waiting = backup.begin(files)
+        for item in waiting {
+            guard let url = locations[item.sha256.lowercased()] else { continue }
+            if let server = await upload(item, file: url) {
+                _ = backup.confirm(localSha: item.sha256, serverSha: server)
+            }
+            CameraRollBackup.removeScratchFile(url, scratch: scratch)
+        }
+        backup.finish()
+        status = backup.statusLine
+    }
+
+    private func upload(_ item: BackupFile, file: URL) async -> String? {
+        guard let url = URL(string: endpoint.trimmingCharacters(in: .whitespacesAndNewlines) + "/v1/originals") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue(item.sha256, forHTTPHeaderField: "X-Albumen-Sha256")
+        request.setValue(item.filename, forHTTPHeaderField: "X-Albumen-Filename")
+        guard let (data, response) = try? await URLSession.shared.upload(for: request, fromFile: file),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200 || http.statusCode == 201,
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sha = object["sha256"] as? String
+        else { return nil }
+        return sha
+    }
+
     private func reload() {
         let directory = BackupContainer.directory()
+        roles = DeviceRoleStore.load(directory: directory, fallback: .pairedPhone)
         status = BackupReportStore.readStatus(directory: directory)
         if let config = try? ReceiverEndpointStore.load(directory: directory) {
             if endpoint.isEmpty {

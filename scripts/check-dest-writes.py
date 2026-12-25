@@ -124,6 +124,27 @@ def scan_file(path: Path) -> list[str]:
     return hits
 
 
+# SQLite writes its own files. Other modules open a database read-only. Only
+# the fingerprint index and the grid-preview index open one for writing: each
+# refuses a data folder inside the library and writes only the data folder.
+SQLITE_HOMES = {
+    (ROOT / "mcp" / "src" / "fingerprint.rs").resolve(),
+    (ROOT / "mcp" / "src" / "grid_previews.rs").resolve(),
+}
+SQLITE_PATTERN = re.compile(r"Connection::open\(|SQLITE_OPEN_READ_WRITE|SQLITE_OPEN_CREATE")
+
+
+def sqlite_hits(path: Path) -> list[str]:
+    if path.resolve() in SQLITE_HOMES:
+        return []
+    text = strip_test_modules(path.read_text(encoding="utf-8"))
+    return [
+        f"{path.relative_to(ROOT)}:{number}: {line.strip()}"
+        for number, line in enumerate(text.splitlines(), start=1)
+        if SQLITE_PATTERN.search(line.split("//", 1)[0])
+    ]
+
+
 def production_hits() -> list[str]:
     hits: list[str] = []
     for root in SCAN_ROOTS:
@@ -131,6 +152,7 @@ def production_hits() -> list[str]:
             if path.resolve() in SKIP:
                 continue
             hits.extend(scan_file(path))
+            hits.extend(sqlite_hits(path))
     return hits
 
 
@@ -162,6 +184,10 @@ fn ok() {
     for pattern in PATTERNS:
         if pattern.search(allowed):
             raise SystemExit(f"self-test: allowed destination call matched {pattern.pattern}")
+    if not SQLITE_PATTERN.search("let conn = Connection::open(path)?;"):
+        raise SystemExit("self-test: a writable SQLite open elsewhere was not matched")
+    if SQLITE_PATTERN.search("Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)"):
+        raise SystemExit("self-test: a read-only SQLite open was flagged")
 
 
 def main() -> int:
@@ -171,7 +197,7 @@ def main() -> int:
         return 0
     hits = production_hits()
     if hits:
-        print("raw filesystem writes belong in ingest/src/dest.rs:", file=sys.stderr)
+        print("raw filesystem writes belong in ingest/src/dest.rs, and writable SQLite in mcp/src/fingerprint.rs and mcp/src/grid_previews.rs:", file=sys.stderr)
         for hit in hits:
             print(hit, file=sys.stderr)
         return 1

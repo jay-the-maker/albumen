@@ -1,11 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import SwiftUI
+import AVFoundation
+import AVKit
+#if canImport(SceneKit)
+import SceneKit
+#endif
+#if canImport(MapKit)
+import MapKit
+#endif
 #if os(macOS)
 import AppKit
+import CoreImage
+import Darwin
 #else
 import UIKit
 #endif
+
+extension View {
+    /// A Mac window needs a floor so its panels stay readable. A phone sheet must instead take exactly
+    /// the width of the screen, so this does nothing on iOS.
+    @ViewBuilder
+    func desktopMinSize(width: CGFloat? = nil, height: CGFloat? = nil) -> some View {
+        #if os(macOS)
+        frame(minWidth: width, minHeight: height)
+        #else
+        self
+        #endif
+    }
+}
+
+/// Reports the width the scrolling content really has, so tiles are sized from it without a GeometryReader around the scroll view.
+struct PhoneWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = max(value, nextValue()) }
+}
+
+struct PhoneWidthProbe: View {
+    var body: some View {
+        Color.clear
+            .frame(height: 0)
+            .background(GeometryReader { geo in
+                Color.clear.preference(key: PhoneWidthKey.self, value: geo.size.width)
+            })
+    }
+}
 
 enum AlbumenTheme {
     static let canvas = Color(red: 0.08, green: 0.09, blue: 0.11)
@@ -27,28 +66,86 @@ enum PlatformImage {
     }
 }
 
-#if os(macOS)
-private enum MacPage {
-    case library
-    case agents
-    case diagnostics
-}
-#endif
-
 struct LibraryScreen: View {
     @ObservedObject var model: LibraryModel
     @Environment(\.horizontalSizeClass) private var sizeClass
     let chooseFolder: () -> Void
     var chooseLibrary: (() -> Void)?
+    var openMac: (() -> Void)? = nil
+    var reconnectMac: (() -> Void)? = nil
+    var connectMac: (() -> Void)? = nil
+    var unpairMac: (() -> Void)? = nil
     #if os(macOS)
-    @State private var macPage = MacPage.library
+    @State private var sidebarSelection = SidebarSelection()
+    @State private var showSettings = false
     #endif
+    @State private var showDevices = false
+    @State private var shownPhotos: [LibraryPhoto] = []
+    @State private var shownEvents: [LibraryEvent] = []
+    @State private var mediaExpanded = true
+    @State private var albumsExpanded = true
+    @State private var mediaSlug: String?
+    @State private var mediaCounts: [String: Int] = [:]
+    @State private var mediaMixed = false
+    @State private var mediaShown: MediaShown?
+    @State private var selectedEvents: Set<String> = []
+    @State private var selectedPhotos: Set<String> = []
+    @State private var renameTarget: String?
+    @State private var renameText = ""
+    @State private var showSmartEditor = false
+    @State private var showAlbumList = false
+    @State private var newAlbumName = ""
+    @State private var showPhoneSettings = false
+
+    private var filterQuery: LibrarySearch.Query {
+        LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
+    }
 
     private var gridPhotos: [LibraryPhoto] {
-        if let day = model.openDay {
-            return model.photos(on: day)
+        if let status = model.backupFilter {
+            return model.photos(withStatus: status)
         }
-        return model.photos
+        let base: [LibraryPhoto]
+        if filterQuery.isActive {
+            base = shownPhotos
+        } else if let day = model.openDay {
+            base = model.photos(on: day)
+        } else {
+            base = model.photos
+        }
+        if let focus = model.peopleFilter {
+            return base.filter { focus.members.contains($0.id) }
+        }
+        if let ids = model.placeIDs {
+            return base.filter { ids.contains($0.id) }
+        }
+        if let mediaSlug {
+            // Filtered on a background task. The grid never walks the library.
+            guard let shown = mediaShown, shown.slug == mediaSlug else { return [] }
+            return shown.photos
+        }
+        if collectionQuery.isActive {
+            return shownPhotos
+        }
+        return base
+    }
+
+    private var collectionQuery: CollectionQuery {
+        CollectionQuery(
+            flaggedOnly: model.flaggedOnly,
+            albumFilter: model.albumID != nil,
+            albumMembers: model.selectedAlbum()?.members ?? [],
+            smartFilter: model.smartAlbumID != nil,
+            smartIDs: model.smartAlbumID == nil ? [] : model.smartMatches
+        )
+    }
+
+    private var gridEvents: [LibraryEvent] {
+        filterQuery.isActive ? shownEvents : model.events
+    }
+
+    private var favoriteIDs: Set<String> {
+        Set(model.annotations.compactMap { path, mark in mark.favorite ? path : nil })
     }
 
     var body: some View {
@@ -61,9 +158,122 @@ struct LibraryScreen: View {
         }
         .background(AlbumenTheme.canvas)
         .preferredColorScheme(.dark)
+        .task {
+            #if os(macOS)
+            if let root = try? AlbumenDataFolder.root() {
+                model.fingerprints.start(directory: root)
+            }
+            #endif
+        }
+        #if os(iOS)
+        .fullScreenCover(isPresented: Binding(
+            get: { model.viewer != nil },
+            set: { if !$0 { model.viewer = nil } }
+        )) {
+            PhotoViewer(model: model)
+                .preferredColorScheme(.dark)
+        }
+        #else
         .overlay {
             if model.viewer != nil {
                 PhotoViewer(model: model)
+            }
+        }
+        #endif
+        .safeAreaInset(edge: .top) {
+            if sizeClass != .compact {
+                VStack(spacing: 0) {
+                    if !model.connectionPill.isEmpty {
+                        connectionBanner
+                    }
+                    BackupSummaryBar(model: model, board: model.backup)
+                }
+            }
+        }
+        .sheet(isPresented: $model.showConnectionDetail) {
+            ConnectionDetailSheet(model: model, connectMac: connectMac)
+        }
+        .sheet(isPresented: $showPhoneSettings) {
+            ConnectionDetailSheet(model: model, connectMac: connectMac)
+        }
+        .task(id: filterToken) {
+            await applyFilter()
+        }
+        .sheet(isPresented: $showSmartEditor) {
+            SmartAlbumSheet(model: model)
+        }
+        .sheet(isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            renameSheet
+        }
+        .task {
+            while !Task.isCancelled {
+                await model.reloadMarks()
+                await model.reloadOrganize()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+        .onChange(of: model.showingPlaces) { _, show in
+            #if os(macOS)
+            if show {
+                sidebarSelection.select(.places)
+            }
+            #endif
+        }
+        .sheet(isPresented: $showDevices) {
+            DevicesRolesSheet(model: model)
+        }
+        #if os(macOS)
+        .sheet(isPresented: $showSettings) {
+            LibrarySettingsSheet(model: model, chooseFolder: chooseFolder)
+        }
+        .onAppear {
+            SettingsRequest.shared.open = { showSettings = true }
+            if let root = try? AlbumenDataFolder.root() {
+                WindowDismissal.save(dismissed: false, directory: root)
+            }
+        }
+        #endif
+        .task(id: model.catalogRevision) {
+            if model.detail == .summary {
+                mediaCounts = model.summaryMediaCounts
+                mediaMixed = model.summaryMediaMixed
+                return
+            }
+            let photos = model.catalog.photos
+            let found = await Task.detached(priority: .userInitiated) {
+                (MediaKind.counts(photos), MediaKind.isMixed(photos))
+            }.value
+            mediaCounts = found.0
+            mediaMixed = found.1
+        }
+        .task(id: mediaToken) {
+            await applyMediaFilter()
+        }
+        .onChange(of: model.peopleFilter?.id) { _, id in
+            guard id != nil else { return }
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.photos)
+            #endif
+        }
+        .overlay {
+            if model.viewingPaused {
+                VStack(spacing: 12) {
+                    Text("Viewer is off")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(RoleGate.viewerOff)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(AlbumenTheme.mute)
+                    Button("Devices & Roles") { showDevices = true }
+                        .buttonStyle(.bordered)
+                }
+                .padding(28)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(AlbumenTheme.canvas)
             }
         }
     }
@@ -76,51 +286,352 @@ struct LibraryScreen: View {
         }
     }
 
-    private var compactBody: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                Picker("Show", selection: $model.section) {
+    /// The connection note. On a phone it sits under the title bar, so it never covers the toolbar.
+    private var connectionBanner: some View {
+        Button {
+            model.showConnectionDetail = true
+            model.refreshPreviewCacheSize()
+        } label: {
+            Text(model.connectionPill)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(AlbumenTheme.line.opacity(0.85), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+    }
+
+    private var showsPhoneChrome: Bool {
+        model.openDay == nil && model.peopleFilter == nil && model.placeIDs == nil
+    }
+
+    private func openLibraryHome() {
+        model.showingPlaces = false
+        model.showingPeople = false
+        showAlbumList = false
+        model.placeIDs = nil
+        model.peopleFilter = nil
+    }
+
+    private func openPlaces() {
+        model.showingPlaces = true
+        model.showingPeople = false
+        showAlbumList = false
+    }
+
+    private func openPeople() {
+        model.peopleFilter = nil
+        model.showingPeople = true
+        model.showingPlaces = false
+        showAlbumList = false
+    }
+
+    private func openAlbums() {
+        showAlbumList = true
+        model.showingPlaces = false
+        model.showingPeople = false
+    }
+
+    private var phoneFilterIsActive: Bool {
+        mediaSlug != nil || model.backupFilter != nil || model.favoritesOnly || model.flaggedOnly
+    }
+
+    private func showPhotos() {
+        model.section = .photos
+        model.openDay = nil
+        model.showingPlaces = false
+        model.showingPeople = false
+        showAlbumList = false
+    }
+
+    private func clearPhoneFilters() {
+        mediaSlug = nil
+        model.backupFilter = nil
+        model.favoritesOnly = false
+        if model.flaggedOnly { model.clearCollection() }
+    }
+
+    /// One Filter menu holds favorites, media types and backup state, so the screen carries no chip rows.
+    private var phoneFilterMenu: some View {
+        let visible = MediaKind.order.filter { (mediaCounts[$0] ?? 0) > 0 }
+        let counts = model.backup.counts
+        let backupStates: [BackupStatus] = [.onlyOnPhone, .backedUp, .onMacOnly, .checking, .iCloudOnly]
+        return Menu {
+            Toggle(isOn: Binding(
+                get: { model.favoritesOnly },
+                set: { on in
+                    model.favoritesOnly = on
+                    if on { showPhotos() }
+                }
+            )) {
+                Label("Favorites", systemImage: "heart")
+            }
+            Toggle(isOn: Binding(
+                get: { model.flaggedOnly },
+                set: { on in
+                    if on {
+                        model.showFlagged()
+                        model.showingPlaces = false
+                        model.showingPeople = false
+                        showAlbumList = false
+                    } else {
+                        model.clearCollection()
+                        model.section = .photos
+                    }
+                }
+            )) {
+                Label("Flagged", systemImage: "flag")
+            }
+            if !visible.isEmpty {
+                Section("Type") {
+                    ForEach(visible, id: \.self) { slug in
+                        Toggle(isOn: Binding(
+                            get: { mediaSlug == slug },
+                            set: { on in
+                                mediaSlug = on ? slug : nil
+                                if on { showPhotos() }
+                            }
+                        )) {
+                            Label("\(MediaKind.title(slug)) · \(PhotoCountText.grouped(mediaCounts[slug] ?? 0))", systemImage: MediaKind.symbol(slug))
+                        }
+                    }
+                }
+            }
+            if model.backup.access == .allowed, counts.phoneTotal > 0 {
+                Section("Backup") {
+                    ForEach(backupStates, id: \.self) { status in
+                        if counts.count(status) > 0 || model.backupFilter == status {
+                            Toggle(isOn: Binding(
+                                get: { model.backupFilter == status },
+                                set: { _ in model.toggleBackupFilter(status) }
+                            )) {
+                                Label("\(status.chipTitle) · \(PhotoCountText.grouped(counts.count(status)))", systemImage: status.symbol)
+                            }
+                        }
+                    }
+                }
+            }
+            if phoneFilterIsActive {
+                Button("Clear filters", role: .destructive, action: clearPhoneFilters)
+            }
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease.circle")
+                .overlay(alignment: .topTrailing) {
+                    if phoneFilterIsActive {
+                        Circle()
+                            .fill(AlbumenTheme.select)
+                            .frame(width: 8, height: 8)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+        }
+        .accessibilityLabel(phoneFilterIsActive ? "Filter, on" : "Filter")
+    }
+
+    /// A single quiet row that appears only while a filter is on, so it is always clear how to turn it off.
+    @ViewBuilder
+    private var phoneActiveFilters: some View {
+        if phoneFilterIsActive {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    if let slug = mediaSlug {
+                        phoneFilterPill(MediaKind.title(slug)) { mediaSlug = nil }
+                    }
+                    if let status = model.backupFilter {
+                        phoneFilterPill(status.chipTitle) { model.backupFilter = nil }
+                    }
+                    if model.favoritesOnly {
+                        phoneFilterPill("Favorites") { model.favoritesOnly = false }
+                    }
+                    if model.flaggedOnly {
+                        phoneFilterPill("Flagged") {
+                            model.clearCollection()
+                            model.section = .photos
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func phoneFilterPill(_ title: String, clear: @escaping () -> Void) -> some View {
+        Button(action: clear) {
+            HStack(spacing: 4) {
+                Text(title)
+                Image(systemName: "xmark.circle.fill")
+            }
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(AlbumenTheme.line, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Remove filter \(title)")
+    }
+
+    /// Devices, Edit and Library live in one menu.
+    private var phoneMoreMenu: some View {
+        Menu {
+            Section {
+                Toggle(isOn: Binding(get: { !model.showingPlaces && !model.showingPeople && !showAlbumList }, set: { _ in openLibraryHome() })) {
+                    Label("Events & Photos", systemImage: "photo.on.rectangle")
+                }
+                Toggle(isOn: Binding(get: { model.showingPlaces }, set: { _ in openPlaces() })) {
+                    Label("Places", systemImage: "map")
+                }
+                Toggle(isOn: Binding(get: { model.showingPeople }, set: { _ in openPeople() })) {
+                    Label("People", systemImage: "person.2")
+                }
+                Toggle(isOn: Binding(get: { showAlbumList }, set: { _ in openAlbums() })) {
+                    Label("Albums", systemImage: "rectangle.stack")
+                }
+            }
+            Button("Devices", systemImage: "iphone.and.arrow.forward") { showDevices = true }
+            Button("Settings", systemImage: "gearshape") {
+                model.refreshPreviewCacheSize()
+                showPhoneSettings = true
+            }
+            Menu("Edit", systemImage: "pencil") {
+                if selectedEvents.count >= 2 {
+                    Button("Merge Events") {
+                        let ids = selectedEvents.sorted()
+                        selectedEvents = []
+                        Task { await model.mergeEvents(ids) }
+                    }
+                }
+                if let open = model.openDay, selectedPhotos.count == 1, let photo = selectedPhotos.first {
+                    Button("Split at Photo") {
+                        Task { await model.splitEvent(open, at: photo) }
+                    }
+                }
+                if selectedEvents.count == 1, let id = selectedEvents.first {
+                    Button("Rename Event") {
+                        renameTarget = "event:\(id)"
+                        renameText = model.eventTitle(id)
+                    }
+                }
+                Button("Undo") { Task { await model.undoOrganize() } }
+                    .disabled(model.eventDocument.ops.isEmpty)
+            }
+            Menu("Library", systemImage: "photo.on.rectangle") {
+                Button("Choose folder", action: chooseFolder)
+                if let chooseLibrary {
+                    Button("Photos on this iPhone", action: chooseLibrary)
+                }
+                if let openMac {
+                    Button("Photos on your Mac", action: openMac)
+                }
+                if let connectMac {
+                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                }
+                if let reconnectMac {
+                    Button("Retry", action: reconnectMac)
+                }
+                if let unpairMac {
+                    Button("Unpair", action: unpairMac)
+                }
+            }
+            if model.backup.access == .askable, let ask = model.requestPhoneAccess {
+                Button("Show this iPhone's photos here", systemImage: "iphone", action: ask)
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("More")
+    }
+
+    /// Scrolls away with the grid, so the photos get the screen.
+    private var phoneHeader: some View {
+        VStack(spacing: 0) {
+            if showsPhoneChrome {
+                Picker("Show", selection: Binding(
+                    get: { model.section },
+                    set: { value in
+                        model.section = value
+                        model.openDay = nil
+                        model.backupFilter = nil
+                        model.favoritesOnly = false
+                        model.clearCollection()
+                        model.showingPlaces = false
+                        model.showingPeople = false
+                        showAlbumList = false
+                        mediaSlug = nil
+                    }
+                )) {
                     Text("Events").tag(LibraryModel.Section.events)
                     Text("Photos").tag(LibraryModel.Section.photos)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .onChange(of: model.section) { _, _ in
-                    model.openDay = nil
-                }
-                grid
+                .padding(.bottom, 8)
+                PhoneStatusLine(model: model, board: model.backup)
             }
-            .background(AlbumenTheme.canvas)
-            .navigationTitle(title)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    if model.openDay != nil {
-                        Button("Events") { model.openDay = nil }
-                    }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Menu("Library") {
-                        Button("Choose folder", action: chooseFolder)
-                        if let chooseLibrary {
-                            Button("Photos on this iPhone", action: chooseLibrary)
-                        }
-                    }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                Text(model.status)
-                    .font(.caption)
-                    .foregroundStyle(AlbumenTheme.mute)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            phoneActiveFilters
+            if let focus = model.peopleFilter {
+                PersonHeader(focus: focus, model: model, onBack: { model.closePerson() }, showsBack: false)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(AlbumenTheme.sidebar)
+                    .padding(.bottom, 8)
+                MergeSuggestionBanner(model: model, focus: focus)
             }
         }
     }
 
+    private var compactBody: some View {
+        NavigationStack {
+            Group {
+                if model.showingPlaces {
+                    placesScreen
+                } else if model.showingPeople {
+                    PeopleScreen(model: model)
+                } else if showAlbumList {
+                    albumBrowser
+                } else {
+                    grid
+                }
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle(title)
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(showsPhoneChrome ? .large : .inline)
+            .searchable(text: $model.searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Search")
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    if model.peopleFilter != nil {
+                        Button("People") { model.closePerson() }
+                    } else if model.placeIDs != nil {
+                        Button("Map") {
+                            model.clearPlaceFilter()
+                            model.showingPlaces = true
+                        }
+                    } else if model.openDay != nil {
+                        Button("Events") { model.openDay = nil }
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    if model.busy {
+                        ProgressView()
+                    }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    phoneFilterMenu
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    phoneMoreMenu
+                }
+            }
+        }
+    }
+
+
     private var sidebar: some View {
+        ScrollView {
         VStack(alignment: .leading, spacing: 4) {
             Text("LIBRARY")
                 .font(.caption.weight(.semibold))
@@ -129,11 +640,26 @@ struct LibraryScreen: View {
                 .padding(.top, 16)
             sectionButton("Events", system: "rectangle.stack", section: .events)
             sectionButton("Photos", system: "photo.on.rectangle", section: .photos)
+            placesButton()
+            peopleButton()
+            favoritesButton()
+            flaggedButton()
+            mediaTypesSection
+            albumsSection
             #if os(macOS)
-            macButton("Agents", system: "terminal", page: .agents)
-            macButton("Diagnostics", system: "waveform.path.ecg", page: .diagnostics)
-            #endif
-            Spacer()
+            VStack(alignment: .leading, spacing: 8) {
+                Text(PhotoCountText.line(model.catalog.photos.count, mixed: mediaMixed))
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                Button {
+                    showSettings = true
+                } label: {
+                    Label("Settings…", systemImage: "gearshape")
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(12)
+            #else
             VStack(alignment: .leading, spacing: 8) {
                 Button("Choose folder", action: chooseFolder)
                     .buttonStyle(.bordered)
@@ -141,10 +667,35 @@ struct LibraryScreen: View {
                     Button("Photos on this iPhone", action: chooseLibrary)
                         .buttonStyle(.bordered)
                 }
+                if let openMac {
+                    Button("Photos on your Mac", action: openMac)
+                        .buttonStyle(.bordered)
+                }
+                if let connectMac {
+                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                        .buttonStyle(.bordered)
+                }
+                if let reconnectMac {
+                    Button("Retry", action: reconnectMac)
+                        .buttonStyle(.bordered)
+                }
+                Button("Settings") {
+                    model.refreshPreviewCacheSize()
+                    showPhoneSettings = true
+                }
+                .buttonStyle(.bordered)
+                Text("\(ConnectionCopy.cacheSizeTitle) · \(model.savedPreviewLabel)")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                if let unpairMac {
+                    Button("Unpair", action: unpairMac)
+                        .buttonStyle(.bordered)
+                }
                 Text(model.status)
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
+                FingerprintStatusLine(watch: model.fingerprints)
                 if !model.sourceLabel.isEmpty {
                     Text(model.sourceLabel)
                         .font(.caption2)
@@ -156,42 +707,342 @@ struct LibraryScreen: View {
                     .foregroundStyle(AlbumenTheme.mute)
             }
             .padding(12)
+            #endif
+        }
         }
         .frame(minWidth: 200, idealWidth: 230, maxWidth: 260)
         .background(AlbumenTheme.sidebar)
     }
 
+    private func sectionIsOn(_ section: LibraryModel.Section) -> Bool {
+        #if os(macOS)
+        let item: SidebarItem = section == .events ? .events : .photos
+        return mediaSlug == nil && sidebarSelection.isHighlighted(item)
+        #else
+        return mediaSlug == nil && model.section == section && model.openDay == nil
+            && !model.flaggedOnly && model.albumID == nil && model.smartAlbumID == nil && !model.favoritesOnly
+        #endif
+    }
+
     private func sectionButton(_ title: String, system: String, section: LibraryModel.Section) -> some View {
-        Button {
+        let on = sectionIsOn(section)
+        return Button {
             model.section = section
             model.openDay = nil
+            model.favoritesOnly = false
+            model.clearCollection()
+            model.showingPlaces = false
+            model.showingPeople = false
+            model.placeIDs = nil
+            model.peopleFilter = nil
+            mediaSlug = nil
             #if os(macOS)
-            macPage = .library
+            sidebarSelection.select(section == .events ? .events : .photos)
             #endif
         } label: {
             Label(title, systemImage: system)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
-                .foregroundStyle(model.section == section && model.openDay == nil ? Color.white : AlbumenTheme.ink)
-                .background(model.section == section && model.openDay == nil ? AlbumenTheme.select : Color.clear)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 8)
     }
 
+    private func placesButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.places)
+            #else
+            return model.showingPlaces
+            #endif
+        }()
+        return Button {
+            model.placeIDs = nil
+            model.openDay = nil
+            model.clearCollection()
+            model.showingPlaces = true
+            model.peopleFilter = nil
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.places)
+            #endif
+        } label: {
+            Label("Places", systemImage: "map")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private func peopleButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.people)
+            #else
+            return model.showingPeople
+            #endif
+        }()
+        return Button {
+            model.showingPeople = true
+            model.showingPlaces = false
+            model.openDay = nil
+            model.clearCollection()
+            model.peopleFilter = nil
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.people)
+            #endif
+        } label: {
+            Label("People & Pets", systemImage: "person.2")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private func favoritesButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.favorites)
+            #else
+            return model.favoritesOnly && model.section == .photos && model.openDay == nil
+            #endif
+        }()
+        return Button {
+            model.section = .photos
+            model.openDay = nil
+            model.clearCollection()
+            model.favoritesOnly = true
+            model.peopleFilter = nil
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.favorites)
+            #endif
+        } label: {
+            Label("Favorites", systemImage: on ? "heart.fill" : "heart")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private func flaggedButton() -> some View {
+        let on: Bool = {
+            #if os(macOS)
+            return mediaSlug == nil && sidebarSelection.isHighlighted(.flagged)
+            #else
+            return model.flaggedOnly
+            #endif
+        }()
+        return Button {
+            model.showFlagged()
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.flagged)
+            #endif
+        } label: {
+            Label("Flagged", systemImage: on ? "flag.fill" : "flag")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+    }
+
+    private var albumsSection: some View {
+        DisclosureGroup(isExpanded: $albumsExpanded) {
+            Button {
+                Task {
+                    if let id = await model.createAlbum(named: "Untitled Album") {
+                        model.showAlbum(id)
+                        #if os(macOS)
+                        sidebarSelection.select(.albums)
+                        renameTarget = "album:\(id)"
+                        renameText = "Untitled Album"
+                        #endif
+                    }
+                }
+            } label: {
+                Label("New Album", systemImage: "plus")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(AlbumenTheme.ink)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            ForEach(model.albumBook.userAlbums) { album in
+                albumRow(album)
+            }
+            Button {
+                    showSmartEditor = true
+                } label: {
+                    Label("New Smart Album", systemImage: "slider.horizontal.3")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(AlbumenTheme.ink)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            ForEach(model.smartBook.albums) { album in
+                smartRow(album)
+            }
+            importedGroup("Takeout", source: "takeout")
+            importedGroup("Photos Library", source: "photos-library")
+            #if os(macOS)
+            Button("Import Album Export…") { importTakeout() }
+                .buttonStyle(.plain)
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            Button("Import Photos Library…") { importPhotosLibrary() }
+                .buttonStyle(.plain)
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+            #endif
+        } label: {
+            Text("ALBUMS")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.mute)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+    }
+
+    private func albumRow(_ album: LibraryAlbum) -> some View {
+        let on = model.albumID == album.id
+        return Button {
+            model.showAlbum(album.id)
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.albums)
+            #endif
+        } label: {
+            HStack {
+                Label(album.name, systemImage: album.readOnly ? "square.stack" : "rectangle.stack")
+                Spacer(minLength: 4)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+            .background(on ? AlbumenTheme.select : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if !album.readOnly {
+                Button("Rename") {
+                    renameTarget = "album:\(album.id)"
+                    renameText = album.name
+                }
+                Button("Delete Album") { Task { await model.deleteAlbum(album.id) } }
+            }
+        }
+    }
+
+    private func smartRow(_ album: SmartAlbum) -> some View {
+        let on = model.smartAlbumID == album.id
+        return Button {
+            model.showSmartAlbum(album.id)
+            mediaSlug = nil
+            #if os(macOS)
+            sidebarSelection.select(.albums)
+            #endif
+        } label: {
+            Label(album.name, systemImage: "sparkles")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 12)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            #if os(macOS)
+            Button("Edit Rules") {
+                model.showSmartAlbum(album.id)
+                showSmartEditor = true
+            }
+            #endif
+            Button("Delete Smart Album") { Task { await model.deleteSmartAlbum(album.id) } }
+        }
+    }
+
+    @ViewBuilder
+    private func importedGroup(_ title: String, source: String) -> some View {
+        let rows = model.albumBook.imported(from: source)
+        if !rows.isEmpty {
+            Text(title.uppercased())
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.mute)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+            ForEach(rows) { album in
+                albumRow(album)
+            }
+        }
+    }
+
     #if os(macOS)
-    private func macButton(_ title: String, system: String, page: MacPage) -> some View {
-        Button {
-            macPage = page
+    private func importTakeout() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await model.importTakeout(from: url) }
+    }
+
+    private func importPhotosLibrary() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Import"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task { await model.importPhotosLibrary(from: url) }
+    }
+
+    private func macButton(_ title: String, system: String, item: SidebarItem) -> some View {
+        let on = sidebarSelection.isHighlighted(item)
+        return Button {
+            sidebarSelection.select(item)
+            if item == .agents {
+                model.attachAgents()
+            }
         } label: {
             Label(title, systemImage: system)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 6)
                 .padding(.horizontal, 12)
-                .foregroundStyle(AlbumenTheme.ink)
-                .background(macPage == page ? AlbumenTheme.select : Color.clear)
+                .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+                .background(on ? AlbumenTheme.select : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain)
@@ -199,15 +1050,100 @@ struct LibraryScreen: View {
     }
     #endif
 
+    private var mediaTypeChips: some View {
+        let visible = MediaKind.order.filter { (mediaCounts[$0] ?? 0) > 0 }
+        return Group {
+            if !visible.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(visible, id: \.self) { slug in
+                            Button {
+                                mediaSlug = mediaSlug == slug ? nil : slug
+                                model.section = .photos
+                                model.openDay = nil
+                                model.showingPlaces = false
+                                model.showingPeople = false
+                            } label: {
+                                Label(MediaKind.title(slug), systemImage: MediaKind.symbol(slug))
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(mediaSlug == slug ? AlbumenTheme.select : AlbumenTheme.mute)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                }
+            }
+        }
+    }
+
+    private var mediaTypesSection: some View {
+        let visible = MediaKind.order.filter { (mediaCounts[$0] ?? 0) > 0 }
+        return Group {
+            if !visible.isEmpty {
+                DisclosureGroup(isExpanded: $mediaExpanded) {
+                    ForEach(visible, id: \.self) { slug in
+                        mediaTypeButton(slug)
+                    }
+                } label: {
+                    Text("MEDIA TYPES")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.mute)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+            }
+        }
+    }
+
+    private func mediaTypeButton(_ slug: String) -> some View {
+        let on = mediaSlug == slug
+        let count = mediaCounts[slug] ?? 0
+        return Button {
+            mediaSlug = slug
+            model.section = .photos
+            model.openDay = nil
+            model.showingPlaces = false
+            model.showingPeople = false
+            model.placeIDs = nil
+            model.peopleFilter = nil
+            #if os(macOS)
+            sidebarSelection.select(.photos)
+            #endif
+        } label: {
+            HStack(spacing: 8) {
+                Label(MediaKind.title(slug), systemImage: MediaKind.symbol(slug))
+                Spacer(minLength: 8)
+                Text(PhotoCountText.grouped(count))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(on ? Color.white.opacity(0.85) : AlbumenTheme.mute)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 12)
+            .foregroundStyle(on ? Color.white : AlbumenTheme.ink)
+            .background(on ? AlbumenTheme.select : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+    }
+
     private var detail: some View {
         #if os(macOS)
         Group {
-            switch macPage {
-            case .library:
+            switch sidebarSelection.item {
+            case .events, .photos, .favorites, .flagged, .albums:
                 VStack(alignment: .leading, spacing: 0) {
                     titleBar
                     grid
                 }
+            case .places:
+                placesScreen
+            case .people:
+                PeopleScreen(model: model)
+            case .pair:
+                PairingPanel()
             case .agents:
                 AgentsPanel()
             case .diagnostics:
@@ -226,26 +1162,211 @@ struct LibraryScreen: View {
 
     @ViewBuilder
     private var grid: some View {
-        if model.section == .events && model.openDay == nil {
-            EventGrid(events: model.events, thumbs: model.thumbs) { event in
-                model.openDay = event.day
-            }
+        if showsEvents {
+            EventGrid(
+                events: gridEvents,
+                compact: sizeClass == .compact,
+                header: sizeClass == .compact ? AnyView(phoneHeader) : nil,
+                content: LibraryContent.decide(
+                    itemCount: gridEvents.count,
+                    needsFullCatalog: false,
+                    detail: model.detail,
+                    loadPending: model.loadPending
+                ),
+                loadingText: LibraryContent.loadingText(libraryName: model.sourceLabel, photoCount: model.savedPhotoCount),
+                emptyText: model.pairedDevice != nil && model.linkState != .online
+                    ? "Your library will show here when your Mac is reachable."
+                    : "No events yet.",
+                thumbs: model.thumbs,
+                selected: selectedEvents,
+                open: { event in
+                    model.openDay = event.id
+                    selectedPhotos = []
+                },
+                toggle: { event in
+                    if selectedEvents.contains(event.id) {
+                        selectedEvents.remove(event.id)
+                    } else {
+                        selectedEvents.insert(event.id)
+                    }
+                },
+                dropPhotos: { event, paths in
+                    Task { await model.movePhotos(paths, to: event.id) }
+                },
+                dropEvent: { target, source in
+                    Task { await reorder(source, before: target.id) }
+                }
+            )
         } else {
-            PhotoGrid(photos: gridPhotos, thumbs: model.thumbs) { photo in
-                model.viewer = photo
+            VStack(spacing: 0) {
+                if let focus = model.peopleFilter, sizeClass != .compact {
+                    MergeSuggestionBanner(model: model, focus: focus)
+                }
+                if let smart = model.selectedSmartAlbum() {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(smart.matchAll ? "All of these rules" : "Any of these rules")
+                        ForEach(Array(smart.rules.enumerated()), id: \.offset) { _, rule in
+                            Text(rule.summary)
+                        }
+                        #if os(iOS)
+                        if smart.rules.contains(where: { $0.field == "semantic" }) {
+                            Text("Looks like… is shown as it was saved.")
+                        }
+                        #endif
+                    }
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                }
+                #if os(macOS)
+                if model.openDay != nil {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(model.events) { event in
+                                Text(event.title)
+                                    .font(.caption)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(event.id == model.openDay ? AlbumenTheme.select : AlbumenTheme.line)
+                                    .clipShape(Capsule())
+                                    .dropDestination(for: String.self) { items, _ in
+                                        let paths = items.flatMap { item in
+                                            item.split(separator: "\n").compactMap { line -> String? in
+                                                let text = String(line)
+                                                guard text.hasPrefix("photo:") else { return nil }
+                                                return String(text.dropFirst(6))
+                                            }
+                                        }
+                                        guard !paths.isEmpty, event.id != model.openDay else { return false }
+                                        Task { await model.movePhotos(paths, to: event.id) }
+                                        return true
+                                    }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    }
+                }
+                #endif
+                PhotoGrid(
+                    compact: sizeClass == .compact,
+                    header: sizeClass == .compact ? AnyView(phoneHeader) : nil,
+                    photos: gridPhotos,
+                    thumbs: model.thumbs,
+                    board: model.backup,
+                    favoriteIDs: favoriteIDs,
+                    flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
+                    previewOnlyIDs: Set(gridPhotos.filter { model.previewOnly($0) }.map(\.id)),
+                    selected: selectedPhotos,
+                    emptyText: gridPhotos.isEmpty && LibraryContent.decide(
+                        itemCount: gridPhotos.count,
+                        needsFullCatalog: true,
+                        detail: model.detail,
+                        loadPending: model.loadPending || model.busy
+                    ) == .loading
+                        ? LibraryContent.loadingText(libraryName: model.sourceLabel, photoCount: model.savedPhotoCount)
+                        : (model.backupFilter != nil
+                            ? "Nothing here right now."
+                            : (mediaSlug == nil ? "No photos to show." : "Nothing in this collection yet.")),
+                    setKeyPhoto: model.peopleFilter == nil ? nil : { photo in
+                        if let id = model.peopleFilter?.id {
+                            model.setKeyPhoto(id, path: photo.id)
+                        }
+                    },
+                    removeFromPerson: model.peopleFilter == nil ? nil : { photo in
+                        if let id = model.peopleFilter?.id {
+                            model.removePhoto(photo.id, from: id)
+                        }
+                    },
+                    togglePhoto: { photo in
+                        if selectedPhotos.contains(photo.id) {
+                            selectedPhotos.remove(photo.id)
+                        } else {
+                            selectedPhotos.insert(photo.id)
+                        }
+                    }
+                ) { photo in
+                    #if os(macOS)
+                    if NSEvent.modifierFlags.contains(.command) {
+                        if selectedPhotos.contains(photo.id) {
+                            selectedPhotos.remove(photo.id)
+                        } else {
+                            selectedPhotos.insert(photo.id)
+                        }
+                        return
+                    }
+                    #endif
+                    selectedPhotos = [photo.id]
+                    model.viewer = photo
+                }
             }
         }
     }
 
     private var titleBar: some View {
         HStack(spacing: 12) {
-            if model.openDay != nil {
+            if let focus = model.peopleFilter {
+                PersonHeader(focus: focus, model: model) {
+                    model.closePerson()
+                    #if os(macOS)
+                    sidebarSelection.select(.people)
+                    #endif
+                }
+            } else if model.placeIDs != nil {
+                Button("Map") {
+                    model.clearPlaceFilter()
+                    model.showingPlaces = true
+                    #if os(macOS)
+                    sidebarSelection.select(.places)
+                    #endif
+                }
+                .buttonStyle(.bordered)
+            } else if model.openDay != nil {
                 Button("Events") { model.openDay = nil }
                     .buttonStyle(.bordered)
             }
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(AlbumenTheme.ink)
+            if selectedEvents.count >= 2 {
+                Button("Merge") {
+                    let ids = selectedEvents.sorted()
+                    selectedEvents = []
+                    Task { await model.mergeEvents(ids) }
+                }
+                .buttonStyle(.bordered)
+            }
+            if let open = model.openDay, selectedPhotos.count == 1, let photo = selectedPhotos.first {
+                Button("Split") {
+                    Task { await model.splitEvent(open, at: photo) }
+                }
+                .buttonStyle(.bordered)
+            }
+            if selectedEvents.count == 1, let id = selectedEvents.first {
+                Button("Rename") {
+                    renameTarget = "event:\(id)"
+                    renameText = model.eventTitle(id)
+                }
+                .buttonStyle(.bordered)
+            }
+            #if os(macOS)
+            if !model.eventDocument.ops.isEmpty {
+                Button("Undo") { Task { await model.undoOrganize() } }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .buttonStyle(.bordered)
+            }
+            Button("Flag") { flagSelection() }
+                .keyboardShortcut(".", modifiers: [])
+                .buttonStyle(.bordered)
+                .opacity(0.01)
+                .frame(width: 1, height: 1)
+                .accessibilityHidden(true)
+            #endif
+            if model.peopleFilter == nil {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+            }
+            searchRow
             Spacer()
             if model.busy {
                 ProgressView().controlSize(.small)
@@ -256,38 +1377,382 @@ struct LibraryScreen: View {
         .background(AlbumenTheme.sidebar)
     }
 
-    private var title: String {
-        if let day = model.openDay {
-            return day.isEmpty ? "No date" : day
-        }
-        return model.section == .events ? "Events" : "Photos"
+    private var showsEvents: Bool {
+        let blocked = mediaSlug != nil || model.peopleFilter != nil || model.openDay != nil
+            || model.favoritesOnly || model.flaggedOnly || model.albumID != nil || model.smartAlbumID != nil
+        if blocked { return false }
+        #if os(macOS)
+        return sidebarSelection.item == .events
+        #else
+        return model.section == .events
+        #endif
     }
+
+    private var title: String {
+        if model.showingPlaces && model.placeIDs == nil { return "Places" }
+        if model.showingPeople && model.peopleFilter == nil { return "People" }
+        if showAlbumList { return "Albums" }
+        if let focus = model.peopleFilter {
+            return focus.name.isEmpty ? "Unnamed" : focus.name
+        }
+        if let day = model.openDay {
+            return model.eventTitle(day)
+        }
+        if model.flaggedOnly {
+            return "Flagged"
+        }
+        if let album = model.selectedAlbum() {
+            return album.name
+        }
+        if let album = model.selectedSmartAlbum() {
+            return album.name
+        }
+        if model.placeIDs != nil {
+            let count = model.placeIDs?.count ?? 0
+            return "\(count) photos here"
+        }
+        if let mediaSlug {
+            return MediaKind.title(mediaSlug)
+        }
+        if model.favoritesOnly {
+            return "Favorites"
+        }
+        #if os(macOS)
+        return sidebarSelection.item == .photos ? "Photos" : "Events"
+        #else
+        return model.section == .events ? "Events" : "Photos"
+        #endif
+    }
+
+    private var albumBrowser: some View {
+        let takeout = model.albumBook.imported(from: "takeout")
+        let photos = model.albumBook.imported(from: "photos-library")
+        return List {
+            Section("Albums") {
+                ForEach(model.albumBook.userAlbums) { album in
+                    Button(album.name) {
+                        model.showAlbum(album.id)
+                        showAlbumList = false
+                    }
+                }
+                TextField("New album", text: $newAlbumName)
+                Button("Create Album") {
+                    let name = newAlbumName
+                    newAlbumName = ""
+                    Task {
+                        if let id = await model.createAlbum(named: name.isEmpty ? "Untitled Album" : name) {
+                            model.showAlbum(id)
+                            showAlbumList = false
+                        }
+                    }
+                }
+            }
+            Section("Smart Albums") {
+                ForEach(model.smartBook.albums) { album in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Button(album.name) {
+                            model.showSmartAlbum(album.id)
+                            showAlbumList = false
+                        }
+                        Text(album.matchAll ? "All of these rules" : "Any of these rules")
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                        ForEach(Array(album.rules.enumerated()), id: \.offset) { _, rule in
+                            Text(rule.summary)
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                        }
+                        #if os(iOS)
+                        if album.rules.contains(where: { $0.field == "semantic" }) {
+                            Text("Looks like… is shown as it was saved.")
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                        }
+                        #endif
+                    }
+                }
+                Button("New Smart Album") { showSmartEditor = true }
+            }
+            if !takeout.isEmpty {
+                Section("Takeout") {
+                    ForEach(takeout) { album in
+                        Button(album.name) {
+                            model.showAlbum(album.id)
+                            showAlbumList = false
+                        }
+                    }
+                }
+            }
+            if !photos.isEmpty {
+                Section("Photos Library") {
+                    ForEach(photos) { album in
+                        Button(album.name) {
+                            model.showAlbum(album.id)
+                            showAlbumList = false
+                        }
+                    }
+                }
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(AlbumenTheme.canvas)
+    }
+
+    private var renameSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Rename")
+                .font(.headline)
+            TextField("Name", text: $renameText)
+                .textFieldStyle(.roundedBorder)
+            HStack {
+                Button("Cancel") { renameTarget = nil }
+                Spacer()
+                Button("Save") {
+                    let text = renameText
+                    let target = renameTarget
+                    renameTarget = nil
+                    Task {
+                        if let target, target.hasPrefix("event:") {
+                            await model.renameEvent(String(target.dropFirst(6)), title: text)
+                        } else if let target, target.hasPrefix("album:") {
+                            await model.renameAlbum(String(target.dropFirst(6)), name: text)
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .desktopMinSize(width: 280)
+        .background(AlbumenTheme.canvas)
+    }
+
+    private func flagSelection() {
+        let ids = selectedPhotos
+        let photo = model.viewer ?? model.photos.first { ids.contains($0.id) }
+        guard let photo else { return }
+        Task { await model.toggleFlag(photo) }
+    }
+
+    private func reorder(_ source: String, before target: String) async {
+        var ids = model.events.map(\.id)
+        guard let from = ids.firstIndex(of: source), let to = ids.firstIndex(of: target), from != to else { return }
+        let id = ids.remove(at: from)
+        ids.insert(id, at: to)
+        await model.reorderEvents(ids)
+    }
+
+    private var searchRow: some View {
+        HStack(spacing: 8) {
+            TextField("Search name, date, folder, favorites", text: $model.searchText)
+                .textFieldStyle(.roundedBorder)
+            Button {
+                model.favoritesOnly.toggle()
+                #if os(macOS)
+                if model.favoritesOnly {
+                    sidebarSelection.select(.favorites)
+                    model.section = .photos
+                    model.openDay = nil
+                } else if sidebarSelection.item == .favorites {
+                    sidebarSelection.select(.photos)
+                }
+                #endif
+            } label: {
+                Image(systemName: model.favoritesOnly ? "heart.fill" : "heart")
+            }
+            .buttonStyle(.bordered)
+            .help("Favorites")
+        }
+    }
+
+    private var filterToken: String {
+        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
+    }
+
+    private var mediaToken: String {
+        "\(mediaSlug ?? "")|\(model.catalogRevision)|\(model.openDay ?? "")|\(filterQuery.isActive)"
+    }
+
+    private func applyMediaFilter() async {
+        guard let slug = mediaSlug else {
+            mediaShown = nil
+            return
+        }
+        let base: [LibraryPhoto]
+        if filterQuery.isActive {
+            base = shownPhotos
+        } else if let day = model.openDay {
+            base = model.photos(on: day)
+        } else {
+            base = model.photos
+        }
+        let found = await Task.detached(priority: .userInitiated) {
+            MediaKind.filter(base, slug: slug)
+        }.value
+        guard mediaSlug == slug else { return }
+        mediaShown = MediaShown(slug: slug, photos: found)
+    }
+
+    private func applyFilter() async {
+        let query = filterQuery
+        let collection = collectionQuery
+        guard query.isActive || collection.isActive else {
+            shownPhotos = []
+            shownEvents = []
+            return
+        }
+        let day = model.openDay
+        let photos = day.map { model.photos(on: $0) } ?? model.photos
+        let events = model.events
+        let marks = model.annotations
+        let albums = VisionClusterer.albums(from: model.peopleClusters)
+        let filtered = await Task.detached(priority: .userInitiated) {
+            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums)
+            let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums)
+            if collection.flaggedOnly {
+                photos = photos.filter { marks[$0.id]?.flagged == true }
+            }
+            if !collection.albumMembers.isEmpty || collection.albumFilter {
+                let match = AlbumMatch(members: collection.albumMembers)
+                photos = photos.filter { match.contains(id: $0.id, name: $0.name) }
+            }
+            if collection.smartFilter {
+                let ids = Set(collection.smartIDs)
+                photos = photos.filter { ids.contains($0.id) }
+            }
+            return (photos, events)
+        }.value
+        shownPhotos = filtered.0
+        shownEvents = filtered.1
+        if mediaSlug != nil, filterQuery.isActive {
+            await applyMediaFilter()
+        }
+    }
+
+    private var placesScreen: some View {
+        PlacesMap(pins: model.placePins, focus: model.placeFocus) { cluster in
+            Task {
+                await model.openPlace(cluster)
+                #if os(macOS)
+                sidebarSelection.select(.photos)
+                #endif
+            }
+        }
+        .task {
+            model.preparePlacePins()
+            while !Task.isCancelled {
+                await model.refreshPlaces()
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+            }
+        }
+        .onChange(of: model.geoPoints.count) { _, _ in
+            model.placePins.refresh()
+        }
+    }
+}
+
+/// The photos for one media-type chip, filtered off the main actor.
+struct MediaShown {
+    let slug: String
+    let photos: [LibraryPhoto]
 }
 
 struct EventGrid: View {
     let events: [LibraryEvent]
-    @ObservedObject var thumbs: ThumbnailStore
+    /// On a phone the grid uses fixed, measured tiles (see PhoneGridLayout).
+    var compact = false
+    /// Sits at the top of the scrolling content, so it scrolls away with the photos.
+    var header: AnyView? = nil
+    @State private var measured = PhoneGridLayout.referenceWidth
+    var content: LibraryContent = .ready
+    var loadingText = "Loading your library…"
+    var emptyText = "No events yet."
+    /// Passed through to each tile. The grid itself does not watch thumbnail
+    /// updates, so a new preview does not diff the whole library.
+    let thumbs: ThumbnailStore
+    var selected: Set<String> = []
     let open: (LibraryEvent) -> Void
+    var toggle: ((LibraryEvent) -> Void)?
+    var dropPhotos: ((LibraryEvent, [String]) -> Void)?
+    var dropEvent: ((LibraryEvent, String) -> Void)?
 
     private let columns = [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 16)]
 
     var body: some View {
+        eventScroll(compact ? PhoneGridLayout.events(width: measured) : nil)
+            .onPreferenceChange(PhoneWidthKey.self) { if compact, $0 > 0 { measured = $0 } }
+    }
+
+    private func eventScroll(_ metrics: PhoneGridLayout.Metrics?) -> some View {
         ScrollView {
+            VStack(spacing: 0) {
+            header
+            PhoneWidthProbe()
             if events.isEmpty {
-                Text("No events yet.")
-                    .foregroundStyle(AlbumenTheme.mute)
+                if content == .loading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text(loadingText)
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
+                } else {
+                    Text(emptyText)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(24)
+                }
             } else {
-                LazyVGrid(columns: columns, spacing: 22) {
+                LazyVGrid(
+                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? columns,
+                    spacing: metrics?.rowSpacing ?? 22
+                ) {
                     ForEach(events) { event in
-                        Button { open(event) } label: {
-                            EventTile(event: event, thumbs: thumbs)
+                        Button {
+                            #if os(macOS)
+                            if NSEvent.modifierFlags.contains(.command) {
+                                toggle?(event)
+                                return
+                            }
+                            #endif
+                            open(event)
+                        } label: {
+                            EventTile(event: event, thumbs: thumbs, metrics: metrics)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .stroke(selected.contains(event.id) ? AlbumenTheme.select : Color.clear, lineWidth: 3)
+                                )
                         }
                         .buttonStyle(.plain)
+        .accessibilityIdentifier("tile")
+                        .contextMenu {
+                            Button(selected.contains(event.id) ? "Deselect" : "Select") { toggle?(event) }
+                        }
+                        #if os(macOS)
+                        .draggable("event:\(event.id)")
+                        .dropDestination(for: String.self) { items, _ in
+                            var photos: [String] = []
+                            var movedEvent: String?
+                            for item in items {
+                                for line in item.split(separator: "\n") {
+                                    let text = String(line)
+                                    if text.hasPrefix("photo:") {
+                                        photos.append(String(text.dropFirst(6)))
+                                    } else if text.hasPrefix("event:") {
+                                        movedEvent = String(text.dropFirst(6))
+                                    }
+                                }
+                            }
+                            if !photos.isEmpty { dropPhotos?(event, photos) }
+                            if let movedEvent, movedEvent != event.id { dropEvent?(event, movedEvent) }
+                            return !photos.isEmpty || movedEvent != nil
+                        }
+                        #endif
                     }
                 }
-                .padding(20)
+                .padding(metrics == nil ? EdgeInsets(top: 20, leading: 20, bottom: 20, trailing: 20) : EdgeInsets(top: 8, leading: metrics!.inset, bottom: 24, trailing: metrics!.inset))
+            }
             }
         }
         .background(AlbumenTheme.canvas)
@@ -297,101 +1762,537 @@ struct EventGrid: View {
 struct EventTile: View {
     let event: LibraryEvent
     @ObservedObject var thumbs: ThumbnailStore
+    private var fillValue: String {
+        guard let id = event.photos.first?.id, thumbs.image(for: id) != nil else { return "empty" }
+        return "filled"
+    }
+    /// Set on a phone: one measured square card, no stacked edge, so cards never overlap.
+    var metrics: PhoneGridLayout.Metrics? = nil
 
     var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
+        eventBody
+            .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+    }
+
+    @ViewBuilder
+    private var eventBody: some View {
+        if let metrics {
+            VStack(alignment: .leading, spacing: metrics.captionGap) {
                 tileImage
-                    .offset(x: 8, y: -8)
-                    .opacity(0.55)
-                tileImage
+                    .frame(width: metrics.tile, height: metrics.tile)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(event.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .lineLimit(1)
+                    Text(event.countLabel)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .lineLimit(1)
+                }
+                .frame(width: metrics.tile, height: metrics.captionHeight, alignment: .topLeading)
             }
-            .frame(height: 140)
-            Text(event.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(AlbumenTheme.ink)
-                .lineLimit(1)
-            Text(event.countLabel)
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-        }
-        .task(id: event.photos.first?.id) {
-            if let photo = event.photos.first {
-                await thumbs.loadThumb(photo)
+            .frame(width: metrics.tile, height: metrics.rowHeight, alignment: .topLeading)
+            .task(id: event.photos.first?.id) {
+                if let photo = event.photos.first {
+                    await thumbs.loadThumb(photo)
+                }
+            }
+        } else {
+            VStack(spacing: 8) {
+                ZStack {
+                    tileImage
+                        .frame(width: 168, height: 126)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .offset(x: 8, y: -8)
+                        .opacity(0.55)
+                    tileImage
+                        .frame(width: 168, height: 126)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                }
+                .frame(height: 140)
+                Text(event.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .lineLimit(1)
+                Text(event.countLabel)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .task(id: event.photos.first?.id) {
+                if let photo = event.photos.first {
+                    await thumbs.loadThumb(photo)
+                }
             }
         }
     }
 
+    /// Fills whatever frame the caller gives it. It never sets its own size.
     private var tileImage: some View {
-        Group {
-            if let id = event.photos.first?.id, let image = thumbs.image(for: id) {
-                PlatformImage.view(image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                AlbumenTheme.line
+        Color(AlbumenTheme.line)
+            .overlay {
+                if let id = event.photos.first?.id, let image = thumbs.image(for: id) {
+                    PlatformImage.view(image)
+                        .resizable()
+                        .scaledToFill()
+                } else if let id = event.photos.first?.id, thumbs.isUnavailable(id) {
+                    Text("Preview not saved")
+                        .font(.caption2)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .multilineTextAlignment(.center)
+                        .padding(4)
+                }
             }
-        }
-        .frame(width: 168, height: 126)
-        .clipShape(RoundedRectangle(cornerRadius: 4))
     }
 }
 
 struct PhotoGrid: View {
+    var compact = false
+    var header: AnyView? = nil
+    @State private var measured = PhoneGridLayout.referenceWidth
     let photos: [LibraryPhoto]
-    @ObservedObject var thumbs: ThumbnailStore
+    /// Passed through to each tile. The grid itself does not watch thumbnail
+    /// updates, so a new preview does not diff the whole library.
+    let thumbs: ThumbnailStore
+    var board: BackupBoard? = nil
+    var favoriteIDs: Set<String> = []
+    var flaggedIDs: Set<String> = []
+    var previewOnlyIDs: Set<String> = []
+    var selected: Set<String> = []
+    var emptyText = "No photos to show."
+    var setKeyPhoto: ((LibraryPhoto) -> Void)?
+    var removeFromPerson: ((LibraryPhoto) -> Void)?
+    var togglePhoto: ((LibraryPhoto) -> Void)? = nil
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
 
     var body: some View {
+        photoScroll(compact ? PhoneGridLayout.photos(width: measured) : nil)
+            .onPreferenceChange(PhoneWidthKey.self) { if compact, $0 > 0 { measured = $0 } }
+    }
+
+    private func photoScroll(_ metrics: PhoneGridLayout.Metrics?) -> some View {
         ScrollView {
+            VStack(spacing: 0) {
+            header
+            PhoneWidthProbe()
             if photos.isEmpty {
-                Text("No photos to show.")
+                Text(emptyText)
                     .foregroundStyle(AlbumenTheme.mute)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(24)
             } else {
-                LazyVGrid(columns: columns, spacing: 16) {
+                LazyVGrid(
+                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? columns,
+                    spacing: metrics?.rowSpacing ?? 16
+                ) {
                     ForEach(photos) { photo in
                         Button { open(photo) } label: {
-                            PhotoTile(photo: photo, thumbs: thumbs)
+                            PhotoTile(
+                                photo: photo,
+                                thumbs: thumbs,
+                                board: board,
+                                favorite: favoriteIDs.contains(photo.id),
+                                flagged: flaggedIDs.contains(photo.id),
+                                previewOnly: previewOnlyIDs.contains(photo.id),
+                                selected: selected.contains(photo.id),
+                                side: metrics?.tile
+                            )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityIdentifier("tile")
+                        #if os(macOS)
+                        .draggable(photoDrag(photo))
+                        #endif
+                        .contextMenu {
+                            if let togglePhoto {
+                                Button(selected.contains(photo.id) ? "Deselect" : "Select") { togglePhoto(photo) }
+                            }
+                            if let setKeyPhoto {
+                                Button("Set as Key Photo") { setKeyPhoto(photo) }
+                            }
+                            if let removeFromPerson {
+                                Button("Remove from this Person") { removeFromPerson(photo) }
+                            }
+                        }
                     }
                 }
-                .padding(20)
+                .padding(metrics == nil ? EdgeInsets(top: 20, leading: 20, bottom: 20, trailing: 20) : EdgeInsets(top: 0, leading: 0, bottom: 24, trailing: 0))
+            }
             }
         }
         .background(AlbumenTheme.canvas)
+    }
+
+    private func photoDrag(_ photo: LibraryPhoto) -> String {
+        if selected.contains(photo.id), selected.count > 1 {
+            return selected.map { "photo:\($0)" }.joined(separator: "\n")
+        }
+        return "photo:\(photo.id)"
     }
 }
 
 struct PhotoTile: View {
     let photo: LibraryPhoto
     @ObservedObject var thumbs: ThumbnailStore
+    private var fillValue: String {
+        thumbs.image(for: photo.id) == nil ? "empty" : "filled"
+    }
+    var board: BackupBoard? = nil
+    var favorite = false
+    var flagged = false
+    var previewOnly = false
+    var selected = false
+    /// Set on a phone: the tile is a square of exactly this size with no caption.
+    var side: CGFloat? = nil
 
     var body: some View {
+        photoBody
+            .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+    }
+
+    private var photoBody: some View {
         VStack(spacing: 6) {
-            Group {
-                if let image = thumbs.image(for: photo.id) {
-                    PlatformImage.view(image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    AlbumenTheme.line
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let image = thumbs.image(for: photo.id) {
+                        PlatformImage.view(image)
+                            .resizable()
+                            .scaledToFill()
+                    } else if MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name) {
+                        ZStack {
+                            AlbumenTheme.line
+                            Image(systemName: "play.fill")
+                                .foregroundStyle(AlbumenTheme.ink)
+                        }
+                    } else if MediaKind.kind(of: photo) == "model3d" {
+                        ZStack {
+                            AlbumenTheme.line
+                            Image(systemName: "cube.transparent")
+                                .font(.title2)
+                                .foregroundStyle(AlbumenTheme.ink)
+                        }
+                    } else if thumbs.isUnavailable(photo.id) {
+                        ZStack {
+                            AlbumenTheme.line
+                            Text("Preview not saved")
+                                .font(.caption2)
+                                .foregroundStyle(AlbumenTheme.mute)
+                                .multilineTextAlignment(.center)
+                                .padding(4)
+                        }
+                    } else {
+                        AlbumenTheme.line
+                    }
+                }
+                .frame(width: side, height: side ?? 120)
+                .frame(maxWidth: side == nil ? .infinity : nil)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: side == nil ? 4 : 0))
+                MediaBadges(photo: photo)
+                    .padding(6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                if let board {
+                    BackupBadge(board: board, photo: photo)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                HStack(spacing: 4) {
+                    if flagged {
+                        Image(systemName: "flag.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.95, green: 0.62, blue: 0.28))
+                    }
+                    if favorite {
+                        Image(systemName: "heart.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
+                    }
+                }
+                .padding(6)
+                if previewOnly {
+                    Circle()
+                        .fill(AlbumenTheme.mute.opacity(0.9))
+                        .frame(width: 7, height: 7)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 }
             }
-            .frame(height: 120)
-            .frame(maxWidth: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            Text(photo.stamp)
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .lineLimit(1)
+            if side == nil {
+                Text(photo.stamp)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .lineLimit(1)
+            }
         }
+        .frame(width: side, height: side)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4)
+                .stroke(selected ? AlbumenTheme.select : Color.clear, lineWidth: 2)
+        )
         .task(id: photo.id) {
             await thumbs.loadThumb(photo)
+        }
+    }
+}
+
+/// A small line on the Mac: how far the read-only fingerprint index of the library has come.
+
+/// One quiet line: the connection note, or how far the library check has come, or a short count.
+struct PhoneStatusLine: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var board: BackupBoard
+
+    var body: some View {
+        let percent: Int? = {
+            guard let index = board.index, !index.complete else { return nil }
+            return index.percent
+        }()
+        if let text = PhoneStatusText.line(
+            connection: model.connectionPill,
+            access: board.access,
+            indexPercent: percent,
+            counts: board.counts,
+            photoCount: model.photos.count
+        ) {
+            VStack(spacing: 4) {
+                Button {
+                    if !model.connectionPill.isEmpty {
+                        model.showConnectionDetail = true
+                        model.refreshPreviewCacheSize()
+                    }
+                } label: {
+                    Text(text)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .buttonStyle(.plain)
+                if let percent {
+                    ProgressView(value: Double(percent), total: 100)
+                        .tint(AlbumenTheme.mute)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
+
+struct FingerprintStatusLine: View {
+    @ObservedObject var watch: FingerprintWatch
+
+    var body: some View {
+        if let progress = watch.progress {
+            Text(progress.macLine)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+/// One badge per item. Colour is never the only signal: each status has its own symbol and its own words for VoiceOver.
+struct BackupBadge: View {
+    @ObservedObject var board: BackupBoard
+    let photo: LibraryPhoto
+
+    var body: some View {
+        if let status = board.tileBadge(for: photo) {
+            Image(systemName: status.symbol)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(BackupBadge.tint(status))
+                .padding(4)
+                .background(Color.black.opacity(0.55), in: Circle())
+                .accessibilityLabel(status.title)
+        }
+    }
+
+    static func tint(_ status: BackupStatus) -> Color {
+        switch status {
+        case .backedUp: return Color(red: 0.45, green: 0.78, blue: 0.55)
+        case .onlyOnPhone: return Color(red: 0.95, green: 0.72, blue: 0.32)
+        case .onMacOnly: return AlbumenTheme.ink
+        case .checking, .iCloudOnly: return AlbumenTheme.mute
+        }
+    }
+}
+
+/// The summary line and its filter chips. Tap a chip to see only those items; tap it again to see everything.
+struct BackupSummaryBar: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var board: BackupBoard
+
+    private let order: [BackupStatus] = [.onlyOnPhone, .backedUp, .onMacOnly, .checking, .iCloudOnly]
+
+    var body: some View {
+        switch board.access {
+        case .askable:
+            Button("Show this iPhone's photos here") { model.requestPhoneAccess?() }
+                .font(.caption)
+                .buttonStyle(.bordered)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+        case .denied:
+            Text("Allow Photos access in Settings to see which photos on this iPhone are backed up.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+        case .allowed where board.counts.phoneTotal > 0:
+            VStack(alignment: .leading, spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(order, id: \.self) { status in
+                            if board.counts.count(status) > 0 || model.backupFilter == status {
+                                Button { model.toggleBackupFilter(status) } label: {
+                                    Label("\(status.chipTitle) \(PhotoCountText.grouped(board.counts.count(status)))", systemImage: status.symbol)
+                                        .font(.caption)
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(model.backupFilter == status ? AlbumenTheme.select : AlbumenTheme.mute)
+                            }
+                        }
+                    }
+                }
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let line = board.index?.phoneLine {
+                    Text(line)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if !board.note.isEmpty {
+                    Text(board.note)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        default:
+            EmptyView()
+        }
+    }
+
+    private var line: String {
+        if let status = model.backupFilter {
+            return "\(status.title). \(status.detail) Tap the chip again to see everything."
+        }
+        return board.counts.summaryLine
+    }
+}
+
+/// The viewer's one-line answer to "is this safe?".
+struct BackupCaption: View {
+    @ObservedObject var board: BackupBoard
+    let photo: LibraryPhoto
+
+    var body: some View {
+        if let status = board.badge(for: photo) {
+            Label("\(status.title). \(status.detail)", systemImage: status.symbol)
+                .font(.caption)
+                .foregroundStyle(BackupBadge.tint(status))
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 16)
+        }
+    }
+}
+
+struct MediaBadges: View {
+    let photo: LibraryPhoto
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(badges, id: \.self) { symbol in
+                Image(systemName: symbol)
+                    .font(.caption2)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .padding(4)
+                    .background(Color.black.opacity(0.45), in: Capsule())
+            }
+        }
+    }
+
+    private var badges: [String] {
+        var symbols: [String] = []
+        for tag in photo.mediaTypes {
+            let symbol: String
+            switch tag {
+            case "videos": symbol = "play.fill"
+            case "slomo": symbol = "slowmo"
+            case "panoramas": symbol = "pano"
+            case "live_photos": symbol = "livephoto"
+            case "raw": symbol = "camera.aperture"
+            case "spatial_3d": symbol = "cube.transparent"
+            default: continue
+            }
+            if !symbols.contains(symbol) { symbols.append(symbol) }
+            if symbols.count == 3 { break }
+        }
+        return symbols
+    }
+}
+
+struct SpatialStage: View {
+    let photo: LibraryPhoto
+    let sha256: String?
+    let fileURL: URL?
+
+    var body: some View {
+        VStack(spacing: 16) {
+            if SpatialPreview.showsScene(photo.name), let fileURL, let scene = try? SCNScene(url: fileURL, options: nil) {
+                SceneView(scene: scene, options: [.allowsCameraControl, .autoenablesDefaultLighting])
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                VStack(spacing: 10) {
+                    Image(systemName: "cube.transparent")
+                        .font(.largeTitle)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(photo.name)
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(photo.id)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .textSelection(.enabled)
+                        .multilineTextAlignment(.center)
+                    if let sha256, !sha256.isEmpty {
+                        Text(sha256)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(24)
+                .frame(maxWidth: 520)
+                .background(AlbumenTheme.line.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+            }
+            if let fileURL {
+                HStack(spacing: 12) {
+                    #if os(macOS)
+                    Button("Open in Default App") { NSWorkspace.shared.open(fileURL) }
+                        .buttonStyle(.bordered)
+                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+                        .buttonStyle(.bordered)
+                    #else
+                    Button("Open in Default App") { UIApplication.shared.open(fileURL) }
+                        .buttonStyle(.bordered)
+                    #endif
+                }
+            }
         }
     }
 }
@@ -399,6 +2300,11 @@ struct PhotoTile: View {
 struct PhotoViewer: View {
     @ObservedObject var model: LibraryModel
     @State private var full: CGImage?
+    @State private var edited: CGImage?
+    @State private var showOriginal = false
+    @State private var showInfo = false
+    @State private var report: SidecarReport?
+    @State private var zoom = ViewerZoom()
 
     private var list: [LibraryPhoto] { model.viewerList }
 
@@ -409,59 +2315,245 @@ struct PhotoViewer: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(0.96).ignoresSafeArea()
+            Color.black.ignoresSafeArea()
             VStack(spacing: 12) {
-                HStack {
-                    Spacer()
-                    Button("Close") { model.viewer = nil }
-                        .keyboardShortcut(.escape, modifiers: [])
-                        .buttonStyle(.bordered)
-                }
+                topControls
                 Spacer()
-                if let full {
-                    PlatformImage.view(full)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(.horizontal, 48)
-                } else if let current = model.viewer, let thumb = model.thumbs.image(for: current.id) {
-                    PlatformImage.view(thumb)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(.horizontal, 48)
-                } else {
-                    ProgressView()
-                }
+                viewerBody
                 Spacer()
                 if let current = model.viewer {
                     Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
                         .font(.callout)
                         .foregroundStyle(AlbumenTheme.ink)
+                    BackupCaption(board: model.backup, photo: current)
+                    if edited != nil {
+                        Text(showOriginal
+                            ? "Untouched original. The file was not changed."
+                            : "Edit from the sidecar. The original file is unchanged.")
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
+                    if full == nil, model.previewOnly(current) {
+                        Text(ConnectionCopy.originalInline)
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .multilineTextAlignment(.center)
+                    }
                 }
             }
             .padding(16)
-            HStack {
-                Button { step(-1) } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.title)
-                        .padding()
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.leftArrow, modifiers: [])
-                Spacer()
-                Button { step(1) } label: {
-                    Image(systemName: "chevron.right")
-                        .font(.title)
-                        .padding()
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.rightArrow, modifiers: [])
+            if zoom.allowsPaging {
+                pagingButtons
             }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 8)
         }
         .task(id: model.viewer?.id) {
+            zoom = ViewerZoom()
+            full = nil
+            edited = nil
+            showOriginal = false
+            report = nil
             guard let current = model.viewer else { return }
-            full = await model.thumbs.fullImage(current)
+            let opened = Date()
+            if MediaKind.kind(of: current) != "video", MediaKind.kind(of: current) != "model3d",
+               !MediaPlayback.isVideo(name: current.name) {
+                full = await model.thumbs.fullImage(current)
+            }
+            if ProcessInfo.processInfo.environment["ALBUMEN_VIEWER_TIMING"] != nil {
+                let elapsed = Date().timeIntervalSince(opened)
+                let pixels = full.map { "\($0.width)x\($0.height)" } ?? "none"
+                let line = String(format: "VIEWER SWAP %.2fs pixels=%@\n", elapsed, pixels)
+                if let dir = PreviewStore.standard()?.directory {
+                    let url = dir.appendingPathComponent("viewer-timing.log")
+                    if let handle = try? FileHandle(forWritingTo: url) {
+                        handle.seekToEndOfFile()
+                        handle.write(Data(line.utf8))
+                        try? handle.close()
+                    } else {
+                        try? Data(line.utf8).write(to: url)
+                    }
+                }
+            }
+            report = await model.sidecarReport(for: current)
+            if let full, let report, model.viewer?.id == current.id {
+                edited = await model.renderedEdit(photo: current, report: report, original: full)
+            }
+        }
+        .sheet(isPresented: $showInfo) {
+            if let current = model.viewer {
+                PhotoInspector(photo: current, report: report, model: model)
+            }
+        }
+    }
+
+    private var pagingButtons: some View {
+        HStack {
+            Button { step(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.title)
+                    .padding()
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.leftArrow, modifiers: [])
+            Spacer()
+            Button { step(1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.title)
+                    .padding()
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.rightArrow, modifiers: [])
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+    }
+
+    private var topControls: some View {
+        ViewThatFits(in: .horizontal) {
+            controlsRow
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Spacer()
+                    closeButton
+                }
+                controlsRow
+            }
+        }
+    }
+
+    private var closeButton: some View {
+        Button("Close") { model.viewer = nil }
+            .keyboardShortcut(.escape, modifiers: [])
+            .buttonStyle(.bordered)
+    }
+
+    private var controlsRow: some View {
+        HStack {
+            if let current = model.viewer {
+                Button {
+                    showInfo = true
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.bordered)
+                .help("Info")
+                if edited != nil {
+                    Button(showOriginal ? "Show edit" : "Show original") {
+                        showOriginal.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                    .help(showOriginal
+                        ? "Show the crop and rotation from the sidecar"
+                        : "Show the untouched original")
+                }
+                if current.assetLocalID == nil || model.browsingPhonePhotos {
+                    markControls(current)
+                }
+            }
+            Spacer()
+            closeButton
+        }
+    }
+
+    @ViewBuilder
+    private var viewerBody: some View {
+        if let current = model.viewer, MediaKind.kind(of: current) == "model3d" {
+            SpatialStage(photo: current, sha256: report?.sha256, fileURL: current.fileURL)
+                .padding(.horizontal, 24)
+        } else if let current = model.viewer,
+                  MediaPlayback.wantsPlayer(kind: MediaKind.kind(of: current), name: current.name) {
+            videoBody(current)
+        } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
+            #if os(iOS)
+            ZoomableImage(image: image, zoomScale: $zoom.scale)
+                .id(current.id)
+                .accessibilityIdentifier(full == nil ? "viewer-thumb" : "viewer-preview")
+                .accessibilityValue("\(image.width)x\(image.height)")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 24).onEnded { drag in
+                        let delta = PageSwipe.step(
+                            dx: drag.translation.width,
+                            dy: drag.translation.height,
+                            allowsPaging: zoom.allowsPaging
+                        )
+                        if delta != 0 { step(delta) }
+                    }
+                )
+            #else
+            PlatformImage.view(image)
+                .resizable()
+                .scaledToFit()
+                .padding(.horizontal, 48)
+            #endif
+        } else {
+            ProgressView()
+        }
+    }
+
+    @ViewBuilder
+    private func videoBody(_ current: LibraryPhoto) -> some View {
+        if !MediaPlayback.canPlay(name: current.name) {
+            VStack(spacing: 12) {
+                if let still = model.thumbs.image(for: current.id) {
+                    PlatformImage.view(still)
+                        .resizable()
+                        .scaledToFit()
+                }
+                Text(VideoCopy.unsupported)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(.horizontal, 24)
+        } else if let source = model.thumbs.mediaSource(for: current) {
+            #if os(iOS)
+            PhoneVideoView(source: source, poster: model.thumbs.image(for: current.id)) { delta in
+                step(delta)
+            }
+            .id(current.id)
+            #else
+            LibraryPlayer(source: source)
+                .id(current.id)
+                .padding(.horizontal, 24)
+            #endif
+        } else {
+            Text(current.assetLocalID == nil ? VideoCopy.macUnreachable : VideoCopy.phoneUnavailable)
+                .font(.callout)
+                .foregroundStyle(AlbumenTheme.ink)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+        }
+    }
+
+    private var displayImage: CGImage? {
+        if showOriginal { return full }
+        return edited ?? full
+    }
+
+    private func markControls(_ photo: LibraryPhoto) -> some View {
+        HStack(spacing: 4) {
+            Button {
+                Task { await model.toggleFavorite(photo) }
+            } label: {
+                Image(systemName: model.isFavorite(photo) ? "heart.fill" : "heart")
+            }
+            .buttonStyle(.bordered)
+            Button {
+                Task { await model.toggleFlag(photo) }
+            } label: {
+                Image(systemName: model.isFlagged(photo) ? "flag.fill" : "flag")
+            }
+            .buttonStyle(.bordered)
+            .help("Flag")
+            ForEach(1...5, id: \.self) { star in
+                Button {
+                    Task { await model.setRating(photo, star) }
+                } label: {
+                    Image(systemName: star <= model.rating(of: photo) ? "star.fill" : "star")
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color(red: 0.86, green: 0.74, blue: 0.42))
+            }
         }
     }
 
@@ -470,6 +2562,958 @@ struct PhotoViewer: View {
         let next = (index + delta + list.count) % list.count
         model.viewer = list[next]
         full = nil
+        report = nil
+        zoom = ViewerZoom()
+    }
+}
+
+#if os(iOS)
+/// A photo in a UIScrollView: pinch to zoom, double tap to zoom in and back,
+/// drag to pan while zoomed. The image given is drawn at its own resolution,
+/// so zooming shows the pixels of the original when it has loaded.
+struct ZoomableImage: UIViewRepresentable {
+    let image: CGImage
+    @Binding var zoomScale: CGFloat
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> ZoomScrollView {
+        let view = ZoomScrollView()
+        view.delegate = context.coordinator
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
+        tap.numberOfTapsRequired = 2
+        view.addGestureRecognizer(tap)
+        view.show(image)
+        return view
+    }
+
+    func updateUIView(_ view: ZoomScrollView, context: Context) {
+        context.coordinator.parent = self
+        view.show(image)
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        var parent: ZoomableImage
+
+        init(_ parent: ZoomableImage) { self.parent = parent }
+
+        func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+            (scrollView as? ZoomScrollView)?.imageView
+        }
+
+        func scrollViewDidZoom(_ scrollView: UIScrollView) {
+            scrollView.setNeedsLayout()
+            let scale = scrollView.zoomScale
+            if parent.zoomScale != scale {
+                parent.zoomScale = scale
+            }
+        }
+
+        @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
+            guard let view = recognizer.view as? ZoomScrollView else { return }
+            let target = ViewerZoom.doubleTapScale(
+                current: view.zoomScale,
+                fitSize: view.fitSize,
+                viewSize: view.bounds.size,
+                maxScale: view.maximumZoomScale
+            )
+            if target <= ViewerZoom.fitScale {
+                view.setZoomScale(ViewerZoom.fitScale, animated: true)
+                return
+            }
+            let point = recognizer.location(in: view.imageView)
+            let size = CGSize(width: view.bounds.width / target, height: view.bounds.height / target)
+            view.zoom(
+                to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height),
+                animated: true
+            )
+        }
+    }
+}
+
+final class ZoomScrollView: UIScrollView {
+    let imageView = UIImageView()
+    private(set) var fitSize = CGSize.zero
+    private var shown: CGImage?
+    private var laidOut = CGSize.zero
+
+    init() {
+        super.init(frame: .zero)
+        backgroundColor = .black
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        bouncesZoom = true
+        decelerationRate = .fast
+        minimumZoomScale = ViewerZoom.fitScale
+        imageView.contentMode = .scaleAspectFit
+        addSubview(imageView)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(_ image: CGImage) {
+        guard shown !== image else { return }
+        shown = image
+        imageView.image = UIImage(cgImage: image)
+        relayout(keepingZoom: laidOut != .zero)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if bounds.size != laidOut {
+            relayout(keepingZoom: false)
+        }
+        var frame = imageView.frame
+        frame.origin.x = frame.width < bounds.width ? (bounds.width - frame.width) / 2 : 0
+        frame.origin.y = frame.height < bounds.height ? (bounds.height - frame.height) / 2 : 0
+        imageView.frame = frame
+    }
+
+    private func relayout(keepingZoom: Bool) {
+        guard let shown, bounds.width > 0, bounds.height > 0 else { return }
+        let pixels = CGSize(width: shown.width, height: shown.height)
+        let keep = keepingZoom ? zoomScale : ViewerZoom.fitScale
+        zoomScale = ViewerZoom.fitScale
+        fitSize = ViewerZoom.fitSize(image: pixels, in: bounds.size)
+        imageView.frame = CGRect(origin: .zero, size: fitSize)
+        contentSize = fitSize
+        maximumZoomScale = ViewerZoom.maxScale(
+            imagePixels: pixels,
+            fitSize: fitSize,
+            screenScale: window?.screen.scale ?? UIScreen.main.scale
+        )
+        laidOut = bounds.size
+        zoomScale = min(max(keep, ViewerZoom.fitScale), maximumZoomScale)
+    }
+}
+#endif
+
+struct LibraryPlayer: View {
+    let source: MediaSource
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        Group {
+            if let player {
+                #if os(macOS)
+                // SwiftUI's VideoPlayer crashes on the Mac when AVKit is not
+                // linked into the app, so the Mac uses AVPlayerView directly.
+                MacPlayerView(player: player)
+                #else
+                VideoPlayer(player: player)
+                #endif
+            } else {
+                ProgressView()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear { prepare() }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+
+    private func prepare() {
+        let item: AVPlayerItem
+        switch source {
+        case let .file(url):
+            item = AVPlayerItem(url: url)
+        case let .remote(url, token):
+            let headers = MediaPlayback.assetHeaderFields(token: token)
+            let options: [String: Any] = [MediaPlayback.httpHeaderFieldsKey: headers]
+            let asset = AVURLAsset(url: url, options: options)
+            item = AVPlayerItem(asset: asset)
+        case .phoneAsset:
+            return
+        }
+        let player = AVPlayer(playerItem: item)
+        self.player = player
+        player.play()
+    }
+}
+
+#if os(macOS)
+/// The system player view with its inline controls.
+struct MacPlayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.player = player
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player {
+            view.player = player
+        }
+    }
+
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) {
+        view.player?.pause()
+        view.player = nil
+    }
+}
+#endif
+
+#if canImport(MapKit)
+struct PlacesMap: View {
+    @ObservedObject var pins: PlacePins
+    var focus: GeoPoint?
+    let open: (PlaceCluster) -> Void
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var selectedClusterID: String?
+    @State private var selectionGate = ClusterSelectionGate()
+    @State private var fitted = false
+    @State private var region = MKCoordinateRegion(
+        center: CLLocationCoordinate2D(latitude: 20, longitude: 0),
+        span: MKCoordinateSpan(latitudeDelta: 80, longitudeDelta: 80)
+    )
+
+    private var mapRegion: MapRegion {
+        MapRegion(
+            latitude: region.center.latitude,
+            longitude: region.center.longitude,
+            latitudeDelta: region.span.latitudeDelta,
+            longitudeDelta: region.span.longitudeDelta
+        )
+    }
+
+    var body: some View {
+        let clusters = pins.clusters
+        Map(position: $cameraPosition, selection: $selectedClusterID) {
+            ForEach(clusters) { cluster in
+                Annotation(
+                    "",
+                    coordinate: CLLocationCoordinate2D(latitude: cluster.latitude, longitude: cluster.longitude)
+                ) {
+                    Button {
+                        handleClusterSelection(cluster)
+                    } label: {
+                        Text(cluster.count == 1 ? "1" : "\(cluster.count)")
+                            .font(.caption.weight(.semibold))
+                            .padding(10)
+                            .background(.thinMaterial, in: Circle())
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .contentShape(Capsule())
+                }
+                .tag(cluster.id)
+            }
+        }
+        .overlay(alignment: .top) {
+            if !pins.message.isEmpty {
+                Text(pins.message)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .multilineTextAlignment(.center)
+                    .padding(12)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding()
+            }
+        }
+        .onChange(of: selectedClusterID) { _, id in
+            guard let id, let cluster = clusters.first(where: { $0.id == id }) else { return }
+            handleClusterSelection(cluster)
+        }
+        .onMapCameraChange(frequency: .onEnd) { context in
+            region = context.region
+            pins.update(mapRegion)
+        }
+        .onAppear {
+            fit()
+            pins.update(mapRegion)
+        }
+        .onChange(of: focus?.id) { _, _ in fit() }
+        .onChange(of: pins.loaded) { _, loaded in
+            guard loaded, !fitted, focus == nil else { return }
+            fitToPins()
+        }
+    }
+
+    private func fit() {
+        if let focus {
+            region.center = CLLocationCoordinate2D(latitude: focus.latitude, longitude: focus.longitude)
+            region.span = MKCoordinateSpan(latitudeDelta: 0.2, longitudeDelta: 0.2)
+            cameraPosition = .region(region)
+            fitted = true
+            return
+        }
+        cameraPosition = .region(region)
+        if pins.loaded {
+            fitToPins()
+        }
+    }
+
+    /// Frame the whole world of pins once, the first time they arrive.
+    private func fitToPins() {
+        let rows = pins.clusters
+        guard !rows.isEmpty else { return }
+        fitted = true
+        let lats = rows.map(\.latitude)
+        let lons = rows.map(\.longitude)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max()
+        else { return }
+        let next = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+            span: MKCoordinateSpan(
+                latitudeDelta: min(max((maxLat - minLat) * 1.4, 0.05), 160),
+                longitudeDelta: min(max((maxLon - minLon) * 1.4, 0.05), 340)
+            )
+        )
+        region = next
+        cameraPosition = .region(next)
+    }
+
+    private func handleClusterSelection(_ cluster: PlaceCluster) {
+        if selectionGate.open {
+            selectedClusterID = nil
+            return
+        }
+        selectionGate.open = true
+        defer {
+            selectionGate.open = false
+            selectedClusterID = nil
+        }
+        switch PlaceSelection.handleClusterSelection(cluster: cluster, region: mapRegion) {
+        case let .zoom(next):
+            let nextRegion = MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: next.latitude, longitude: next.longitude),
+                span: MKCoordinateSpan(latitudeDelta: next.latitudeDelta, longitudeDelta: next.longitudeDelta)
+            )
+            region = nextRegion
+            withAnimation(.easeInOut(duration: 0.45)) {
+                cameraPosition = .region(nextRegion)
+            }
+        case .openGrid:
+            open(cluster)
+        }
+    }
+}
+
+
+/// Keeps a map selection and a badge tap from handling the same click twice.
+private final class ClusterSelectionGate {
+    var open = false
+}
+
+struct PlacePreview: View {
+    let name: String
+    let latitude: Double
+    let longitude: Double
+    let showPlaces: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Map(position: .constant(.region(MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: latitude, longitude: longitude),
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)
+            )))) {
+                Marker(name, coordinate: CLLocationCoordinate2D(latitude: latitude, longitude: longitude))
+            }
+            .frame(height: 160)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            Text(String(format: "%.5f, %.5f", latitude, longitude))
+                .font(.caption.monospaced())
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+            Button("Show in Places", action: showPlaces)
+                .buttonStyle(.bordered)
+        }
+    }
+}
+#endif
+
+struct PersonAvatar: View {
+    let focus: PeopleFocus
+    @ObservedObject var model: LibraryModel
+    var side: CGFloat = 72
+    @State private var image: CGImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                PlatformImage.view(image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Circle()
+                    .fill(AlbumenTheme.line)
+                    .overlay(
+                        Text(String((focus.name.isEmpty ? "?" : focus.name).prefix(1)))
+                            .font(.headline)
+                            .foregroundStyle(AlbumenTheme.ink)
+                    )
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(Circle())
+        .task(id: "\(focus.id)|\(focus.coverPath)|\(focus.cropX)|\(focus.cropY)") {
+            image = await model.faceThumb(for: focus)
+        }
+    }
+}
+
+struct PersonHeader: View {
+    let focus: PeopleFocus
+    @ObservedObject var model: LibraryModel
+    var onBack: () -> Void
+    /// The phone has a back button in the navigation bar, so it hides this one.
+    var showsBack = true
+    @State private var editing = false
+    @State private var draft = ""
+    @FocusState private var nameField: Bool
+    @State private var merging = false
+    @State private var reviewing = false
+
+    private var suggestions: [MergeSuggestion] {
+        VisionClusterer.suggestions(for: focus.id, in: model.peopleClusters, rejected: model.rejectedMergePairs)
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if showsBack {
+                Button("People", action: onBack)
+                    .buttonStyle(.bordered)
+            }
+            PersonAvatar(focus: focus, model: model, side: 36)
+            if editing {
+                TextField("Name", text: $draft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+                    .focused($nameField)
+                    .onSubmit(saveName)
+                Button(action: saveName) {
+                    Image(systemName: "checkmark")
+                }
+                .buttonStyle(.bordered)
+            } else {
+                Button(focus.name.isEmpty ? "Unnamed" : focus.name, action: beginRename)
+                    .buttonStyle(.plain)
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .lineLimit(1)
+            }
+            Menu {
+                Button("Rename…", action: beginRename)
+                if !suggestions.isEmpty {
+                    Button("Review Merge Suggestions… (\(suggestions.count))") { reviewing = true }
+                }
+                Button("Merge with…") { merging = true }
+                Button(focus.favorite ? "Unfavorite" : "Favorite") {
+                    model.favoritePerson(focus.id, favorite: !focus.favorite)
+                }
+                Button(focus.kind == "pet" ? "Hide Pet" : "Hide Person") {
+                    model.hidePerson(focus.id, hidden: true)
+                    onBack()
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .buttonStyle(.bordered)
+            .fixedSize()
+        }
+        .sheet(isPresented: $merging) {
+            MergePickerSheet(model: model, focus: focus)
+        }
+        .sheet(isPresented: $reviewing) {
+            MergeReviewSheet(model: model, focus: focus)
+        }
+        .onChange(of: editing) { _, isEditing in
+            if isEditing { nameField = true }
+        }
+    }
+
+    private func beginRename() {
+        draft = focus.name
+        editing = true
+    }
+
+    private func saveName() {
+        model.renamePerson(focus.id, name: draft)
+        editing = false
+    }
+}
+
+struct MergeSuggestionBanner: View {
+    @ObservedObject var model: LibraryModel
+    let focus: PeopleFocus
+
+    var body: some View {
+        let suggestions = VisionClusterer.suggestions(
+            for: focus.id,
+            in: model.peopleClusters,
+            rejected: model.rejectedMergePairs
+        )
+        if !suggestions.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Possible matches (\(suggestions.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.mute)
+                ForEach(suggestions.prefix(3)) { suggestion in
+                    if let other = model.peopleClusters.first(where: { $0.id == suggestion.other(than: focus.id) }) {
+                        HStack(spacing: 8) {
+                            PersonAvatar(focus: PeopleFocus(other), model: model, side: 28)
+                            Text(other.name.isEmpty ? "Unnamed" : other.name)
+                                .foregroundStyle(AlbumenTheme.ink)
+                                .lineLimit(1)
+                            Text("\(other.photoCount)")
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                            Spacer(minLength: 8)
+                            Button("Merge") { model.mergePerson(other.id, into: focus.id) }
+                                .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Button("Not the same") { model.dismissMerge(focus.id, other.id) }
+                                .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+    }
+}
+
+struct MergeSuggestionList: View {
+    @ObservedObject var model: LibraryModel
+    let suggestions: [MergeSuggestion]
+    #if os(iOS)
+    @State private var expanded = false
+    #else
+    @State private var expanded = true
+    #endif
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(suggestions) { suggestion in
+                    if let left = model.peopleClusters.first(where: { $0.id == suggestion.leftID }),
+                       let right = model.peopleClusters.first(where: { $0.id == suggestion.rightID }) {
+                        HStack(spacing: 8) {
+                            PersonAvatar(focus: PeopleFocus(left), model: model, side: 30)
+                            PersonAvatar(focus: PeopleFocus(right), model: model, side: 30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(label(left))
+                                    .foregroundStyle(AlbumenTheme.ink)
+                                    .lineLimit(1)
+                                Text("\(left.photoCount) and \(right.photoCount) photos")
+                                    .font(.caption)
+                                    .foregroundStyle(AlbumenTheme.mute)
+                            }
+                            Spacer(minLength: 8)
+                            Button("Merge") { model.mergePerson(right.id, into: left.id) }
+                                .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                            Button("Not the same") { model.dismissMerge(left.id, right.id) }
+                                .buttonStyle(.bordered)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .font(.subheadline)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            Text("Merge Suggestions (\(suggestions.count))")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+        }
+    }
+
+    private func label(_ cluster: PeopleCluster) -> String {
+        let left = cluster.name.isEmpty ? "Unnamed" : cluster.name
+        return left
+    }
+}
+
+struct MergePickerSheet: View {
+    @ObservedObject var model: LibraryModel
+    let focus: PeopleFocus
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let suggestions = VisionClusterer.suggestions(
+            for: focus.id,
+            in: model.peopleClusters,
+            rejected: model.rejectedMergePairs
+        )
+        let suggested = Set(suggestions.map { $0.other(than: focus.id) })
+        let others = model.peopleClusters.filter { $0.id != focus.id && $0.kind == focus.kind && !$0.hidden }
+        let ordered = others.sorted { left, right in
+            let leftSuggested = suggested.contains(left.id)
+            let rightSuggested = suggested.contains(right.id)
+            if leftSuggested != rightSuggested { return leftSuggested }
+            return left.photoCount > right.photoCount
+        }
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(ordered) { cluster in
+                        Button {
+                            model.mergePerson(cluster.id, into: focus.id)
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 10) {
+                                PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 44)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                    Text("\(PhotoCountText.grouped(cluster.photoCount)) photos")
+                                        .font(.caption)
+                                        .foregroundStyle(AlbumenTheme.mute)
+                                }
+                                Spacer()
+                                if suggested.contains(cluster.id) {
+                                    Text("Suggested")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(8)
+                    }
+                }
+                .padding(16)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Merge with…")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .desktopMinSize(width: 420, height: 480)
+    }
+}
+
+struct MergeReviewSheet: View {
+    @ObservedObject var model: LibraryModel
+    let focus: PeopleFocus
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let suggestions = VisionClusterer.suggestions(
+            for: focus.id,
+            in: model.peopleClusters,
+            rejected: model.rejectedMergePairs
+        )
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(suggestions) { suggestion in
+                        if let other = model.peopleClusters.first(where: { $0.id == suggestion.other(than: focus.id) }) {
+                            HStack(spacing: 10) {
+                                PersonAvatar(focus: PeopleFocus(other), model: model, side: 48)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(other.name.isEmpty ? "Unnamed" : other.name)
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                    Text("\(other.photoCount) photos")
+                                        .font(.caption)
+                                        .foregroundStyle(AlbumenTheme.mute)
+                                }
+                                Spacer()
+                                Button("Merge") {
+                                    model.mergePerson(other.id, into: focus.id)
+                                }
+                                .buttonStyle(.bordered)
+                                Button("Not the same") {
+                                    model.dismissMerge(focus.id, other.id)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Possible matches")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar { Button("Done") { dismiss() } }
+        }
+        .desktopMinSize(width: 480, height: 420)
+    }
+}
+
+struct PeopleScreen: View {
+    @ObservedObject var model: LibraryModel
+    @State private var personID: String?
+    @State private var draft = ""
+
+    @State private var showHidden = false
+
+    var body: some View {
+        let people = ordered(model.peopleClusters.filter { $0.kind == "person" && (showHidden || !$0.hidden) })
+        let pets = ordered(model.peopleClusters.filter { $0.kind == "pet" && (showHidden || !$0.hidden) })
+        let suggestions = VisionClusterer.mergeSuggestions(in: model.peopleClusters, rejected: model.rejectedMergePairs)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text(model.peopleStatus.isEmpty ? "People and pets" : model.peopleStatus)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                    Spacer()
+                    Button(model.peoplePaused ? "Resume" : "Pause") {
+                        model.peoplePaused.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                if !suggestions.isEmpty {
+                    MergeSuggestionList(model: model, suggestions: suggestions)
+                }
+                group("People", people)
+                group("Pets", pets)
+                Toggle("Show hidden", isOn: $showHidden)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .padding(20)
+        }
+        .background(AlbumenTheme.canvas)
+        .task { await model.refreshPeople() }
+    }
+
+    private func ordered(_ clusters: [PeopleCluster]) -> [PeopleCluster] {
+        clusters.sorted { left, right in
+            if left.favorite != right.favorite { return left.favorite }
+            return left.photoCount > right.photoCount
+        }
+    }
+
+    private func group(_ title: String, _ clusters: [PeopleCluster]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            if clusters.isEmpty {
+                Text("None yet.")
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            ForEach(clusters) { cluster in
+                VStack(alignment: .leading, spacing: 10) {
+                    Button {
+                        model.showPerson(cluster)
+                    } label: {
+                        HStack(spacing: 12) {
+                            PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 72)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
+                                        .font(.headline)
+                                        .foregroundStyle(AlbumenTheme.ink)
+                                    if cluster.favorite {
+                                        Image(systemName: "heart.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
+                                    }
+                                }
+                                Text("\(PhotoCountText.grouped(cluster.photoCount)) photos")
+                                    .font(.caption)
+                                    .foregroundStyle(AlbumenTheme.mute)
+                                if cluster.hidden {
+                                    Text("Hidden")
+                                        .font(.caption2)
+                                        .foregroundStyle(AlbumenTheme.mute)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    TextField("Name", text: Binding(
+                        get: { cluster.id == personID ? draft : cluster.name },
+                        set: { draft = $0; personID = cluster.id }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    HStack {
+                        Button("Save name") { model.renamePerson(cluster.id, name: draft.isEmpty ? cluster.name : draft) }
+                        Button(cluster.hidden ? "Unhide" : "Hide") {
+                            model.hidePerson(cluster.id, hidden: !cluster.hidden)
+                        }
+                        Menu("Merge") {
+                            ForEach(clusters.filter { $0.id != cluster.id }) { other in
+                                Button(other.name.isEmpty ? other.id : other.name) {
+                                    model.mergePerson(cluster.id, into: other.id)
+                                }
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(AlbumenTheme.sidebar)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+}
+
+struct PhotoInspector: View {
+    let photo: LibraryPhoto
+    let report: SidecarReport?
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Merged metadata")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    metaLine("File", photo.name)
+                    metaLine("Capture date", photo.stamp)
+                    metaLine("Caption", report?.caption ?? "—")
+                    metaLine("Keywords", keywords)
+                    metaLine("Sidecar rating", report?.rating.map(String.init) ?? "—")
+                    metaLine("GPS", gps)
+                    #if canImport(MapKit)
+                    if let latitude = photo.latitude ?? report?.latitude,
+                       let longitude = photo.longitude ?? report?.longitude,
+                       latitude != 0 || longitude != 0 {
+                        PlacePreview(name: photo.name, latitude: latitude, longitude: longitude) {
+                            model.placeFocus = GeoPoint(id: photo.id, latitude: latitude, longitude: longitude)
+                            model.placeIDs = nil
+                            model.showingPlaces = true
+                        }
+                    }
+                    #endif
+                    HStack {
+                        Button {
+                            Task { await model.toggleFavorite(photo) }
+                        } label: {
+                            Label(
+                                model.isFavorite(photo) ? "Favorite" : "Not a favorite",
+                                systemImage: model.isFavorite(photo) ? "heart.fill" : "heart"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        ForEach(1...5, id: \.self) { star in
+                            Button {
+                                Task { await model.setRating(photo, star) }
+                            } label: {
+                                Image(systemName: star <= model.rating(of: photo) ? "star.fill" : "star")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Color(red: 0.86, green: 0.74, blue: 0.42))
+                        }
+                    }
+                    Text("Sidecars")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    if let report, DevelopAdjustments.combining(report.sidecars).reproducible {
+                        Text("A sidecar describes a crop or rotation. The viewer shows that edit and leaves the original unchanged.")
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
+                    if let report, report.sidecars.isEmpty {
+                        Text("No sidecar is beside this photo.")
+                            .foregroundStyle(AlbumenTheme.mute)
+                    } else if report == nil {
+                        Text("Reading sidecars…")
+                            .foregroundStyle(AlbumenTheme.mute)
+                    } else if let report {
+                        ForEach(report.sidecars, id: \.filename) { sidecar in
+                            sidecarBlock(sidecar)
+                        }
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Info")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                Button("Done") { dismiss() }
+            }
+        }
+        .desktopMinSize(width: 420, height: 480)
+    }
+
+    private var keywords: String {
+        let words = report?.keywords ?? []
+        return words.isEmpty ? "—" : words.joined(separator: ", ")
+    }
+
+    private var gps: String {
+        guard let lat = report?.latitude, let lon = report?.longitude else { return "—" }
+        return String(format: "%.5f, %.5f", lat, lon)
+    }
+
+    private func metaLine(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            Text(value)
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+        }
+    }
+
+    private func sidecarBlock(_ sidecar: SidecarFile) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(sidecar.filename)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+            Text("\(sidecar.kind) · \(sidecar.sizeBytes) bytes")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            Text("SHA-256")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            Text(sidecar.sha256.isEmpty ? "—" : sidecar.sha256)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(AlbumenTheme.ink)
+                .textSelection(.enabled)
+            Button(copied == sidecar.sha256 ? "Copied" : "Copy SHA-256") {
+                copy(sidecar.sha256)
+            }
+            .buttonStyle(.bordered)
+            DisclosureGroup("Text preview") {
+                Text(sidecar.preview.isEmpty ? "This sidecar has no text preview." : sidecar.preview)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .foregroundStyle(AlbumenTheme.ink)
+        }
+        .padding(12)
+        .background(AlbumenTheme.sidebar)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func copy(_ text: String) {
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
+        copied = text
     }
 }
 
@@ -505,7 +3549,8 @@ struct AgentsPanel: View {
 
 struct DiagnosticsPanel: View {
     @ObservedObject private var config = AgentConfig.shared
-    @State private var report = "Open this page to read the local log."
+    @State private var summary = "Open this page to read the local log."
+    @State private var entries: [DiagnosticEntry] = []
 
     var body: some View {
         ScrollView {
@@ -517,11 +3562,33 @@ struct DiagnosticsPanel: View {
                     .foregroundStyle(AlbumenTheme.mute)
                 Text("Activity stays in the data folder. Nothing is sent off this Mac.")
                     .foregroundStyle(AlbumenTheme.mute)
-                Text(report)
-                    .font(.system(.body, design: .monospaced))
-                    .textSelection(.enabled)
+                Text(summary)
+                    .font(.body)
                     .foregroundStyle(AlbumenTheme.ink)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Recent activity, newest first")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                if entries.isEmpty {
+                    Text("No activity yet.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                } else {
+                    ForEach(entries) { entry in
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            Text(entry.at)
+                                .frame(width: 168, alignment: .leading)
+                            Text(entry.level)
+                                .frame(width: 64, alignment: .leading)
+                            Text(entry.job)
+                                .frame(width: 72, alignment: .leading)
+                            Text(entry.message)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(entry.level == "error" ? Color(red: 0.93, green: 0.55, blue: 0.52) : AlbumenTheme.ink)
+                        .textSelection(.enabled)
+                    }
+                }
                 Button("Save report…") { save(redact: false) }
                     .buttonStyle(.bordered)
                 Button("Save report with paths redacted…") { save(redact: true) }
@@ -529,21 +3596,19 @@ struct DiagnosticsPanel: View {
             }
             .padding(20)
         }
-        .task { report = load(redact: false) }
+        .task { reload() }
     }
 
-    private func load(redact: Bool) -> String {
-        guard let data = try? AlbumenDataFolder.root() else { return "The data folder is unavailable." }
-        let status = data.appendingPathComponent("diagnostics/status.json")
-        let log = data.appendingPathComponent("diagnostics/activity.jsonl")
-        var text = (try? String(contentsOf: status, encoding: .utf8)) ?? "No job yet.\n"
-        if let lines = try? String(contentsOf: log, encoding: .utf8) {
-            text += "\n" + lines
+    private func reload() {
+        guard let data = try? AlbumenDataFolder.root() else {
+            summary = "The data folder is unavailable."
+            entries = []
+            return
         }
-        if redact {
-            text = text.replacingOccurrences(of: data.path, with: "<data>")
-        }
-        return text
+        let status = (try? String(contentsOf: data.appendingPathComponent("diagnostics/status.json"), encoding: .utf8)) ?? ""
+        let log = (try? String(contentsOf: data.appendingPathComponent("diagnostics/activity.jsonl"), encoding: .utf8)) ?? ""
+        summary = DiagnosticsText.summary(statusJSON: status)
+        entries = DiagnosticsText.screenEntries(jsonl: log)
     }
 
     private func save(redact: Bool) {
@@ -552,7 +3617,1581 @@ struct DiagnosticsPanel: View {
         panel.nameFieldStringValue = "albumen-diagnostics.json"
         panel.prompt = "Save"
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        try? load(redact: redact).data(using: .utf8)?.write(to: url)
+        guard let data = try? AlbumenDataFolder.root() else { return }
+        let status = (try? String(contentsOf: data.appendingPathComponent("diagnostics/status.json"), encoding: .utf8)) ?? ""
+        let log = (try? String(contentsOf: data.appendingPathComponent("diagnostics/activity.jsonl"), encoding: .utf8)) ?? ""
+        let report = DiagnosticsText.reportJSON(
+            statusJSON: status,
+            activityJSONL: log,
+            dataPath: redact ? data.path : ""
+        )
+        try? report.data(using: .utf8)?.write(to: url)
+    }
+}
+
+/// A crisp QR code for the pairing link, with a white quiet zone.
+enum QrCode {
+    static func image(_ text: String, pixelsPerModule: Int = 8) -> CGImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let extent = output.extent.integral
+        guard !extent.isInfinite, extent.width >= 1, extent.height >= 1 else { return nil }
+        let context = CIContext(options: nil)
+        guard let modules = context.createCGImage(output, from: extent) else { return nil }
+        let scale = max(pixelsPerModule, 1)
+        let quiet = 4 * scale
+        let width = modules.width * scale + quiet * 2
+        let height = modules.height * scale + quiet * 2
+        guard let canvas = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        canvas.interpolationQuality = .none
+        canvas.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.draw(
+            modules,
+            in: CGRect(x: quiet, y: quiet, width: modules.width * scale, height: modules.height * scale)
+        )
+        return canvas.makeImage()
+    }
+}
+
+struct PairingPanel: View {
+    @State private var link = ""
+    @State private var urls: [String] = []
+    @State private var devices: [KnownDevice] = []
+    @State private var note = "Preparing a pairing code…"
+    @State private var copied = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Pair iPhone")
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text("Open Albumen on your iPhone and scan this code. You stay on the same Wi-Fi.")
+                    .foregroundStyle(AlbumenTheme.mute)
+                Text("This Mac keeps the archive and browses the library. A new iPhone sends new photos and videos, and browses with thumbnails and sidecars.")
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(note)
+                    .foregroundStyle(AlbumenTheme.mute)
+                if !link.isEmpty, !urls.isEmpty, let image = QrCode.image(link) {
+                    Image(nsImage: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
+                        .interpolation(.none)
+                        .fixedSize()
+                        .padding(8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                if !link.isEmpty {
+                    Text(link)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button(copied ? "Copied" : "Copy pairing link") { copy() }
+                        .buttonStyle(.bordered)
+                }
+                Button("New code") { Task { await reload() } }
+                    .buttonStyle(.bordered)
+                if urls.isEmpty {
+                    Text("Albumen is waiting for a local network address. Your iPhone can pair when this Mac is on Wi-Fi.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                } else {
+                    Text("Your iPhone reaches this Mac on your Wi-Fi.")
+                        .foregroundStyle(AlbumenTheme.ink)
+                    ForEach(urls, id: \.self) { url in
+                        Text(url)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .textSelection(.enabled)
+                    }
+                }
+                Text("Paired devices")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                if devices.isEmpty {
+                    Text("No iPhone is paired yet.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                } else {
+                    ForEach(devices, id: \.id) { device in
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(device.name)
+                                    .foregroundStyle(AlbumenTheme.ink)
+                                Text(device.created)
+                                    .font(.caption)
+                                    .foregroundStyle(AlbumenTheme.mute)
+                            }
+                            Spacer()
+                            Button("Remove") { Task { await revoke(device.id) } }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                }
+                Text("Pairing stays on this Mac. Albumen reads your photos and does not change them.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .padding(20)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(AlbumenTheme.canvas)
+        .task { await reload() }
+    }
+
+    private func reload() async {
+        copied = false
+        var found: LanServerStatus?
+        for _ in 0..<20 {
+            if let status = loadStatus() {
+                found = status
+                break
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        guard let status = found else {
+            note = "Albumen is opening your library on the local network. Choose your photo folder, then pair."
+            link = ""
+            urls = []
+            devices = []
+            return
+        }
+        urls = status.urls
+        await mint(status)
+        await loadDevices(status)
+    }
+
+    private func mint(_ status: LanServerStatus) async {
+        for _ in 0..<10 {
+            if await mintOnce(status) { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        note = "Albumen could not prepare a pairing code yet."
+    }
+
+    private func mintOnce(_ status: LanServerStatus) async -> Bool {
+        guard let request = RemoteLibraryRequest.adminMint(base: status.loopbackBase, adminToken: status.adminToken),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let text = String(data: data, encoding: .utf8),
+              let minted = LanAdminDecoder.minted(from: text)
+        else { return false }
+        link = minted.link
+        if minted.payload.urls.isEmpty {
+            note = "This code is ready once your Mac has a Wi-Fi address."
+        } else {
+            let minutes = max(minted.expiresIn / 60, 1)
+            note = "This code works for \(minutes) minutes and is used once."
+        }
+        return true
+    }
+
+    private func loadDevices(_ status: LanServerStatus) async {
+        guard let request = RemoteLibraryRequest.adminDevices(base: status.loopbackBase, adminToken: status.adminToken),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let text = String(data: data, encoding: .utf8)
+        else { return }
+        devices = LanAdminDecoder.devices(from: text)
+    }
+
+    private func revoke(_ id: String) async {
+        guard let status = loadStatus(),
+              let request = RemoteLibraryRequest.adminRevoke(
+                base: status.loopbackBase,
+                adminToken: status.adminToken,
+                deviceID: id
+              ),
+              let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return }
+        await loadDevices(status)
+    }
+
+    private func copy() {
+        guard !link.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        copied = true
+    }
+
+    private func loadStatus() -> LanServerStatus? {
+        guard let root = try? AlbumenDataFolder.root(),
+              let text = try? String(contentsOf: root.appendingPathComponent("lan-server.json"), encoding: .utf8),
+              let status = LanServerStatus.parse(text)
+        else { return nil }
+        if status.pid > 1 {
+            if kill(pid_t(status.pid), 0) != 0 && errno != EPERM {
+                return nil
+            }
+        }
+        return status
     }
 }
 #endif
+
+struct ConnectionDetailSheet: View {
+    @ObservedObject var model: LibraryModel
+    var connectMac: (() -> Void)?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                let connected = model.connectionPill.isEmpty && model.previewSync.macTarget > 0
+                Text(connected ? ConnectionCopy.connected : (model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance : model.connectionPill))
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(connected ? ConnectionCopy.connectedDetail : ConnectionCopy.detail)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                PreviewSettingsSection(sync: model.previewSync)
+                if let connectMac {
+                    Button(ConnectionCopy.connectAffordance, action: connectMac)
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Close") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+        .background(AlbumenTheme.canvas)
+        .onAppear { model.refreshPreviewCacheSize() }
+    }
+}
+
+/// How much room the saved previews take on this device, and a limit the person can change.
+struct PreviewSettingsSection: View {
+    @ObservedObject var sync: PreviewSync
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Previews on this device")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            Text("\(PreviewNumbers.grouped(sync.savedPhotos)) previews · \(ByteCountText.line(Int(sync.savedBytes))) of \(PreviewCap.label(sync.capBytes))")
+                .foregroundStyle(AlbumenTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("preview-usage")
+            ProgressView(value: min(Double(sync.savedBytes), Double(sync.capBytes)), total: Double(max(sync.capBytes, 1)))
+                .tint(AlbumenTheme.select)
+            if let line = sync.phase.sentence(saved: sync.savedPhotos, target: sync.macTarget, skipped: sync.macSkipped) {
+                Text(line)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("preview-status")
+            }
+            Menu {
+                ForEach(PreviewCap.choices, id: \.self) { choice in
+                    Button(PreviewCap.label(choice)) { sync.setCap(choice) }
+                }
+            } label: {
+                Label("Size limit: \(PreviewCap.label(sync.capBytes))", systemImage: "internaldrive")
+            }
+            .accessibilityIdentifier("preview-cap")
+            Text("Made again this launch: \(PreviewMetrics.rebuilds)")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityIdentifier("preview-rebuilds")
+            Text("Previews are small pictures your Mac already made. Photos and videos open from your Mac when you tap them.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct DeviceRoleToggles: View {
+    @Binding var roles: DeviceRoles
+    var changed: (DeviceRoles) -> Void
+    /// Shown under Source when this device sends to a named archive.
+    var sourceDetail: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            row(DeviceRoles.archiveTitle, DeviceRoles.archiveDetail, \.archive)
+            row(DeviceRoles.sourceTitle, sourceDetail ?? DeviceRoles.sourceDetail, \.source)
+            row(DeviceRoles.viewerTitle, DeviceRoles.viewerDetail, \.viewer)
+        }
+    }
+
+    private func row(
+        _ title: String,
+        _ detail: String,
+        _ key: WritableKeyPath<DeviceRoles, Bool>
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .foregroundStyle(AlbumenTheme.ink)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            Toggle("", isOn: Binding(
+                get: { roles[keyPath: key] },
+                set: { value in
+                    roles[keyPath: key] = value
+                    changed(roles)
+                }
+            ))
+            .labelsHidden()
+            .toggleStyle(.switch)
+        }
+    }
+}
+
+#if os(macOS)
+struct LanStayAvailableToggle: View {
+    @State private var stayAvailable = true
+
+    var body: some View {
+        Toggle("Keep the library available when the window is closed", isOn: $stayAvailable)
+            .foregroundStyle(AlbumenTheme.ink)
+            .onAppear { stayAvailable = current() }
+            .onChange(of: stayAvailable) { _, value in
+                guard let root = try? AlbumenDataFolder.root() else { return }
+                try? LanAvailability.save(stayAvailable: value, directory: root)
+            }
+        Text(LanAvailability.menuLine(stayAvailable: stayAvailable))
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.mute)
+    }
+
+    private func current() -> Bool {
+        guard let root = try? AlbumenDataFolder.root() else { return true }
+        return LanAvailability.stayAvailable(in: root)
+    }
+}
+
+struct LibrarySettingsSheet: View {
+    @ObservedObject var model: LibraryModel
+    var chooseFolder: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var tab = SettingsTab.devices
+    @State private var showPairing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Settings")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+            Picker("Settings", selection: $tab) {
+                ForEach(SettingsTab.order, id: \.self) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            settingsPage
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .padding(20)
+        .desktopMinSize(width: 720, height: 640)
+        .background(AlbumenTheme.canvas)
+        .sheet(isPresented: $showPairing) {
+            PairingPanel()
+        }
+    }
+
+    @ViewBuilder
+    private var settingsPage: some View {
+        switch tab {
+        case .devices:
+            VStack(alignment: .leading, spacing: 12) {
+                Button("Pair device…") { showPairing = true }
+                    .buttonStyle(.borderedProminent)
+                DevicesRolesSheet(model: model, showsChrome: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .library:
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(model.sourceLabel.isEmpty ? "No folder chosen yet" : model.sourceLabel)
+                        .font(.body.monospaced())
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .textSelection(.enabled)
+                    Text("Read only")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text("Albumen keeps its own files in its data folder.")
+                        .foregroundStyle(AlbumenTheme.mute)
+                    LanStayAvailableToggle()
+                    HStack {
+                        Button("Choose folder…", action: chooseFolder)
+                            .buttonStyle(.bordered)
+                        Button("Rescan") { Task { await model.rescan() } }
+                            .buttonStyle(.bordered)
+                            .disabled(model.sourceLabel.isEmpty || model.busy)
+                    }
+                }
+            case .advanced:
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("Agents")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    AgentsPanel()
+                        .frame(minHeight: 180)
+                    Text("Diagnostics")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    DiagnosticsPanel()
+                        .frame(minHeight: 180)
+                }
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+enum MacFolderPanel {
+    /// A folder the person picked. The panel is app-modal, so Open reaches this caller.
+    static func choose(message: String) -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Open"
+        panel.message = message
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return DirectoryChoice.normalize(url.path)
+    }
+}
+#endif
+
+struct DevicesRolesSheet: View {
+    @ObservedObject var model: LibraryModel
+    var showsChrome = true
+    @Environment(\.dismiss) private var dismiss
+    @State private var host: DeviceProfile
+    /// This phone's own card, read from device-roles.json before any network call.
+    @State private var ownPhone: DeviceProfile?
+    @State private var macAnswered = false
+    /// The paired Mac's card while it is away, from the cache or the pairing record.
+    @State private var offlineMac: DeviceProfile?
+    @State private var offlineMacFromCache = false
+    @State private var syncNote: String?
+    @State private var archiveFree: Int64?
+
+    init(model: LibraryModel, showsChrome: Bool = true) {
+        self.model = model
+        self.showsChrome = showsChrome
+        var start = DeviceProfile(
+            id: "",
+            deviceName: DeviceIdentity.machineName,
+            deviceType: DeviceIdentity.machineType,
+            roles: model.pairedDevice == nil ? .macLibrary : .pairedPhone,
+            archiveDirectory: nil,
+            sourceDirectory: nil,
+            viewerLibrary: nil,
+            isLocal: true
+        )
+        var own: DeviceProfile?
+        if let directory = try? AlbumenDataFolder.root() {
+            if let paired = model.pairedDevice {
+                own = PhoneDeviceCard.ownProfile(directory: directory, deviceID: paired.deviceID)
+            } else {
+                start = DeviceRoleStore.loadProfile(directory: directory, fallback: .macLibrary)
+                start.isLocal = true
+                if !DeviceRoleTarget.isReal(start.id),
+                   let saved = try? String(contentsOf: directory.appendingPathComponent("device-id"), encoding: .utf8) {
+                    start.id = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        } else if let paired = model.pairedDevice {
+            start.id = paired.deviceID
+            own = start
+        }
+        _host = State(initialValue: start)
+        _ownPhone = State(initialValue: own)
+        if let paired = model.pairedDevice {
+            let directory = try? AlbumenDataFolder.root()
+            _offlineMac = State(initialValue: PairedMacCache.offlineCard(
+                directory: directory,
+                hostID: paired.hostID,
+                libraryName: paired.libraryName
+            ))
+            _offlineMacFromCache = State(initialValue: directory.flatMap { PairedMacCache.load(directory: $0) } != nil)
+        }
+    }
+    @State private var paired: [DeviceProfile] = []
+    @State private var backedUp = false
+    @State private var automaticOnWifi = true
+    @State private var nameDrafts: [String: String] = [:]
+    @State private var directoryError: String?
+
+    var body: some View {
+        Group {
+            if showsChrome {
+                NavigationStack {
+                    directoryList
+                        .navigationTitle("Devices & Roles")
+                        #if os(iOS)
+                        .navigationBarTitleDisplayMode(.inline)
+                        #endif
+                        .toolbar {
+                            Button("Done") { dismiss() }
+                        }
+                }
+                .desktopMinSize(width: 480, height: 560)
+            } else {
+                directoryList
+            }
+        }
+        .task { await reload() }
+    }
+
+    /// The Mac card, online or, when the Mac is away, from its last known entry.
+    private var macCardIsArchive: Bool {
+        if macAnswered { return host.roles.archive }
+        return offlineMac?.roles.archive ?? false
+    }
+
+    /// Name of the device that keeps the archive, for the Source row.
+    private var archiveDeviceName: String? {
+        if let own = ownPhone, own.roles.archive { return own.deviceName }
+        if macAnswered, host.roles.archive { return host.deviceName }
+        if !macAnswered, let away = offlineMac, away.roles.archive { return away.deviceName }
+        if let other = paired.first(where: { $0.roles.archive && $0.id != ownPhone?.id }) { return other.deviceName }
+        return nil
+    }
+
+    private func phoneCard(_ own: DeviceProfile) -> some View {
+        deviceCard(profile: own, local: true, archiveName: archiveDeviceName) { updated in
+            ownPhone?.roles = updated
+            if var changed = ownPhone {
+                changed.roles = updated
+                Task { await save(changed) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var macCard: some View {
+        if macAnswered {
+            deviceCard(profile: host, local: false, archiveBadge: host.roles.archive) { updated in
+                host.roles = updated
+                Task { await save(host) }
+            }
+        } else if let away = offlineMac {
+            deviceCard(profile: away, local: false, archiveBadge: away.roles.archive) { updated in
+                var edited = away
+                edited.roles = updated
+                offlineMac = edited
+                Task { await save(edited) }
+            }
+            Text(offlineMacFromCache ? PairedMacCache.offlineNote : PairedMacCache.pairingNote)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("mac-offline-note")
+        }
+    }
+
+    private var directoryList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                if let own = ownPhone {
+                    if macCardIsArchive {
+                        macCard
+                        phoneCard(own)
+                    } else {
+                        phoneCard(own)
+                        macCard
+                    }
+                } else {
+                    deviceCard(profile: host, local: model.pairedDevice == nil) { updated in
+                        host.roles = updated
+                        Task { await save(host) }
+                    }
+                }
+                ForEach(paired.filter { $0.id != ownPhone?.id }) { device in
+                    deviceCard(profile: device, local: model.pairedDevice?.deviceID == device.id) { updated in
+                        if let index = paired.firstIndex(where: { $0.id == device.id }) {
+                            paired[index].roles = updated
+                            Task { await save(paired[index]) }
+                        }
+                    }
+                }
+                if let syncNote {
+                    Text(syncNote)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("roles-sync-note")
+                }
+                if let directoryError {
+                    Text(directoryError)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let line = backupLine {
+                    Text("Backup")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    Text(line)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    if host.roles.archive, let folder = host.archiveDirectory, !folder.isEmpty {
+                        Button("Back up now") {
+                            #if os(iOS)
+                            if let paired = model.pairedDevice {
+                                let base = paired.baseURL
+                                let token = paired.token
+                                Task {
+                                    await PhoneBackup.start(base: base, token: token) { text in
+                                        model.status = text
+                                    }
+                                }
+                            }
+                            #endif
+                        }
+                        .buttonStyle(.bordered)
+                        Toggle("Automatic backup on Wi-Fi", isOn: $automaticOnWifi)
+                    }
+                }
+            }
+            .padding(showsChrome ? 20 : 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(AlbumenTheme.canvas)
+    }
+
+    private var backupLine: String? {
+        let sender = model.pairedDevice == nil ? host : (paired.first { $0.id == model.pairedDevice?.deviceID } ?? host)
+        return RoleGate.backupStatus(
+            source: sender.roles,
+            archive: host.roles,
+            archiveName: host.deviceName,
+            archiveDirectory: host.archiveDirectory,
+            backedUp: backedUp
+        )
+    }
+
+    private func deviceCard(
+        profile: DeviceProfile,
+        local: Bool,
+        readOnly: Bool = false,
+        archiveBadge: Bool = false,
+        archiveName: String? = nil,
+        changed: @escaping (DeviceRoles) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                TextField("Name", text: nameDraft(profile))
+                    .disabled(readOnly)
+                    .font(.headline)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .textFieldStyle(.plain)
+                    .onSubmit { commitName(profile) }
+                Text(DeviceIdentity.label(profile.deviceType))
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(AlbumenTheme.select.opacity(0.45), in: Capsule())
+                    .foregroundStyle(AlbumenTheme.ink)
+                Spacer(minLength: 12)
+                if archiveBadge {
+                    Text("Archive")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AlbumenTheme.select.opacity(0.25), in: Capsule())
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .accessibilityIdentifier("archive-badge")
+                }
+                if !profile.isLocal && !readOnly {
+                    Button("Remove") {
+                        Task { await remove(profile.id) }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            if !PhoneDeviceCard.shownID(profile.id).isEmpty {
+                Text(PhoneDeviceCard.shownID(profile.id))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            DeviceRoleToggles(
+                roles: binding(profile, changed: changed),
+                changed: { _ in },
+                sourceDetail: sourceRowDetail(profile)
+            )
+                .disabled(readOnly)
+            if profile.roles.archive {
+                directoryRow(
+                    title: "Archive directory",
+                    value: ownPhone?.id == profile.id
+                        ? "Albumen's own folder on this iPhone, archive"
+                        : DeviceCardText.archiveDirectoryLabel(
+                            profile.archiveDirectory,
+                            library: profile.viewerLibrary
+                        ),
+                    hint: "Originals are saved in year and day folders, YYYY/YYYY-MM-DD. Your browsed library stays read-only until you choose an archive directory.",
+                    choose: archiveChooser(local: local)
+                )
+                if let own = ownPhone, own.id == profile.id {
+                    Text(archiveSpaceLine)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("archive-space")
+                }
+            }
+            if profile.roles.source {
+                directoryRow(
+                    title: "Source",
+                    value: sourceValue(profile),
+                    hint: sourceHint(profile),
+                    choose: sourceChooser(local: local, type: profile.deviceType)
+                )
+            }
+            if profile.roles.viewer {
+                directoryRow(
+                    title: "Viewer",
+                    value: profile.viewerLibrary ?? "Paired library",
+                    hint: "This library is read only.",
+                    choose: nil
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func archiveChooser(local: Bool) -> (() -> Void)? {
+        #if os(macOS)
+        if local && model.pairedDevice == nil {
+            return {
+                guard let path = MacFolderPanel.choose(message: "Originals are saved here in year and day folders.") else { return }
+                host.archiveDirectory = path
+                directoryError = nil
+                Task { await save(host) }
+            }
+        }
+        #endif
+        return nil
+    }
+
+    private func sourceChooser(local: Bool, type: String) -> (() -> Void)? {
+        #if os(macOS)
+        if local && model.pairedDevice == nil && type == "mac" {
+            return {
+                guard let path = MacFolderPanel.choose(message: "New photos and videos come from this folder.") else { return }
+                host.sourceDirectory = path
+                directoryError = nil
+                Task { await save(host) }
+            }
+        }
+        #endif
+        return nil
+    }
+
+    /// The Source toggle's own line names the archive this device sends to.
+    private func sourceRowDetail(_ profile: DeviceProfile) -> String? {
+        guard profile.roles.source, !profile.roles.archive,
+              let archiveName = archiveDeviceName, !archiveName.isEmpty
+        else { return nil }
+        return "Sends to \(archiveName)"
+    }
+
+    private func sourceHint(_ profile: DeviceProfile) -> String {
+        let from = profile.deviceType == "iphone" || profile.deviceType == "ipad"
+            ? "New photos and videos come from the Photos library."
+            : "Choose the folder that holds new photos and videos."
+        guard profile.roles.source, !profile.roles.archive, let archiveName = archiveDeviceName, !archiveName.isEmpty
+        else { return from }
+        return "Sends to \(archiveName). \(from)"
+    }
+
+    private func sourceValue(_ profile: DeviceProfile) -> String {
+        if let path = profile.sourceDirectory, !path.isEmpty {
+            return path
+        }
+        if profile.deviceType == "iphone" || profile.deviceType == "ipad" {
+            return "Photos library"
+        }
+        return "Not chosen yet"
+    }
+
+    private func directoryRow(title: String, value: String, hint: String, choose: (() -> Void)?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .font(.caption.monospaced())
+                .foregroundStyle(AlbumenTheme.mute)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if let choose {
+                Button("Choose…", action: choose)
+                    .buttonStyle(.bordered)
+            }
+            Text(hint)
+                .font(.caption2)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+
+    private func binding(_ profile: DeviceProfile, changed: @escaping (DeviceRoles) -> Void) -> Binding<DeviceRoles> {
+        Binding(
+            get: {
+                if let own = ownPhone, own.id == profile.id {
+                    return own.roles
+                }
+                if host.id == profile.id {
+                    return host.roles
+                }
+                return paired.first { $0.id == profile.id }?.roles ?? profile.roles
+            },
+            set: { updated in
+                changed(updated)
+            }
+        )
+    }
+
+    private var archiveSpaceLine: String {
+        var line = "Archive copies are kept in Albumen's own folder on this iPhone, apart from the Photos library."
+        if let archiveFree {
+            line += " \(ByteCountText.line(Int(archiveFree))) free."
+        }
+        return line
+    }
+
+    /// Prepare the phone archive folder and read the free space.
+    private func refreshPhoneArchive() {
+        guard ownPhone != nil, let directory = try? AlbumenDataFolder.root() else { return }
+        if ownPhone?.roles.archive == true {
+            do {
+                let folder = try PhoneDeviceCard.prepareArchive(in: directory)
+                ownPhone?.archiveDirectory = folder.path
+            } catch {
+                directoryError = "Albumen could not create its archive folder on this iPhone."
+            }
+        }
+        archiveFree = PhoneDeviceCard.freeBytes(at: directory)
+    }
+
+    private func reload() async {
+        if let paired = model.pairedDevice, let directory = try? AlbumenDataFolder.root() {
+            // Until the server answers, show the last record it returned for this phone.
+            if var cached = PairedPhoneCache.load(directory: directory), cached.id == paired.deviceID {
+                if let shown = ownPhone, shown.roles.archive { cached.archiveDirectory = shown.archiveDirectory }
+                ownPhone = cached
+            } else if var own = ownPhone {
+                own.rolesKnown = false
+                ownPhone = own
+            }
+            refreshPhoneArchive()
+        }
+        if model.pairedDevice == nil {
+            host.deviceName = DeviceIdentity.machineName
+            host.deviceType = DeviceIdentity.machineType
+        }
+        if let directory = try? AlbumenDataFolder.root() {
+            let stored = DeviceRoleStore.loadProfile(
+                directory: directory,
+                fallback: model.pairedDevice == nil ? .macLibrary : .pairedPhone
+            )
+            if model.pairedDevice == nil {
+                host = stored
+                host.isLocal = true
+                if !DeviceRoleTarget.isReal(host.id),
+                   let saved = try? String(contentsOf: directory.appendingPathComponent("device-id"), encoding: .utf8) {
+                    host.id = saved.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                if host.deviceName.isEmpty {
+                    host.deviceName = DeviceIdentity.machineName
+                }
+                host.deviceType = "mac"
+            }
+        }
+        guard let (base, token) = credentials(),
+              let request = RemoteLibraryRequest.devices(base: base, token: token),
+              let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let directory = DeviceDirectory.parse(data)
+        else { return }
+        host = directory.host
+        paired = directory.paired
+        if let pairedDevice = model.pairedDevice {
+            macAnswered = true
+            if let folder = try? AlbumenDataFolder.root() {
+                try? PairedMacCache.save(directory.host, directory: folder)
+                offlineMac = directory.host
+                offlineMacFromCache = true
+            }
+            if let remote = directory.paired.first(where: { $0.id == pairedDevice.deviceID }) {
+                ownPhone = remote
+                if let folder = try? AlbumenDataFolder.root() {
+                    try? PairedPhoneCache.save(remote, directory: folder)
+                }
+            } else if var own = ownPhone {
+                own.rolesKnown = false
+                ownPhone = own
+            }
+            await syncPendingRoles()
+        }
+    }
+
+    private func nameDraft(_ profile: DeviceProfile) -> Binding<String> {
+        Binding(
+            get: { nameDrafts[profile.id] ?? profile.deviceName },
+            set: { nameDrafts[profile.id] = $0 }
+        )
+    }
+
+    private func commitName(_ profile: DeviceProfile) {
+        let name = (nameDrafts[profile.id] ?? profile.deviceName)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        if let own = ownPhone, own.id == profile.id {
+            ownPhone?.deviceName = name
+            if let own = ownPhone {
+                Task { await save(own) }
+            }
+            return
+        }
+        if profile.isLocal {
+            host.deviceName = name
+            Task { await save(host) }
+            return
+        }
+        guard let index = paired.firstIndex(where: { $0.id == profile.id }) else { return }
+        paired[index].deviceName = name
+        let updated = paired[index]
+        Task { await save(updated) }
+    }
+
+    private func remove(_ id: String) async {
+        guard let (base, token) = credentials(),
+              let request = RemoteLibraryRequest.removeDevice(base: base, token: token, deviceID: id)
+        else { return }
+        _ = try? await URLSession.shared.data(for: request)
+        paired.removeAll { $0.id == id }
+        await reload()
+    }
+
+    /// Apply one explicit toggle to the device whose card was toggled.
+    /// The write is addressed by that device's real id and carries the version
+    /// the card was showing, so a stale edit cannot overwrite a newer one.
+    private func save(_ profile: DeviceProfile) async {
+        var profile = profile
+        guard DeviceRoleTarget.isReal(profile.id) else {
+            directoryError = "This device has no stable id yet, so its roles were not changed."
+            return
+        }
+        let pairedPhone = model.pairedDevice
+        let isOwnPhone = pairedPhone != nil && profile.id == pairedPhone?.deviceID
+        let directory = try? AlbumenDataFolder.root()
+        if isOwnPhone, profile.roles.archive, let directory {
+            do {
+                profile.archiveDirectory = try PhoneDeviceCard.prepareArchive(in: directory).path
+            } catch {
+                directoryError = "Albumen could not create its archive folder on this iPhone."
+                return
+            }
+        }
+        func queueEdit() {
+            guard let directory else {
+                directoryError = "Your Mac could not be reached to save these roles."
+                return
+            }
+            let edit = PendingRoleEdit(
+                targetID: profile.id,
+                baseVersion: profile.rolesVersion,
+                roles: profile.roles,
+                deviceName: profile.deviceName,
+                deviceType: profile.deviceType
+            )
+            try? PendingRoleEdits.enqueue(edit, directory: directory)
+            syncNote = "Saved on this device. It will sync when your Mac is available."
+        }
+        guard let (base, token) = credentials(),
+              let request = RemoteLibraryRequest.updateDevice(
+                base: base,
+                token: token,
+                profile: profile,
+                baseVersion: profile.rolesVersion
+              )
+        else {
+            if pairedPhone != nil { queueEdit() }
+            return
+        }
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                if pairedPhone != nil { queueEdit() }
+                return
+            }
+            if http.statusCode == 409 {
+                directoryError = "These roles were changed on another device. The newer roles are shown."
+                if let answer = DeviceDirectory.parse(data) {
+                    applyDirectory(answer)
+                } else {
+                    await reload()
+                }
+                return
+            }
+            guard http.statusCode == 200, let answer = DeviceDirectory.parse(data) else {
+                if pairedPhone != nil, http.statusCode >= 500 {
+                    queueEdit()
+                } else {
+                    directoryError = Self.note(from: data)
+                }
+                return
+            }
+            directoryError = nil
+            syncNote = nil
+            applyDirectory(answer)
+            if isOwnPhone, let directory {
+                var own = profile
+                if let remote = answer.paired.first(where: { $0.id == profile.id }) {
+                    own = remote
+                }
+                try? DeviceRoleStore.saveProfile(own, directory: directory)
+            }
+            if isOwnPhone {
+                model.viewingPaused = !profile.roles.viewer
+                if !profile.roles.viewer {
+                    model.status = RoleGate.viewerOff
+                }
+            }
+        } catch {
+            if pairedPhone != nil {
+                queueEdit()
+            } else {
+                directoryError = "These roles could not be saved."
+            }
+        }
+    }
+
+    /// Show exactly the records the server returned.
+    private func applyDirectory(_ answer: DeviceDirectory) {
+        host = answer.host
+        paired = answer.paired
+        guard let pairedDevice = model.pairedDevice else { return }
+        macAnswered = true
+        if let folder = try? AlbumenDataFolder.root() {
+            try? PairedMacCache.save(answer.host, directory: folder)
+        }
+        offlineMac = answer.host
+        offlineMacFromCache = true
+        if let remote = answer.paired.first(where: { $0.id == pairedDevice.deviceID }) {
+            ownPhone = remote
+            if let folder = try? AlbumenDataFolder.root() {
+                try? PairedPhoneCache.save(remote, directory: folder)
+            }
+        } else if var own = ownPhone {
+            own.rolesKnown = false
+            ownPhone = own
+        }
+        refreshPhoneArchive()
+    }
+
+    /// Send edits queued while the Mac was away, each to its own target id
+    /// with the version it was based on. A conflict is shown, not resolved.
+    private func syncPendingRoles() async {
+        guard model.pairedDevice != nil,
+              let directory = try? AlbumenDataFolder.root(),
+              let (base, token) = credentials()
+        else { return }
+        var remaining: [PendingRoleEdit] = []
+        var conflict = false
+        for edit in PendingRoleEdits.load(directory: directory) {
+            guard DeviceRoleTarget.isReal(edit.targetID) else { continue }
+            let profile = DeviceProfile(
+                id: edit.targetID,
+                deviceName: edit.deviceName,
+                deviceType: edit.deviceType,
+                roles: edit.roles,
+                archiveDirectory: nil,
+                sourceDirectory: nil,
+                viewerLibrary: nil
+            )
+            guard let request = RemoteLibraryRequest.updateDevice(
+                base: base,
+                token: token,
+                profile: profile,
+                includeIdentity: false,
+                baseVersion: edit.baseVersion
+            ) else {
+                remaining.append(edit)
+                continue
+            }
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse
+            else {
+                remaining.append(edit)
+                continue
+            }
+            if http.statusCode == 409 {
+                conflict = true
+                if let answer = DeviceDirectory.parse(data) { applyDirectory(answer) }
+                continue
+            }
+            if http.statusCode != 200 {
+                remaining.append(edit)
+            } else if let answer = DeviceDirectory.parse(data) {
+                applyDirectory(answer)
+            }
+        }
+        try? PendingRoleEdits.save(remaining, directory: directory)
+        if conflict {
+            syncNote = "A roles change made while away was not applied, because that device was changed since."
+        } else if remaining.isEmpty {
+            syncNote = nil
+        }
+    }
+
+    private static func note(from data: Data) -> String {
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = object["error"] as? String {
+            let trimmed = error.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "Your Mac could not save these roles."
+    }
+
+    private func credentials() -> (String, String)? {
+        if let paired = model.pairedDevice {
+            return (paired.baseURL, paired.token)
+        }
+        if let status = LanServerStatus.current() {
+            return (status.loopbackBase, status.adminToken)
+        }
+        return nil
+    }
+}
+
+struct SmartAlbumSheet: View {
+    @ObservedObject var model: LibraryModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var matchAll = true
+    @State private var field = "rating"
+    @State private var value = "4"
+    @State private var fromDay = "2020-01-01"
+    @State private var toDay = "2020-12-31"
+    @State private var rules: [SmartRule] = []
+    #if os(macOS)
+    @State private var looksLike = ""
+    @State private var looksThreshold = "0.22"
+    #endif
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Smart Album")
+                .font(.headline)
+                .foregroundStyle(AlbumenTheme.ink)
+            TextField("Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+            Picker("Match", selection: $matchAll) {
+                Text("All rules").tag(true)
+                Text("Any rule").tag(false)
+            }
+            .pickerStyle(.segmented)
+            Picker("Field", selection: $field) {
+                ForEach(SmartRules.fields, id: \.self) { item in
+                    Text(item).tag(item)
+                }
+            }
+            if field == "date" {
+                TextField("From", text: $fromDay)
+                TextField("To", text: $toDay)
+            } else {
+                TextField("Value", text: $value)
+            }
+            Button("Add Rule") {
+                if let rule = makeRule() { rules.append(rule) }
+            }
+            #if os(macOS)
+            TextField("Looks like…", text: $looksLike)
+                .textFieldStyle(.roundedBorder)
+            TextField("Threshold", text: $looksThreshold)
+                .textFieldStyle(.roundedBorder)
+            Button("Add Look") {
+                if let rule = makeLook() { rules.append(rule) }
+            }
+            #endif
+            ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
+                Text(rule.summary)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            #if os(iOS)
+            Text("A smart album stores its rules. This iPhone shows them and can add a new one.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+            if rules.contains(where: { $0.field == "semantic" }) {
+                Text("Looks like… is shown as it was saved.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            #endif
+            HStack {
+                Button("Cancel") { dismiss() }
+                Spacer()
+                Button("Create") {
+                    var draft = rules
+                    #if os(macOS)
+                    if draft.isEmpty,
+                       !looksLike.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let look = makeLook() {
+                        draft = [look]
+                    } else if draft.isEmpty, let rule = makeRule() {
+                        draft = [rule]
+                    }
+                    #else
+                    if draft.isEmpty, let rule = makeRule() { draft = [rule] }
+                    #endif
+                    let albumName = name
+                    let all = matchAll
+                    Task {
+                        await model.createSmartAlbum(name: albumName, matchAll: all, rules: draft)
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+        .desktopMinSize(width: 360)
+        .background(AlbumenTheme.canvas)
+    }
+
+    private func makeRule() -> SmartRule? {
+        let rule: SmartRule
+        switch field {
+        case "rating":
+            rule = SmartRule(field: "rating", cmp: "gte", value: value, from: "", to: "")
+        case "favorite", "flagged":
+            let flag = value == "false" ? "false" : "true"
+            rule = SmartRule(field: field, cmp: "eq", value: flag, from: "", to: "")
+        case "date":
+            rule = SmartRule(field: "date", cmp: "range", value: "", from: fromDay, to: toDay)
+        case "media":
+            rule = SmartRule(field: "media", cmp: "eq", value: value, from: "", to: "")
+        default:
+            rule = SmartRule(field: field, cmp: "contains", value: value, from: "", to: "")
+        }
+        return SmartRules.valid(rule) ? rule : nil
+    }
+
+    #if os(macOS)
+    private func makeLook() -> SmartRule? {
+        let rule = SmartRule(
+            field: "semantic",
+            cmp: "gte",
+            value: looksLike,
+            from: looksThreshold.trimmingCharacters(in: .whitespacesAndNewlines),
+            to: ""
+        )
+        return SmartRules.valid(rule) ? rule : nil
+    }
+    #endif
+}
+
+#if os(iOS)
+import Photos
+
+/// Plays one movie on iPhone with its own controls: play and pause, a
+/// scrubber, the time, and sound. It starts paused on the first frame and
+/// plays with sound when the person taps play, even with the silent switch on,
+/// the way Photos does. A movie from the Mac streams with HTTP range requests,
+/// so the first frames show before the file has downloaded.
+@MainActor
+final class VideoController: ObservableObject {
+    @Published private(set) var player: AVPlayer?
+    @Published private(set) var isPlaying = false
+    @Published private(set) var ready = false
+    @Published private(set) var position: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var failure: String?
+    @Published var scrubbing = false
+
+    private var timeObserver: Any?
+    private var statusObservation: NSKeyValueObservation?
+    private var rateObservation: NSKeyValueObservation?
+    private var endObserver: NSObjectProtocol?
+    private var watchdog: Task<Void, Never>?
+    private var failureText = VideoCopy.macUnreachable
+
+    func load(_ source: MediaSource) async {
+        failure = nil
+        ready = false
+        let item: AVPlayerItem?
+        switch source {
+        case let .file(url):
+            failureText = VideoCopy.phoneUnavailable
+            item = AVPlayerItem(url: url)
+        case let .remote(url, token):
+            failureText = VideoCopy.macUnreachable
+            let options: [String: Any] = [MediaPlayback.httpHeaderFieldsKey: MediaPlayback.assetHeaderFields(token: token)]
+            item = AVPlayerItem(asset: AVURLAsset(url: url, options: options))
+        case let .phoneAsset(localID):
+            failureText = VideoCopy.phoneUnavailable
+            item = await Self.phoneItem(localID)
+        }
+        guard let item else {
+            failure = failureText
+            return
+        }
+        attach(item)
+    }
+
+    private static func phoneItem(_ localID: String) async -> AVPlayerItem? {
+        let found = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+        guard let asset = found.firstObject else { return nil }
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.deliveryMode = .automatic
+        return await withCheckedContinuation { continuation in
+            PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, _ in
+                continuation.resume(returning: item)
+            }
+        }
+    }
+
+    private func attach(_ item: AVPlayerItem) {
+        let player = AVPlayer(playerItem: item)
+        player.automaticallyWaitsToMinimizeStalling = true
+        self.player = player
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor in
+                guard let self else { return }
+                switch item.status {
+                case .readyToPlay:
+                    self.ready = true
+                    self.failure = nil
+                    let length = item.duration.seconds
+                    self.duration = length.isFinite ? length : 0
+                case .failed:
+                    self.failure = self.failureText
+                default:
+                    break
+                }
+            }
+        }
+        rateObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor in
+                self?.isPlaying = player.timeControlStatus != .paused
+            }
+        }
+        timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.25, preferredTimescale: 600),
+            queue: .main
+        ) { [weak self] time in
+            Task { @MainActor in
+                guard let self, !self.scrubbing else { return }
+                self.position = time.seconds.isFinite ? time.seconds : 0
+                if self.duration == 0, let length = self.player?.currentItem?.duration.seconds, length.isFinite {
+                    self.duration = length
+                }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.player?.seek(to: .zero)
+                self.position = 0
+                self.player?.pause()
+            }
+        }
+        // A Mac that is off or out of reach never answers. Say so plainly
+        // instead of leaving a spinner.
+        watchdog = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            guard let self, !Task.isCancelled, !self.ready, self.failure == nil else { return }
+            self.failure = self.failureText
+        }
+    }
+
+    func togglePlay() {
+        guard let player else { return }
+        if player.timeControlStatus == .paused {
+            Self.activateSound()
+            player.play()
+        } else {
+            player.pause()
+        }
+    }
+
+    func seek(toFraction fraction: Double) {
+        let target = MediaPlayback.seekTime(fraction: fraction, duration: duration)
+        position = target
+        player?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    /// Sound on with the silent switch on, the way Photos plays a movie.
+    private static func activateSound() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback)
+        try? session.setActive(true)
+    }
+
+    func stop() {
+        watchdog?.cancel()
+        watchdog = nil
+        player?.pause()
+        if let timeObserver, let player {
+            player.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        statusObservation = nil
+        rateObservation = nil
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+        }
+        endObserver = nil
+        player = nil
+        isPlaying = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+final class PlayerLayerView: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
+struct PlayerSurface: UIViewRepresentable {
+    let player: AVPlayer
+
+    func makeUIView(context: Context) -> PlayerLayerView {
+        let view = PlayerLayerView()
+        view.backgroundColor = .black
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ view: PlayerLayerView, context: Context) {
+        if view.playerLayer.player !== player {
+            view.playerLayer.player = player
+        }
+    }
+}
+
+struct PhoneVideoView: View {
+    let source: MediaSource
+    var poster: CGImage?
+    var onSwipe: (Int) -> Void
+    @StateObject private var controller = VideoController()
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                if let player = controller.player {
+                    PlayerSurface(player: player)
+                } else if let poster {
+                    PlatformImage.view(poster)
+                        .resizable()
+                        .scaledToFit()
+                }
+                if controller.player == nil || !controller.ready, controller.failure == nil {
+                    ProgressView()
+                        .tint(.white)
+                }
+                if controller.ready, !controller.isPlaying, controller.failure == nil {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 64))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(radius: 6)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
+            .onTapGesture { controller.togglePlay() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24).onEnded { drag in
+                    let step = PageSwipe.step(
+                        dx: drag.translation.width,
+                        dy: drag.translation.height,
+                        allowsPaging: true
+                    )
+                    if step != 0 { onSwipe(step) }
+                }
+            )
+            if let failure = controller.failure {
+                Text(failure)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 16)
+            } else {
+                controls
+            }
+        }
+        .task(id: source) { await controller.load(source) }
+        .onDisappear { controller.stop() }
+    }
+
+    private var controls: some View {
+        HStack(spacing: 12) {
+            Button {
+                controller.togglePlay()
+            } label: {
+                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.title3)
+                    .frame(width: 36, height: 36)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.white)
+            .disabled(!controller.ready)
+            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+            Text(MediaPlayback.clock(controller.position))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(AlbumenTheme.mute)
+            Slider(
+                value: Binding(
+                    get: { MediaPlayback.fraction(position: controller.position, duration: controller.duration) },
+                    set: { controller.seek(toFraction: $0) }
+                ),
+                in: 0...1,
+                onEditingChanged: { editing in controller.scrubbing = editing }
+            )
+            .disabled(!controller.ready || controller.duration <= 0)
+            Text(MediaPlayback.clock(controller.duration))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(AlbumenTheme.mute)
+        }
+        .padding(.horizontal, 16)
+    }
+}
+#endif
+

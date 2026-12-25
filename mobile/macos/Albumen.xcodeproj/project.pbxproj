@@ -12,8 +12,28 @@
 		B20000000000000000000003 /* DataFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000003 /* DataFolder.swift */; };
 		B20000000000000000000004 /* FolderLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* FolderLibrary.swift */; };
 		B20000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
+		B2000000000000000000001C /* FileThumbnail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001C /* FileThumbnail.swift */; };
+		B2000000000000000000001D /* DevelopRender.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001D /* DevelopRender.swift */; };
 		B20000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
 		B20000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
+		B2000000000000000000000D /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000D /* BrowserState.swift */; };
+		B2000000000000000000000E /* LibraryCatalogBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000E /* LibraryCatalogBuilder.swift */; };
+		B2000000000000000000000F /* LanLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000F /* LanLibrary.swift */; };
+		B20000000000000000000010 /* Annotations.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000010 /* Annotations.swift */; };
+		B20000000000000000000011 /* SidecarInspect.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* SidecarInspect.swift */; };
+		B20000000000000000000012 /* LibrarySearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* LibrarySearch.swift */; };
+		B20000000000000000000013 /* MediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* MediaPlayback.swift */; };
+		B20000000000000000000014 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* Sha256.swift */; };
+		B2000000000000000000F002 /* PreviewSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F002 /* PreviewSync.swift */; };
+		B2000000000000000000F001 /* PreviewStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F001 /* PreviewStore.swift */; };
+		B20000000000000000000015 /* PlaceCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* PlaceCluster.swift */; };
+		B20000000000000000000016 /* VisionCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* VisionCluster.swift */; };
+		B20000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
+		B20000000000000000000018 /* DeviceRoles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000018 /* DeviceRoles.swift */; };
+		B2000000000000000000001A /* MediaKind.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001A /* MediaKind.swift */; };
+		B2000000000000000000001B /* LibraryOrganize.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001B /* LibraryOrganize.swift */; };
+		B2000000000000000000001E /* OfflineLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001E /* OfflineLibrary.swift */; };
+		B2000000000000000000009A /* BackupStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009A /* BackupStatus.swift */; };
 		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
 		B20000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		B30000000000000000000001 /* CaptureDate.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000001 /* CaptureDate.swift */; };
@@ -21,9 +41,31 @@
 		B30000000000000000000003 /* DataFolder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000003 /* DataFolder.swift */; };
 		B30000000000000000000004 /* FolderLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* FolderLibrary.swift */; };
 		B30000000000000000000005 /* ThumbnailStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000005 /* ThumbnailStore.swift */; };
+		B3000000000000000000001C /* FileThumbnail.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001C /* FileThumbnail.swift */; };
+		B3000000000000000000001D /* DevelopRender.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001D /* DevelopRender.swift */; };
 		B30000000000000000000006 /* LibraryModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* LibraryModel.swift */; };
 		B30000000000000000000007 /* LibraryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* LibraryViews.swift */; };
+		B3000000000000000000000D /* BrowserState.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000D /* BrowserState.swift */; };
+		B3000000000000000000000E /* LibraryCatalogBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000E /* LibraryCatalogBuilder.swift */; };
+		B3000000000000000000000F /* LanLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000F /* LanLibrary.swift */; };
+		B30000000000000000000010 /* Annotations.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000010 /* Annotations.swift */; };
+		B30000000000000000000011 /* SidecarInspect.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* SidecarInspect.swift */; };
+		B30000000000000000000012 /* LibrarySearch.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000012 /* LibrarySearch.swift */; };
+		B30000000000000000000013 /* MediaPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000013 /* MediaPlayback.swift */; };
+		B30000000000000000000014 /* Sha256.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000014 /* Sha256.swift */; };
+		B3000000000000000000F002 /* PreviewSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F002 /* PreviewSync.swift */; };
+		B3000000000000000000F001 /* PreviewStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F001 /* PreviewStore.swift */; };
+		B30000000000000000000015 /* PlaceCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000015 /* PlaceCluster.swift */; };
+		B30000000000000000000016 /* VisionCluster.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000016 /* VisionCluster.swift */; };
+		B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000017 /* PeoplePetsIndexer.swift */; };
+		B30000000000000000000018 /* DeviceRoles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000018 /* DeviceRoles.swift */; };
+		B3000000000000000000001A /* MediaKind.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001A /* MediaKind.swift */; };
+		B3000000000000000000001B /* LibraryOrganize.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001B /* LibraryOrganize.swift */; };
+		B3000000000000000000001E /* OfflineLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000001E /* OfflineLibrary.swift */; };
+		B3000000000000000000009A /* BackupStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009A /* BackupStatus.swift */; };
+		B3000000000000000000009B /* PhoneLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009B /* PhoneLibrary.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
+		B3000000000000000000000A /* PhoneBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000019 /* PhoneBackup.swift */; };
 		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
 
@@ -35,12 +77,34 @@
 		F10000000000000000000003 /* DataFolder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataFolder.swift; sourceTree = "<group>"; };
 		F10000000000000000000004 /* FolderLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderLibrary.swift; sourceTree = "<group>"; };
 		F10000000000000000000005 /* ThumbnailStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThumbnailStore.swift; sourceTree = "<group>"; };
+		F1000000000000000000001C /* FileThumbnail.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileThumbnail.swift; sourceTree = "<group>"; };
+		F1000000000000000000001D /* DevelopRender.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevelopRender.swift; sourceTree = "<group>"; };
 		F10000000000000000000006 /* LibraryModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModel.swift; sourceTree = "<group>"; };
 		F10000000000000000000007 /* LibraryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryViews.swift; sourceTree = "<group>"; };
+		F1000000000000000000000D /* BrowserState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserState.swift; sourceTree = "<group>"; };
+		F1000000000000000000000E /* LibraryCatalogBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryCatalogBuilder.swift; sourceTree = "<group>"; };
+		F1000000000000000000000F /* LanLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanLibrary.swift; sourceTree = "<group>"; };
+		F10000000000000000000010 /* Annotations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Annotations.swift; sourceTree = "<group>"; };
+		F10000000000000000000011 /* SidecarInspect.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidecarInspect.swift; sourceTree = "<group>"; };
+		F10000000000000000000012 /* LibrarySearch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearch.swift; sourceTree = "<group>"; };
+		F10000000000000000000013 /* MediaPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPlayback.swift; sourceTree = "<group>"; };
+		F10000000000000000000014 /* Sha256.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sha256.swift; sourceTree = "<group>"; };
+		F1000000000000000000F002 /* PreviewSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewSync.swift; sourceTree = "<group>"; };
+		F1000000000000000000F001 /* PreviewStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewStore.swift; sourceTree = "<group>"; };
+		F10000000000000000000015 /* PlaceCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaceCluster.swift; sourceTree = "<group>"; };
+		F10000000000000000000016 /* VisionCluster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VisionCluster.swift; sourceTree = "<group>"; };
+		F10000000000000000000017 /* PeoplePetsIndexer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeoplePetsIndexer.swift; sourceTree = "<group>"; };
+		F10000000000000000000018 /* DeviceRoles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceRoles.swift; sourceTree = "<group>"; };
+		F1000000000000000000001A /* MediaKind.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaKind.swift; sourceTree = "<group>"; };
+		F1000000000000000000001B /* LibraryOrganize.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryOrganize.swift; sourceTree = "<group>"; };
+		F1000000000000000000001E /* OfflineLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OfflineLibrary.swift; sourceTree = "<group>"; };
+		F1000000000000000000009A /* BackupStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupStatus.swift; sourceTree = "<group>"; };
+		F1000000000000000000009B /* PhoneLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLibrary.swift; sourceTree = "<group>"; };
 		F10000000000000000000008 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
 		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F1000000000000000000000B /* AlbumenIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenIOSApp.swift; sourceTree = "<group>"; };
+		F10000000000000000000019 /* PhoneBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBackup.swift; sourceTree = "<group>"; };
 		F1000000000000000000000C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -77,9 +141,29 @@
 			children = (
 				F10000000000000000000001 /* CaptureDate.swift */,
 				F10000000000000000000002 /* LibraryPhoto.swift */,
+				F1000000000000000000000D /* BrowserState.swift */,
+				F1000000000000000000000E /* LibraryCatalogBuilder.swift */,
+				F1000000000000000000000F /* LanLibrary.swift */,
+				F10000000000000000000010 /* Annotations.swift */,
+				F10000000000000000000011 /* SidecarInspect.swift */,
+				F10000000000000000000012 /* LibrarySearch.swift */,
+				F10000000000000000000013 /* MediaPlayback.swift */,
+				F10000000000000000000014 /* Sha256.swift */,
+				F1000000000000000000F002 /* PreviewSync.swift */,
+				F1000000000000000000F001 /* PreviewStore.swift */,
+				F10000000000000000000015 /* PlaceCluster.swift */,
+				F10000000000000000000016 /* VisionCluster.swift */,
+				F10000000000000000000017 /* PeoplePetsIndexer.swift */,
+				F10000000000000000000018 /* DeviceRoles.swift */,
+				F1000000000000000000001A /* MediaKind.swift */,
+				F1000000000000000000001B /* LibraryOrganize.swift */,
+				F1000000000000000000001E /* OfflineLibrary.swift */,
+				F1000000000000000000009A /* BackupStatus.swift */,
 				F10000000000000000000003 /* DataFolder.swift */,
 				F10000000000000000000004 /* FolderLibrary.swift */,
 				F10000000000000000000005 /* ThumbnailStore.swift */,
+				F1000000000000000000001C /* FileThumbnail.swift */,
+				F1000000000000000000001D /* DevelopRender.swift */,
 				F10000000000000000000006 /* LibraryModel.swift */,
 				F10000000000000000000007 /* LibraryViews.swift */,
 				F10000000000000000000008 /* PrivacyInfo.xcprivacy */,
@@ -100,6 +184,8 @@
 			isa = PBXGroup;
 			children = (
 				F1000000000000000000000B /* AlbumenIOSApp.swift */,
+				F10000000000000000000019 /* PhoneBackup.swift */,
+				F1000000000000000000009B /* PhoneLibrary.swift */,
 				F1000000000000000000000C /* Info.plist */,
 			);
 			path = iOS;
@@ -214,9 +300,29 @@
 			files = (
 				B20000000000000000000001 /* CaptureDate.swift in Sources */,
 				B20000000000000000000002 /* LibraryPhoto.swift in Sources */,
+				B2000000000000000000000D /* BrowserState.swift in Sources */,
+				B2000000000000000000000E /* LibraryCatalogBuilder.swift in Sources */,
+				B2000000000000000000000F /* LanLibrary.swift in Sources */,
+				B20000000000000000000010 /* Annotations.swift in Sources */,
+				B20000000000000000000011 /* SidecarInspect.swift in Sources */,
+				B20000000000000000000012 /* LibrarySearch.swift in Sources */,
+				B20000000000000000000013 /* MediaPlayback.swift in Sources */,
+				B20000000000000000000014 /* Sha256.swift in Sources */,
+				B2000000000000000000F002 /* PreviewSync.swift in Sources */,
+				B2000000000000000000F001 /* PreviewStore.swift in Sources */,
+				B20000000000000000000015 /* PlaceCluster.swift in Sources */,
+				B20000000000000000000016 /* VisionCluster.swift in Sources */,
+				B20000000000000000000017 /* PeoplePetsIndexer.swift in Sources */,
+				B20000000000000000000018 /* DeviceRoles.swift in Sources */,
+				B2000000000000000000001A /* MediaKind.swift in Sources */,
+				B2000000000000000000001B /* LibraryOrganize.swift in Sources */,
+				B2000000000000000000001E /* OfflineLibrary.swift in Sources */,
+				B2000000000000000000009A /* BackupStatus.swift in Sources */,
 				B20000000000000000000003 /* DataFolder.swift in Sources */,
 				B20000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B20000000000000000000005 /* ThumbnailStore.swift in Sources */,
+				B2000000000000000000001C /* FileThumbnail.swift in Sources */,
+				B2000000000000000000001D /* DevelopRender.swift in Sources */,
 				B20000000000000000000006 /* LibraryModel.swift in Sources */,
 				B20000000000000000000007 /* LibraryViews.swift in Sources */,
 				B20000000000000000000008 /* AlbumenMacApp.swift in Sources */,
@@ -229,12 +335,34 @@
 			files = (
 				B30000000000000000000001 /* CaptureDate.swift in Sources */,
 				B30000000000000000000002 /* LibraryPhoto.swift in Sources */,
+				B3000000000000000000000D /* BrowserState.swift in Sources */,
+				B3000000000000000000000E /* LibraryCatalogBuilder.swift in Sources */,
+				B3000000000000000000000F /* LanLibrary.swift in Sources */,
+				B30000000000000000000010 /* Annotations.swift in Sources */,
+				B30000000000000000000011 /* SidecarInspect.swift in Sources */,
+				B30000000000000000000012 /* LibrarySearch.swift in Sources */,
+				B30000000000000000000013 /* MediaPlayback.swift in Sources */,
+				B30000000000000000000014 /* Sha256.swift in Sources */,
+				B3000000000000000000F002 /* PreviewSync.swift in Sources */,
+				B3000000000000000000F001 /* PreviewStore.swift in Sources */,
+				B30000000000000000000015 /* PlaceCluster.swift in Sources */,
+				B30000000000000000000016 /* VisionCluster.swift in Sources */,
+				B30000000000000000000017 /* PeoplePetsIndexer.swift in Sources */,
+				B30000000000000000000018 /* DeviceRoles.swift in Sources */,
+				B3000000000000000000001A /* MediaKind.swift in Sources */,
+				B3000000000000000000001B /* LibraryOrganize.swift in Sources */,
+				B3000000000000000000001E /* OfflineLibrary.swift in Sources */,
+				B3000000000000000000009A /* BackupStatus.swift in Sources */,
 				B30000000000000000000003 /* DataFolder.swift in Sources */,
 				B30000000000000000000004 /* FolderLibrary.swift in Sources */,
 				B30000000000000000000005 /* ThumbnailStore.swift in Sources */,
+				B3000000000000000000001C /* FileThumbnail.swift in Sources */,
+				B3000000000000000000001D /* DevelopRender.swift in Sources */,
 				B30000000000000000000006 /* LibraryModel.swift in Sources */,
 				B30000000000000000000007 /* LibraryViews.swift in Sources */,
 				B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */,
+				B3000000000000000000000A /* PhoneBackup.swift in Sources */,
+				B3000000000000000000009B /* PhoneLibrary.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -330,6 +458,7 @@
 		A10000000000000000000045 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;

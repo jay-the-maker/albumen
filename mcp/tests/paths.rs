@@ -11,6 +11,12 @@ use albumen_ingest::sha256_hex;
 use albumen_mcp::Library;
 use serde_json::json;
 
+/// The path as `paths` reports it. On Windows, canonicalize adds a `\\?\` prefix
+/// that Albumen removes before it remembers or reports a path.
+fn shown_path(path: &Path) -> String {
+    albumen_mcp::browser::simplified_path(&path.canonicalize().unwrap().display().to_string())
+}
+
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 struct EnvGuard {
@@ -122,10 +128,7 @@ fn a_data_folder_inside_a_source_is_refused_for_relative_paths_and_symlinks() {
         .call("paths_set", &json!({"staging": "../outside"}))
         .unwrap();
     assert_eq!(relative_out["applied"], true);
-    assert_eq!(
-        relative_out["staging"]["path"],
-        outside.canonicalize().unwrap().display().to_string()
-    );
+    assert_eq!(relative_out["staging"]["path"], shown_path(&outside));
 
     #[cfg(unix)]
     {
@@ -141,10 +144,7 @@ fn a_data_folder_inside_a_source_is_refused_for_relative_paths_and_symlinks() {
             .call("paths_set", &json!({"data_dir": link_out}))
             .unwrap();
         assert_eq!(outside_link["data_dir"]["from"], "saved");
-        assert_eq!(
-            outside_link["data_dir"]["path"],
-            outside.canonicalize().unwrap().display().to_string()
-        );
+        assert_eq!(outside_link["data_dir"]["path"], shown_path(&outside));
     }
 
     assert_eq!(fingerprint(&library), before);

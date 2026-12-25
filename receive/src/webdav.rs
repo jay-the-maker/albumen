@@ -127,14 +127,30 @@ async fn handle(
     let mut content_length = None;
     let mut authorization = None;
     let mut source_mtime = None;
+    let mut destination = None;
+    let mut item_id = None;
+    let mut device = None;
+    let mut member = None;
+    let mut capture_day = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
             if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse::<u64>().ok();
+                content_length = value.parse::<u64>().ok();
             } else if name.eq_ignore_ascii_case("authorization") {
-                authorization = Some(value.trim().to_string());
+                authorization = Some(value.to_string());
             } else if name.eq_ignore_ascii_case("x-albumen-mtime") {
-                source_mtime = value.trim().parse::<u64>().ok();
+                source_mtime = value.parse::<u64>().ok();
+            } else if name.eq_ignore_ascii_case("x-albumen-destination") {
+                destination = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("x-albumen-item-id") {
+                item_id = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("x-albumen-device") {
+                device = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("x-albumen-member") {
+                member = Some(value.to_string());
+            } else if name.eq_ignore_ascii_case("x-albumen-capture-day") {
+                capture_day = Some(value.to_string());
             }
         }
     }
@@ -157,6 +173,12 @@ async fn handle(
         return write_status(&mut socket, 400, "bad body", &[]).await;
     }
 
+    if method == "GET" && target == "/albumen/destinations" {
+        if let Err(err) = discard_body(&mut socket, &leftover, length).await {
+            return write_status(&mut socket, 400, &err, &[]).await;
+        }
+        return destinations_list(&mut socket).await;
+    }
     if method == "POST" && (target == "/albumen/hide" || target == "/albumen/unhide") {
         return hide_route(
             &mut socket,
@@ -174,7 +196,16 @@ async fn handle(
             target,
             &leftover,
             length,
-            source_mtime,
+            PutExtras {
+                source_mtime,
+                destination,
+                headers: crate::destinations::UploadHeaders {
+                    item_id,
+                    device,
+                    member,
+                    capture_day,
+                },
+            },
         )
         .await;
     }
@@ -234,23 +265,31 @@ async fn discard_body(
     Ok(())
 }
 
+struct PutExtras {
+    source_mtime: Option<u64>,
+    destination: Option<String>,
+    headers: crate::destinations::UploadHeaders,
+}
+
 async fn put(
     socket: &mut impl Stream,
     library: &Library,
     target: &str,
     leftover: &[u8],
     length: u64,
-    source_mtime: Option<u64>,
+    extras: PutExtras,
 ) -> std::io::Result<()> {
     let arrival = match Arrival::parse(&percent_decode(target)) {
         Ok(arrival) => arrival,
         Err(err) => return write_status(socket, 400, &err, &[]).await,
     };
-    if let Some(message) = library.namespace_refusal(&arrival) {
-        if let Err(err) = discard_body(socket, leftover, length).await {
-            return write_status(socket, 400, &err, &[]).await;
+    if extras.destination.is_none() {
+        if let Some(message) = library.namespace_refusal(&arrival) {
+            if let Err(err) = discard_body(socket, leftover, length).await {
+                return write_status(socket, 400, &err, &[]).await;
+            }
+            return write_status(socket, 403, &message, &[]).await;
         }
-        return write_status(socket, 403, &message, &[]).await;
     }
     let mut spool = match Spool::create(&arrival.camera_filename) {
         Ok(spool) => spool,
@@ -259,10 +298,21 @@ async fn put(
     if let Err(err) = write_body_to_spool(socket, &mut spool, leftover, length).await {
         return write_status(socket, 400, &err, &[]).await;
     }
-    if let Some(seconds) = source_mtime {
+    if let Some(seconds) = extras.source_mtime {
         if let Err(err) = spool.set_mtime(seconds) {
             return write_status(socket, 500, &err, &[]).await;
         }
+    }
+    if let Some(destination_id) = extras.destination {
+        return put_destination(
+            socket,
+            library,
+            &mut spool,
+            &arrival,
+            &destination_id,
+            &extras.headers,
+        )
+        .await;
     }
     match library.commit(&mut spool, &arrival, crate::store::MtimeProtocol::WebDav) {
         Ok(Commit::Stored {
@@ -298,6 +348,63 @@ async fn write_body_to_spool(
         }
     }
     Ok(())
+}
+
+async fn put_destination(
+    socket: &mut impl Stream,
+    library: &Library,
+    spool: &mut Spool,
+    arrival: &crate::store::Arrival,
+    destination_id: &str,
+    headers: &crate::destinations::UploadHeaders,
+) -> std::io::Result<()> {
+    if let Err(message) = crate::destinations::check_upload_headers(destination_id, headers) {
+        return write_status(socket, 400, &message, &[]).await;
+    }
+    let reply = match library.with_commit_lock(|| {
+        crate::destinations::place_upload(spool, arrival, destination_id, headers)
+    }) {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) | Err(err) => return write_status(socket, 500, &err, &[]).await,
+    };
+    let sha = header_token(&reply.sha256);
+    let result = header_token(&reply.result);
+    let stored = header_token(&reply.stored_path);
+    let mut extra = Vec::new();
+    if !sha.is_empty() {
+        extra.push(("X-Albumen-Sha256", sha.as_str()));
+    }
+    if !result.is_empty() {
+        extra.push(("X-Albumen-Result", result.as_str()));
+    }
+    if !stored.is_empty() {
+        extra.push(("X-Albumen-Stored-Path", stored.as_str()));
+    }
+    write_response(socket, reply.status, reply.reason, &reply.body, &extra).await
+}
+
+async fn destinations_list(socket: &mut impl Stream) -> std::io::Result<()> {
+    let listed = match crate::destinations::list_for_json() {
+        Ok(listed) => listed,
+        Err(err) => return write_status(socket, 500, &err, &[]).await,
+    };
+    let body = serde_json::json!({
+        "destinations": listed.iter().map(|item| serde_json::json!({
+            "id": item.id,
+            "label": item.label,
+            "layout": item.layout,
+            "undated_folder": item.undated_folder,
+            "status": item.status,
+            "free_bytes": item.free_bytes,
+            "dedup_across_names": item.dedup_across_names,
+        })).collect::<Vec<_>>()
+    })
+    .to_string();
+    write_response(socket, 200, "OK", &body, &[]).await
+}
+
+fn header_token(value: &str) -> String {
+    value.replace(['\r', '\n'], "")
 }
 
 async fn created(socket: &mut impl Stream, sha256: &str, verify_ms: u128) -> std::io::Result<()> {
@@ -537,16 +644,32 @@ async fn write_status(
     reason: &str,
     extra: &[(&str, &str)],
 ) -> std::io::Result<()> {
+    write_response(socket, status, reason, "", extra).await
+}
+
+async fn write_response(
+    socket: &mut impl Stream,
+    status: u16,
+    reason: &str,
+    body: &str,
+    extra: &[(&str, &str)],
+) -> std::io::Result<()> {
     let reason = reason.replace(['\r', '\n'], " ");
-    let mut text =
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
+    let mut text = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        text.push_str("Content-Type: application/json\r\n");
+    }
     for (name, value) in extra {
         text.push_str(name);
         text.push_str(": ");
-        text.push_str(value);
+        text.push_str(&value.replace(['\r', '\n'], ""));
         text.push_str("\r\n");
     }
     text.push_str("\r\n");
+    text.push_str(body);
     socket.write_all(text.as_bytes()).await?;
     // A clean TLS close lets a pinned client finish the response. The library
     // file is already committed when this is a 201.

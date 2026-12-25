@@ -138,7 +138,7 @@ export ALBUMEN_S3_BUCKET="${ALBUMEN_S3_BUCKET:-albumen-ingest-test}"
 export ALBUMEN_S3_REGION="${ALBUMEN_S3_REGION:-us-east-1}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-RCLONE_DIR="$("${SCRIPT_DIR}/install-rclone.sh")"
+RCLONE_DIR="$(bash "${SCRIPT_DIR}/install-rclone.sh")"
 export PATH="${RCLONE_DIR}:${PATH}"
 RCLONE_BIN="${RCLONE_DIR}/rclone"
 if [[ -f "${RCLONE_DIR}/rclone.exe" ]]; then

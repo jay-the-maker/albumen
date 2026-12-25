@@ -2,10 +2,10 @@
 
 //! Stdio MCP server.
 //!
-//! Search and browse are always offered. Export and upload are offered only
-//! when the matching flag is set for this process, and both go through
-//! `copy_verify`. They return a plan and write nothing unless `--apply` or
-//! `--execute` is set. There is no delete tool.
+//! Search, browse, and the library views are always offered. Export, upload,
+//! and organizing writes are offered only when the matching flag is set.
+//! They return a plan and write nothing unless `--apply` or `--execute` is
+//! set. Organizing writes touch the data folder. There is no delete tool.
 
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -20,10 +20,10 @@ use serde_json::{json, Value};
 #[command(
     name = "albumen-mcp",
     version,
-    about = "MCP server for an Albumen library. Read-only unless write flags are set. Writes also require --apply or --execute. No delete tool."
+    about = "MCP server for an Albumen library. Read-only unless write flags are set. Writes also require --apply or --execute. Organizing writes use --enable-organize and stay in the data folder. No delete tool."
 )]
 struct Cli {
-    /// Library directory. Files here are not modified by search, browse, or export.
+    /// Library directory. Files here are not modified.
     #[arg(long)]
     library: PathBuf,
     /// Offer the export tool. Off unless this flag is present.
@@ -32,7 +32,10 @@ struct Cli {
     /// Offer the upload tool. Off unless this flag is present.
     #[arg(long)]
     enable_upload: bool,
-    /// Let export and upload write. Without this or `--execute`, those tools return a plan.
+    /// Offer organizing write tools. Off unless this flag is present. Those tools write the data folder.
+    #[arg(long)]
+    enable_organize: bool,
+    /// Let export, upload, and organizing tools write. Without this or `--execute`, those tools return a plan.
     #[arg(long)]
     apply: bool,
     /// Same as `--apply`.
@@ -51,13 +54,79 @@ struct Cli {
     #[arg(long)]
     build_index: bool,
     /// Walk the library, print one JSON event per photo, and exit. The walk
-    /// can continue from the checkpoint in the data folder.
+    /// can continue from the checkpoint in the data folder. A finished walk
+    /// saves the photo catalog in the data folder.
     #[arg(long)]
     scan_stream: bool,
+    /// Print the saved photo catalog for this library and exit. Reads the
+    /// data folder only. The library folder is not opened. When no finished
+    /// catalog exists yet, prints one absent event.
+    #[arg(long)]
+    catalog: bool,
+    /// Serve the saved catalog on the local network for a paired iPhone.
+    /// Reads the library. Pairing records and thumbnails stay in the data folder.
+    /// This does not scan the library.
+    #[arg(long)]
+    serve_lan: bool,
+    /// Score these visual queries against the index in the data folder and exit.
+    /// The value is a JSON list of `{query, threshold}` objects. Prints one JSON
+    /// object and writes nothing in the photo folder.
+    #[arg(long)]
+    semantic_hits: Option<String>,
+}
+
+fn semantic_hits(library: &std::path::Path, specs: &str) -> Result<(), String> {
+    let value: Value =
+        serde_json::from_str(specs).map_err(|_| "visual queries need JSON".to_string())?;
+    let rows = value
+        .as_array()
+        .ok_or_else(|| "visual queries are a list".to_string())?;
+    let mut parsed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let query = row
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a visual query needs text".to_string())?;
+        let threshold = row
+            .get("threshold")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "a visual query needs a threshold".to_string())?;
+        parsed.push((query.to_string(), threshold.to_string()));
+    }
+    let body = albumen_mcp::semantic::groups_for_library(library, &parsed)?;
+    println!("{body}");
+    Ok(())
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.serve_lan {
+        return match albumen_mcp::lan::serve(&cli.library) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if let Some(specs) = cli.semantic_hits.as_deref() {
+        return match semantic_hits(&cli.library, specs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    if cli.catalog {
+        return match albumen_mcp::library_scan::stream_catalog(&cli.library) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let library = match Library::new(
         cli.library,
         cli.enable_export,
@@ -79,6 +148,7 @@ fn main() -> ExitCode {
         Some(dir) => library.with_thumbnail_dir(Some(dir)),
         None => library,
     };
+    let library = library.with_organize(cli.enable_organize);
     if cli.scan_stream {
         return match albumen_mcp::library_scan::stream_stdout(library.root()) {
             Ok(()) => ExitCode::SUCCESS,

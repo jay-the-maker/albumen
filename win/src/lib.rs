@@ -305,3 +305,252 @@ pub fn reserve_blocks(file: &std::fs::File, len: u64) -> std::io::Result<()> {
         Ok(())
     }
 }
+
+/// Free space and a read-only mount flag for the volume that holds `path`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeSpace {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub read_only: bool,
+}
+
+/// Bytes still available to this process on the volume that holds `path`.
+#[cfg(unix)]
+pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
+    let stat = rustix::fs::statvfs(path)?;
+    let unit = if stat.f_frsize == 0 {
+        stat.f_bsize
+    } else {
+        stat.f_frsize
+    };
+    let read_only = stat.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY);
+    Ok(VolumeSpace {
+        free_bytes: stat.f_bavail.saturating_mul(unit),
+        total_bytes: stat.f_blocks.saturating_mul(unit),
+        read_only,
+    })
+}
+
+/// Bytes still available to this process on the volume that holds `path`.
+#[cfg(windows)]
+pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut free = 0u64;
+    let mut total = 0u64;
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(VolumeSpace {
+        free_bytes: free,
+        total_bytes: total,
+        read_only: false,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "volume space is not available on this platform",
+    ))
+}
+
+/// Whether this process may create a file in the directory `path`.
+///
+/// The folder's security descriptor is read and checked against this
+/// process's token for the right to add a file. Nothing is opened for writing
+/// and nothing is created. If that check cannot be made, the folder is opened
+/// with the right to add a file and closed again instead.
+#[cfg(windows)]
+pub fn directory_accepts_new_files(path: &Path) -> std::io::Result<bool> {
+    if let Some(allowed) = access_check_add_file(path) {
+        return Ok(allowed);
+    }
+    open_for_add_file(path)
+}
+
+#[cfg(windows)]
+fn open_for_add_file(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    match std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(_dir) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// `Some(false)` when the ACL denies adding a file, `Some(true)` when it allows
+/// it, and `None` when the check could not be made.
+#[cfg(windows)]
+fn access_check_add_file(path: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AccessCheck, DuplicateToken, SecurityImpersonation, DACL_SECURITY_INFORMATION,
+        GENERIC_MAPPING, GROUP_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PRIVILEGE_SET,
+        TOKEN_DUPLICATE, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    const FILE_ADD_FILE: u32 = 0x0002;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+
+    let mut descriptor = std::ptr::null_mut();
+    let read = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if read != 0 || descriptor.is_null() {
+        return None;
+    }
+
+    let mut result = None;
+    let mut process_token: HANDLE = std::ptr::null_mut();
+    let opened = unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_DUPLICATE | TOKEN_QUERY,
+            &mut process_token,
+        )
+    };
+    if opened != 0 {
+        let mut impersonation: HANDLE = std::ptr::null_mut();
+        let duplicated =
+            unsafe { DuplicateToken(process_token, SecurityImpersonation, &mut impersonation) };
+        if duplicated != 0 {
+            let mapping = GENERIC_MAPPING {
+                GenericRead: 0x0012_0089,
+                GenericWrite: 0x0012_0116,
+                GenericExecute: 0x0012_00A0,
+                GenericAll: 0x001F_01FF,
+            };
+            let mut privileges = [0u8; 1024];
+            let mut privileges_len = privileges.len() as u32;
+            let mut granted = 0u32;
+            let mut status = 0;
+            let checked = unsafe {
+                AccessCheck(
+                    descriptor,
+                    impersonation,
+                    FILE_ADD_FILE,
+                    &mapping,
+                    privileges.as_mut_ptr() as *mut PRIVILEGE_SET,
+                    &mut privileges_len,
+                    &mut granted,
+                    &mut status,
+                )
+            };
+            if checked != 0 {
+                result = Some(status != 0);
+            }
+            unsafe {
+                CloseHandle(impersonation);
+            }
+        }
+        unsafe {
+            CloseHandle(process_token);
+        }
+    }
+    unsafe {
+        LocalFree(descriptor);
+    }
+    result
+}
+
+/// Whether the volume that holds `path` is mounted read-only.
+#[cfg(windows)]
+pub fn volume_is_read_only(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut volume = vec![0u16; 32768];
+    let named =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if named == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut flags = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            volume.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(flags & FILE_READ_ONLY_VOLUME != 0)
+}
+
+/// Volume serial number of the volume that holds `path`.
+#[cfg(windows)]
+pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut volume = vec![0u16; 32768];
+    let named =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if named == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut serial = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            volume.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u64::from(serial))
+}
+
+/// Volume serial number of the volume that holds `path`.
+#[cfg(not(windows))]
+pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "volume serial number is not available on this platform",
+    ))
+}

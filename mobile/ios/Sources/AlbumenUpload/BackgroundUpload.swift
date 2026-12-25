@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Background WebDAV upload. The PUT we build has no Authorization header.
 /// The session delegate reads the receiver password from the Keychain when
@@ -13,11 +20,15 @@ public enum BackgroundUpload {
     public static let refreshTaskIdentifier = "photos.albumen.backup.refresh"
 
     public static func makeConfiguration() -> URLSessionConfiguration {
+        #if canImport(Darwin)
         let configuration = URLSessionConfiguration.background(withIdentifier: sessionIdentifier)
         configuration.sessionSendsLaunchEvents = true
         configuration.isDiscretionary = false
         configuration.allowsCellularAccess = true
         return configuration
+        #else
+        return URLSessionConfiguration.ephemeral
+        #endif
     }
 }
 
@@ -42,9 +53,11 @@ public enum KeychainAccess {
 
 public enum BackupContainer {
     public static func directory(fileManager: FileManager = .default) -> URL {
+        #if canImport(Darwin)
         if let group = fileManager.containerURL(forSecurityApplicationGroupIdentifier: BackgroundUpload.appGroup) {
             return group
         }
+        #endif
         let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         let directory = base.appendingPathComponent("albumen-backup", isDirectory: true)
@@ -323,7 +336,8 @@ public enum BackgroundPut {
         endpoint: URL,
         filename: String,
         mtimeSeconds: Int,
-        memberId: String? = nil
+        memberId: String? = nil,
+        destination: DestinationRequestHeaders? = nil
     ) throws -> URLRequest {
         let url: URL
         if let memberId, !memberId.isEmpty {
@@ -336,6 +350,7 @@ public enum BackgroundPut {
         request.httpMethod = "PUT"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue(String(mtimeSeconds), forHTTPHeaderField: "X-Albumen-Mtime")
+        destination?.apply(to: &request)
         return request
     }
 }
@@ -407,12 +422,12 @@ enum AtomicFile {
         }
         let fd = directory.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { return -1 }
-            return Darwin.open(path, O_RDONLY)
+            return open(path, O_RDONLY)
         }
         guard fd >= 0 else {
             throw UploadFailure.transport("the backup directory was not saved")
         }
         _ = fsync(fd)
-        _ = Darwin.close(fd)
+        _ = close(fd)
     }
 }

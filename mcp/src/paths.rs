@@ -185,7 +185,7 @@ fn refuse_all(sources: &[SourceRoot], dest: &Path) -> Result<(), String> {
 
 fn remember(path: &Path) -> String {
     if let Ok(canonical) = path.canonicalize() {
-        return canonical.display().to_string();
+        return crate::browser::simplified_path(&canonical.display().to_string());
     }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -194,7 +194,7 @@ fn remember(path: &Path) -> String {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    absolute.display().to_string()
+    crate::browser::simplified_path(&absolute.display().to_string())
 }
 
 fn write_saved(saved: &Saved) -> Result<(), String> {

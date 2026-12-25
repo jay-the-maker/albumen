@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Check the resumable library scan, the single-scanner lock, and, on a Mac,
-# that quitting AlbumenMac stops the bundled albumen-mcp. The launch uses a
-# temporary library and a temporary ALBUMEN_HOME. It does not open a photo folder.
+# Check the resumable library scan, the saved catalog, the single-scanner
+# lock, and, on a Mac, that quitting AlbumenMac stops the bundled
+# albumen-mcp. The launch uses a temporary library and a temporary
+# ALBUMEN_HOME. It does not open a photo folder.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -116,18 +117,14 @@ for index in range(2000):
     (root / f"p{index}.jpg").write_bytes(b"x")
 PY
 
-# A JSON activity line from the scan, for example
-# {"level":"info","job":"scan","message":"resumed 12 finished directories"}.
-resumed_line() {
-  local file="${state}/diagnostics/activity.jsonl"
-  [[ -f "$file" ]] || return 1
-  grep -E '"job":"scan"' "$file" | grep -E '"level":"info"' | grep -E '"message":"resumed [1-9][0-9]* finished directories"' >/dev/null 2>&1
-}
-
 launch_app() {
   local label="$1"
+  local require_mcp="${2:-1}"
   ALBUMEN_HOME="$state" "$APP/Contents/MacOS/AlbumenMac" --library "$lib" >/dev/null 2>&1 &
   app_pid=$!
+  if [[ "$require_mcp" != 1 ]]; then
+    return 0
+  fi
   local seen=0
   local _
   for _ in $(seq 1 40); do
@@ -141,6 +138,30 @@ launch_app() {
     echo "$label: albumen-mcp did not start from $MCP" >&2
     exit 1
   fi
+}
+
+scan_lines() {
+  local file="${state}/diagnostics/activity.jsonl"
+  if [[ ! -f "$file" ]]; then
+    echo 0
+    return 0
+  fi
+  grep -c '"job":"scan"' "$file" || true
+}
+
+# A walk is `--scan-stream`. Reading the saved catalog is a different process.
+scanning_pids() {
+  local pid args
+  while read -r pid; do
+    [[ -z "$pid" ]] && continue
+    args="$(ps -p "$pid" -o args= 2>/dev/null || true)"
+    case "$args" in
+      pgrep*|*/pgrep\ *) continue ;;
+    esac
+    case "$args" in
+      *"$MCP"*--scan-stream*) printf '%s\n' "$pid" ;;
+    esac
+  done < <(pgrep -f "$MCP_PATTERN" || true)
 }
 
 stop_app() {
@@ -179,39 +200,35 @@ stop_app() {
 }
 
 launch_app "first launch"
-checkpoint="${state}/scan/dirs.jsonl"
-checkpoint_ready=0
+catalog_ready=0
 for _ in $(seq 1 120); do
-  if [[ -s "$checkpoint" ]]; then
-    checkpoint_ready=1
+  if find "$state/catalog" -name photos.jsonl -size +0c -print -quit 2>/dev/null | grep -q .; then
+    catalog_ready=1
     break
   fi
   sleep 0.5
 done
-if [[ "$checkpoint_ready" != 1 ]]; then
-  echo "first launch: the checkpoint was not written at $checkpoint" >&2
+if [[ "$catalog_ready" != 1 ]]; then
+  echo "first launch: the catalog was not written under $state/catalog" >&2
   stop_app "first launch"
   exit 1
 fi
+scans_after_first="$(scan_lines)"
 stop_app "first launch"
 
-launch_app "second launch"
-resumed_ready=0
-for _ in $(seq 1 60); do
-  if resumed_line; then
-    resumed_ready=1
-    break
-  fi
+launch_app "second launch" 0
+for _ in $(seq 1 16); do
   sleep 0.5
-done
-if [[ "$resumed_ready" != 1 ]]; then
-  echo "second launch: activity.jsonl has no resumed line with N > 0" >&2
-  if [[ -f "${state}/diagnostics/activity.jsonl" ]]; then
-    cat "${state}/diagnostics/activity.jsonl" >&2
+  scans_after_second="$(scan_lines)"
+  if [[ "$scans_after_first" != "$scans_after_second" || -n "$(scanning_pids)" ]]; then
+    echo "second launch: the saved catalog was walked again ($scans_after_first scan lines, then $scans_after_second)" >&2
+    if [[ -f "${state}/diagnostics/activity.jsonl" ]]; then
+      cat "${state}/diagnostics/activity.jsonl" >&2
+    fi
+    stop_app "second launch"
+    exit 1
   fi
-  stop_app "second launch"
-  exit 1
-fi
+done
 stop_app "second launch"
 fingerprint_real "$after_sum"
 if ! cmp -s "$before_sum" "$after_sum"; then

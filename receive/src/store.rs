@@ -109,6 +109,15 @@ impl Library {
         &self.root
     }
 
+    /// Run `body` while holding the same lock as [`Library::commit`].
+    pub fn with_commit_lock<T>(&self, body: impl FnOnce() -> T) -> Result<T, String> {
+        let _guard = self
+            .commit_lock
+            .lock()
+            .map_err(|_| "receive commit lock was poisoned".to_string())?;
+        Ok(body())
+    }
+
     pub fn has(&self, filename: &str) -> bool {
         self.root.join(filename).is_file()
     }
@@ -626,6 +635,7 @@ fn validate_filename(name: &str) -> Result<(), String> {
         || name.contains('\\')
         || name.contains('\0')
         || name.chars().any(char::is_control)
+        || albumen_ingest::is_windows_reserved_component(name)
     {
         return Err(format!("refusing filename {name}"));
     }
