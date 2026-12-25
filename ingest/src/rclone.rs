@@ -771,12 +771,15 @@ mod tests {
 
     #[test]
     fn smb_fake_rclone_verifies_and_leaves_existing_objects() {
-        let work = tempfile::tempdir().expect("work");
-        let home = work.path().join("home");
-        let anchor = work.path().join("anchor");
-        let source_dir = work.path().join("source");
-        let remote = work.path().join("remote");
-        let log_path = work.path().join("commands.jsonl");
+        // Keep the folder: another test may still be writing its ledger under
+        // this ALBUMEN_HOME until the guard below puts the old value back.
+        let work = tempfile::tempdir().expect("work").keep();
+        let _restore_home = crate::test_support::RestoreAlbumenHome::new();
+        let home = work.as_path().join("home");
+        let anchor = work.as_path().join("anchor");
+        let source_dir = work.as_path().join("source");
+        let remote = work.as_path().join("remote");
+        let log_path = work.as_path().join("commands.jsonl");
         fs::create_dir(&home).unwrap();
         fs::create_dir(&anchor).unwrap();
         fs::create_dir(&source_dir).unwrap();
@@ -787,7 +790,7 @@ mod tests {
         std::env::remove_var("ALBUMEN_FAKE_RCLONE_CORRUPT");
         crate::ledger::anchor(&anchor, "export");
 
-        let bin = compile_fake_rclone(work.path());
+        let bin = compile_fake_rclone(work.as_path());
         let kept = remote.join("kept.bin");
         fs::write(&kept, b"already-stored").unwrap();
 
@@ -814,7 +817,7 @@ mod tests {
         let first = write_probe(&source_dir, "probe-a.bin", b"probe-a-bytes");
         let stored = store.put_verified(&first, "probe-a.bin").expect("put");
         assert_eq!(stored.sha256, crate::sha256_hex(&first).unwrap());
-        let restored = work.path().join("restored");
+        let restored = work.as_path().join("restored");
         fs::create_dir(&restored).unwrap();
         let back = store
             .get_verified("probe-a.bin", &restored)
@@ -839,7 +842,7 @@ mod tests {
         );
 
         fs::remove_file(&first).unwrap();
-        let after_source_gone = work.path().join("after-source");
+        let after_source_gone = work.as_path().join("after-source");
         fs::create_dir(&after_source_gone).unwrap();
         store
             .get_verified("probe-a.bin", &after_source_gone)

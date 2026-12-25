@@ -108,6 +108,27 @@ mod test_support {
         }
     }
 
+    /// Puts `ALBUMEN_HOME` back to the value it had before a test changed it.
+    /// Without this, a test that points `ALBUMEN_HOME` at its own temp folder
+    /// leaves that path set after the folder is deleted, and a later test that
+    /// writes its ledger there fails with "No such file or directory".
+    pub struct RestoreAlbumenHome(Option<std::ffi::OsString>);
+
+    impl RestoreAlbumenHome {
+        pub fn new() -> Self {
+            Self(std::env::var_os("ALBUMEN_HOME"))
+        }
+    }
+
+    impl Drop for RestoreAlbumenHome {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("ALBUMEN_HOME", value),
+                None => std::env::remove_var("ALBUMEN_HOME"),
+            }
+        }
+    }
+
     pub fn write_file(dir: &Path, name: &str, bytes: &[u8], mtime: SystemTime) -> PathBuf {
         let path = dir.join(name);
         fs::write(&path, bytes).expect("write fixture");

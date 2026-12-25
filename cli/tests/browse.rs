@@ -377,15 +377,20 @@ fn text(body: &[u8]) -> String {
 }
 
 fn request(host: &str, method: &str, path: &str, extra: &str, body: &str) -> (String, Vec<u8>) {
-    for _ in 0..40 {
-        if let Ok(mut stream) = TcpStream::connect(host) {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let length = if method == "POST" {
-                format!("Content-Length: {}\r\n", body.len())
-            } else {
-                String::new()
-            };
-            if write!(
+    // Wait up to 15 s for the server to answer, polling its response rather
+    // than assuming it is ready after the URL is printed.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut last = String::from("no response");
+    while Instant::now() < deadline {
+        match TcpStream::connect(host) {
+            Ok(mut stream) => {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let length = if method == "POST" {
+                    format!("Content-Length: {}\r\n", body.len())
+                } else {
+                    String::new()
+                };
+                if write!(
                 stream,
                 "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{length}{extra}Connection: close\r\n\r\n{body}"
             )
@@ -396,6 +401,7 @@ fn request(host: &str, method: &str, path: &str, extra: &str, body: &str) -> (St
                     if let Some(split) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
                         let headers = String::from_utf8_lossy(&buf[..split]).to_string();
                         let payload = buf[split + 4..].to_vec();
+                        last = headers.lines().next().unwrap_or("").to_string();
                         if headers.contains("200")
                             || headers.contains("401")
                             || headers.contains("206")
@@ -407,10 +413,12 @@ fn request(host: &str, method: &str, path: &str, extra: &str, body: &str) -> (St
                     }
                 }
             }
+            }
+            Err(err) => last = format!("connect: {err}"),
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    panic!("{method} {path} failed");
+    panic!("{method} {path} failed: {last}");
 }
 
 fn poll_photos(base: &str, auth: &str) -> String {

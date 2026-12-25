@@ -772,7 +772,9 @@ fn replace_bytes(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 }
 
 fn exiftool(path: &Path, args: &[String]) {
-    let output = std::process::Command::new("exiftool")
+    // On Windows the pinned ExifTool is reached through exiftool.cmd, which a
+    // bare "exiftool" lookup does not find.
+    let output = albumen_ingest::exiftool_command()
         .args(args)
         .arg(path)
         .output()
