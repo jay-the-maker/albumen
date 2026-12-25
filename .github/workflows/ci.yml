@@ -105,7 +105,7 @@ jobs:
 
       - name: Install pinned rclone
         shell: bash
-        run: scripts/install-rclone.sh
+        run: bash scripts/install-rclone.sh
 
       - name: Ban writes outside the destination module
         shell: bash
@@ -135,7 +135,7 @@ jobs:
         shell: bash
         env:
           ALBUMEN_REQUIRE_EXIFTOOL: "1"
-        run: scripts/with-minio.sh cargo test --locked --all-targets
+        run: bash scripts/with-minio.sh cargo test --locked --all-targets
 
   windows-workspace:
     name: windows workspace

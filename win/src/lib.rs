@@ -370,9 +370,8 @@ pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {
     let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     wide.push(0);
     let mut volume = vec![0u16; 32768];
-    let named = unsafe {
-        GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32)
-    };
+    let named =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
     if named == 0 {
         return Err(std::io::Error::last_os_error());
     }
