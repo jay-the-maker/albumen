@@ -23,6 +23,9 @@ if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test fi
 echo "== cargo test -p albumen-mcp --locked"
 if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo"; then pass "cargo test albumen-mcp"; else fail "cargo test albumen-mcp"; fi
 
+echo "== combined library shows an archived phone photo once"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testCombinedLibraryShowsAnArchivedPhonePhotoOnce); then pass "combined library dedupe"; else fail "combined library dedupe"; fi
+
 echo "== swift test (mobile/macos)"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles"); then pass "swift test"; else fail "swift test"; fi
 

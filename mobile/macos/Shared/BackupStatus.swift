@@ -398,6 +398,12 @@ enum PhoneBackupStore {
 
 /// Puts this iPhone's own photos into the Mac's library view, day by day.
 enum CatalogMerge {
+    /// Phone copies whose fingerprint is already in the archive are left out of the combined view.
+    /// The phone list itself is not changed, so Source still sees every photo on this iPhone.
+    static func phoneCopiesNotInArchive(_ phone: [LibraryPhoto], statuses: [String: BackupStatus]) -> [LibraryPhoto] {
+        phone.filter { (statuses[$0.id] ?? .checking) != .backedUp }
+    }
+
     static func adding(_ phone: [LibraryPhoto], to base: LibraryCatalogSnapshot, detail: LibraryDetail) -> LibraryCatalogSnapshot {
         guard !phone.isEmpty else { return base }
         var groups: [String: [LibraryPhoto]] = [:]

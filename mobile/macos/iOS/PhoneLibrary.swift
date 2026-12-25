@@ -379,7 +379,7 @@ final class PhoneLibrary {
         guard let id = photo.assetLocalID,
               let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject
         else { return nil }
-        return await withCheckedContinuation { continuation in
+        let image: CGImage? = await withCheckedContinuation { continuation in
             let options = PHImageRequestOptions()
             options.deliveryMode = sharp ? .highQualityFormat : .opportunistic
             options.resizeMode = sharp ? .exact : .fast
@@ -388,7 +388,7 @@ final class PhoneLibrary {
             var resumed = false
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: CGSize(width: maxPixel, height: maxPixel),
+                targetSize: Self.targetSize(for: asset, shortEdge: max(maxPixel, 640)),
                 contentMode: .aspectFit,
                 options: options
             ) { image, info in
@@ -408,6 +408,35 @@ final class PhoneLibrary {
                 }
             }
         }
+        guard let image else { return nil }
+        if min(image.width, image.height) < 390 {
+            return Self.scaleShortEdge(image, to: 390) ?? image
+        }
+        return image
+    }
+
+    /// Ask Photos for a size whose shorter side is shortEdge, so a wide or tall photo is not limited by its long edge.
+    nonisolated private static func targetSize(for asset: PHAsset, shortEdge: CGFloat) -> CGSize {
+        let width = CGFloat(max(asset.pixelWidth, 1))
+        let height = CGFloat(max(asset.pixelHeight, 1))
+        let short = min(width, height)
+        let scale = shortEdge / short
+        if scale >= 1 { return CGSize(width: width, height: height) }
+        return CGSize(width: (width * scale).rounded(), height: (height * scale).rounded())
+    }
+
+    nonisolated private static func scaleShortEdge(_ image: CGImage, to shortEdge: Int) -> CGImage? {
+        let short = min(image.width, image.height)
+        guard short > 0, short < shortEdge else { return image }
+        let scale = CGFloat(shortEdge) / CGFloat(short)
+        let width = Int((CGFloat(image.width) * scale).rounded())
+        let height = Int((CGFloat(image.height) * scale).rounded())
+        guard let space = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
     }
 }
 

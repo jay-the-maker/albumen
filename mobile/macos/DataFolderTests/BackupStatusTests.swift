@@ -120,6 +120,21 @@ final class BackupStatusTests: XCTestCase {
         XCTAssertTrue(merged.photos.isEmpty)
     }
 
+
+    func testCombinedLibraryShowsAnArchivedPhonePhotoOnce() {
+        let base = LibraryCatalogBuilder.grouped([mac("2026-12-08", "a")])
+        let archived = phone("2026-12-08", "p1")
+        let onlyPhone = phone("2026-12-09", "p2")
+        let statuses: [String: BackupStatus] = [archived.id: .backedUp, onlyPhone.id: .onlyOnPhone]
+        let shown = CatalogMerge.phoneCopiesNotInArchive([archived, onlyPhone], statuses: statuses)
+        XCTAssertEqual(shown.map(\.id), [onlyPhone.id])
+        let merged = CatalogMerge.adding(shown, to: base, detail: .full)
+        XCTAssertEqual(merged.photos.count, 2)
+        XCTAssertFalse(merged.photos.contains(where: { $0.id == archived.id }))
+        XCTAssertTrue(merged.photos.contains(where: { $0.id == onlyPhone.id }))
+        XCTAssertEqual(base.photos.count, 1, "the Mac copy stays")
+    }
+
     func testMergeWithNoPhonePhotosReturnsTheBase() {
         let base = LibraryCatalogBuilder.grouped([mac("2026-12-08", "a")])
         XCTAssertEqual(CatalogMerge.adding([], to: base, detail: .full).photos.count, 1)
