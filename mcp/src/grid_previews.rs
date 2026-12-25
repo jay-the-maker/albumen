@@ -485,6 +485,7 @@ fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::pro
         command.process_group(0);
     }
     let mut child = command.spawn().ok()?;
+    #[cfg(unix)]
     let group = child.id();
     let started = Instant::now();
     loop {

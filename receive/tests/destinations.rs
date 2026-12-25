@@ -56,6 +56,7 @@ async fn destination_routes_list_place_and_refuse_removal() {
     .unwrap();
     fs::remove_dir(&offline).unwrap();
     let _restore = ModeGuard(readonly.clone());
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut perms = fs::metadata(&readonly).unwrap().permissions();
     #[cfg(unix)]
     {
@@ -339,6 +340,7 @@ struct ModeGuard(std::path::PathBuf);
 impl Drop for ModeGuard {
     fn drop(&mut self) {
         if let Ok(meta) = fs::metadata(&self.0) {
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut perms = meta.permissions();
             #[cfg(unix)]
             {

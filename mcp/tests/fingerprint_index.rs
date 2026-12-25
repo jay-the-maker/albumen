@@ -260,9 +260,13 @@ fn an_unreadable_file_keeps_its_row_and_a_symlink_is_never_followed() {
     let mut listed = paths();
     listed.push("link.jpg");
     write_catalog(&rig.catalog(), &listed, true);
-    let first = rig.pass(None);
     #[cfg(unix)]
-    assert_eq!(first.skipped, 1, "{first:?}");
+    {
+        let first = rig.pass(None);
+        assert_eq!(first.skipped, 1, "{first:?}");
+    }
+    #[cfg(not(unix))]
+    rig.pass(None);
     assert!(fingerprint::lookup(&rig.db(), &[sha_hex(b"outside the library")]).is_empty());
 
     fs::remove_file(rig.library.path().join("e.jpg")).unwrap();
