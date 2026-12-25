@@ -257,7 +257,9 @@ fn an_unreadable_file_keeps_its_row_and_a_symlink_is_never_followed() {
         rig.library.path().join("link.jpg"),
     )
     .unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut listed = paths();
+    #[cfg(unix)]
     listed.push("link.jpg");
     write_catalog(&rig.catalog(), &listed, true);
     #[cfg(unix)]

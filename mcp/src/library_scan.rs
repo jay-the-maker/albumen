@@ -161,7 +161,9 @@ fn refuse_catalog_inside(library: &Path, home: &Path) -> Result<(), String> {
     let lib = library_identity(library);
     let data = library_identity(home);
     let prefix = format!("{lib}/");
-    if data == lib || data.starts_with(&prefix) {
+    // Windows paths separate folders with a backslash.
+    let windows_prefix = format!("{lib}\\");
+    if data == lib || data.starts_with(&prefix) || data.starts_with(&windows_prefix) {
         return Err(
             "Albumen keeps the library catalog in its data folder, outside the photo folder"
                 .to_string(),

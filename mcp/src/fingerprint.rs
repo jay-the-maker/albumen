@@ -238,7 +238,11 @@ impl Index {
         let dir = db.parent().ok_or("the index has no folder")?;
         let lib = crate::library_scan::library_identity(library);
         let data = crate::library_scan::library_identity(dir);
-        if data == lib || data.starts_with(&format!("{lib}/")) {
+        // Windows paths separate folders with a backslash.
+        if data == lib
+            || data.starts_with(&format!("{lib}/"))
+            || data.starts_with(&format!("{lib}\\"))
+        {
             return Err(
                 "Albumen keeps the fingerprint index in its data folder, outside the photo folder"
                     .to_string(),

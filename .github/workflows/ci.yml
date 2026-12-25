@@ -172,6 +172,9 @@ jobs:
           "$PY" scripts/check-dest-writes.py --self-test
           "$PY" scripts/check-dest-writes.py
 
+      - name: ffmpeg for the synthetic Live Photo
+        run: bash scripts/ensure-ffmpeg.sh
+
       - name: Test the workspace
         env:
           ALBUMEN_REQUIRE_EXIFTOOL: "1"
