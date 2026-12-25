@@ -361,6 +361,61 @@ pub fn volume_space(path: &Path) -> std::io::Result<VolumeSpace> {
     ))
 }
 
+/// Whether this process may create a file in the directory `path`.
+///
+/// The directory is opened with the right to add a file and closed again, so
+/// nothing is created. Windows checks the folder's permissions on that open,
+/// which catches a folder whose ACL denies writes. A read-only volume is
+/// reported separately by the volume flags.
+#[cfg(windows)]
+pub fn directory_accepts_new_files(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    match std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(_dir) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the volume that holds `path` is mounted read-only.
+#[cfg(windows)]
+pub fn volume_is_read_only(path: &Path) -> std::io::Result<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut volume = vec![0u16; 32768];
+    let named =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if named == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut flags = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(
+            volume.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(flags & FILE_READ_ONLY_VOLUME != 0)
+}
+
 /// Volume serial number of the volume that holds `path`.
 #[cfg(windows)]
 pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {

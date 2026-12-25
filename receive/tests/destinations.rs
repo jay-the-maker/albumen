@@ -64,6 +64,10 @@ async fn destination_routes_list_place_and_refuse_removal() {
         perms.set_mode(0o555);
     }
     fs::set_permissions(&readonly, perms).unwrap();
+    // On Windows the read-only attribute does not stop new files in a folder,
+    // so deny Everyone the right to add files, which is what a locked folder means.
+    #[cfg(windows)]
+    deny_new_files(&readonly);
 
     let listening = listen(
         Settings {
@@ -335,6 +339,21 @@ fn write_temp(dir: &Path, bytes: &[u8]) -> std::path::PathBuf {
     path
 }
 
+#[cfg(windows)]
+fn deny_new_files(path: &Path) {
+    // S-1-1-0 is Everyone, so the deny applies whichever account runs the test.
+    let status = std::process::Command::new("icacls")
+        .arg(path)
+        .args(["/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"])
+        .status()
+        .expect("icacls");
+    assert!(
+        status.success(),
+        "icacls could not deny writes on {}",
+        path.display()
+    );
+}
+
 struct ModeGuard(std::path::PathBuf);
 
 impl Drop for ModeGuard {
@@ -348,6 +367,11 @@ impl Drop for ModeGuard {
                 perms.set_mode(0o755);
             }
             let _ = fs::set_permissions(&self.0, perms);
+            #[cfg(windows)]
+            let _ = std::process::Command::new("icacls")
+                .arg(&self.0)
+                .args(["/remove:d", "*S-1-1-0"])
+                .status();
         }
     }
 }

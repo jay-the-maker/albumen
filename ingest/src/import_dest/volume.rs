@@ -92,7 +92,10 @@ impl VolumeProbe for LiveVolumeProbe {
         Ok(VolumeFacts {
             exists: true,
             is_dir,
-            read_only: space.read_only || mount_ro || directory_mode_read_only(&meta),
+            read_only: space.read_only
+                || mount_ro
+                || directory_mode_read_only(&meta)
+                || windows_directory_read_only(path),
             free_bytes: space.free_bytes,
             total_bytes: space.total_bytes,
             identity,
@@ -111,6 +114,20 @@ fn directory_mode_read_only(meta: &fs::Metadata) -> bool {
         let _ = meta;
         false
     }
+}
+
+/// On Windows, a folder is read-only for this process when it may not create a
+/// file there, for example because its ACL denies writes. The check opens the
+/// folder and closes it again, and writes nothing. If the check itself fails,
+/// the folder is not reported read-only.
+#[cfg(windows)]
+fn directory_denies_new_files(path: &Path) -> bool {
+    matches!(albumen_win::directory_accepts_new_files(path), Ok(false))
+}
+
+#[cfg(windows)]
+fn windows_volume_read_only(path: &Path) -> bool {
+    albumen_win::volume_is_read_only(path).unwrap_or(false)
 }
 
 fn identity_of(path: &Path, meta: &fs::Metadata) -> VolumeIdentity {
@@ -257,6 +274,16 @@ pub(crate) fn identity_mismatch(recorded: &VolumeIdentity, current: &VolumeIdent
             return true;
         }
     }
+    false
+}
+
+#[cfg(windows)]
+fn windows_directory_read_only(path: &Path) -> bool {
+    path.is_dir() && (directory_denies_new_files(path) || windows_volume_read_only(path))
+}
+
+#[cfg(not(windows))]
+fn windows_directory_read_only(_path: &Path) -> bool {
     false
 }
 
