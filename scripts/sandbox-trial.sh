@@ -55,7 +55,7 @@ else
   exit 1
 fi
 
-export PATH="$(scripts/install-exiftool.sh):$PATH"
+export PATH="$(bash scripts/install-exiftool.sh):$PATH"
 if [[ ! -x target/debug/albumen ]]; then
   cargo build --locked -p albumen
 fi

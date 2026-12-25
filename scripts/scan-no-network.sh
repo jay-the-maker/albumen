@@ -41,7 +41,7 @@ if ! command -v strace >/dev/null 2>&1; then
   exit 1
 fi
 
-export PATH="$(scripts/install-exiftool.sh):$PATH"
+export PATH="$(bash scripts/install-exiftool.sh):$PATH"
 exiftool_root="$(command -v exiftool)"
 exiftool_root="$(cd "$(dirname "$exiftool_root")" && pwd)"
 if [[ ! -x target/debug/albumen || ! -x target/debug/albumen-receive ]]; then

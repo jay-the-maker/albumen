@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Scan and verify a generated tree of at least one million files
         run: cargo test --release --locked -p albumen --test raid_scale -- --ignored --nocapture --test-threads=1

@@ -101,7 +101,7 @@ jobs:
 
       - name: Install pinned ExifTool
         shell: bash
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Install pinned rclone
         shell: bash
@@ -164,7 +164,7 @@ jobs:
           echo "C:/Strawberry/perl/bin" >> "$GITHUB_PATH"
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Ban writes outside the destination module
         run: |
@@ -362,7 +362,7 @@ jobs:
 
       # albumen import-icloud records key metadata with ExifTool.
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # docs/xo-52-soak-plan.md (#166): every command of the real-device
       # soak, run on synthetic files in a temp dir. No real photos.
@@ -384,7 +384,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Compare the scaled run with the stored baseline
         run: cargo run --release --locked -p albumen-bench -- --check
@@ -577,17 +577,17 @@ jobs:
           podman info --format '{{.Host.Security.Rootless}}' | grep -qx true
 
       - name: Strace scan and run it with network syscalls denied
-        run: scripts/scan-no-network.sh
+        run: bash scripts/scan-no-network.sh
 
       - name: Sandbox trial against a copy of the fixtures
-        run: scripts/sandbox-trial.sh
+        run: bash scripts/sandbox-trial.sh
 
       - name: Fail on network connections the command did not name
         run: |
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          scripts/no-unexpected-egress.sh
+          bash scripts/no-unexpected-egress.sh
 
   commons-corpus:
     name: Commons corpus round-trip
@@ -604,7 +604,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # The runner context is not available in job-level env, so set the path here.
       - name: Corpus directory
@@ -648,7 +648,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # The runner context is not available in job-level env, so set the path here.
       - name: Corpus directory
@@ -692,7 +692,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2.9.2
 
       - name: Install pinned ExifTool
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       # The runner context is not available in job-level env, so set the path here.
       - name: Corpus directory
@@ -753,7 +753,7 @@ jobs:
 
       - name: Install pinned ExifTool
         shell: bash
-        run: scripts/install-exiftool.sh
+        run: bash scripts/install-exiftool.sh
 
       - name: Install strace
         if: runner.os == 'Linux'
@@ -764,7 +764,7 @@ jobs:
       - name: Prove scan, index, and search make no connections
         if: runner.os != 'Windows'
         shell: bash
-        run: scripts/zero-network.sh
+        run: bash scripts/zero-network.sh
 
       - name: Prove scan, index, and search make no connections
         if: runner.os == 'Windows'

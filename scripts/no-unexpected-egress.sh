@@ -36,7 +36,7 @@ if ! unshare --user --map-root-user --net true; then
   exit 1
 fi
 
-export PATH="$(scripts/install-exiftool.sh):$PATH"
+export PATH="$(bash scripts/install-exiftool.sh):$PATH"
 cargo build --locked -p albumen -p albumen-mcp -p albumen-receive
 
 work="$(mktemp -d)"
