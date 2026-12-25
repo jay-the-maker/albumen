@@ -2,7 +2,7 @@
 
 User friction is minimal. The target is a handful of steps from install to a first backup: five steps or fewer, one user action each.
 
-Sane defaults, no account, and no nags are hard rules. The pull request template asks for them. `scripts/check-philosophy-ack.py` fails the pull request unless those boxes are checked.
+Sane defaults, no account, and no nags are hard rules. The pull request template asks for them.
 
 ## Steps today
 
