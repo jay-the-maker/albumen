@@ -51,6 +51,18 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 echo "== simulator UITest: Devices & Roles online, offline, online again"
 if bash scripts/check-roles-uitest.sh; then pass "roles UITest"; else fail "roles UITest"; fi
 
+echo "== R1/R3: phone-only items with automatic backup on drain, or show why not"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhonePolishTests); then pass "phone backup drains or shows an error"; else fail "phone backup drains or shows an error"; fi
+
+echo "== R9: phone copy names the library computer, never your Mac"
+if python3 scripts/check-host-copy.py; then pass "R9 host copy"; else fail "R9 host copy"; fi
+
+echo "== R1: a photo backed up moments ago stays visible in Events, Photos and the day grid"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testAPhotoBackedUpMomentsAgoStaysVisibleUntilTheMacListsIt); then pass "backed-up photo stays visible"; else fail "backed-up photo stays visible"; fi
+
+echo "== R1: a phone backup is filed by capture day: override, EXIF/QuickTime, device capture time, folder hint"
+if cargo test -p albumen-ingest --locked --target-dir "$RUNS/wt-cargo" --lib archive_receive && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhoneCaptureTimeTests); then pass "capture-date filing"; else fail "capture-date filing"; fi
+
 echo "== leftover processes started by this run"
 AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
 LEAKED="$(comm -13 <(printf '%s\n' "$BASELINE_PROCS") <(printf '%s\n' "$AFTER_PROCS") | sed '/^$/d')"

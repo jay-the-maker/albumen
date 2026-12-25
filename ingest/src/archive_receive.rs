@@ -231,6 +231,483 @@ fn hex_of(bytes: &[u8]) -> String {
     out
 }
 
+/// Folder for an archive copy whose capture day cannot be resolved.
+///
+/// The archive on disk and the receipts already use this name, so it stays.
+pub const UNDATED_FOLDER: &str = "undated";
+
+/// Dates a person, a file, a device, or a folder offers for one archive copy.
+///
+/// Each value is a civil date or date-time whose first ten characters are
+/// YYYY-MM-DD. An empty or malformed value is skipped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureHints<'a> {
+    /// A date the person set for this photo.
+    pub user_override: Option<&'a str>,
+    /// The capture time recorded inside the file: EXIF, or QuickTime.
+    pub embedded: Option<&'a str>,
+    /// The capture time the sending device recorded, such as a phone's
+    /// photo library creation date, with its UTC offset.
+    pub device_supplied: Option<&'a str>,
+    /// A date suggested by the folder the file came from.
+    pub folder_hint: Option<&'a str>,
+}
+
+/// Capture day by precedence: user override, then EXIF/QuickTime, then the
+/// device-supplied capture time, then the folder hint.
+pub fn resolve_capture_day(hints: &CaptureHints<'_>) -> Option<String> {
+    [
+        hints.user_override,
+        hints.embedded,
+        hints.device_supplied,
+        hints.folder_hint,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(civil_day)
+}
+
+fn civil_day(text: &str) -> Option<String> {
+    let text = text.trim();
+    let day = text.get(..10)?;
+    let bytes = day.as_bytes();
+    let digits = |range: std::ops::Range<usize>| bytes[range].iter().all(u8::is_ascii_digit);
+    if !(digits(0..4) && bytes[4] == b'-' && digits(5..7) && bytes[7] == b'-' && digits(8..10)) {
+        return None;
+    }
+    if let Some(next) = text.as_bytes().get(10) {
+        if !matches!(next, b'T' | b' ') {
+            return None;
+        }
+    }
+    let year: i32 = day[0..4].parse().ok()?;
+    let month: u32 = day[5..7].parse().ok()?;
+    let date: u32 = day[8..10].parse().ok()?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if year < 1900 || date < 1 || date > days {
+        return None;
+    }
+    Some(day.to_string())
+}
+
+/// Archive path for one original: YYYY/YYYY-MM-DD/<name>, or undated/<name>.
+pub fn archive_relative(day: Option<&str>, filename: &str) -> String {
+    match day.and_then(civil_day) {
+        Some(day) => format!("{}/{day}/{filename}", &day[..4]),
+        None => format!("{UNDATED_FOLDER}/{filename}"),
+    }
+}
+
+/// Place a staged original by its capture day, resolved from the hints.
+///
+/// The copy is written only through the dest module and checked by SHA-256.
+pub fn place_staged_by_capture(
+    staged: &StagedUpload,
+    archive: &Path,
+    filename: &str,
+    hints: &CaptureHints<'_>,
+) -> Result<PlacedOriginal, PlaceError> {
+    let relative = archive_relative(resolve_capture_day(hints).as_deref(), filename);
+    place_staged(staged, archive, &relative)
+}
+
+/// The capture time recorded inside a staged original, as YYYY-MM-DDTHH:MM:SS.
+///
+/// Reads EXIF DateTimeOriginal, then DateTimeDigitized, then DateTime, from
+/// JPEG and PNG, and for QuickTime movies the creationdate key with its
+/// offset, then the movie header. A movie header time is UTC: it is moved to
+/// the offset in the device-supplied time when the device sent one, and
+/// otherwise gives no day. The file is only read.
+pub fn embedded_capture_time(path: &Path, device_supplied: Option<&str>) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 12];
+    file.read_exact(&mut head).ok()?;
+    if head.starts_with(&[0xFF, 0xD8]) {
+        let bytes = std::fs::read(path).ok()?;
+        return jpeg_exif_time(&bytes);
+    }
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return png_exif_time(&mut file);
+    }
+    if &head[4..8] == b"ftyp" {
+        return quicktime_capture_time(&mut file, device_supplied);
+    }
+    None
+}
+
+fn jpeg_exif_time(bytes: &[u8]) -> Option<String> {
+    let mut index = 2;
+    while index + 4 <= bytes.len() {
+        if bytes[index] != 0xFF {
+            return None;
+        }
+        while index < bytes.len() && bytes[index] == 0xFF {
+            index += 1;
+        }
+        let marker = *bytes.get(index)?;
+        index += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            return None;
+        }
+        if marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([
+            *bytes.get(index)?,
+            *bytes.get(index + 1)?,
+        ]));
+        if len < 2 {
+            return None;
+        }
+        let payload = bytes.get(index + 2..index + len)?;
+        if marker == 0xE1 && payload.starts_with(b"Exif\0\0") {
+            return tiff_capture_time(&payload[6..]);
+        }
+        index += len;
+    }
+    None
+}
+
+fn png_exif_time(file: &mut File) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut at = 8u64;
+    loop {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header).ok()?;
+        let len = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        if &header[4..8] == b"eXIf" {
+            if len > 16 * 1024 * 1024 {
+                return None;
+            }
+            let mut tiff = vec![0u8; len as usize];
+            file.read_exact(&mut tiff).ok()?;
+            let tiff = tiff.strip_prefix(b"Exif\0\0").unwrap_or(&tiff);
+            return tiff_capture_time(tiff);
+        }
+        if &header[4..8] == b"IEND" {
+            return None;
+        }
+        at = at.checked_add(12)?.checked_add(len)?;
+    }
+}
+
+fn tiff_capture_time(tiff: &[u8]) -> Option<String> {
+    let little = match tiff.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if tiff_u16(tiff, 2, little)? != 42 {
+        return None;
+    }
+    let ifd0 = tiff_u32(tiff, 4, little)? as usize;
+    let mut original = None;
+    let mut digitized = None;
+    let mut datetime = None;
+    let mut exif_ptr = None;
+    for (tag, kind, count, field) in tiff_entries(tiff, ifd0, little) {
+        match tag {
+            0x8769 => exif_ptr = tiff_u32(tiff, field, little).map(|value| value as usize),
+            0x0132 if kind == 2 => datetime = tiff_ascii(tiff, field, count, little),
+            _ => {}
+        }
+    }
+    if let Some(ptr) = exif_ptr {
+        for (tag, kind, count, field) in tiff_entries(tiff, ptr, little) {
+            if kind != 2 {
+                continue;
+            }
+            match tag {
+                0x9003 => original = tiff_ascii(tiff, field, count, little),
+                0x9004 => digitized = tiff_ascii(tiff, field, count, little),
+                _ => {}
+            }
+        }
+    }
+    original
+        .or(digitized)
+        .or(datetime)
+        .and_then(|text| exif_civil(&text))
+}
+
+fn tiff_entries(tiff: &[u8], ifd: usize, little: bool) -> Vec<(u16, u16, usize, usize)> {
+    let Some(count) = tiff_u16(tiff, ifd, little) else {
+        return Vec::new();
+    };
+    (0..usize::from(count))
+        .filter_map(|index| {
+            let entry = ifd.checked_add(2 + index * 12)?;
+            Some((
+                tiff_u16(tiff, entry, little)?,
+                tiff_u16(tiff, entry + 2, little)?,
+                tiff_u32(tiff, entry + 4, little)? as usize,
+                entry + 8,
+            ))
+        })
+        .collect()
+}
+
+fn tiff_u16(bytes: &[u8], at: usize, little: bool) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
+    Some(if little {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    })
+}
+
+fn tiff_u32(bytes: &[u8], at: usize, little: bool) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+    Some(if little {
+        u32::from_le_bytes(raw)
+    } else {
+        u32::from_be_bytes(raw)
+    })
+}
+
+fn tiff_ascii(tiff: &[u8], field: usize, count: usize, little: bool) -> Option<String> {
+    if count == 0 || count > 64 {
+        return None;
+    }
+    let bytes = if count <= 4 {
+        tiff.get(field..field + count)?
+    } else {
+        let offset = tiff_u32(tiff, field, little)? as usize;
+        tiff.get(offset..offset.checked_add(count)?)?
+    };
+    Some(
+        String::from_utf8_lossy(bytes)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string(),
+    )
+}
+
+/// YYYY:MM:DD HH:MM:SS to YYYY-MM-DDTHH:MM:SS.
+fn exif_civil(text: &str) -> Option<String> {
+    let text = text.get(..19)?;
+    let bytes = text.as_bytes();
+    if bytes[4] != b':' || bytes[7] != b':' || !matches!(bytes[10], b' ' | b'T') {
+        return None;
+    }
+    let iso = format!(
+        "{}-{}-{}T{}",
+        &text[0..4],
+        &text[5..7],
+        &text[8..10],
+        &text[11..19]
+    );
+    civil_day(&iso)?;
+    Some(iso)
+}
+
+struct QtBox {
+    kind: [u8; 4],
+    body: u64,
+    end: u64,
+}
+
+fn qt_boxes(file: &mut File, start: u64, end: u64) -> Vec<QtBox> {
+    use std::io::{Seek, SeekFrom};
+    let mut out = Vec::new();
+    let mut at = start;
+    while at + 8 <= end && out.len() < 4096 {
+        if file.seek(SeekFrom::Start(at)).is_err() {
+            break;
+        }
+        let mut header = [0u8; 8];
+        if file.read_exact(&mut header).is_err() {
+            break;
+        }
+        let mut size = u64::from(u32::from_be_bytes([
+            header[0], header[1], header[2], header[3],
+        ]));
+        let mut body = at + 8;
+        if size == 1 {
+            let mut large = [0u8; 8];
+            if file.read_exact(&mut large).is_err() {
+                break;
+            }
+            size = u64::from_be_bytes(large);
+            body = at + 16;
+        } else if size == 0 {
+            size = end - at;
+        }
+        if size < body - at || at + size > end {
+            break;
+        }
+        out.push(QtBox {
+            kind: [header[4], header[5], header[6], header[7]],
+            body,
+            end: at + size,
+        });
+        at += size;
+    }
+    out
+}
+
+fn qt_read(file: &mut File, start: u64, len: u64, cap: u64) -> Option<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    if len > cap {
+        return None;
+    }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = vec![0u8; len as usize];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn quicktime_capture_time(file: &mut File, device_supplied: Option<&str>) -> Option<String> {
+    let file_end = file.metadata().ok()?.len();
+    let moov = qt_boxes(file, 0, file_end)
+        .into_iter()
+        .find(|item| &item.kind == b"moov")?;
+    let children = qt_boxes(file, moov.body, moov.end);
+    // The Apple creation date carries the local offset, so its civil day is
+    // the day the person saw.
+    for meta in children.iter().filter(|item| &item.kind == b"meta") {
+        if let Some(text) = qt_meta_creation_date(file, meta) {
+            if let Some(day) = iso_civil_with_offset(&text) {
+                return Some(day);
+            }
+        }
+    }
+    let mvhd = children.iter().find(|item| &item.kind == b"mvhd")?;
+    let body = qt_read(file, mvhd.body, mvhd.end - mvhd.body, 256)?;
+    let seconds = match body.first()? {
+        0 => u64::from(u32::from_be_bytes(body.get(4..8)?.try_into().ok()?)),
+        1 => u64::from_be_bytes(body.get(4..12)?.try_into().ok()?),
+        _ => return None,
+    };
+    // QuickTime movie header times count from 1904-01-01 in UTC, and 0 means unset.
+    if seconds == 0 {
+        return None;
+    }
+    let unix = i64::try_from(seconds).ok()?.checked_sub(2_082_844_800)?;
+    let offset = device_supplied.and_then(offset_seconds)?;
+    let (year, month, day, hour, minute, second) = civil_from_unix(unix.checked_add(offset)?);
+    let iso = format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}");
+    civil_day(&iso)?;
+    Some(iso)
+}
+
+fn qt_meta_creation_date(file: &mut File, meta: &QtBox) -> Option<String> {
+    // A QuickTime meta box has no version and flags; an ISO one has them.
+    for skip in [0u64, 4] {
+        let children = qt_boxes(file, meta.body + skip, meta.end);
+        let Some(keys) = children.iter().find(|item| &item.kind == b"keys") else {
+            continue;
+        };
+        let Some(ilst) = children.iter().find(|item| &item.kind == b"ilst") else {
+            continue;
+        };
+        let keys_body = qt_read(file, keys.body, keys.end - keys.body, 1024 * 1024)?;
+        let count = u32::from_be_bytes(keys_body.get(4..8)?.try_into().ok()?);
+        let mut want = None;
+        let mut at = 8usize;
+        for index in 1..=count {
+            let size = u32::from_be_bytes(keys_body.get(at..at + 4)?.try_into().ok()?) as usize;
+            if size < 8 {
+                return None;
+            }
+            if keys_body.get(at + 8..at + size)? == b"com.apple.quicktime.creationdate" {
+                want = Some(index);
+                break;
+            }
+            at += size;
+        }
+        let want = want?;
+        for item in qt_boxes(file, ilst.body, ilst.end) {
+            if u32::from_be_bytes(item.kind) != want {
+                continue;
+            }
+            let data = qt_boxes(file, item.body, item.end)
+                .into_iter()
+                .find(|part| &part.kind == b"data")?;
+            if data.end < data.body + 8 {
+                return None;
+            }
+            let bytes = qt_read(file, data.body + 8, data.end - data.body - 8, 64)?;
+            return String::from_utf8(bytes).ok();
+        }
+        return None;
+    }
+    None
+}
+
+/// Civil date-time of an ISO 8601 value that carries its own offset.
+fn iso_civil_with_offset(text: &str) -> Option<String> {
+    let text = text.trim();
+    offset_seconds(text)?;
+    let civil = text.get(..19)?.replacen(' ', "T", 1);
+    civil_day(&civil)?;
+    Some(civil)
+}
+
+/// Seconds east of UTC from the offset at the end of an ISO 8601 value.
+fn offset_seconds(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.len() < 20 {
+        return None;
+    }
+    if text.ends_with('Z') || text.ends_with('z') {
+        return Some(0);
+    }
+    let tail = &text[19..];
+    let sign_at = tail.rfind(['+', '-'])?;
+    let sign = if tail.as_bytes()[sign_at] == b'-' {
+        -1
+    } else {
+        1
+    };
+    let digits: String = tail[sign_at + 1..]
+        .chars()
+        .filter(|ch| *ch != ':')
+        .collect();
+    if digits.len() != 4 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i64 = digits[..2].parse().ok()?;
+    let minutes: i64 = digits[2..].parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (
+        year,
+        m,
+        d,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +756,267 @@ mod tests {
                 .and_then(|item| item.file_name().into_string().ok())
                 .is_some_and(|name| name.contains("partial"))
         }));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    fn scratch(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "albumen-capture-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("archive")).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        root
+    }
+
+    fn place(root: &Path, name: &str, bytes: &[u8], hints: &CaptureHints<'_>) -> String {
+        let sha = hex_of(&crate::checksum::sha256_slice(bytes));
+        let staged = stage_upload(bytes, &root.join("home").join("incoming"), &sha).unwrap();
+        let placed = place_staged_by_capture(&staged, &root.join("archive"), name, hints).unwrap();
+        assert_eq!(placed.sha256, sha);
+        assert_eq!(
+            sha256_hex(&root.join("archive").join(&placed.relative)).unwrap(),
+            sha,
+            "the archive copy is fingerprint-verified"
+        );
+        placed.relative
+    }
+
+    /// Little-endian TIFF with DateTimeOriginal in the EXIF IFD.
+    fn tiff_with_original(stamp: &str) -> Vec<u8> {
+        let mut text = stamp.as_bytes().to_vec();
+        text.push(0);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        // IFD0 at 8: one entry pointing at the EXIF IFD at 26.
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x8769u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&26u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        // EXIF IFD at 26: DateTimeOriginal stored at 44.
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x9003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&44u32.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(tiff.len(), 44);
+        tiff.extend_from_slice(&text);
+        tiff
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out
+    }
+
+    fn png_with_exif(stamp: Option<&str>) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend(png_chunk(b"IHDR", &[0; 13]));
+        if let Some(stamp) = stamp {
+            png.extend(png_chunk(b"eXIf", &tiff_with_original(stamp)));
+        }
+        png.extend(png_chunk(b"IDAT", &[0; 4]));
+        png.extend(png_chunk(b"IEND", &[]));
+        png
+    }
+
+    fn qt_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// A QuickTime movie with an optional Apple creationdate key and a movie header time.
+    fn mov_with(creation_date: Option<&str>, mvhd_unix: Option<i64>) -> Vec<u8> {
+        let mut moov = Vec::new();
+        if let Some(seconds) = mvhd_unix {
+            let mut mvhd = vec![0u8; 4];
+            mvhd.extend_from_slice(&((seconds + 2_082_844_800) as u32).to_be_bytes());
+            mvhd.extend_from_slice(&[0; 16]);
+            moov.extend(qt_box(b"mvhd", &mvhd));
+        }
+        if let Some(date) = creation_date {
+            let mut keys = vec![0, 0, 0, 0];
+            keys.extend_from_slice(&1u32.to_be_bytes());
+            let key = b"com.apple.quicktime.creationdate";
+            keys.extend_from_slice(&((key.len() + 8) as u32).to_be_bytes());
+            keys.extend_from_slice(b"mdta");
+            keys.extend_from_slice(key);
+            let mut data = vec![0, 0, 0, 1, 0, 0, 0, 0];
+            data.extend_from_slice(date.as_bytes());
+            let item_body = qt_box(b"data", &data);
+            let mut item = ((item_body.len() + 8) as u32).to_be_bytes().to_vec();
+            item.extend_from_slice(&1u32.to_be_bytes());
+            item.extend_from_slice(&item_body);
+            let mut meta = qt_box(b"keys", &keys);
+            meta.extend(qt_box(b"ilst", &item));
+            moov.extend(qt_box(b"meta", &meta));
+        }
+        let mut file = qt_box(b"ftyp", b"qt  \0\0\0\0");
+        file.extend(qt_box(b"mdat", &[0; 32]));
+        file.extend(qt_box(b"moov", &moov));
+        file
+    }
+
+    #[test]
+    fn dest_placement_uses_the_device_supplied_capture_time() {
+        let root = scratch("hint");
+        let hints = CaptureHints {
+            device_supplied: Some("2026-12-24T20:45:10-08:00"),
+            ..CaptureHints::default()
+        };
+        let relative = place(&root, "IMG_0001.PNG", b"synthetic-screenshot", &hints);
+        assert_eq!(relative, "2026/2026-12-24/IMG_0001.PNG");
+        assert!(root.join("archive/2026/2026-12-24/IMG_0001.PNG").is_file());
+        let none = place(
+            &root,
+            "IMG_0002.PNG",
+            b"no-date-anywhere",
+            &CaptureHints::default(),
+        );
+        assert_eq!(none, "undated/IMG_0002.PNG");
+        let bad = CaptureHints {
+            device_supplied: Some("2026-02-30T10:00:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0003.PNG", b"bad-date", &bad),
+            "undated/IMG_0003.PNG"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn capture_day_precedence_is_override_then_embedded_then_device_then_folder() {
+        let all = CaptureHints {
+            user_override: Some("2020-01-02"),
+            embedded: Some("2021-02-03T04:05:06"),
+            device_supplied: Some("2022-03-04T05:06:07-08:00"),
+            folder_hint: Some("2023-04-05"),
+        };
+        assert_eq!(resolve_capture_day(&all).as_deref(), Some("2020-01-02"));
+        let no_override = CaptureHints {
+            user_override: None,
+            ..all
+        };
+        assert_eq!(
+            resolve_capture_day(&no_override).as_deref(),
+            Some("2021-02-03")
+        );
+        let device = CaptureHints {
+            embedded: Some("not a date"),
+            ..no_override
+        };
+        assert_eq!(resolve_capture_day(&device).as_deref(), Some("2022-03-04"));
+        let folder = CaptureHints {
+            device_supplied: None,
+            ..device
+        };
+        assert_eq!(resolve_capture_day(&folder).as_deref(), Some("2023-04-05"));
+        assert_eq!(
+            archive_relative(Some("2023-04-05"), "a.jpg"),
+            "2023/2023-04-05/a.jpg"
+        );
+        assert_eq!(UNDATED_FOLDER, "undated");
+    }
+
+    #[test]
+    fn embedded_exif_and_quicktime_dates_are_read_and_win_over_the_device_time() {
+        let root = scratch("embedded");
+        let png = png_with_exif(Some("2026:12:25 08:25:29"));
+        let png_path = root.join("shot.png");
+        std::fs::write(&png_path, &png).unwrap();
+        assert_eq!(
+            embedded_capture_time(&png_path, None).as_deref(),
+            Some("2026-12-25T08:25:29")
+        );
+        let device = "2026-12-20T01:02:03-08:00";
+        let embedded = embedded_capture_time(&png_path, Some(device));
+        let hints = CaptureHints {
+            embedded: embedded.as_deref(),
+            device_supplied: Some(device),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "shot.png", &png, &hints),
+            "2026/2026-12-25/shot.png"
+        );
+
+        let bare = png_with_exif(None);
+        let bare_path = root.join("bare.png");
+        std::fs::write(&bare_path, &bare).unwrap();
+        assert_eq!(embedded_capture_time(&bare_path, Some(device)), None);
+        let hints = CaptureHints {
+            device_supplied: Some(device),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "bare.png", &bare, &hints),
+            "2026/2026-12-20/bare.png"
+        );
+
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let tiff = tiff_with_original("2019:07:04 18:30:00");
+        jpeg.extend_from_slice(&((tiff.len() + 8) as u16).to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        let jpeg_path = root.join("photo.jpg");
+        std::fs::write(&jpeg_path, &jpeg).unwrap();
+        assert_eq!(
+            embedded_capture_time(&jpeg_path, None).as_deref(),
+            Some("2019-07-04T18:30:00")
+        );
+
+        let mov = mov_with(Some("2026-02-28T16:43:55-0500"), Some(1_772_318_636));
+        let mov_path = root.join("clip.mov");
+        std::fs::write(&mov_path, &mov).unwrap();
+        assert_eq!(
+            embedded_capture_time(&mov_path, None).as_deref(),
+            Some("2026-02-28T16:43:55")
+        );
+
+        // 2026-12-25 03:50 UTC is still 2026-12-24 in UTC-8.
+        let utc_evening = 1_798_170_600;
+        let plain = mov_with(None, Some(utc_evening));
+        let plain_path = root.join("plain.mov");
+        std::fs::write(&plain_path, &plain).unwrap();
+        assert_eq!(
+            embedded_capture_time(&plain_path, Some("2026-12-24T19:50:00-08:00")).as_deref(),
+            Some("2026-12-24T19:50:00")
+        );
+        assert_eq!(embedded_capture_time(&plain_path, None), None);
+        let hints = CaptureHints {
+            device_supplied: Some("2026-12-24T19:50:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            embedded_capture_time(&plain_path, hints.device_supplied),
+            Some("2026-12-24T19:50:00".to_string())
+        );
+        let embedded = embedded_capture_time(&plain_path, None);
+        let hints = CaptureHints {
+            embedded: embedded.as_deref(),
+            device_supplied: hints.device_supplied,
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "plain.mov", &plain, &hints),
+            "2026/2026-12-24/plain.mov"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -126,7 +126,8 @@ final class BackupStatusTests: XCTestCase {
         let archived = phone("2026-12-08", "p1")
         let onlyPhone = phone("2026-12-09", "p2")
         let statuses: [String: BackupStatus] = [archived.id: .backedUp, onlyPhone.id: .onlyOnPhone]
-        let shown = CatalogMerge.phoneCopiesNotInArchive([archived, onlyPhone], statuses: statuses)
+        // The Mac's library index holds the archived copy, so the Mac copy stands in for it.
+        let shown = CatalogMerge.phoneCopiesNotInArchive([archived, onlyPhone], statuses: statuses, shownByMac: [archived.id])
         XCTAssertEqual(shown.map(\.id), [onlyPhone.id])
         let merged = CatalogMerge.adding(shown, to: base, detail: .full)
         XCTAssertEqual(merged.photos.count, 2)

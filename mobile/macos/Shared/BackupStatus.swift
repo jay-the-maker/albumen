@@ -32,7 +32,7 @@ enum BackupStatus: String, Equatable, Sendable, CaseIterable {
         switch self {
         case .backedUp: return "The original is in your archive and its fingerprint matches."
         case .onlyOnPhone: return "Not backed up yet."
-        case .onMacOnly: return "This iPhone shows a preview. The original is on your Mac."
+        case .onMacOnly: return "This iPhone shows a preview. The original is on \(ConnectionCopy.host(LibraryHostName.paired()))."
         case .checking: return "Albumen is checking this against your archive."
         case .iCloudOnly: return "Photos keeps the original in iCloud."
         }
@@ -85,6 +85,9 @@ struct BackupLedgerKnowledge: Equatable, Sendable {
     /// fingerprint is "not backed up" only when this was true.
     var indexComplete = false
     var checkedAtMs: Int64 = 0
+    /// Fingerprints the Mac's library index holds, even when the upload ledger
+    /// also holds them. Only these are in the Mac's library view.
+    var inLibraryIndex: Set<String> = []
 
     /// Record one answer from the Mac.
     ///
@@ -123,6 +126,18 @@ struct BackupLedgerKnowledge: Equatable, Sendable {
         }
         indexComplete = complete
         checkedAtMs = ms
+    }
+
+    /// Record which asked fingerprints the Mac's library index holds.
+    mutating func recordLibraryIndex(asked: [String], indexed: Set<String>) {
+        for sha in asked {
+            let key = sha.lowercased()
+            if indexed.contains(key) {
+                inLibraryIndex.insert(key)
+            } else {
+                inLibraryIndex.remove(key)
+            }
+        }
     }
 }
 
@@ -372,6 +387,7 @@ enum PhoneBackupStore {
             "checked_at_ms": ledger.checkedAtMs,
             "present": ledger.present.sorted(),
             "index_present": ledger.indexPresent.sorted(),
+            "in_library_index": ledger.inLibraryIndex.sorted(),
             "absent": ledger.absent.sorted(),
             "index_complete": ledger.indexComplete,
         ]
@@ -385,7 +401,7 @@ enum PhoneBackupStore {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return BackupLedgerKnowledge() }
         let complete = object["index_complete"] as? Bool ?? false
-        return BackupLedgerKnowledge(
+        var loaded = BackupLedgerKnowledge(
             present: Set((object["present"] as? [String]) ?? []),
             indexPresent: Set((object["index_present"] as? [String]) ?? []),
             // An answer given before the library index was complete cannot say "not backed up".
@@ -393,15 +409,42 @@ enum PhoneBackupStore {
             indexComplete: complete,
             checkedAtMs: (object["checked_at_ms"] as? NSNumber)?.int64Value ?? 0
         )
+        let storedIndex = (object["in_library_index"] as? [String]) ?? (object["index_present"] as? [String]) ?? []
+        loaded.inLibraryIndex = Set(storedIndex)
+        return loaded
     }
 }
 
 /// Puts this iPhone's own photos into the Mac's library view, day by day.
 enum CatalogMerge {
-    /// Phone copies whose fingerprint is already in the archive are left out of the combined view.
+    /// Phone copies the Mac's library view already shows are left out of the combined view.
+    /// A copy the upload ledger holds but the Mac has not indexed yet stays, so a photo
+    /// just backed up does not disappear until the Mac lists it.
     /// The phone list itself is not changed, so Source still sees every photo on this iPhone.
-    static func phoneCopiesNotInArchive(_ phone: [LibraryPhoto], statuses: [String: BackupStatus]) -> [LibraryPhoto] {
-        phone.filter { (statuses[$0.id] ?? .checking) != .backedUp }
+    static func phoneCopiesNotInArchive(
+        _ phone: [LibraryPhoto],
+        statuses: [String: BackupStatus],
+        shownByMac: Set<String>? = nil
+    ) -> [LibraryPhoto] {
+        if let shownByMac {
+            return phone.filter { !shownByMac.contains($0.id) }
+        }
+        // Not known yet which copies the Mac shows: keep every phone copy, so none disappears.
+        return phone
+    }
+
+    /// Phone photo ids whose fingerprint the Mac's library index holds.
+    static func shownByMac(
+        ids: [String],
+        fingerprints: [String: PhoneFingerprint],
+        ledger: BackupLedgerKnowledge
+    ) -> Set<String> {
+        var out = Set<String>()
+        for id in ids {
+            guard let sha = fingerprints[id]?.sha256?.lowercased() else { continue }
+            if ledger.inLibraryIndex.contains(sha) { out.insert(id) }
+        }
+        return out
     }
 
     static func adding(_ phone: [LibraryPhoto], to base: LibraryCatalogSnapshot, detail: LibraryDetail) -> LibraryCatalogSnapshot {
@@ -486,6 +529,15 @@ enum PhoneAccess: Equatable, Sendable {
 @MainActor
 final class BackupBoard: ObservableObject {
     @Published private(set) var statuses: [String: BackupStatus] = [:]
+    /// The phone backup's own record: automatic setting, a problem that stops it, and each photo's state.
+    @Published private(set) var phoneBackup = PhoneBackupRecord()
+
+    func setPhoneBackup(_ record: PhoneBackupRecord) {
+        if record != phoneBackup {
+            phoneBackup = record
+            revision += 1
+        }
+    }
     @Published private(set) var counts = BackupCounts()
     @Published private(set) var note = ""
     @Published private(set) var access: PhoneAccess = .unavailable

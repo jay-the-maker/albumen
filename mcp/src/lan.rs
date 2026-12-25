@@ -2724,9 +2724,17 @@ fn receive_original(
             return fail(500, "the original could not be saved")
         }
     };
-    let day = crate::import::capture_day(&staged.path);
-    let relative = archive_relative(day.as_deref(), &filename);
-    match albumen_ingest::place_staged(&staged, &archive, &relative) {
+    // Capture day: a date the person set, then EXIF/QuickTime in the file,
+    // then the capture time the device sent, then a folder hint.
+    let device_supplied = header_value(&preface.headers, "x-albumen-capture-time");
+    let embedded = albumen_ingest::embedded_capture_time(&staged.path, device_supplied);
+    let hints = albumen_ingest::CaptureHints {
+        user_override: None,
+        embedded: embedded.as_deref(),
+        device_supplied,
+        folder_hint: None,
+    };
+    match albumen_ingest::place_staged_by_capture(&staged, &archive, &filename, &hints) {
         Ok(placed) => {
             remember_receipt(&state.home, &placed);
             let status = if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
@@ -2755,22 +2763,6 @@ fn receive_original(
         Err(albumen_ingest::PlaceError::BadName) => fail(400, "an original needs its filename"),
         Err(albumen_ingest::PlaceError::Io(_)) => fail(500, "the original could not be saved"),
     }
-}
-
-fn archive_relative(day: Option<&str>, filename: &str) -> String {
-    if let Some(day) = day {
-        let bytes = day.as_bytes();
-        if bytes.len() == 10
-            && bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && bytes
-                .iter()
-                .all(|byte| byte.is_ascii_digit() || *byte == b'-')
-        {
-            return format!("{}/{day}/{filename}", &day[..4]);
-        }
-    }
-    format!("undated/{filename}")
 }
 
 fn safe_original_name(name: &str) -> bool {

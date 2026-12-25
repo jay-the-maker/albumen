@@ -144,11 +144,11 @@ final class LanLibraryTests: XCTestCase {
     func testIndexingStatusReplacesAnEmptyLibraryWhileTheMacIsScanning() {
         XCTAssertEqual(
             MacLibraryStatus.text(libraryName: "Raid", photoCount: 0, scanning: true, seen: 0),
-            "Indexing on your Mac… (0 photos so far)"
+            "Indexing on \(ConnectionCopy.host(LibraryHostName.paired()))… (0 photos so far)"
         )
         XCTAssertEqual(
             MacLibraryStatus.text(libraryName: "Raid", photoCount: 12, scanning: true, seen: 40),
-            "Indexing on your Mac… (40 photos so far)"
+            "Indexing on \(ConnectionCopy.host(LibraryHostName.paired()))… (40 photos so far)"
         )
         XCTAssertEqual(
             MacLibraryStatus.text(libraryName: "Raid", photoCount: 0, scanning: false, seen: 0),
@@ -176,14 +176,14 @@ final class LanLibraryTests: XCTestCase {
     func testPairingFailuresNameTheStatusOrTheNetwork() {
         XCTAssertEqual(
             PairingFailureNote.message(statusCode: 401, networkDescription: nil),
-            "That pairing code already expired or was used. On your Mac, open Pair iPhone and scan the new code."
+            "That pairing code already expired or was used. On \(ConnectionCopy.host(LibraryHostName.paired())), open Pair iPhone and scan the new code."
         )
         XCTAssertEqual(
             PairingFailureNote.message(statusCode: 500, networkDescription: nil),
             "Albumen couldn't pair (HTTP 500). You can scan the code again."
         )
         let offline = PairingFailureNote.message(statusCode: nil, networkDescription: "The local network connection was denied.")
-        XCTAssertTrue(offline.contains("Couldn't reach your Mac"))
+        XCTAssertTrue(offline.contains("Couldn't reach \(ConnectionCopy.host(LibraryHostName.paired()))"))
         XCTAssertTrue(offline.contains("The local network connection was denied."))
     }
 }

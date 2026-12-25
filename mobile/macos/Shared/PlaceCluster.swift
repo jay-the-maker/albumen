@@ -266,13 +266,13 @@ struct PlacePage: Equatable, Sendable {
 }
 
 enum PlaceCopy {
-    static let macUnreachable = "Can't reach your Mac to show Places. Check that it is on and on the same network."
+    static let macUnreachable = "Can't reach \(ConnectionCopy.host(LibraryHostName.paired())) to show Places. Check that it is on and on the same network."
     static let none = "No photos with a location yet."
 }
 
 enum PeopleCopy {
-    static let macUnreachable = "Can't reach your Mac to show People. Check that it is on and on the same network."
-    static let photosUnreachable = "Can't reach your Mac to load this person's photos."
+    static let macUnreachable = "Can't reach \(ConnectionCopy.host(LibraryHostName.paired())) to show People. Check that it is on and on the same network."
+    static let photosUnreachable = "Can't reach \(ConnectionCopy.host(LibraryHostName.paired())) to load this person's photos."
 }
 
 extension GeoPoint {

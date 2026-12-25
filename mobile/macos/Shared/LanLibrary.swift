@@ -801,7 +801,7 @@ enum MacLibraryStatus {
     static func text(libraryName: String, photoCount: Int, scanning: Bool, seen: Int) -> String {
         if scanning {
             let count = max(photoCount, seen)
-            return "Indexing on your Mac… (\(count) photos so far)"
+            return "Indexing on \(ConnectionCopy.host(LibraryHostName.paired()))… (\(count) photos so far)"
         }
         if photoCount == 0 {
             return "No photos in this library yet."
@@ -820,11 +820,11 @@ enum PairingFailureNote {
     static func message(statusCode: Int?, networkDescription: String?) -> String {
         if let statusCode {
             if statusCode == 401 {
-                return "That pairing code already expired or was used. On your Mac, open Pair iPhone and scan the new code."
+                return "That pairing code already expired or was used. On \(ConnectionCopy.host(LibraryHostName.paired())), open Pair iPhone and scan the new code."
             }
             return "Albumen couldn't pair (HTTP \(statusCode)). You can scan the code again."
         }
-        let reach = "Couldn't reach your Mac — make sure you're on the same Wi-Fi and Albumen is open on your Mac"
+        let reach = "Couldn't reach \(ConnectionCopy.host(LibraryHostName.paired())) — make sure you're on the same Wi-Fi and Albumen is open on \(ConnectionCopy.host(LibraryHostName.paired()))"
         guard let networkDescription, !networkDescription.isEmpty else { return reach }
         return "\(reach). \(networkDescription)"
     }

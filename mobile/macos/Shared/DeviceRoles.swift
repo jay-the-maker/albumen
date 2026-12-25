@@ -344,6 +344,54 @@ enum DeviceCardText {
     }
 }
 
+extension DeviceCardText {
+    static func isHandheld(_ deviceType: String) -> Bool {
+        let type = deviceType.lowercased()
+        return type == "iphone" || type == "ipad"
+    }
+
+    /// What a Viewer row names. A phone or tablet browses the paired library, so it
+    /// says whose library in plain words instead of showing that computer's folder path.
+    static func viewerValue(library: String?, deviceType: String, hostName: String?) -> String {
+        if isHandheld(deviceType) {
+            let name = hostName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return name.isEmpty ? "Browses the paired library" : "Browses \(name) library"
+        }
+        if let library, !library.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return library }
+        return "Paired library"
+    }
+
+    /// The line under the archive directory. Once a directory is chosen it says so,
+    /// instead of saying the library stays read-only until one is chosen.
+    static func archiveHint(directory: String?, phoneArchive: Bool = false) -> String {
+        if phoneArchive {
+            return "Originals are saved in year and day folders, YYYY/YYYY-MM-DD, in Albumen's own folder on this device."
+        }
+        let folders = "Originals are saved in year and day folders, YYYY/YYYY-MM-DD."
+        if DirectoryChoice.normalize(directory ?? "") == nil {
+            return folders + " Your browsed library stays read-only until you choose an archive directory."
+        }
+        return folders + " Backups from your devices are saved in this archive directory."
+    }
+
+    /// The line under the Viewer row, matching whether this device keeps an archive.
+    static func viewerHint(deviceType: String, archiveDirectory: String?, viewerLibrary: String?, hostName: String?) -> String {
+        if isHandheld(deviceType) {
+            let name = hostName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let who = name.isEmpty ? "the paired library" : "\(name) library"
+            return "Browsing reads thumbnails and sidecars from \(who) and never changes it."
+        }
+        guard let archive = DirectoryChoice.normalize(archiveDirectory ?? "") else {
+            return "This library is read only."
+        }
+        let viewed = DirectoryChoice.normalize(viewerLibrary ?? "")
+        if viewed == nil || viewed == archive {
+            return "Browsing never changes this library. Backups from your devices are saved here."
+        }
+        return "Browsing never changes this library. Backups from your devices are saved in the archive directory."
+    }
+}
+
 enum DirectoryChoice {
     /// A folder path ready to store. Spaces stay. An empty choice stays unset.
     static func normalize(_ raw: String) -> String? {
@@ -588,7 +636,7 @@ enum PairedMacCache {
             object,
             id: id,
             fallbackType: "mac",
-            fallbackName: "Your Mac",
+            fallbackName: "Library computer",
             fallbackRoles: .macLibrary
         )
         profile.viewerLibrary = DeviceDirectory.text(object, "viewer_library") ?? profile.viewerLibrary
@@ -606,7 +654,7 @@ enum PairedMacCache {
         let name = libraryName.trimmingCharacters(in: .whitespacesAndNewlines)
         return DeviceProfile(
             id: hostID,
-            deviceName: name.isEmpty ? "Your Mac" : name,
+            deviceName: name.isEmpty ? "Library computer" : name,
             deviceType: "mac",
             roles: .macLibrary,
             archiveDirectory: nil,
