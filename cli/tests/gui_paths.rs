@@ -82,10 +82,7 @@ fn the_page_calls_paths_and_shows_a_refusal() {
         refused.contains(&format!("default: {}", home.display())),
         "{refused}"
     );
-    assert!(
-        refused.contains(&shown_path(&library)),
-        "{refused}"
-    );
+    assert!(refused.contains(&shown_path(&library)), "{refused}");
     assert!(refused.contains("The photo folder is unchanged."));
 
     let posted = post(
