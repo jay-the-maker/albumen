@@ -83,7 +83,8 @@ impl Embedder for ClipEmbedder {
 
     fn embed_image(&mut self, image: &RgbImage) -> Result<Vec<f32>, String> {
         let pixels = clip_pixels(image);
-        let array = Array4::from_shape_vec((1, 3, 224, 224), pixels).map_err(|err| err.to_string())?;
+        let array =
+            Array4::from_shape_vec((1, 3, 224, 224), pixels).map_err(|err| err.to_string())?;
         let outputs = self
             .vision
             .run(ort::inputs![self.vision_input.as_str() => TensorRef::from_array_view(&array).map_err(|err| err.to_string())?])
@@ -93,7 +94,8 @@ impl Embedder for ClipEmbedder {
 
     fn embed_text(&mut self, text: &str) -> Result<Vec<f32>, String> {
         let ids = clip_tok::clip_ids(&self.tokenizer, text);
-        let array = Array2::from_shape_vec((1, ids.len()), ids.to_vec()).map_err(|err| err.to_string())?;
+        let array =
+            Array2::from_shape_vec((1, ids.len()), ids.to_vec()).map_err(|err| err.to_string())?;
         let outputs = self
             .text
             .run(ort::inputs![self.text_input.as_str() => TensorRef::from_array_view(&array).map_err(|err| err.to_string())?])
@@ -118,19 +120,31 @@ fn open_session(
                     ])
                     .map_err(|err| err.to_string())
             })
-            .and_then(|builder| builder.commit_from_file(path).map_err(|err| err.to_string()));
+            .and_then(|builder| {
+                builder
+                    .commit_from_file(path)
+                    .map_err(|err| err.to_string())
+            });
         if let Ok(session) = accelerated {
             return Ok((session, "coreml"));
         }
     }
     let session = Session::builder(env)
         .map_err(|err| err.to_string())
-        .and_then(|builder| builder.commit_from_file(path).map_err(|err| err.to_string()))?;
+        .and_then(|builder| {
+            builder
+                .commit_from_file(path)
+                .map_err(|err| err.to_string())
+        })?;
     Ok((session, "cpu"))
 }
 
 fn input_name(session: &Session, preferred: &str) -> Result<String, String> {
-    if session.inputs().iter().any(|input| input.name() == preferred) {
+    if session
+        .inputs()
+        .iter()
+        .any(|input| input.name() == preferred)
+    {
         return Ok(preferred.to_string());
     }
     session
@@ -141,7 +155,11 @@ fn input_name(session: &Session, preferred: &str) -> Result<String, String> {
 }
 
 fn output_name(session: &Session, preferred: &str) -> String {
-    if session.outputs().iter().any(|output| output.name() == preferred) {
+    if session
+        .outputs()
+        .iter()
+        .any(|output| output.name() == preferred)
+    {
         return preferred.to_string();
     }
     session

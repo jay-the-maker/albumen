@@ -1213,14 +1213,22 @@ fn previews_pack(query: &str, state: &State) -> Out {
     let (body, cursor, done) = store.pack(after, limit);
     let status = store.status();
     let mut out = plain(200, "application/octet-stream", body);
-    out.extra.push(("X-Albumen-Cursor".to_string(), cursor.to_string()));
     out.extra
-        .push(("X-Albumen-Done".to_string(), if done { "1" } else { "0" }.to_string()));
-    out.extra.push(("X-Albumen-Last".to_string(), status.last_seq.to_string()));
-    out.extra.push(("X-Albumen-Built".to_string(), status.built.to_string()));
-    out.extra.push(("X-Albumen-Skipped".to_string(), status.skipped.to_string()));
-    out.extra.push(("X-Albumen-Target".to_string(), status.target.to_string()));
-    out.extra.push(("X-Albumen-Bytes".to_string(), status.bytes.to_string()));
+        .push(("X-Albumen-Cursor".to_string(), cursor.to_string()));
+    out.extra.push((
+        "X-Albumen-Done".to_string(),
+        if done { "1" } else { "0" }.to_string(),
+    ));
+    out.extra
+        .push(("X-Albumen-Last".to_string(), status.last_seq.to_string()));
+    out.extra
+        .push(("X-Albumen-Built".to_string(), status.built.to_string()));
+    out.extra
+        .push(("X-Albumen-Skipped".to_string(), status.skipped.to_string()));
+    out.extra
+        .push(("X-Albumen-Target".to_string(), status.target.to_string()));
+    out.extra
+        .push(("X-Albumen-Bytes".to_string(), status.bytes.to_string()));
     out
 }
 
@@ -1253,7 +1261,8 @@ fn previews_blob(query: &str, state: &State) -> Out {
         return fail(404, "no saved preview for that photo yet");
     };
     let mut out = plain(200, "image/jpeg", bytes);
-    out.extra.push(("ETag".to_string(), format!("\"{}\"", entry.hash)));
+    out.extra
+        .push(("ETag".to_string(), format!("\"{}\"", entry.hash)));
     out
 }
 
@@ -1265,9 +1274,15 @@ fn previews_geo(headers: &[(String, String)], state: &State) -> Out {
         if point.path.contains(['\t', '\n']) {
             continue;
         }
-        body.push_str(&format!("{:.6}\t{:.6}\t{}\n", point.latitude, point.longitude, point.path));
+        body.push_str(&format!(
+            "{:.6}\t{:.6}\t{}\n",
+            point.latitude, point.longitude, point.path
+        ));
     }
-    let etag = format!("\"{}\"", crate::grid_previews::content_hash(body.as_bytes()));
+    let etag = format!(
+        "\"{}\"",
+        crate::grid_previews::content_hash(body.as_bytes())
+    );
     if header_value(headers, "if-none-match") == Some(etag.as_str()) {
         let mut out = plain(304, "text/tab-separated-values", Vec::new());
         out.extra.push(("ETag".to_string(), etag));
@@ -2195,7 +2210,8 @@ fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> V
             favorite,
             flagged,
         };
-        if !crate::organize::eval_smart_with(std::slice::from_ref(&item), album, &semantic).is_empty()
+        if !crate::organize::eval_smart_with(std::slice::from_ref(&item), album, &semantic)
+            .is_empty()
         {
             matches.push(photo.to_string());
         }
@@ -2470,8 +2486,7 @@ fn places_clusters(query: &str, state: &State) -> Out {
     let Ok(pairs) = parse_query(query) else {
         return fail(400, "that places request is not valid");
     };
-    let columns =
-        query_usize(&pairs, "columns").unwrap_or(crate::places_view::DEFAULT_COLUMNS);
+    let columns = query_usize(&pairs, "columns").unwrap_or(crate::places_view::DEFAULT_COLUMNS);
     let points = place_points(state);
     json_out(
         200,
@@ -2901,7 +2916,8 @@ fn bump_role_version(home: &Path, id: &str) -> Result<u64, String> {
     let mut versions = load_role_versions(home);
     let next = versions.get(id).and_then(Value::as_u64).unwrap_or(0) + 1;
     versions.insert(id.to_string(), json!(next));
-    let bytes = serde_json::to_vec_pretty(&Value::Object(versions)).map_err(|err| err.to_string())?;
+    let bytes =
+        serde_json::to_vec_pretty(&Value::Object(versions)).map_err(|err| err.to_string())?;
     write_private(&home.join(ROLE_VERSIONS_FILE), &bytes)?;
     Ok(next)
 }

@@ -350,11 +350,14 @@ impl Store {
             let Ok(mut stmt) = conn.prepare("SELECT path, hash FROM grid") else {
                 return 0;
             };
-            let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            else {
+            let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) else {
                 return 0;
             };
-            rows.flatten().filter(|(path, _)| !live.contains(path)).collect()
+            rows.flatten()
+                .filter(|(path, _)| !live.contains(path))
+                .collect()
         };
         for (path, hash) in &stale {
             let still_used = {
@@ -467,13 +470,15 @@ fn extension(path: &str) -> String {
         .unwrap_or_default()
 }
 
-
 /// Hard limit for one external thumbnail tool. A stuck qlmanage, sips, or ffmpeg is killed.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn run_with_timeout(command: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     use std::process::Stdio;
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -527,7 +532,12 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 
 /// Makes a preview with a tool the computer already has. The original is only
 /// read. Returns None when this computer has no way to decode it.
-fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Option<Result<(Vec<u8>, u32, u32), String>> {
+fn render_external(
+    file: &Path,
+    relative: &str,
+    scratch: &Path,
+    id: u64,
+) -> Option<Result<(Vec<u8>, u32, u32), String>> {
     let ext = extension(relative);
     let out = scratch.join(format!("{id}.jpg"));
     let edge = (GRID_SHORT_EDGE * 2).to_string();
@@ -536,7 +546,16 @@ fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Opti
         let sips = find_tool("sips")?;
         run_with_timeout(
             Command::new(sips)
-                .args(["-Z", &edge, "-s", "format", "jpeg", "-s", "formatOptions", &quality])
+                .args([
+                    "-Z",
+                    &edge,
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    &quality,
+                ])
                 .arg(file)
                 .arg("--out")
                 .arg(&out),
@@ -547,7 +566,9 @@ fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Opti
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let ffmpeg = find_tool("ffmpeg");
         let ffmpeg_ok = ffmpeg.is_some_and(|ffmpeg| {
-            let filter = format!("scale='if(gt(iw,ih),-2,{GRID_SHORT_EDGE})':'if(gt(iw,ih),{GRID_SHORT_EDGE},-2)'");
+            let filter = format!(
+                "scale='if(gt(iw,ih),-2,{GRID_SHORT_EDGE})':'if(gt(iw,ih),{GRID_SHORT_EDGE},-2)'"
+            );
             ["1", "0"].iter().any(|start| {
                 run_with_timeout(
                     Command::new(&ffmpeg)
@@ -581,7 +602,14 @@ fn render_external(file: &Path, relative: &str, scratch: &Path, id: u64) -> Opti
     Some(Ok((bytes, width, height)))
 }
 
-fn quicklook_video(file: &Path, scratch: &Path, id: u64, out: &Path, edge: &str, quality: &str) -> bool {
+fn quicklook_video(
+    file: &Path,
+    scratch: &Path,
+    id: u64,
+    out: &Path,
+    edge: &str,
+    quality: &str,
+) -> bool {
     let (Some(qlmanage), Some(sips)) = (find_tool("qlmanage"), find_tool("sips")) else {
         return false;
     };
@@ -640,7 +668,10 @@ fn catalog_rows(catalog: &Path) -> (Vec<Job>, HashSet<String>, bool) {
             continue;
         };
         if index == 0 && value.get("path").is_none() {
-            complete = value.get("complete").and_then(Value::as_bool).unwrap_or(false);
+            complete = value
+                .get("complete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             continue;
         }
         let Some(path) = value.get("path").and_then(Value::as_str) else {
@@ -671,7 +702,9 @@ fn build_one(
     for part in job.path.split('/') {
         path.push(part);
     }
-    let meta = root.metadata_nofollow(&path).map_err(|err| err.to_string())?;
+    let meta = root
+        .metadata_nofollow(&path)
+        .map_err(|err| err.to_string())?;
     if !meta.is_file() {
         return Err("not a file".to_string());
     }
@@ -814,7 +847,14 @@ pub fn run_loop(library: &Path, home: &Path, catalog: &Path, shutdown: &AtomicBo
             sleep(30);
             continue;
         }
-        match run_pass(library, home, catalog, builder_threads(), shutdown, &progress) {
+        match run_pass(
+            library,
+            home,
+            catalog,
+            builder_threads(),
+            shutdown,
+            &progress,
+        ) {
             Ok(status) => {
                 eprintln!(
                     "albumen previews: {} of {} ready, {} skipped",
@@ -830,7 +870,6 @@ pub fn run_loop(library: &Path, home: &Path, catalog: &Path, shutdown: &AtomicBo
         sleep(10);
     }
 }
-
 
 /// Longest edge of a screen preview, in pixels. An iPhone screen is up to
 /// about 2796 pixels on the long edge, so this preview stays sharp full screen.
@@ -858,7 +897,10 @@ fn encode_screen(image: &DynamicImage) -> Result<Vec<u8>, String> {
 fn screen_file(home: &Path, relative: &str) -> PathBuf {
     let hash = content_hash(relative.as_bytes());
     let prefix: String = hash.chars().take(2).collect();
-    home.join("previews").join("screen").join(prefix).join(format!("{hash}.jpg"))
+    home.join("previews")
+        .join("screen")
+        .join(prefix)
+        .join(format!("{hash}.jpg"))
 }
 
 /// A screen-resolution preview, built once on this computer and kept in the data folder.
@@ -899,10 +941,20 @@ pub fn screen_preview(library: &Path, home: &Path, relative: &str) -> Result<Vec
     } else {
         let out = scratch.join(format!("screen-{}.jpg", std::process::id()));
         let edge = SCREEN_EDGE.to_string();
-        let sips = find_tool("sips").ok_or_else(|| "no way to preview this kind of file here".to_string())?;
+        let sips = find_tool("sips")
+            .ok_or_else(|| "no way to preview this kind of file here".to_string())?;
         let ok = run_with_timeout(
             Command::new(&sips)
-                .args(["-Z", &edge, "-s", "format", "jpeg", "-s", "formatOptions", "82"])
+                .args([
+                    "-Z",
+                    &edge,
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    "82",
+                ])
                 .arg(&path)
                 .arg("--out")
                 .arg(&out),
@@ -952,7 +1004,6 @@ mod tests {
         bytes
     }
 
-
     #[test]
     fn a_grid_preview_is_at_least_a_three_x_tile() {
         // 3-across photo tile on a 430 pt, 3x phone is 426 px. A 2-across event card is 579 px.
@@ -981,19 +1032,29 @@ mod tests {
         let cached = std::time::Instant::now();
         let again_fast = screen_preview(&library, &home, rel).unwrap();
         assert_eq!(first, again_fast);
-        assert!(cached.elapsed().as_secs_f64() < 3.0, "cached screen preview took {:?}", cached.elapsed());
+        assert!(
+            cached.elapsed().as_secs_f64() < 3.0,
+            "cached screen preview took {:?}",
+            cached.elapsed()
+        );
         let _ = built;
         let _ = std::fs::remove_dir_all(&library);
         let _ = std::fs::remove_dir_all(&home);
     }
 
-
     #[test]
     fn an_external_tool_that_hangs_is_killed() {
         let started = std::time::Instant::now();
-        let result = run_with_timeout(Command::new("/bin/sleep").arg("30"), Duration::from_millis(400));
+        let result = run_with_timeout(
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_millis(400),
+        );
         assert!(result.is_none());
-        assert!(started.elapsed() < Duration::from_secs(5), "timeout took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -1069,7 +1130,9 @@ mod tests {
             noisy.push(bytes);
         }
         for (index, bytes) in noisy.iter().enumerate() {
-            store.put(&format!("n/{index}.jpg"), 1, bytes, 900, 900).unwrap();
+            store
+                .put(&format!("n/{index}.jpg"), 1, bytes, 900, 900)
+                .unwrap();
         }
         let (body, cursor, done) = store.pack(0, MAX_PACK_ITEMS);
         assert!(body.len() <= MAX_PACK_BYTES + noisy[0].len() + 512);
@@ -1115,14 +1178,22 @@ mod tests {
         for index in 0..3u8 {
             let rel = format!("2026/a/{index}.jpg");
             std::fs::write(library.join(&rel), jpeg(300, 200, index)).unwrap();
-            lines.push(json!({"path": rel, "mtime": 100 + index as i64, "kind":"photo"}).to_string());
+            lines.push(
+                json!({"path": rel, "mtime": 100 + index as i64, "kind":"photo"}).to_string(),
+            );
         }
         lines.push(json!({"path": "2026/a/notes.txt", "mtime": 1, "kind":"other"}).to_string());
         std::fs::write(library.join("2026/a/notes.txt"), b"hello").unwrap();
         let catalog = home.join("photos.jsonl");
-        std::fs::write(&catalog, lines.join("
-") + "
-").unwrap();
+        std::fs::write(
+            &catalog,
+            lines.join(
+                "
+",
+            ) + "
+",
+        )
+        .unwrap();
         let before = std::fs::read(library.join("2026/a/0.jpg")).unwrap();
         let stop = AtomicBool::new(false);
         let progress = Progress::default();

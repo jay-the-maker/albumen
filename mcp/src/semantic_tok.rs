@@ -93,7 +93,9 @@ impl Tokenizer {
         loop {
             let mut best: Option<(usize, usize)> = None;
             for index in 0..word.len() - 1 {
-                let Some(rank) = self.ranks.get(&(word[index].clone(), word[index + 1].clone()))
+                let Some(rank) = self
+                    .ranks
+                    .get(&(word[index].clone(), word[index + 1].clone()))
                 else {
                     continue;
                 };

@@ -302,13 +302,14 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
             download,
             limit,
         } => {
-            let value = albumen_mcp::semantic::index(&library, download, limit, true).map_err(
-                |err| IngestError::Store {
-                    operation: "semantic",
-                    filename: library.display().to_string(),
-                    message: err,
-                },
-            )?;
+            let value =
+                albumen_mcp::semantic::index(&library, download, limit, true).map_err(|err| {
+                    IngestError::Store {
+                        operation: "semantic",
+                        filename: library.display().to_string(),
+                        message: err,
+                    }
+                })?;
             println!("visual index");
             println!(
                 "  model: {} {}",
@@ -327,19 +328,21 @@ fn semantic_command(action: SemanticCommand) -> Result<(), IngestError> {
             limit,
             threshold,
         } => {
-            let value =
-                albumen_mcp::semantic::search(&library, &query, limit, threshold).map_err(|err| {
-                    IngestError::Store {
-                        operation: "semantic",
-                        filename: library.display().to_string(),
-                        message: err,
-                    }
-                })?;
+            let value = albumen_mcp::semantic::search(&library, &query, limit, threshold).map_err(
+                |err| IngestError::Store {
+                    operation: "semantic",
+                    filename: library.display().to_string(),
+                    message: err,
+                },
+            )?;
             let Some(rows) = value.get("matches").and_then(|matches| matches.as_array()) else {
                 return Ok(());
             };
             for row in rows {
-                let score = row.get("score").and_then(|score| score.as_f64()).unwrap_or(0.0);
+                let score = row
+                    .get("score")
+                    .and_then(|score| score.as_f64())
+                    .unwrap_or(0.0);
                 let path = row.get("path").and_then(|path| path.as_str()).unwrap_or("");
                 println!("{score:.6}\t{path}");
             }

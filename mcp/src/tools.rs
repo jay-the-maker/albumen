@@ -730,7 +730,8 @@ impl Library {
             Some(Value::Number(number)) => Some(
                 number
                     .as_f64()
-                    .ok_or_else(|| "threshold must be a number from 0 to 1".to_string())? as f32,
+                    .ok_or_else(|| "threshold must be a number from 0 to 1".to_string())?
+                    as f32,
             ),
             Some(_) => return Err("threshold must be a number from 0 to 1".to_string()),
         };

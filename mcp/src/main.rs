@@ -76,7 +76,8 @@ struct Cli {
 }
 
 fn semantic_hits(library: &std::path::Path, specs: &str) -> Result<(), String> {
-    let value: Value = serde_json::from_str(specs).map_err(|_| "visual queries need JSON".to_string())?;
+    let value: Value =
+        serde_json::from_str(specs).map_err(|_| "visual queries need JSON".to_string())?;
     let rows = value
         .as_array()
         .ok_or_else(|| "visual queries are a list".to_string())?;

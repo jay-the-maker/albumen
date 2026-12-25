@@ -1210,7 +1210,15 @@ fn parse_rule(value: &Value) -> Result<SmartRule, String> {
     let to = value.get("to").and_then(Value::as_str).unwrap_or("");
     let field_ok = matches!(
         field,
-        "rating" | "favorite" | "flagged" | "media" | "date" | "place" | "person" | "text" | "semantic"
+        "rating"
+            | "favorite"
+            | "flagged"
+            | "media"
+            | "date"
+            | "place"
+            | "person"
+            | "text"
+            | "semantic"
     );
     if !field_ok {
         return Err(

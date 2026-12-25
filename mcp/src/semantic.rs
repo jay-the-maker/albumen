@@ -363,8 +363,9 @@ pub fn search_at(
     limit: usize,
     threshold: Option<f32>,
 ) -> Result<Value, String> {
-    let manifest = load_manifest(&cache_dir(home, library))?
-        .ok_or_else(|| "there is no visual index yet. albumen semantic index builds it.".to_string())?;
+    let manifest = load_manifest(&cache_dir(home, library))?.ok_or_else(|| {
+        "there is no visual index yet. albumen semantic index builds it.".to_string()
+    })?;
     if manifest.model_id == SYNTHETIC_ID {
         let mut embedder = FakeEmbedder::new();
         return search_with(library, home, &mut embedder, text, limit, threshold);
@@ -439,8 +440,9 @@ pub fn index_with<E: Embedder>(
         dest::create_dir_all(&dir).map_err(|err| err.to_string())?;
         match write_index(&dir, &root, embedder, &photos, limit, false) {
             Ok(counts) => counts,
-            Err(Fail::Broken) => write_index(&dir, &root, embedder, &photos, limit, true)
-                .map_err(fail_message)?,
+            Err(Fail::Broken) => {
+                write_index(&dir, &root, embedder, &photos, limit, true).map_err(fail_message)?
+            }
             Err(Fail::Message(message)) => return Err(message),
         }
     } else {
@@ -460,9 +462,11 @@ pub fn search_with<E: Embedder>(
     refuse_home(library, home)?;
     let text = check_query(text)?;
     let dir = cache_dir(home, library);
-    let manifest = load_manifest(&dir)?
-        .ok_or_else(|| "there is no visual index yet. albumen semantic index builds it.".to_string())?;
-    if manifest.model_id != embedder.model_id() || manifest.model_version != embedder.model_version()
+    let manifest = load_manifest(&dir)?.ok_or_else(|| {
+        "there is no visual index yet. albumen semantic index builds it.".to_string()
+    })?;
+    if manifest.model_id != embedder.model_id()
+        || manifest.model_version != embedder.model_version()
     {
         return Err(
             "the visual index was built with another model. Run albumen semantic index to build it again."
@@ -659,10 +663,15 @@ fn write_index<E: Embedder>(
     let vec_partial = dir.join(format!(".vectors.{}.tmp", std::process::id()));
     let items_partial = dir.join(format!(".items.{}.tmp", std::process::id()));
     let outcome = (|| {
-        let mut vectors = dest::create_file(&vec_partial).map_err(|err| Fail::Message(err.to_string()))?;
-        let mut items = dest::create_file(&items_partial).map_err(|err| Fail::Message(err.to_string()))?;
-        let dim = u32::try_from(embedder.dim()).map_err(|_| Fail::Message("dimension is too large".into()))?;
-        vectors.write_all(MAGIC).map_err(|err| Fail::Message(err.to_string()))?;
+        let mut vectors =
+            dest::create_file(&vec_partial).map_err(|err| Fail::Message(err.to_string()))?;
+        let mut items =
+            dest::create_file(&items_partial).map_err(|err| Fail::Message(err.to_string()))?;
+        let dim = u32::try_from(embedder.dim())
+            .map_err(|_| Fail::Message("dimension is too large".into()))?;
+        vectors
+            .write_all(MAGIC)
+            .map_err(|err| Fail::Message(err.to_string()))?;
         vectors
             .write_all(&dim.to_le_bytes())
             .map_err(|err| Fail::Message(err.to_string()))?;
@@ -687,19 +696,28 @@ fn write_index<E: Embedder>(
         vectors
             .write_all(&counts.count.to_le_bytes())
             .map_err(|err| Fail::Message(err.to_string()))?;
-        vectors.sync_all().map_err(|err| Fail::Message(err.to_string()))?;
-        items.sync_all().map_err(|err| Fail::Message(err.to_string()))?;
+        vectors
+            .sync_all()
+            .map_err(|err| Fail::Message(err.to_string()))?;
+        items
+            .sync_all()
+            .map_err(|err| Fail::Message(err.to_string()))?;
         drop(vectors);
         drop(items);
-        dest::rename(&vec_partial, &dir.join("vectors.bin")).map_err(|err| Fail::Message(err.to_string()))?;
-        dest::rename(&items_partial, &dir.join("items.jsonl")).map_err(|err| Fail::Message(err.to_string()))?;
+        dest::rename(&vec_partial, &dir.join("vectors.bin"))
+            .map_err(|err| Fail::Message(err.to_string()))?;
+        dest::rename(&items_partial, &dir.join("items.jsonl"))
+            .map_err(|err| Fail::Message(err.to_string()))?;
         let manifest = json!({
             "model_id": embedder.model_id(),
             "model_version": embedder.model_version(),
             "dim": embedder.dim(),
             "count": counts.count,
         });
-        write_bytes(&dir.join("manifest.json"), &serde_json::to_vec_pretty(&manifest).map_err(|err| Fail::Message(err.to_string()))?)?;
+        write_bytes(
+            &dir.join("manifest.json"),
+            &serde_json::to_vec_pretty(&manifest).map_err(|err| Fail::Message(err.to_string()))?,
+        )?;
         let _ = dest::sync_dir(dir);
         Ok(counts)
     })();
@@ -745,7 +763,9 @@ fn merge<E: Embedder>(
             .and_then(|cursor| cursor.peek().map(|rec| rec.path.clone()));
         match old_path {
             Some(path) if path.as_str() < photo.relative.as_str() => {
-                let cursor = old.as_mut().ok_or_else(|| Fail::Message("index cursor".into()))?;
+                let cursor = old
+                    .as_mut()
+                    .ok_or_else(|| Fail::Message("index cursor".into()))?;
                 cursor.read_row(writers.buf)?;
                 cursor.pop();
                 counts.dropped += 1;
@@ -755,7 +775,9 @@ fn merge<E: Embedder>(
                     .as_mut()
                     .and_then(|cursor| cursor.peek())
                     .is_some_and(|rec| same_photo(rec, photo));
-                let cursor = old.as_mut().ok_or_else(|| Fail::Message("index cursor".into()))?;
+                let cursor = old
+                    .as_mut()
+                    .ok_or_else(|| Fail::Message("index cursor".into()))?;
                 if same {
                     cursor.read_row(writers.buf)?;
                     writers
@@ -828,7 +850,9 @@ fn merge_count(
             .and_then(|cursor| cursor.peek().map(|rec| rec.path.clone()));
         match old_path {
             Some(path) if path.as_str() < photo.relative.as_str() => {
-                let cursor = old.as_mut().ok_or_else(|| Fail::Message("index cursor".into()))?;
+                let cursor = old
+                    .as_mut()
+                    .ok_or_else(|| Fail::Message("index cursor".into()))?;
                 cursor.read_row(buf)?;
                 cursor.pop();
                 counts.dropped += 1;
@@ -838,7 +862,9 @@ fn merge_count(
                     .as_mut()
                     .and_then(|cursor| cursor.peek())
                     .is_some_and(|rec| same_photo(rec, photo));
-                let cursor = old.as_mut().ok_or_else(|| Fail::Message("index cursor".into()))?;
+                let cursor = old
+                    .as_mut()
+                    .ok_or_else(|| Fail::Message("index cursor".into()))?;
                 cursor.read_row(buf)?;
                 cursor.pop();
                 if same {
@@ -1011,10 +1037,7 @@ impl OldCursor {
 
     fn read_record(&mut self) -> Result<Option<OldRec>, Fail> {
         let mut line = String::new();
-        let read = self
-            .reader
-            .read_line(&mut line)
-            .map_err(|_| Fail::Broken)?;
+        let read = self.reader.read_line(&mut line).map_err(|_| Fail::Broken)?;
         if read == 0 {
             return Ok(None);
         }
@@ -1077,7 +1100,12 @@ fn same_photo(old: &OldRec, photo: &Photo) -> bool {
         && old.mtime_sub == thumb.mtime_sub
 }
 
-fn list_images(root: &SourceRoot, dir: &Path, prefix: &str, out: &mut Vec<Photo>) -> Result<(), String> {
+fn list_images(
+    root: &SourceRoot,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<Photo>,
+) -> Result<(), String> {
     let entries = root.read_dir(dir).map_err(|err| err.to_string())?;
     for entry in entries {
         let entry = entry.map_err(|err| err.to_string())?;
@@ -1178,7 +1206,8 @@ fn rank_paths(
         let Some(score) = wanted.remove(&row) else {
             continue;
         };
-        let record = parse_record(&line).ok_or_else(|| "a visual index row could not be read".to_string())?;
+        let record = parse_record(&line)
+            .ok_or_else(|| "a visual index row could not be read".to_string())?;
         found.push((record.path, score));
         if wanted.is_empty() {
             break;
@@ -1218,8 +1247,10 @@ fn select_rows(
     while row < count {
         let take = ((count - row) as usize).min(BLOCK_ROWS);
         let bytes = take * dim * 4;
-        file.read_exact(&mut raw[..bytes])
-            .map_err(|_| "the visual index ended early. Run albumen semantic index to build it again.".to_string())?;
+        file.read_exact(&mut raw[..bytes]).map_err(|_| {
+            "the visual index ended early. Run albumen semantic index to build it again."
+                .to_string()
+        })?;
         for (index, slot) in scores.iter_mut().take(take * dim).enumerate() {
             let start = index * 4;
             let mut encoded = [0u8; 4];
@@ -1398,7 +1429,8 @@ fn load_manifest(dir: &Path) -> Result<Option<Manifest>, String> {
         return Ok(None);
     }
     let text = fs::read_to_string(&path).map_err(|err| err.to_string())?;
-    let value: Value = serde_json::from_str(&text).map_err(|_| "the visual index manifest needs JSON".to_string())?;
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|_| "the visual index manifest needs JSON".to_string())?;
     let dim = value
         .get("dim")
         .and_then(Value::as_u64)
@@ -1469,10 +1501,7 @@ fn remember_text<E: Embedder>(dir: &Path, embedder: &E, text: &str, vector: &[f3
         .and_then(|object| object.get_mut("vectors"))
         .and_then(Value::as_object_mut)
     {
-        map.insert(
-            text.to_string(),
-            json!(vector.to_vec()),
-        );
+        map.insert(text.to_string(), json!(vector.to_vec()));
     }
     if let Ok(bytes) = serde_json::to_vec_pretty(&root) {
         let _ = write_bytes(&path, &bytes);
@@ -1480,7 +1509,8 @@ fn remember_text<E: Embedder>(dir: &Path, embedder: &E, text: &str, vector: &[f3
 }
 
 fn read_text<E: Embedder>(dir: &Path, embedder: &E, text: &str) -> Option<Vec<f32>> {
-    let value: Value = serde_json::from_str(&fs::read_to_string(dir.join("texts.json")).ok()?).ok()?;
+    let value: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("texts.json")).ok()?).ok()?;
     if value.get("model_id").and_then(Value::as_str) != Some(embedder.model_id()) {
         return None;
     }
@@ -1527,7 +1557,8 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Fail> {
         let mut file = dest::create_file(&partial).map_err(|err| Fail::Message(err.to_string()))?;
         file.write_all(bytes)
             .map_err(|err| Fail::Message(err.to_string()))?;
-        file.sync_all().map_err(|err| Fail::Message(err.to_string()))?;
+        file.sync_all()
+            .map_err(|err| Fail::Message(err.to_string()))?;
         drop(file);
         dest::rename(&partial, path).map_err(|err| Fail::Message(err.to_string()))?;
         Ok(())
@@ -1541,9 +1572,7 @@ fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), Fail> {
 fn refuse_home(library: &Path, home: &Path) -> Result<(), String> {
     let lib = crate::library_scan::library_identity(library);
     let data = crate::library_scan::library_identity(home);
-    if data == lib
-        || data.starts_with(&format!("{lib}/"))
-        || data.starts_with(&format!("{lib}\\"))
+    if data == lib || data.starts_with(&format!("{lib}/")) || data.starts_with(&format!("{lib}\\"))
     {
         return Err(
             "Albumen keeps the visual index in its data folder, outside the photo folder"
@@ -1698,7 +1727,13 @@ mod tests {
         jpeg(&library.join("blue.jpg"), [10, 10, 220]);
         let before = fs::read(library.join("red.jpg")).unwrap();
         let mut embedder = FakeEmbedder::new();
-        let refused = index_with(library.as_path(), library.as_path(), &mut embedder, None, true);
+        let refused = index_with(
+            library.as_path(),
+            library.as_path(),
+            &mut embedder,
+            None,
+            true,
+        );
         assert!(refused.unwrap_err().contains("data folder"));
         let first = index_with(&library, &home, &mut embedder, None, true).unwrap();
         assert_eq!(first["embedded"], 2);
@@ -1715,9 +1750,7 @@ mod tests {
             .write(true)
             .open(library.join("red.jpg"))
             .unwrap()
-            .set_modified(
-                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000),
-            )
+            .set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000))
             .unwrap();
         let changed = index_with(&library, &home, &mut embedder, None, true).unwrap();
         assert_eq!(changed["embedded"], 1);

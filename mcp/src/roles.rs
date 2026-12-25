@@ -772,7 +772,8 @@ mod tests {
 
     #[test]
     fn a_saved_id_that_is_too_short_is_replaced_once_and_remembered() {
-        let home = std::env::temp_dir().join(format!("albumen-roles-legacy-{}", std::process::id()));
+        let home =
+            std::env::temp_dir().join(format!("albumen-roles-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("device-id"), "=\n").unwrap();

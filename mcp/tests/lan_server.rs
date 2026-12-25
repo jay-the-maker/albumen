@@ -198,7 +198,12 @@ fn read_reply(stream: &mut TcpStream, read_body: bool) -> Reply {
 }
 
 fn host_id(fix: &Fixture) -> String {
-    get(fix.server.port, "/v1/devices", Some(&fix.server.admin_token)).json()["device"]["device_id"]
+    get(
+        fix.server.port,
+        "/v1/devices",
+        Some(&fix.server.admin_token),
+    )
+    .json()["device"]["device_id"]
         .as_str()
         .unwrap()
         .to_string()
@@ -2486,7 +2491,6 @@ fn the_people_summary_leaves_out_photo_lists_and_one_person_brings_theirs() {
     assert_eq!(again.json()["clusters"][0]["name"], "Ada L");
 }
 
-
 #[test]
 fn a_phone_keeps_its_own_previews_and_the_library_stays_untouched() {
     let fix = Fixture::boot(LanOptions::testing(vec![]));
@@ -2526,7 +2530,11 @@ fn a_phone_keeps_its_own_previews_and_the_library_stays_untouched() {
     let token = device_token(&fix);
 
     assert_eq!(get(fix.server.port, "/v1/previews/pack", None).status, 401);
-    let pack = get(fix.server.port, "/v1/previews/pack?after=0&limit=10", Some(&token));
+    let pack = get(
+        fix.server.port,
+        "/v1/previews/pack?after=0&limit=10",
+        Some(&token),
+    );
     assert_eq!(pack.status, 200);
     assert_eq!(pack.header("x-albumen-done"), Some("1"));
     assert_eq!(pack.header("x-albumen-built"), Some("2"));
@@ -2536,12 +2544,19 @@ fn a_phone_keeps_its_own_previews_and_the_library_stays_untouched() {
     let mut offset = 0usize;
     let mut seen = Vec::new();
     while offset < pack.body.len() {
-        let end = pack.body[offset..].iter().position(|byte| *byte == b'\n').unwrap() + offset;
+        let end = pack.body[offset..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap()
+            + offset;
         let head: Value = serde_json::from_slice(&pack.body[offset..end]).unwrap();
         let length = head["bytes"].as_u64().unwrap() as usize;
         let bytes = &pack.body[end + 1..end + 1 + length];
         assert_eq!(&bytes[..2], &[0xff, 0xd8]);
-        assert_eq!(head["hash"].as_str().unwrap(), albumen_mcp::grid_previews::content_hash(bytes));
+        assert_eq!(
+            head["hash"].as_str().unwrap(),
+            albumen_mcp::grid_previews::content_hash(bytes)
+        );
         assert!(length < 20_000);
         seen.push(head["path"].as_str().unwrap().to_string());
         offset = end + 1 + length + 1;
@@ -2556,11 +2571,20 @@ fn a_phone_keeps_its_own_previews_and_the_library_stays_untouched() {
     assert!(resumed.body.is_empty());
     assert_eq!(resumed.header("x-albumen-done"), Some("1"));
 
-    let blob = get(fix.server.port, "/v1/previews/blob?path=2026/a/one.jpg", Some(&token));
+    let blob = get(
+        fix.server.port,
+        "/v1/previews/blob?path=2026/a/one.jpg",
+        Some(&token),
+    );
     assert_eq!(blob.status, 200);
     assert_eq!(blob.content_type, "image/jpeg");
     assert_eq!(
-        get(fix.server.port, "/v1/previews/blob?path=2026/a/notes.txt", Some(&token)).status,
+        get(
+            fix.server.port,
+            "/v1/previews/blob?path=2026/a/notes.txt",
+            Some(&token)
+        )
+        .status,
         404
     );
 
@@ -2584,7 +2608,12 @@ fn a_phone_keeps_its_own_previews_and_the_library_stays_untouched() {
     assert_eq!(again.status, 304);
 
     assert_eq!(snapshot(fix.library.path()), before);
-    assert!(fix.home.path().join("previews").join("grid.sqlite").is_file());
+    assert!(fix
+        .home
+        .path()
+        .join("previews")
+        .join("grid.sqlite")
+        .is_file());
 }
 
 #[test]
@@ -2592,7 +2621,8 @@ fn a_mac_with_a_bad_saved_id_gets_a_new_one_and_tells_phones_the_old_one() {
     let library = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("device-id"), "=\n").unwrap();
-    let server = albumen_mcp::lan::start(library.path(), home.path(), LanOptions::testing(vec![])).unwrap();
+    let server =
+        albumen_mcp::lan::start(library.path(), home.path(), LanOptions::testing(vec![])).unwrap();
     let fix = Fixture {
         library,
         home,
@@ -2616,7 +2646,8 @@ fn ambiguous_device_ids_are_refused_and_an_edit_lands_only_on_its_target() {
         fix.server.port,
         "/v1/pair/claim",
         None,
-        &json!({"token": minted["token"], "device_name": "iPhone", "device_type": "iphone"}).to_string(),
+        &json!({"token": minted["token"], "device_name": "iPhone", "device_type": "iphone"})
+            .to_string(),
     );
     assert_eq!(paired.status, 200, "{}", paired.text());
     let token = paired.json()["token"].as_str().unwrap().to_string();
@@ -2667,8 +2698,14 @@ fn ambiguous_device_ids_are_refused_and_an_edit_lands_only_on_its_target() {
     let edited = edit_mac.json();
     assert_eq!(edited["device"]["roles"]["source"], true);
     assert_eq!(edited["devices"][0]["roles"], phone_before["roles"]);
-    assert_eq!(edited["devices"][0]["device_name"], phone_before["device_name"]);
-    assert_eq!(edited["devices"][0]["device_type"], phone_before["device_type"]);
+    assert_eq!(
+        edited["devices"][0]["device_name"],
+        phone_before["device_name"]
+    );
+    assert_eq!(
+        edited["devices"][0]["device_type"],
+        phone_before["device_type"]
+    );
 
     // The phone edits itself: only the phone changes.
     let mac_roles = edited["device"]["roles"].clone();
@@ -2684,12 +2721,15 @@ fn ambiguous_device_ids_are_refused_and_an_edit_lands_only_on_its_target() {
     assert_eq!(edit_phone.json()["devices"][0]["roles"]["source"], true);
 
     // A stale queued edit loses to the newer one and is reported as a conflict.
-    let version = edit_phone.json()["devices"][0]["roles_version"].as_u64().unwrap();
+    let version = edit_phone.json()["devices"][0]["roles_version"]
+        .as_u64()
+        .unwrap();
     let newer = post(
         fix.server.port,
         "/v1/devices/roles",
         Some(&token),
-        &json!({"device_id": device_id, "base_version": version, "roles": {"viewer": false}}).to_string(),
+        &json!({"device_id": device_id, "base_version": version, "roles": {"viewer": false}})
+            .to_string(),
     );
     assert_eq!(newer.status, 200, "{}", newer.text());
     let stale = post(
