@@ -315,11 +315,16 @@ pub fn place_staged_by_capture(
     hints: &CaptureHints<'_>,
 ) -> Result<PlacedOriginal, PlaceError> {
     // A file that resolves to its own capture day is filed on that day. A Live
-    // Photo movie or .AAE sidecar sent with the phone's capture time resolves
-    // to its still's day, so it lands beside the still without searching.
+    // Photo movie or .AAE sidecar can resolve to the day beside its still when
+    // the two clocks fall on different sides of midnight, so a dated companion
+    // joins its still when exactly one adjacent day holds it.
     let day = resolve_capture_day(hints);
     let relative = match day.as_deref() {
-        Some(day) => archive_relative(Some(day), filename),
+        Some(day) => {
+            let filed = companion_day_beside_still(archive, filename, day)
+                .unwrap_or_else(|| day.to_string());
+            archive_relative(Some(&filed), filename)
+        }
         // Only a companion with no date of its own looks for its still, and
         // only when exactly one folder holds a still with its name.
         None => match companion_folder(archive, filename) {
@@ -328,6 +333,68 @@ pub fn place_staged_by_capture(
         },
     };
     place_staged(staged, archive, &relative)
+}
+
+/// The day a dated companion is filed on when that differs from its own day.
+///
+/// When the companion's own day folder already holds its still, or the file
+/// is not a companion, this returns `None` and the companion keeps its day.
+/// Otherwise only the day before and the day after are checked. When exactly
+/// one of those two folders holds a matching still, that day is returned, so
+/// a Live Photo movie or `.AAE` whose clock crossed midnight lands beside its
+/// still. A still farther away never pulls the companion off its own day, and
+/// neither do two adjacent matches. Nothing is written.
+fn companion_day_beside_still(archive: &Path, filename: &str, day: &str) -> Option<String> {
+    if companion_still_names(filename).is_empty() {
+        return None;
+    }
+    if day_folder_holds_still(archive, day, filename) {
+        return None;
+    }
+    let mut hits: Vec<String> = [-1, 1]
+        .into_iter()
+        .filter_map(|delta| shift_civil_day(day, delta))
+        .filter(|adjacent| day_folder_holds_still(archive, adjacent, filename))
+        .collect();
+    match hits.len() {
+        1 => hits.pop(),
+        _ => None,
+    }
+}
+
+/// Whether `YYYY/YYYY-MM-DD` already holds a still this companion belongs to.
+fn day_folder_holds_still(archive: &Path, day: &str, filename: &str) -> bool {
+    let Some(year) = day.get(..4) else {
+        return false;
+    };
+    let folder = archive.join(year).join(day);
+    companion_still_names(filename).iter().any(|still| {
+        std::fs::symlink_metadata(folder.join(still))
+            .map(|meta| meta.is_file())
+            .unwrap_or(false)
+    })
+}
+
+/// The civil day `delta` days from `day` (`YYYY-MM-DD`), across month and year ends.
+fn shift_civil_day(day: &str, delta: i64) -> Option<String> {
+    let day = civil_day(day)?;
+    let year: i64 = day[0..4].parse().ok()?;
+    let month: u32 = day[5..7].parse().ok()?;
+    let date: u32 = day[8..10].parse().ok()?;
+    let (year, month, date, _, _, _) =
+        civil_from_unix((days_from_civil(year, month, date) + delta).checked_mul(86_400)?);
+    civil_day(&format!("{year:04}-{month:02}-{date:02}"))
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// The still a companion belongs to, by filename.
@@ -1158,6 +1225,100 @@ mod tests {
             place_staged_by_capture(&staged, &archive, "IMG_0001.MOV", &CaptureHints::default())
                 .unwrap();
         assert_eq!(placed.relative, "2026/2026-12-20/IMG_0001.MOV");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dated_companion_one_day_off_lands_beside_its_still() {
+        let root = scratch("adjacent-companion");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.HEIC"), b"still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0002.JPG"), b"still").unwrap();
+        // The movie clock reads just after midnight, one day after the still.
+        let next_day = CaptureHints {
+            device_supplied: Some("2026-12-26T00:10:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &next_day),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        // The sidecar clock reads just before midnight, one day before the still.
+        std::fs::create_dir_all(archive.join("2026/2026-12-26")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-26/IMG_0003.HEIC"), b"still").unwrap();
+        let day_before = CaptureHints {
+            embedded: Some("2026-12-25T23:50:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0003.HEIC.AAE", b"adjustments", &day_before),
+            "2026/2026-12-26/IMG_0003.HEIC.AAE"
+        );
+        // Across a year end: 2027-01-01 is one day after 2026-12-31.
+        std::fs::create_dir_all(archive.join("2026/2026-12-31")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-31/IMG_0004.JPG"), b"still").unwrap();
+        let new_year = CaptureHints {
+            device_supplied: Some("2027-01-01T00:05:00+00:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0004.MOV", b"live movie", &new_year),
+            "2026/2026-12-31/IMG_0004.MOV"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_dated_companion_keeps_its_own_day_when_its_still_is_there_or_farther_away() {
+        let root = scratch("dated-companion-own-day");
+        let archive = root.join("archive");
+        // Its own day holds the still, so an adjacent still does not move it.
+        std::fs::create_dir_all(archive.join("2026/2026-12-25")).unwrap();
+        std::fs::create_dir_all(archive.join("2026/2026-12-26")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-25/IMG_0001.HEIC"), b"still").unwrap();
+        std::fs::write(
+            archive.join("2026/2026-12-26/IMG_0001.HEIC"),
+            b"other still",
+        )
+        .unwrap();
+        let own = CaptureHints {
+            device_supplied: Some("2026-12-25T21:00:00-08:00"),
+            ..CaptureHints::default()
+        };
+        assert_eq!(
+            place(&root, "IMG_0001.MOV", b"live movie", &own),
+            "2026/2026-12-25/IMG_0001.MOV"
+        );
+        // A still five days away, or years away, never pulls a dated movie.
+        std::fs::create_dir_all(archive.join("2026/2026-12-20")).unwrap();
+        std::fs::create_dir_all(archive.join("2016/2016-05-01")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-20/IMG_0002.JPG"), b"still").unwrap();
+        std::fs::write(archive.join("2016/2016-05-01/IMG_0003.JPG"), b"older still").unwrap();
+        assert_eq!(
+            place(&root, "IMG_0002.MOV", b"ordinary video", &own),
+            "2026/2026-12-25/IMG_0002.MOV"
+        );
+        assert_eq!(
+            place(&root, "IMG_0003.MOV", b"ordinary video", &own),
+            "2026/2026-12-25/IMG_0003.MOV"
+        );
+        // Both adjacent days hold a still with its name: do not guess.
+        std::fs::create_dir_all(archive.join("2026/2026-12-24")).unwrap();
+        std::fs::write(archive.join("2026/2026-12-24/IMG_0005.JPG"), b"still").unwrap();
+        std::fs::write(archive.join("2026/2026-12-26/IMG_0005.JPG"), b"still").unwrap();
+        assert_eq!(
+            place(&root, "IMG_0005.MOV", b"ordinary video", &own),
+            "2026/2026-12-25/IMG_0005.MOV"
+        );
+        assert_eq!(
+            shift_civil_day("2026-03-01", -1).as_deref(),
+            Some("2026-02-28")
+        );
+        assert_eq!(
+            shift_civil_day("2024-03-01", -1).as_deref(),
+            Some("2024-02-29")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

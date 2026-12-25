@@ -233,7 +233,14 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             for item in candidates where held.contains(item.sha) && !record.incompleteCompanions.contains(item.photoID) {
                 // A photo whose companion the archive rejected for good keeps
                 // its failed state visible instead of being shown as backed up.
-                if case .failed = record.items[item.photoID] { continue }
+                // Any other failed photo the archive holds, such as a
+                // single-file photo whose reply was lost, is shown as backed up.
+                if !PhoneBackupRules.heldPhotoShowsBackedUp(
+                    photoID: item.photoID,
+                    permanentCompanionFailures: record.permanentCompanionFailures
+                ) {
+                    continue
+                }
                 record.items[item.photoID] = .backedUp
             }
             candidates.removeAll { held.contains($0.sha) && !record.incompleteCompanions.contains($0.photoID) }
@@ -302,12 +309,16 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             }
             if storedCount == exported.count {
                 record.incompleteCompanions.remove(item.photoID)
+                record.permanentCompanionFailures.remove(item.photoID)
             } else if permanentCompanionFailure {
                 // The archive rejected a file of this photo for good (a name
-                // collision, a bad request, or a fingerprint mismatch), so
-                // later passes do not export and upload it again. The item
-                // keeps its .failed(reason) state so the person still sees it.
+                // collision or a bad request), so later passes do not export
+                // and upload it again. The item keeps its .failed(reason)
+                // state so the person still sees it.
                 record.incompleteCompanions.remove(item.photoID)
+                if exported.count > 1 {
+                    record.permanentCompanionFailures.insert(item.photoID)
+                }
             }
             if cancelled {
                 record.items[item.photoID] = .queued(nil)

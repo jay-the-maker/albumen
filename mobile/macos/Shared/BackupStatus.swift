@@ -558,7 +558,17 @@ final class BackupBoard: ObservableObject {
 
     func badge(for photo: LibraryPhoto) -> BackupStatus? {
         guard showsBadges else { return nil }
-        if photo.assetLocalID != nil { return statuses[photo.id] ?? .checking }
+        if photo.assetLocalID != nil {
+            let status = statuses[photo.id] ?? .checking
+            // The phone backup recorded this photo as stored and verified, but
+            // the ledger refresh has not caught up yet. Show it as backed up,
+            // so the tile and the viewer do not keep the yellow phone badge.
+            if status == .onlyOnPhone || status == .checking,
+               phoneBackup.items[photo.id] == .backedUp {
+                return .backedUp
+            }
+            return status
+        }
         return .onMacOnly
     }
 

@@ -217,7 +217,9 @@ final class PhonePolishTests: XCTestCase {
         // Permanent per-photo rejections: bad request, name collision, fingerprint mismatch.
         XCTAssertTrue(PhoneBackupRules.companionFailureIsPermanent(code: 400, stopsAll: false))
         XCTAssertTrue(PhoneBackupRules.companionFailureIsPermanent(code: 409, stopsAll: false))
-        XCTAssertTrue(PhoneBackupRules.companionFailureIsPermanent(code: 422, stopsAll: false))
+        // A 422 is a fingerprint mismatch, which a truncated transfer causes,
+        // so the companion is sent again on the next pass.
+        XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 422, stopsAll: false))
         // Answers that can change later keep the companion queued for another pass.
         XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 409, stopsAll: true))
         XCTAssertFalse(PhoneBackupRules.companionFailureIsPermanent(code: 401, stopsAll: true))
@@ -245,6 +247,68 @@ final class PhonePolishTests: XCTestCase {
         let backup = try source("iOS/PhoneBackup.swift")
         XCTAssertTrue(backup.contains("PhoneBackupRules.companionFailureIsPermanent(code: code, stopsAll: stopsAll)"))
         XCTAssertTrue(backup.contains("} else if permanentCompanionFailure {\n                // The archive rejected"), "a permanent companion failure clears the missing-companion entry")
+    }
+
+    /// A stored photo whose reply was lost is shown as backed up; a photo whose
+    /// companion was rejected for good stays failed.
+    func testAStoredPhotoMarkedFailedIsShownBackedUpUnlessItsCompanionWasRejected() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-held-failed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var record = PhoneBackupRecord()
+        record.items["phone:single"] = .failed("The archive did not answer.")
+        record.items["phone:live"] = .failed("A different original already uses that name.")
+        record.permanentCompanionFailures = ["phone:live"]
+        try PhoneBackupRecordStore.save(record, directory: dir)
+        var loaded = PhoneBackupRecordStore.load(directory: dir)
+        XCTAssertEqual(loaded.permanentCompanionFailures, ["phone:live"])
+
+        // The archive confirms it holds both fingerprints.
+        let held: Set<String> = ["single-sha", "live-sha"]
+        let candidates = [(photoID: "phone:single", sha: "single-sha"), (photoID: "phone:live", sha: "live-sha")]
+        for item in candidates where held.contains(item.sha) && !loaded.incompleteCompanions.contains(item.photoID) {
+            if !PhoneBackupRules.heldPhotoShowsBackedUp(
+                photoID: item.photoID,
+                permanentCompanionFailures: loaded.permanentCompanionFailures
+            ) {
+                continue
+            }
+            loaded.items[item.photoID] = .backedUp
+        }
+        XCTAssertEqual(loaded.items["phone:single"], .backedUp, "a single-file photo the archive holds is shown as backed up")
+        XCTAssertEqual(loaded.items["phone:live"], .failed("A different original already uses that name."), "a companion rejected for good stays failed")
+
+        // The phone backup uses the same decision.
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("permanentCompanionFailures: record.permanentCompanionFailures"))
+        XCTAssertTrue(backup.contains("record.permanentCompanionFailures.insert(item.photoID)"))
+        XCTAssertTrue(backup.contains("record.permanentCompanionFailures.remove(item.photoID)"))
+        XCTAssertFalse(backup.contains("if case .failed = record.items[item.photoID] { continue }"))
+    }
+
+    /// A photo the phone backup stored shows as backed up before the ledger refresh catches up.
+    @MainActor
+    func testAPhotoThePhoneBackupStoredShowsBackedUpBeforeTheLedgerRefresh() {
+        let board = BackupBoard()
+        board.set(showsBadges: true)
+        let photo = PhoneAssetInfo(localID: "fresh", created: CaptureDate.parseExif("2026-12-25 10:00:00"), isVideo: false).libraryPhoto(day: "2026-12-25")
+        var record = PhoneBackupRecord()
+        record.items[photo.id] = .backedUp
+        board.setPhoneBackup(record)
+
+        board.set(statuses: [photo.id: .onlyOnPhone], counts: BackupCounts())
+        XCTAssertEqual(board.badge(for: photo), .backedUp, "the viewer shows the green backed-up badge")
+        XCTAssertNil(board.tileBadge(for: photo), "the grid tile drops the yellow phone badge")
+
+        board.set(statuses: [:], counts: BackupCounts())
+        XCTAssertEqual(board.badge(for: photo), .backedUp, "a photo not checked yet is backed up once the phone backup stored it")
+        XCTAssertNil(board.tileBadge(for: photo))
+
+        // A photo the phone backup has not stored keeps its own status.
+        let waiting = PhoneAssetInfo(localID: "waiting", created: CaptureDate.parseExif("2026-12-25 11:00:00"), isVideo: false).libraryPhoto(day: "2026-12-25")
+        board.set(statuses: [waiting.id: .onlyOnPhone], counts: BackupCounts())
+        XCTAssertEqual(board.badge(for: waiting), .onlyOnPhone)
+        XCTAssertEqual(board.tileBadge(for: waiting), .onlyOnPhone)
     }
 
     /// Bugbot 4: "Back up now" tapped before pairing is kept.

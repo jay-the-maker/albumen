@@ -74,6 +74,10 @@ struct PhoneBackupRecord: Equatable, Sendable {
     /// whose companions were not all stored yet. They are sent again even when
     /// the archive already holds the still.
     var incompleteCompanions: Set<String> = []
+    /// Photos whose Live Photo movie or .AAE sidecar the archive rejected for
+    /// good (a bad request, or a name another original already uses). They
+    /// keep their failed state even when the archive holds the still.
+    var permanentCompanionFailures: Set<String> = []
 }
 
 enum PhoneBackupRecordStore {
@@ -98,6 +102,9 @@ enum PhoneBackupRecordStore {
         if let pending = object["incomplete_companions"] as? [String] {
             record.incompleteCompanions = Set(pending)
         }
+        if let permanent = object["permanent_companion_failures"] as? [String] {
+            record.permanentCompanionFailures = Set(permanent)
+        }
         return record
     }
 
@@ -113,6 +120,7 @@ enum PhoneBackupRecordStore {
         ]
         object["problem"] = record.problem ?? NSNull()
         object["incomplete_companions"] = record.incompleteCompanions.sorted()
+        object["permanent_companion_failures"] = record.permanentCompanionFailures.sorted()
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
     }
@@ -159,20 +167,31 @@ enum PhoneBackupRules {
     }
 
     /// Whether a failed upload of a Live Photo or edited photo will fail the
-    /// same way on every later pass: a bad request (400), a fingerprint
-    /// mismatch (422), or a 409 because a different original already uses
-    /// that name. Such a photo leaves the missing-companion list, so it is
-    /// not exported and uploaded again forever. Answers that stop the whole
-    /// pass (pairing, roles, no archive chosen) and server or network errors
-    /// can change later, so those companions stay queued for another pass.
+    /// same way on every later pass: a bad request (400), or a 409 because a
+    /// different original already uses that name. Such a photo leaves the
+    /// missing-companion list, so it is not exported and uploaded again
+    /// forever. A 422 is a fingerprint mismatch, which a truncated transfer
+    /// causes, so it is sent again on the next pass. Answers that stop the
+    /// whole pass (pairing, roles, no archive chosen) and server or network
+    /// errors can change later, so those companions stay queued too.
     static func companionFailureIsPermanent(code: Int, stopsAll: Bool) -> Bool {
         if stopsAll { return false }
         switch code {
-        case 400, 409, 422:
+        case 400, 409:
             return true
         default:
             return false
         }
+    }
+
+    /// Whether a photo the archive already holds should be shown as backed up.
+    ///
+    /// A photo whose companion the archive rejected for good keeps its failed
+    /// state, so the person still sees it. Any other photo, such as a
+    /// single-file photo whose reply was lost after the archive stored it,
+    /// is shown as backed up once the archive holds its fingerprint.
+    static func heldPhotoShowsBackedUp(photoID: String, permanentCompanionFailures: Set<String>) -> Bool {
+        !permanentCompanionFailures.contains(photoID)
     }
 
     /// Whether a photo is still waiting for its turn, with or without a note

@@ -36,10 +36,15 @@ pub fn run(library: PathBuf, port: u16, apply: bool, open: bool) -> Result<(), I
         })?
         .port();
     let url = format!("http://127.0.0.1:{port}/");
-    println!("albumen gui: {url}");
-    println!("  library: {}", library.display());
-    println!("  apply: {apply}");
-    let _ = std::io::stdout().flush();
+    // A reader that stops after the URL line (a launcher or a test) closes its
+    // end of the pipe. A closed stdout must not stop the server, so a failed
+    // write is ignored instead of ending the process.
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "albumen gui: {url}");
+    let _ = writeln!(stdout, "  library: {}", library.display());
+    let _ = writeln!(stdout, "  apply: {apply}");
+    let _ = stdout.flush();
+    drop(stdout);
     if open {
         let _ = std::process::Command::new(if cfg!(target_os = "macos") {
             "open"
