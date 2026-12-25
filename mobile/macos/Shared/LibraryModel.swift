@@ -797,7 +797,8 @@ final class LibraryModel: ObservableObject {
             }
         }
         let final = await state.finish()
-        finishPeople(final, generation: generation)    }
+        finishPeople(final, generation: generation)
+    }
 
     /// Publishes a catalog snapshot. Index updates wait while a rename or merge
     /// is being recorded, and an older snapshot never replaces a newer one.
@@ -1597,6 +1598,7 @@ final class LibraryModel: ObservableObject {
             return .unreachable
         }
     }
+
     private var arrangeGeneration = 0
     private var smartGeneration = 0
     private var organizeGeneration = 0
@@ -2395,7 +2397,8 @@ final class LibraryModel: ObservableObject {
         remoteSeen = -1
         latestCatalog = ""
         thumbs.clearRemote()
-        endPhoneMerge()        storeCatalog(.empty)
+        endPhoneMerge()
+        storeCatalog(.empty)
         annotations = [:]
         eventDocument = .empty
         arrangedEvents = []
