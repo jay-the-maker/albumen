@@ -259,7 +259,23 @@ A local run of the default command, on this machine's ext4 filesystem, imported 
 
 The index is saved outside the library: `--index-dir`, else `ALBUMEN_INDEX_DIR`, else `index` in the platform data directory. A directory inside the library is refused, and nothing is written inside the library. If the index directory cannot be written, search answers from the in-memory index. `albumen-mcp --build-index` builds or refreshes it and prints the time.
 
-The `library scale` workflow (`scripts/library-scale.py`) reports the first index build as its own number, then times cold start, time to first answer, search p50 and p95 over 200 fixed queries, and peak memory against the saved index. Targets: time to first answer ≤ 1.5 s, search p95 ≤ 200 ms. `mcp/tests/search_index.rs` checks that index results equal a full walk, including files added, renamed, and removed between runs and while the server runs.
+The `library scale` workflow (`scripts/library-scale.py`) generates 380,000 synthetic items at test time on `ubuntu-24.04`, `macos-15`, and `windows-2025`. It runs on `workflow_dispatch` and on a pull request that changes the harness. Nothing from a camera roll is committed. The index and the thumbnail cache are written beside the library, and the job checks that the library's file count is unchanged after the index build and after the thumbnail reads. A `macos-14` job is cancelled before any step, with no runner assigned, so the Mac measurement is `macos-15`.
+
+Cold start is process spawn until `initialize` and `tools/list` have answered, which is when the first query can be sent. Search p95 is the nearest rank over 200 fixed queries (seed 380000). Peak memory is Linux `VmHWM`, the macOS child `ru_maxrss`, or the Windows peak working set. The same generator prints `paths_sha256` so the three legs can be compared.
+
+Cold start ≤ 1.5 s and search p95 ≤ 200 ms fail the job. A run of the indexed library already meets both, which is why the miss fails the build. Time to first answer, the one-time index build, thumbnails, and peak memory are printed in the job summary and do not fail the job.
+
+`mcp/tests/search_index.rs` checks that index results equal a full walk, including files added, renamed, and removed between runs and while the server runs.
+
+### Scorecard
+
+380,000 items, 200 fixed queries, seed 380000. Every leg printed `paths_sha256` `ec8ac920ee080c9d23c40c8a0a3110b3f255ef133109314336635852eda1886e`. Cold start and search p95 are inside the targets, so a later miss fails the job.
+
+| Leg | Run | Cold start | Search p95 | Peak memory |
+| --- | --- | --- | --- | --- |
+| `ubuntu-24.04` | [47660187731](https://github.com/jay-the-maker/albumen/actions/runs/47660187731) | 2.1 ms | 12.4 ms | 78.3 MiB |
+| `macos-15` | [47660187731](https://github.com/jay-the-maker/albumen/actions/runs/47660187731) | 6.8 ms | 20.6 ms | 84.9 MiB |
+| `windows-2025` | [47660187731](https://github.com/jay-the-maker/albumen/actions/runs/47660187731) | 14.7 ms | 38.6 ms | 81.2 MiB |
 
 ### Before the index
 
