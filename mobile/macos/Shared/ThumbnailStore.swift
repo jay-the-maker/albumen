@@ -97,6 +97,30 @@ final class ThumbnailStore: ObservableObject {
         order = []
     }
 
+    /// Where the paired movie of a Live Photo plays from.
+    func liveMovieSource(for photo: LibraryPhoto, in photos: [LibraryPhoto]) -> MediaSource? {
+        if let localID = photo.assetLocalID, photo.fileURL == nil {
+            guard photo.mediaTypes.contains("live_photos") else { return nil }
+            return .phoneLive(localID: localID)
+        }
+        guard let path = MediaPlayback.liveMoviePath(for: photo, in: photos) else { return nil }
+        if let url = photo.fileURL {
+            let movie = url.deletingLastPathComponent().appendingPathComponent((path as NSString).lastPathComponent)
+            if FileManager.default.fileExists(atPath: movie.path) { return .file(movie) }
+            let lower = url.deletingLastPathComponent().appendingPathComponent(((path as NSString).lastPathComponent as NSString).deletingPathExtension + ".mov")
+            if FileManager.default.fileExists(atPath: lower.path) { return .file(lower) }
+            return nil
+        }
+        guard let base = remoteBase, let token = remoteToken,
+              let url = RemoteLibraryRequest.endpoint(
+                base: base,
+                path: "/v1/media",
+                query: [("path", path)]
+              )
+        else { return nil }
+        return .remote(url: url, token: token)
+    }
+
     func mediaSource(for photo: LibraryPhoto) -> MediaSource? {
         if let localID = photo.assetLocalID, photo.fileURL == nil {
             return .phoneAsset(localID: localID)

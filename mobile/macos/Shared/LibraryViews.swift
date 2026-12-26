@@ -2318,6 +2318,8 @@ struct PhotoViewer: View {
     @State private var showInfo = false
     @State private var report: SidecarReport?
     @State private var zoom = ViewerZoom()
+    /// A Live Photo still plays its paired movie while this is on.
+    @State private var playLive = false
 
     private var list: [LibraryPhoto] { model.viewerList }
 
@@ -2364,6 +2366,7 @@ struct PhotoViewer: View {
             full = nil
             edited = nil
             showOriginal = false
+            playLive = false
             report = nil
             guard let current = model.viewer else { return }
             let opened = Date()
@@ -2458,6 +2461,10 @@ struct PhotoViewer: View {
                         ? "Show the crop and rotation from the sidecar"
                         : "Show the untouched original")
                 }
+                if current.mediaTypes.contains("live_photos"),
+                   model.thumbs.liveMovieSource(for: current, in: model.photos) != nil {
+                    liveButton(current)
+                }
                 if current.assetLocalID == nil || model.browsingPhonePhotos {
                     markControls(current)
                 }
@@ -2475,6 +2482,9 @@ struct PhotoViewer: View {
         } else if let current = model.viewer,
                   MediaPlayback.wantsPlayer(kind: MediaKind.kind(of: current), name: current.name) {
             videoBody(current)
+        } else if playLive, let current = model.viewer,
+                  let source = model.thumbs.liveMovieSource(for: current, in: model.photos) {
+            liveMovieBody(source, poster: displayImage ?? model.thumbs.image(for: current.id))
         } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
             #if os(iOS)
             ZoomableImage(image: image, zoomScale: $zoom.scale)
@@ -2501,6 +2511,28 @@ struct PhotoViewer: View {
         } else {
             ProgressView()
         }
+    }
+
+    @ViewBuilder
+    private func liveMovieBody(_ source: MediaSource, poster: CGImage?) -> some View {
+        #if os(iOS)
+        PhoneVideoView(source: source, poster: poster) { delta in
+            step(delta)
+        }
+        #else
+        LibraryPlayer(source: source)
+            .padding(.horizontal, 24)
+        #endif
+    }
+
+    private func liveButton(_ current: LibraryPhoto) -> some View {
+        Button {
+            playLive.toggle()
+        } label: {
+            Image(systemName: playLive ? "livephoto.slash" : "livephoto")
+        }
+        .buttonStyle(.bordered)
+        .accessibilityLabel(playLive ? "Show still" : "Play Live Photo")
     }
 
     @ViewBuilder
@@ -2738,7 +2770,7 @@ struct LibraryPlayer: View {
             let options: [String: Any] = [MediaPlayback.httpHeaderFieldsKey: headers]
             let asset = AVURLAsset(url: url, options: options)
             item = AVPlayerItem(asset: asset)
-        case .phoneAsset:
+        case .phoneAsset, .phoneLive:
             return
         }
         let player = AVPlayer(playerItem: item)
@@ -5042,6 +5074,9 @@ final class VideoController: ObservableObject {
         case let .phoneAsset(localID):
             failureText = VideoCopy.phoneUnavailable
             item = await Self.phoneItem(localID)
+        case let .phoneLive(localID):
+            failureText = VideoCopy.phoneUnavailable
+            item = await Self.phoneLiveItem(localID)
         }
         guard let item else {
             failure = failureText
@@ -5063,11 +5098,42 @@ final class VideoController: ObservableObject {
         }
     }
 
+    /// The paired movie of a Live Photo on this iPhone. Photos keeps it as a
+    /// separate resource, so it is copied into Albumen's own cache and played
+    /// from there. The Photos library is only read.
+    private static func phoneLiveItem(_ localID: String) async -> AVPlayerItem? {
+        let found = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil)
+        guard let asset = found.firstObject else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let movie = resources.first(where: { $0.type == .pairedVideo })
+            ?? resources.first(where: { $0.type == .fullSizePairedVideo })
+        else { return nil }
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let folder = caches.appendingPathComponent("albumen-live", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let safe = localID.replacingOccurrences(of: "/", with: "_")
+        let url = folder.appendingPathComponent(safe + ".mov")
+        if !FileManager.default.fileExists(atPath: url.path) {
+            let options = PHAssetResourceRequestOptions()
+            options.isNetworkAccessAllowed = true
+            let ok = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                PHAssetResourceManager.default().writeData(for: movie, toFile: url, options: options) { error in
+                    continuation.resume(returning: error == nil)
+                }
+            }
+            if !ok {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+        }
+        return AVPlayerItem(url: url)
+    }
+
     private func attach(_ item: AVPlayerItem) {
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         self.player = player
-        statusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor in
                 guard let self else { return }
                 switch item.status {
