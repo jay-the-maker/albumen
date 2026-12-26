@@ -20,6 +20,8 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSAppTransportSecurity</key>
@@ -28,13 +30,13 @@
 		<true/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Albumen uses the camera to scan the pairing QR code on your Mac.</string>
+	<string>Albumen uses the camera to scan the pairing QR code from your library computer.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_albumen._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Albumen connects to your Mac over your local network to show your photo library.</string>
+	<string>Albumen connects to your library computer over your local network to browse and back up your photos.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Albumen shows the photos on this iPhone. It does not change them.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
