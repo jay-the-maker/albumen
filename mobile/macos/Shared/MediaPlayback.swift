@@ -9,6 +9,8 @@ enum MediaSource: Equatable, Sendable {
     case file(URL)
     case remote(url: URL, token: String)
     case phoneAsset(localID: String)
+    /// The paired movie of a Live Photo that is still in this iPhone's Photos library.
+    case phoneLive(localID: String)
 }
 
 enum MediaPlayback {
@@ -31,6 +33,42 @@ enum MediaPlayback {
     static func canPlay(name: String) -> Bool {
         let ext = URL(fileURLWithPath: name).pathExtension.lowercased()
         return ext.isEmpty || videoExtensions.contains(ext)
+    }
+
+    /// The movie stored beside a Live Photo still: same folder, same filename
+    /// stem, `.mov`. Nil when this item is not a Live Photo still.
+    static func liveMoviePath(for photo: LibraryPhoto, in photos: [LibraryPhoto]) -> String? {
+        guard photo.mediaTypes.contains("live_photos") else { return nil }
+        let ext = MediaKind.ext(photo.name)
+        guard ["jpg", "jpeg", "heic", "heif"].contains(ext) else { return nil }
+        let key = stemKey(photo.id)
+        for candidate in photos {
+            guard MediaKind.ext(candidate.name) == "mov" else { continue }
+            if stemKey(candidate.id) == key { return candidate.id }
+        }
+        // The catalog can omit the companion. The archive stores it beside the still.
+        let id = photo.id
+        guard let dot = id.lastIndex(of: "."), dot != id.startIndex else { return nil }
+        return String(id[..<dot]) + ".MOV"
+    }
+
+    static func stemKey(_ path: String) -> String {
+        let dir: String
+        let name: String
+        if let slash = path.lastIndex(of: "/") {
+            dir = String(path[..<slash])
+            name = String(path[path.index(after: slash)...])
+        } else {
+            dir = ""
+            name = path
+        }
+        let stem: String
+        if let dot = name.lastIndex(of: "."), dot != name.startIndex {
+            stem = String(name[..<dot])
+        } else {
+            stem = name
+        }
+        return "\(dir.lowercased())/\(stem.lowercased())"
     }
 
     static func authorizationValue(token: String) -> String {

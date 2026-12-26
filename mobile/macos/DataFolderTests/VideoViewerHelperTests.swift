@@ -130,3 +130,41 @@ final class VideoViewerHelperTests: XCTestCase {
         XCTAssertNotEqual(asset1, asset3)
     }
 }
+
+final class LivePhotoMovieTests: XCTestCase {
+    private func photo(_ id: String, types: [String], local: String? = nil) -> LibraryPhoto {
+        LibraryPhoto(
+            id: id,
+            name: (id as NSString).lastPathComponent,
+            date: nil,
+            day: "2026-12-25",
+            fileURL: nil,
+            assetLocalID: local,
+            kind: MediaKind.kind(forName: id),
+            mediaTypes: types
+        )
+    }
+
+    func testLiveStillFindsCompanionMovieInSameFolder() {
+        let still = photo("2026/2026-12-25/IMG_0001.JPG", types: ["live_photos"])
+        let movie = photo("2026/2026-12-25/IMG_0001.MOV", types: [])
+        let other = photo("2026/2026-12-24/IMG_0001.MOV", types: ["videos"])
+        XCTAssertEqual(MediaPlayback.liveMoviePath(for: still, in: [still, other, movie]), movie.id)
+    }
+
+    func testPlainStillHasNoLiveMovie() {
+        let still = photo("2026/2026-12-25/IMG_0002.JPG", types: [])
+        let movie = photo("2026/2026-12-25/IMG_0002.MOV", types: [])
+        XCTAssertNil(MediaPlayback.liveMoviePath(for: still, in: [still, movie]))
+    }
+
+    func testLiveStillFallsBackToMovieBesideItWhenCatalogOmitsCompanion() {
+        let still = photo("day/IMG_0003.HEIC", types: ["live_photos"])
+        XCTAssertEqual(MediaPlayback.liveMoviePath(for: still, in: [still]), "day/IMG_0003.MOV")
+    }
+
+    func testMovieItselfIsNotALiveStill() {
+        let movie = photo("day/IMG_0004.MOV", types: ["live_photos"])
+        XCTAssertNil(MediaPlayback.liveMoviePath(for: movie, in: [movie]))
+    }
+}
