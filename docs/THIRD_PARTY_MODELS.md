@@ -80,6 +80,12 @@ Albumen does not ship these files. A download happens only after `--download` or
 The four files together are 155008455 bytes. They are stored in `ALBUMEN_HOME/models`. The visual index that refers to them is stored beside that folder and records this commit as its model version.
 
 The `onnx` feature links ONNX Runtime as described below. That build runs on CPU everywhere. On a Mac it also registers Core ML and keeps the CPU provider, so the GPU or Neural Engine is used when the runtime can run the graph there.
+`deny.toml` allows two crates that arrive with this pin and sit outside the MIT, Apache-2.0, and Zlib list. `hmac-sha256` is ISC, pulled in by `ort-sys`. `webpki-roots` is CDLA-Permissive-2.0, pulled in by `ureq`. The runtime is still downloaded at compile time. Vendoring that runtime is the review that retires those two exceptions.
+
+```license-exceptions
+hmac-sha256
+webpki-roots
+```
 
 ## What is not used
 

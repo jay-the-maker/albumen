@@ -320,14 +320,14 @@ class ReconnectMachine {
 }
 
 object ConnectionCopy {
-    const val offline = "Mac offline · showing saved library"
-    const val connecting = "Connecting to your Mac · showing saved library"
-    const val looking = "Looking for your Mac"
-    const val pairing = "Scan the code on your Mac to pair this phone again."
-    const val detail = "Albumen is showing the library it last saved on this phone. It reconnects when your Mac is on the same Wi-Fi with Albumen open. Favorites, flags, ratings, and album edits wait here and sync when the connection returns."
-    const val originalInline = "This is the saved preview. The full photo is on your Mac."
-    const val editSaved = "Saved on this phone. It will sync when your Mac is available."
-    const val connectAffordance = "Connect to your Mac"
+    const val offline = "Your library computer offline · showing saved library"
+    const val connecting = "Connecting to your library computer · showing saved library"
+    const val looking = "Looking for your library computer"
+    const val pairing = "Scan the code on your library computer to pair this phone again."
+    const val detail = "Albumen is showing the library it last saved on this phone. It reconnects when your library computer is on the same Wi-Fi with Albumen open. Favorites, flags, ratings, and album edits wait here and sync when the connection returns."
+    const val originalInline = "This is the saved preview. The full photo is on your library computer."
+    const val editSaved = "Saved on this phone. It will sync when your library computer is available."
+    const val connectAffordance = "Connect to your library computer"
     const val cacheSizeTitle = "Saved previews"
 }
 
