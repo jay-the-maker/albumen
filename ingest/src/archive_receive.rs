@@ -387,8 +387,12 @@ fn place_keeping_both(
         for name in companion_family_names(&dir, filename, kind) {
             let candidate = join_relative(folder, &name);
             let path = archive.join(&candidate);
-            if std::fs::symlink_metadata(&path).map(|m| m.is_file()).unwrap_or(false)
-                && sha256_hex(&path).map(|actual| same_hash(&actual, &sha)).unwrap_or(false)
+            if std::fs::symlink_metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+                && sha256_hex(&path)
+                    .map(|actual| same_hash(&actual, &sha))
+                    .unwrap_or(false)
             {
                 dest::remove_file_best_effort(&staged.path);
                 return Ok(PlacedOriginal {
@@ -700,7 +704,9 @@ fn content_identifier(path: &Path) -> Option<String> {
     let mut head = [0u8; 12];
     file.read_exact(&mut head).ok()?;
     let brand = head.get(8..12).unwrap_or(&[]);
-    let heif = [b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis"];
+    let heif = [
+        b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"heim", b"heis",
+    ];
     if &head[4..8] == b"ftyp" && !heif.iter().any(|known| brand == &known[..]) {
         return quicktime_content_identifier(&mut file);
     }
@@ -774,7 +780,8 @@ fn quicktime_content_identifier(file: &mut File) -> Option<String> {
             let Some(ilst) = parts.iter().find(|item| &item.kind == b"ilst") else {
                 continue;
             };
-            let Some(keys_body) = qt_read(file, keys.body, keys.end - keys.body, 1024 * 1024) else {
+            let Some(keys_body) = qt_read(file, keys.body, keys.end - keys.body, 1024 * 1024)
+            else {
                 continue;
             };
             let count = u32::from_be_bytes(keys_body.get(4..8)?.try_into().ok()?);
@@ -1891,7 +1898,10 @@ mod tests {
 
     #[test]
     fn content_identifiers_are_read_from_live_photo_fixtures() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("fixtures").join("live-photo");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("fixtures")
+            .join("live-photo");
         let still = content_identifier(&root.join("IMG_0005.heic"));
         let movie = content_identifier(&root.join("IMG_0005.mov"));
         assert!(still.is_some());
@@ -1908,32 +1918,70 @@ mod tests {
         };
         let first = b"first-original".to_vec();
         let second = b"second-original".to_vec();
-        let placed = place_staged_by_capture(&stage_bytes(&root, &first), &archive, "IMG_0001.JPG", &hints).unwrap();
+        let placed = place_staged_by_capture(
+            &stage_bytes(&root, &first),
+            &archive,
+            "IMG_0001.JPG",
+            &hints,
+        )
+        .unwrap();
         assert_eq!(placed.relative, "2018/2018-05-06/IMG_0001.JPG");
-        let repeat = place_staged_by_capture(&stage_bytes(&root, &first), &archive, "IMG_0001.JPG", &hints).unwrap();
+        let repeat = place_staged_by_capture(
+            &stage_bytes(&root, &first),
+            &archive,
+            "IMG_0001.JPG",
+            &hints,
+        )
+        .unwrap();
         assert_eq!(repeat.status, PlaceStatus::AlreadyPresent);
         assert_eq!(repeat.relative, "2018/2018-05-06/IMG_0001.JPG");
 
-        let other = place_staged_by_capture(&stage_bytes(&root, &second), &archive, "IMG_0001.JPG", &hints).unwrap();
+        let other = place_staged_by_capture(
+            &stage_bytes(&root, &second),
+            &archive,
+            "IMG_0001.JPG",
+            &hints,
+        )
+        .unwrap();
         assert_eq!(other.status, PlaceStatus::Stored);
         let sha2 = hex_of(&crate::checksum::sha256_slice(&second));
         let expected = format!("2018/2018-05-06/IMG_0001-{}.JPG", &sha2[..8]);
         assert_eq!(other.relative, expected);
-        assert_eq!(std::fs::read(archive.join("2018/2018-05-06/IMG_0001.JPG")).unwrap(), first);
+        assert_eq!(
+            std::fs::read(archive.join("2018/2018-05-06/IMG_0001.JPG")).unwrap(),
+            first
+        );
         assert_eq!(std::fs::read(archive.join(&expected)).unwrap(), second);
         assert_eq!(sha256_hex(&archive.join(&expected)).unwrap(), sha2);
 
-        let again = place_staged_by_capture(&stage_bytes(&root, &second), &archive, "IMG_0001.JPG", &hints).unwrap();
+        let again = place_staged_by_capture(
+            &stage_bytes(&root, &second),
+            &archive,
+            "IMG_0001.JPG",
+            &hints,
+        )
+        .unwrap();
         assert_eq!(again.status, PlaceStatus::AlreadyPresent);
         assert_eq!(again.relative, expected);
-        let count = std::fs::read_dir(archive.join("2018/2018-05-06")).unwrap().count();
+        let count = std::fs::read_dir(archive.join("2018/2018-05-06"))
+            .unwrap()
+            .count();
         assert_eq!(count, 2);
 
         // A third different original whose 8-hex name is free gets its own name.
         let third = b"third-original".to_vec();
-        let third_placed = place_staged_by_capture(&stage_bytes(&root, &third), &archive, "IMG_0001.JPG", &hints).unwrap();
+        let third_placed = place_staged_by_capture(
+            &stage_bytes(&root, &third),
+            &archive,
+            "IMG_0001.JPG",
+            &hints,
+        )
+        .unwrap();
         let sha3 = hex_of(&crate::checksum::sha256_slice(&third));
-        assert_eq!(third_placed.relative, format!("2018/2018-05-06/IMG_0001-{}.JPG", &sha3[..8]));
+        assert_eq!(
+            third_placed.relative,
+            format!("2018/2018-05-06/IMG_0001-{}.JPG", &sha3[..8])
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1946,21 +1994,36 @@ mod tests {
         let incoming = b"incoming".to_vec();
         let sha = hex_of(&crate::checksum::sha256_slice(&incoming));
         std::fs::write(dir.join("note.txt"), b"occupant").unwrap();
-        std::fs::write(dir.join(format!("note-{}.txt", &sha[..8])), b"other occupant").unwrap();
+        std::fs::write(
+            dir.join(format!("note-{}.txt", &sha[..8])),
+            b"other occupant",
+        )
+        .unwrap();
         let hints = CaptureHints::default();
-        let placed = place_staged_by_capture(&stage_bytes(&root, &incoming), &archive, "note.txt", &hints).unwrap();
+        let placed =
+            place_staged_by_capture(&stage_bytes(&root, &incoming), &archive, "note.txt", &hints)
+                .unwrap();
         assert_eq!(placed.relative, format!("undated/note-{}.txt", &sha[..12]));
         // The earlier copy is found again by its fingerprint before any new name.
-        let repeat = place_staged_by_capture(&stage_bytes(&root, &incoming), &archive, "note.txt", &hints).unwrap();
+        let repeat =
+            place_staged_by_capture(&stage_bytes(&root, &incoming), &archive, "note.txt", &hints)
+                .unwrap();
         assert_eq!(repeat.status, PlaceStatus::AlreadyPresent);
         let fresh = b"fresh".to_vec();
         let fresh_sha = hex_of(&crate::checksum::sha256_slice(&fresh));
         std::fs::write(dir.join("fresh.txt"), b"x").unwrap();
         std::fs::write(dir.join(format!("fresh-{}.txt", &fresh_sha[..8])), b"y").unwrap();
         std::fs::write(dir.join(format!("fresh-{}.txt", &fresh_sha[..12])), b"z").unwrap();
-        let placed = place_staged_by_capture(&stage_bytes(&root, &fresh), &archive, "fresh.txt", &hints).unwrap();
-        assert_eq!(placed.relative, format!("undated/fresh-{}-2.txt", &fresh_sha[..12]));
-        let repeat = place_staged_by_capture(&stage_bytes(&root, &fresh), &archive, "fresh.txt", &hints).unwrap();
+        let placed =
+            place_staged_by_capture(&stage_bytes(&root, &fresh), &archive, "fresh.txt", &hints)
+                .unwrap();
+        assert_eq!(
+            placed.relative,
+            format!("undated/fresh-{}-2.txt", &fresh_sha[..12])
+        );
+        let repeat =
+            place_staged_by_capture(&stage_bytes(&root, &fresh), &archive, "fresh.txt", &hints)
+                .unwrap();
         assert_eq!(repeat.status, PlaceStatus::AlreadyPresent);
         assert_eq!(repeat.relative, placed.relative);
         let _ = std::fs::remove_dir_all(&root);
@@ -1984,28 +2047,62 @@ mod tests {
         let folder = archive_relative(day.as_deref(), "x");
         let folder = folder.rsplit_once('/').unwrap().0.to_string();
         std::fs::create_dir_all(archive.join(&folder)).unwrap();
-        std::fs::write(archive.join(&folder).join("IMG_0005.heic"), b"someone else's still").unwrap();
-        std::fs::write(archive.join(&folder).join("IMG_0005.mov"), b"someone else's movie").unwrap();
+        std::fs::write(
+            archive.join(&folder).join("IMG_0005.heic"),
+            b"someone else's still",
+        )
+        .unwrap();
+        std::fs::write(
+            archive.join(&folder).join("IMG_0005.mov"),
+            b"someone else's movie",
+        )
+        .unwrap();
 
-        let placed = place_staged_by_capture(&stage_bytes(&root, &still), &archive, "IMG_0005.heic", &hints).unwrap();
+        let placed = place_staged_by_capture(
+            &stage_bytes(&root, &still),
+            &archive,
+            "IMG_0005.heic",
+            &hints,
+        )
+        .unwrap();
         let sha = hex_of(&crate::checksum::sha256_slice(&still));
         let still_name = format!("IMG_0005-{}.heic", &sha[..8]);
         assert_eq!(placed.relative, format!("{folder}/{still_name}"));
 
-        let moved = place_staged_by_capture(&stage_bytes(&root, &movie), &archive, "IMG_0005.mov", &hints).unwrap();
+        let moved = place_staged_by_capture(
+            &stage_bytes(&root, &movie),
+            &archive,
+            "IMG_0005.mov",
+            &hints,
+        )
+        .unwrap();
         let (stem, _) = split_extension(&still_name);
         assert_eq!(moved.relative, format!("{folder}/{stem}.mov"));
-        assert_eq!(std::fs::read(archive.join(&folder).join("IMG_0005.mov")).unwrap(), b"someone else's movie");
+        assert_eq!(
+            std::fs::read(archive.join(&folder).join("IMG_0005.mov")).unwrap(),
+            b"someone else's movie"
+        );
 
-        let again = place_staged_by_capture(&stage_bytes(&root, &movie), &archive, "IMG_0005.mov", &hints).unwrap();
+        let again = place_staged_by_capture(
+            &stage_bytes(&root, &movie),
+            &archive,
+            "IMG_0005.mov",
+            &hints,
+        )
+        .unwrap();
         assert_eq!(again.status, PlaceStatus::AlreadyPresent);
         assert_eq!(again.relative, moved.relative);
 
         // The .AAE sidecar follows the renamed still too.
         let aae = b"adjustments".to_vec();
-        let side = place_staged_by_capture(&stage_bytes(&root, &aae), &archive, "IMG_0005.heic.AAE", &hints).unwrap();
+        let side = place_staged_by_capture(
+            &stage_bytes(&root, &aae),
+            &archive,
+            "IMG_0005.heic.AAE",
+            &hints,
+        )
+        .unwrap();
         assert_eq!(side.relative, format!("{folder}/{still_name}.AAE"));
         let _ = std::fs::remove_dir_all(&root);
     }
-
 }

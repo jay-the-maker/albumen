@@ -1446,7 +1446,9 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
     assert_eq!(kept_again.json()["status"], "already_present");
     assert_eq!(kept_again.json()["stored_path"], kept_path);
     assert_eq!(
-        fs::read_dir(archive.join("2018/2018-05-06")).unwrap().count(),
+        fs::read_dir(archive.join("2018/2018-05-06"))
+            .unwrap()
+            .count(),
         2
     );
 
