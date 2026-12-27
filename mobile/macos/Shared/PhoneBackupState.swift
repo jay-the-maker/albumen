@@ -184,6 +184,33 @@ enum PhoneBackupRules {
         }
     }
 
+    /// Whether an upload answer is a client error the archive will most
+    /// likely repeat for the same file: 400, 409, 413, or 422.
+    static func uploadFailureIsRepeatable4xx(code: Int) -> Bool {
+        switch code {
+        case 400, 409, 413, 422:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// How long a photo waits before it is sent again after the archive
+    /// answered with a repeatable 4xx: 1 minute, 2, 4, and so on, up to 6
+    /// hours. The photo keeps trying, so a fixed archive still receives it,
+    /// but it no longer uploads again on every pass.
+    static func retryDelaySeconds(failures: Int) -> TimeInterval {
+        let steps = max(0, min(failures - 1, 16))
+        return min(6 * 3600, 60 * pow(2, Double(steps)))
+    }
+
+    /// Whether a photo is waiting out its retry delay. "Back up now" ignores
+    /// the delay.
+    static func retryDeferred(nextAttemptMs: Int64?, nowMs: Int64, manual: Bool) -> Bool {
+        guard !manual, let nextAttemptMs else { return false }
+        return nowMs < nextAttemptMs
+    }
+
     /// Whether a photo the archive already holds should be shown as backed up.
     ///
     /// A photo whose companion the archive rejected for good keeps its failed

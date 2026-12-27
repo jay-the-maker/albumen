@@ -3915,6 +3915,7 @@ struct ConnectionDetailSheet: View {
                 }
                 Button("Close") { dismiss() }
                     .buttonStyle(.bordered)
+                AppVersionLabel()
             }
             .padding(24)
             .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -3934,6 +3935,34 @@ struct ConnectionDetailSheet: View {
         .presentationDragIndicator(.visible)
         #endif
         .onAppear { model.refreshPreviewCacheSize() }
+    }
+}
+
+/// The app version and build, read from the bundle, so a tester can tell
+/// which build is installed.
+enum AppVersionText {
+    static func line(info: [String: Any]?) -> String {
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? ""
+        let build = (info?["CFBundleVersion"] as? String) ?? ""
+        switch (version.isEmpty, build.isEmpty) {
+        case (false, false): return "Version \(version) (\(build))"
+        case (false, true): return "Version \(version)"
+        case (true, false): return "Build \(build)"
+        case (true, true): return ""
+        }
+    }
+}
+
+struct AppVersionLabel: View {
+    var body: some View {
+        let line = AppVersionText.line(info: Bundle.main.infoDictionary)
+        if !line.isEmpty {
+            Text(line)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .accessibilityIdentifier("app-version")
+        }
     }
 }
 
@@ -4119,6 +4148,7 @@ struct LibrarySettingsSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     DiagnosticsPanel()
                         .frame(minHeight: 180)
+                    AppVersionLabel()
                 }
         }
     }
