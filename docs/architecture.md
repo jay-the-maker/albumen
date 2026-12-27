@@ -75,7 +75,7 @@ Two kinds of removal, and where each lives:
 
 In every row the stored original and sidecar stay, on the copy where the removal happened and on every other copy.
 
-Current gaps. There is no `albumen family sync` command between two live family libraries yet; the merge test carries new signed files with an additive copy. A copy made with plain `albumen export` records family state but does not interpret it. The library is a directory of ordinary files, so another program that can write the directory can unlink a file. Albumen's own commands leave the stored original in place.
+Current gaps. `albumen family sync` adds the files one live library lacks and refuses when a shared file differs. It does not replace or remove a stored original. A copy made with plain `albumen export` records family state but does not interpret it. The library is a directory of ordinary files, so another program that can write the directory can unlink a file. Albumen's own commands leave the stored original in place.
 
 ### No account lockout
 
@@ -85,7 +85,7 @@ There is no vendor account. The library is plain files on storage the user alrea
 
 `cli/tests/offline_restore.rs` is the offline, no-account restore. It exports a synthetic library and runs `verify-manifest` with a cleared environment. On Linux the process runs with `connect()` blocked. The exported bytes match the library.
 
-Current gaps. Signing keys for a shared library are described in the family design and are not built. In that design the private key stays in a local file, and reading a stored file does not require it. An `s3://` export uses the user's own endpoint and keys. The offline test covers a directory. The macOS library UI is not started, so the way to open the library today is the directory itself.
+Current gaps. `albumen family keygen` writes the signing key to a local file, and reading a stored file does not require it. An `s3://` export uses the user's own endpoint and keys. The offline test covers a directory. The files are a directory you can open without the app. `mobile/macos` is a read-only window on that same directory.
 
 ## Companions discovered today
 

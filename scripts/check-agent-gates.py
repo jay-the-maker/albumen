@@ -8,6 +8,7 @@ violation fixtures and exits non-zero if a fixture is accepted.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import subprocess
 import sys
@@ -334,6 +335,271 @@ def tracked_files(root: Path) -> list[str]:
     return [item for item in result.stdout.decode().split("\0") if item]
 
 
+def rule_path_tokens(text: str) -> list[str]:
+    found: list[str] = []
+    for token in re.findall(r"`([^`\n]+)`", text):
+        token = token.strip().strip(".,")
+        if " " in token or "/" not in token or token.startswith("http"):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", token):
+            continue
+        found.append(token)
+    return found
+
+
+def check_rule_paths(root: Path, files: list[tuple[str, str]] | None = None) -> list[str]:
+    if files is None:
+        directory = root / ".cursor" / "rules"
+        files = []
+        if directory.is_dir():
+            files = [
+                (path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
+                for path in sorted(directory.glob("*.mdc"))
+            ]
+    errors: list[str] = []
+    for name, text in files:
+        for token in rule_path_tokens(text):
+            if (root / token).exists():
+                continue
+            errors.append(
+                f"{name}: `{token}` does not exist. "
+                "Fix: point this rule at a path that exists, or delete the path."
+            )
+    return errors
+
+
+def cargo_test_runs(chunk: str) -> list[str]:
+    runs: list[str] = []
+    lines = chunk.splitlines()
+    index = 0
+    while index < len(lines):
+        stripped = lines[index].strip()
+        if not stripped.startswith("run:"):
+            index += 1
+            continue
+        rest = stripped[4:].strip()
+        if rest in {"|", ">", "|-", ">-"}:
+            block: list[str] = []
+            index += 1
+            while index < len(lines) and (lines[index].startswith(" ") or lines[index] == ""):
+                if lines[index] and not lines[index].startswith(" " * 8):
+                    break
+                block.append(lines[index])
+                index += 1
+            rest = "\n".join(block)
+        else:
+            index += 1
+        if "cargo test" in rest:
+            runs.append(rest)
+    return runs
+
+
+def check_repeated_cargo_tests(workflows: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    for name, text in workflows:
+        if text.startswith("jobs:\n"):
+            job_body = text[len("jobs:\n") :]
+        elif "\njobs:\n" in text:
+            job_body = text.split("\njobs:\n", 1)[1]
+        else:
+            continue
+        parts = re.split(r"(?m)^  ([A-Za-z0-9_-]+):\n", job_body)
+        pairs = zip(parts[1::2], parts[2::2])
+        for job, chunk in pairs:
+            named: list[str] = []
+            broad = False
+            for run in cargo_test_runs(chunk):
+                tests = re.findall(r"--test\s+(\S+)", run)
+                if "--all-targets" in run and not tests:
+                    broad = True
+                elif tests and "--all-targets" not in run:
+                    named.extend(tests)
+            if broad and named:
+                listed = ", ".join(named)
+                errors.append(
+                    f"{name}: job {job} runs --test {listed} and also "
+                    "cargo test --all-targets. "
+                    "Fix: delete the step that names those tests. "
+                    "--all-targets already runs them on that runner."
+                )
+    return errors
+
+
+def exception_crates(deny_text: str) -> set[str]:
+    return set(re.findall(r'crate\s*=\s*"([^"]+)"', deny_text))
+
+
+def lock_direct_deps(lock_text: str, packages: tuple[str, ...]) -> set[str]:
+    wanted = set(packages)
+    deps: set[str] = set()
+    for part in re.split(r"(?m)^\[\[package\]\]\n", lock_text):
+        name = re.match(r'name = "([^"]+)"', part)
+        if name is None or name.group(1) not in wanted:
+            continue
+        block = re.search(r"dependencies = \[(.*?)\]", part, re.DOTALL)
+        if block is None:
+            continue
+        deps.update(re.findall(r'"([^" ]+)', block.group(1)))
+    return deps
+
+
+def onnx_exception_crates(deny_text: str, lock_text: str) -> list[str]:
+    parents = ("ort", "ort-sys", "ureq")
+    return sorted(exception_crates(deny_text) & lock_direct_deps(lock_text, parents))
+
+
+def license_exception_block(models_text: str) -> list[str] | None:
+    match = re.search(r"```license-exceptions\n(.*?)```", models_text, re.DOTALL)
+    if match is None:
+        return None
+    return [line.strip() for line in match.group(1).splitlines() if line.strip()]
+
+
+def check_onnx_license_exceptions(deny_text: str, lock_text: str, models_text: str) -> list[str]:
+    required = onnx_exception_crates(deny_text, lock_text)
+    block = license_exception_block(models_text)
+    if block is None:
+        listed = ", ".join(required) if required else "none"
+        return [
+            "docs/THIRD_PARTY_MODELS.md: deny.toml license exceptions that Cargo.lock "
+            f"shows under ort, ort-sys, or ureq ({listed}) have no license-exceptions block. "
+            "Fix: add a license-exceptions block that lists those crates, one per line. "
+            "deny.toml stays the cargo-deny list."
+        ]
+    if sorted(block) != required:
+        return [
+            "docs/THIRD_PARTY_MODELS.md: the license-exceptions block lists "
+            f"{block or ['nothing']}, and the deny.toml exceptions under ort, ort-sys, "
+            f"or ureq are {required}. "
+            "Fix: list exactly those crates in the block, one per line."
+        ]
+    return []
+
+
+def check_macos_library_claim(text: str, app_exists: bool) -> list[str]:
+    if not app_exists:
+        return []
+    errors: list[str] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if "macOS library UI is not started" in line or "That UI is not started" in line:
+            errors.append(
+                f"docs/architecture.md:{number}: mobile/macos/Mac/AlbumenMacApp.swift is the Mac library. "
+                "Fix: describe that read-only window. Delete the claim that the macOS library UI is not started."
+            )
+    return errors
+
+
+def check_family_sync_claim(files: list[tuple[str, str]], sync_exists: bool) -> list[str]:
+    if not sync_exists:
+        return []
+    errors: list[str] = []
+    for name, text in files:
+        for number, line in enumerate(text.splitlines(), start=1):
+            if (
+                "no `albumen family sync` command" in line
+                or "Remaining: an `albumen family sync` command" in line
+            ):
+                errors.append(
+                    f"{name}:{number}: `albumen family sync` is cli/src/family.rs Sync. "
+                    "Fix: describe that additive sync. Delete the claim that the command is absent."
+                )
+    return errors
+
+
+def check_family_key_claim(files: list[tuple[str, str]], keygen_exists: bool) -> list[str]:
+    if not keygen_exists:
+        return []
+    errors: list[str] = []
+    for name, text in files:
+        for number, line in enumerate(text.splitlines(), start=1):
+            if "Signing keys" in line and "are not built" in line:
+                errors.append(
+                    f"{name}:{number}: `albumen family keygen` writes the signing key. "
+                    "Fix: describe that local key file. Delete the claim that signing keys are not built."
+                )
+    return errors
+
+
+def check_exiftool_batch(
+    rust_files: list[tuple[str, str]], scale_text: str, trial_text: str
+) -> list[str]:
+    errors: list[str] = []
+    consts = [name for name, text in rust_files if "EXIFTOOL_BATCH_DEFAULT" in text]
+    copies = []
+    for name, text in rust_files:
+        if "ALBUMEN_EXIFTOOL_BATCH" not in text:
+            continue
+        body = re.sub(r"EXIFTOOL_BATCH_DEFAULT:\s*usize\s*=\s*\d+\s*;", "", text)
+        if re.search(r"unwrap_or\(\s*64\s*\)|=>\s*64\b", body):
+            copies.append(name)
+    if consts != ["ingest/src/exiftool.rs"] or copies:
+        listed = ", ".join(copies) if copies else "none"
+        errors.append(
+            "ALBUMEN_EXIFTOOL_BATCH's default is copied "
+            f"({listed}). Fix: one EXIFTOOL_BATCH_DEFAULT in ingest/src/exiftool.rs. "
+            "Scan and metadata call exiftool_batch. Delete the other 64."
+        )
+    source = ""
+    for name, text in rust_files:
+        if name == "ingest/src/exiftool.rs":
+            source = text
+            break
+    found = re.search(r"EXIFTOOL_BATCH_DEFAULT:\s*usize\s*=\s*(\d+)\s*;", source)
+    if found is None:
+        return errors
+    default = found.group(1)
+    row = re.search(r"\|\s*ExifTool batch\s*\|\s*(\d+)\s*\|", scale_text)
+    if row is None or row.group(1) != default:
+        got = row.group(1) if row else "missing"
+        errors.append(
+            f"docs/scale.md: the ExifTool batch cell is {got}. "
+            f"Fix: set it to {default}, EXIFTOOL_BATCH_DEFAULT in ingest/src/exiftool.rs."
+        )
+    for number, line in enumerate(trial_text.splitlines(), start=1):
+        if "ALBUMEN_EXIFTOOL_BATCH" not in line:
+            continue
+        match = re.search(r"\(default\s+(\d+)\)", line)
+        if match and match.group(1) != default:
+            errors.append(
+                f"docs/trial-macos.md:{number}: the ExifTool batch default is {match.group(1)}. "
+                f"Fix: set it to {default}, EXIFTOOL_BATCH_DEFAULT in ingest/src/exiftool.rs."
+            )
+    return errors
+
+
+def check_feature_branch_checkout(files: list[tuple[str, str]]) -> list[str]:
+    errors: list[str] = []
+    for name, text in files:
+        for number, line in enumerate(text.splitlines(), start=1):
+            if re.search(r"\bgit (?:switch|checkout|fetch)\b.*\bcursor/", line):
+                errors.append(
+                    f"{name}:{number}: this checks out a feature branch. "
+                    "Fix: delete the git fetch and git switch lines. "
+                    "The commands below run on main."
+                )
+    return errors
+
+
+def markdown_texts(root: Path) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*.md")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith("target/") or rel.startswith(".git/"):
+            continue
+        found.append((rel, path.read_text(encoding="utf-8")))
+    return found
+
+
+def library_scale():
+    path = ROOT / "scripts" / "library-scale.py"
+    spec = importlib.util.spec_from_file_location("albumen_library_scale", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"Fix: keep {path} so the library-scale target check can load it.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def collect(root: Path) -> list[str]:
     workflows = workflow_texts(root)
     channel = None
@@ -350,6 +616,43 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_face_sources(rust_texts(root)))
     errors.extend(check_vendored(vendor_dirs(root)))
     errors.extend(check_media(tracked_files(root), sums_text))
+    errors.extend(library_scale().scale_tree_errors(root))
+    errors.extend(check_rule_paths(root))
+    errors.extend(check_repeated_cargo_tests(workflows))
+    deny = root / "deny.toml"
+    lock = root / "Cargo.lock"
+    models = root / "docs" / "THIRD_PARTY_MODELS.md"
+    if deny.is_file() and lock.is_file() and models.is_file():
+        errors.extend(
+            check_onnx_license_exceptions(
+                deny.read_text(encoding="utf-8"),
+                lock.read_text(encoding="utf-8"),
+                models.read_text(encoding="utf-8"),
+            )
+        )
+    arch = root / "docs" / "architecture.md"
+    if arch.is_file():
+        app = root / "mobile" / "macos" / "Mac" / "AlbumenMacApp.swift"
+        errors.extend(
+            check_macos_library_claim(arch.read_text(encoding="utf-8"), app.is_file())
+        )
+    docs = markdown_texts(root)
+    errors.extend(check_feature_branch_checkout(docs))
+    family = root / "cli" / "src" / "family.rs"
+    family_text = family.read_text(encoding="utf-8") if family.is_file() else ""
+    sync_exists = "Sync {" in family_text and "sync_family(" in family_text
+    errors.extend(check_family_sync_claim(docs, sync_exists))
+    keygen_exists = "Command::Keygen" in family_text and "create_key(" in family_text
+    errors.extend(check_family_key_claim(docs, keygen_exists))
+    scale = root / "docs" / "scale.md"
+    trial = root / "docs" / "trial-macos.md"
+    errors.extend(
+        check_exiftool_batch(
+            rust_texts(root),
+            scale.read_text(encoding="utf-8") if scale.is_file() else "",
+            trial.read_text(encoding="utf-8") if trial.is_file() else "",
+        )
+    )
     return errors
 
 
@@ -476,6 +779,175 @@ def self_test() -> None:
         check_media(["fixtures/secret/real-photo.jpg"], sums),
         "fixture missing from SHA256SUMS",
     )
+    require(
+        check_rule_paths(
+            ROOT,
+            [(".cursor/rules/cli.mdc", "The comparison is `cli/tests/gui_lessons.rs`.")],
+        ),
+        "missing rule path",
+    )
+    if check_rule_paths(
+        ROOT, [(".cursor/rules/mcp.mdc", "Refused names are `mcp/src/gate.rs`.")]
+    ):
+        raise SystemExit("self-test: an existing rule path was rejected")
+    if check_rule_paths(ROOT, [(".cursor/rules/cli.mdc", "Run `albumen export` from this crate.")]):
+        raise SystemExit("self-test: a command in backticks was treated as a path")
+
+    repeated = (
+        "jobs:\n"
+        "  ingest:\n"
+        "    steps:\n"
+        "      - name: Scanner lock and parent death\n"
+        "        run: cargo test -p albumen-mcp --locked --test scan_lock --test scan_resume\n"
+        "      - name: Round-trip\n"
+        "        run: scripts/with-minio.sh cargo test --locked --all-targets\n"
+    )
+    require(check_repeated_cargo_tests([("ci.yml", repeated)]), "repeated scan tests")
+    if check_repeated_cargo_tests(
+        [
+            (
+                "ci.yml",
+                "jobs:\n  corpus:\n    steps:\n      - run: cargo test --locked -p albumen-ingest --test commons_corpus\n",
+            )
+        ]
+    ):
+        raise SystemExit("self-test: a single named test was treated as a repeat")
+
+    past_deny = (
+        '{ crate = "ring", allow = ["ISC"] },\n'
+        '{ crate = "hmac-sha256", allow = ["ISC"] },\n'
+        '{ crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },\n'
+    )
+    past_lock = (
+        '[[package]]\nname = "ort-sys"\nversion = "2.0.0-rc.15"\n'
+        'dependencies = [\n "hmac-sha256",\n "ureq",\n]\n\n'
+        '[[package]]\nname = "ureq"\nversion = "3.5.2"\n'
+        'dependencies = [\n "webpki-roots",\n]\n'
+    )
+    past_models = "ONNX Runtime itself is MIT licensed: https://example.invalid/LICENSE\n"
+    require(
+        check_onnx_license_exceptions(past_deny, past_lock, past_models),
+        "onnx exceptions with no block",
+    )
+    partial = past_models + "```license-exceptions\nhmac-sha256\n```\n"
+    require(
+        check_onnx_license_exceptions(past_deny, past_lock, partial),
+        "webpki-roots omitted from the block",
+    )
+    tracked = past_models + "```license-exceptions\nhmac-sha256\nwebpki-roots\n```\n"
+    if check_onnx_license_exceptions(past_deny, past_lock, tracked):
+        raise SystemExit("self-test: the ort exception block was rejected")
+    extra = past_models + "```license-exceptions\nhmac-sha256\nring\nwebpki-roots\n```\n"
+    require(
+        check_onnx_license_exceptions(past_deny, past_lock, extra),
+        "grandfather exception listed in the block",
+    )
+
+    stale_mac = (
+        "| macOS, iOS, and Android apps | The macOS library UI is not started |\n"
+        "- macOS: SwiftUI for the library UI. That UI is not started.\n"
+    )
+    require(check_macos_library_claim(stale_mac, True), "macOS library called unstarted")
+    if check_macos_library_claim(
+        "The Mac library is `mobile/macos`, a read-only SwiftUI window.\n", True
+    ):
+        raise SystemExit("self-test: the Mac library window was rejected")
+    if check_macos_library_claim(stale_mac, False):
+        raise SystemExit("self-test: a missing Mac app was still required")
+
+    stale_sync = (
+        "There is no `albumen family sync` command between two live family libraries yet.\n"
+        "Remaining: an `albumen family sync` command, and the real-device soak (XO-52).\n"
+    )
+    require(check_family_sync_claim([("docs/architecture.md", stale_sync)], True), "family sync called absent")
+    if check_family_sync_claim(
+        [("docs/architecture.md", "`albumen family sync` adds the files one live library lacks.\n")],
+        True,
+    ):
+        raise SystemExit("self-test: a present family sync command was rejected")
+    if check_family_sync_claim([("docs/architecture.md", stale_sync)], False):
+        raise SystemExit("self-test: a missing family sync command was still required")
+
+    stale_key = (
+        "Signing keys for a shared library are described in the family design and are not built.\n"
+    )
+    require(check_family_key_claim([("docs/architecture.md", stale_key)], True), "signing keys called unbuilt")
+    if check_family_key_claim(
+        [("docs/architecture.md", "`albumen family keygen` writes the signing key to a local file.\n")],
+        True,
+    ):
+        raise SystemExit("self-test: a present family keygen was rejected")
+    if check_family_key_claim([("docs/architecture.md", stale_key)], False):
+        raise SystemExit("self-test: a missing family keygen was still required")
+
+    copied_batch = [
+        (
+            "ingest/src/scan.rs",
+            'std::env::var("ALBUMEN_EXIFTOOL_BATCH").ok();\nunwrap_or(64)\n',
+        ),
+        (
+            "mcp/src/metadata.rs",
+            'std::env::var("ALBUMEN_EXIFTOOL_BATCH").ok();\nunwrap_or(64)\n',
+        ),
+    ]
+    require(
+        check_exiftool_batch(copied_batch, "| ExifTool batch | 64 | `ALBUMEN_EXIFTOOL_BATCH` |\n", ""),
+        "copied exiftool batch",
+    )
+    single = [
+        (
+            "ingest/src/exiftool.rs",
+            'pub const EXIFTOOL_BATCH_DEFAULT: usize = 64;\n'
+            'std::env::var("ALBUMEN_EXIFTOOL_BATCH")\n'
+            ".unwrap_or(EXIFTOOL_BATCH_DEFAULT)\n",
+        )
+    ]
+    if check_exiftool_batch(
+        single,
+        "| ExifTool batch | 64 | `ALBUMEN_EXIFTOOL_BATCH` |\n",
+        "`ALBUMEN_EXIFTOOL_BATCH` sets the batch (default 64).\n",
+    ):
+        raise SystemExit("self-test: the one ExifTool batch default was rejected")
+    require(
+        check_exiftool_batch(
+            single,
+            "| ExifTool batch | 32 | `ALBUMEN_EXIFTOOL_BATCH` |\n",
+            "",
+        ),
+        "scale doc drifts from the exiftool batch",
+    )
+
+    branch_doc = "git fetch origin cursor/apple-library-shell-159d\ngit switch cursor/apple-library-shell-159d\n"
+    require(
+        check_feature_branch_checkout([("mobile/macos/README.md", branch_doc)]),
+        "feature branch checkout",
+    )
+    if check_feature_branch_checkout(
+        [("docs/plans/note.md", "There is no cursor/mac-app-shell-ff9d branch.\n")]
+    ):
+        raise SystemExit("self-test: a historical branch name was treated as a checkout")
+
+    library_scale().self_test()
+    subprocess.run(
+        ["bash", str(ROOT / "scripts" / "test-apple.sh"), "--self-test"],
+        check=True,
+    )
+    subprocess.run(
+        ["bash", str(ROOT / "scripts" / "macos-readonly-sandbox.sh"), "--self-test"],
+        check=True,
+    )
+    host_self = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check-android-host-copy.py"), "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if host_self.returncode != 0:
+        raise SystemExit(
+            "self-test: check-android-host-copy.py --self-test failed: "
+            + (host_self.stderr.strip() or host_self.stdout.strip())
+        )
+
     print("check-agent-gates self-test ok")
 
 
@@ -484,6 +956,17 @@ def main() -> int:
         self_test()
         return 0
     errors = collect(ROOT)
+    host_copy = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check-android-host-copy.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if host_copy.returncode != 0:
+        errors.append(
+            host_copy.stderr.strip()
+            or "scripts/check-android-host-copy.py failed. Fix: name the library computer in the Android connection copy."
+        )
     if errors:
         print("agent gates failed:", file=sys.stderr)
         for error in errors:

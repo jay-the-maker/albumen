@@ -30,6 +30,23 @@ pub enum ExiftoolGate {
     Required,
 }
 
+/// Files one ExifTool process reads when `ALBUMEN_EXIFTOOL_BATCH` is unset.
+pub const EXIFTOOL_BATCH_DEFAULT: usize = 64;
+
+/// Files per ExifTool process. `ALBUMEN_EXIFTOOL_BATCH` overrides [`EXIFTOOL_BATCH_DEFAULT`].
+pub fn exiftool_batch() -> usize {
+    match std::env::var("ALBUMEN_EXIFTOOL_BATCH") {
+        Ok(text) => exiftool_batch_value(Some(&text)),
+        Err(_) => exiftool_batch_value(None),
+    }
+}
+
+pub(crate) fn exiftool_batch_value(raw: Option<&str>) -> usize {
+    raw.and_then(|text| text.parse::<usize>().ok())
+        .filter(|value| *value >= 1)
+        .unwrap_or(EXIFTOOL_BATCH_DEFAULT)
+}
+
 /// A `Command` that starts the pinned ExifTool and has no arguments yet.
 pub fn exiftool_command() -> Command {
     #[cfg(windows)]
@@ -96,8 +113,9 @@ pub fn exiftool_missing_message(err: &std::io::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_exiftool_gate, exiftool_command, exiftool_gate, exiftool_missing_message,
-        ExiftoolGate, EXIFTOOL_REQUIRED_REASON, EXIFTOOL_SKIP_REASON,
+        decide_exiftool_gate, exiftool_batch_value, exiftool_command, exiftool_gate,
+        exiftool_missing_message, ExiftoolGate, EXIFTOOL_BATCH_DEFAULT, EXIFTOOL_REQUIRED_REASON,
+        EXIFTOOL_SKIP_REASON,
     };
 
     #[test]
@@ -128,6 +146,14 @@ mod tests {
         assert_eq!(decide_exiftool_gate(false, true), ExiftoolGate::Required);
         assert!(EXIFTOOL_SKIP_REASON.contains("scripts/install-exiftool.sh"));
         assert!(EXIFTOOL_REQUIRED_REASON.contains("ALBUMEN_REQUIRE_EXIFTOOL=1"));
+    }
+
+    #[test]
+    fn exiftool_batch_keeps_a_positive_override() {
+        assert_eq!(exiftool_batch_value(None), EXIFTOOL_BATCH_DEFAULT);
+        assert_eq!(exiftool_batch_value(Some("0")), EXIFTOOL_BATCH_DEFAULT);
+        assert_eq!(exiftool_batch_value(Some("nope")), EXIFTOOL_BATCH_DEFAULT);
+        assert_eq!(exiftool_batch_value(Some("8")), 8);
     }
 
     #[test]
