@@ -55,6 +55,7 @@ targets:
         PRODUCT_NAME: AlbumenIOS
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: iOS/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         TARGETED_DEVICE_FAMILY: "1"
         SUPPORTS_MACCATALYST: NO
@@ -64,6 +65,10 @@ targets:
       configs:
         Debug:
           SWIFT_OPTIMIZATION_LEVEL: "-O"
+    preBuildScripts:
+      - name: Ensure AppIcon
+        script: |
+          python3 "$SRCROOT/../../scripts/generate-ios-appicon.py"
     scheme:
       gatherCoverageData: false
 schemes:

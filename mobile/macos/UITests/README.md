@@ -19,3 +19,8 @@ Run it against a simulator that has the app installed and paired with a syntheti
 Screenshots go to ~/albumen/runs/ux-shots. Use a synthetic library only. Never point this at real photos in a
 shared folder.
 
+
+Run against a connected physical iPhone (uses automatic signing; requires your development team id):
+
+    xcodebuild test -project mobile/macos/UITests/AlbumenUITests.xcodeproj -scheme AlbumenUITests \
+      -destination 'platform=iOS,id=<device udid>' DEVELOPMENT_TEAM=<team id> -allowProvisioningUpdates
