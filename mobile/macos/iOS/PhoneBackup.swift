@@ -33,6 +33,9 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     private let monitor = NWPathMonitor()
     private var debounce: Task<Void, Never>?
     private var registeredPhotos = false
+    /// Photos the archive answered with a repeatable 4xx: failure count and
+    /// the earliest time to send them again (milliseconds since 1970).
+    private var retryBackoff: [String: (failures: Int, nextAttemptMs: Int64)] = [:]
 
     // MARK: Lifecycle
 
@@ -110,6 +113,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     /// "Back up now": one pass even when automatic backup is off.
     func backUpNow() {
         manualRequested = true
+        retryBackoff.removeAll()
         schedule(reason: "back up now", delay: 0)
     }
 
@@ -204,6 +208,13 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             guard print.originalOnPhone, let sha = print.sha256?.lowercased(), sha.count == 64 else { continue }
             if ledger.present.contains(sha), !record.incompleteCompanions.contains(photoID) { continue }
             guard let localID = PhoneAssetInfo.localID(fromPhotoID: photoID) else { continue }
+            if PhoneBackupRules.retryDeferred(
+                nextAttemptMs: retryBackoff[photoID]?.nextAttemptMs,
+                nowMs: nowMs(),
+                manual: manual
+            ) {
+                continue
+            }
             candidates.append(Candidate(photoID: photoID, localID: localID, sha: sha, modifiedMs: print.modifiedMs))
         }
         candidates.sort { $0.modifiedMs > $1.modifiedMs }
@@ -277,6 +288,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             var cancelled = false
             var storedCount = 0
             var permanentCompanionFailure = false
+            var lastFailure: UploadOutcome?
             if exported.count > 1 {
                 // Remember a Live Photo or edited photo until every companion is stored.
                 record.incompleteCompanions.insert(item.photoID)
@@ -295,6 +307,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     cancelled = true
                 case let .failed(reason, stopsAll, code):
                     itemFailure = reason
+                    lastFailure = .failed(reason: reason, stopsAll: stopsAll, code: code)
                     if stopsAll { stopReason = reason }
                     if PhoneBackupRules.companionFailureIsPermanent(code: code, stopsAll: stopsAll) {
                         permanentCompanionFailure = true
@@ -307,7 +320,14 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             for file in exported {
                 try? FileManager.default.removeItem(at: file.url)
             }
+            if case let .failed(_, stopsAll, code)? = lastFailure,
+               !stopsAll, PhoneBackupRules.uploadFailureIsRepeatable4xx(code: code) {
+                let failures = (retryBackoff[item.photoID]?.failures ?? 0) + 1
+                let delay = PhoneBackupRules.retryDelaySeconds(failures: failures)
+                retryBackoff[item.photoID] = (failures, nowMs() + Int64(delay * 1000))
+            }
             if storedCount == exported.count {
+                retryBackoff[item.photoID] = nil
                 record.incompleteCompanions.remove(item.photoID)
                 record.permanentCompanionFailures.remove(item.photoID)
             } else if permanentCompanionFailure {

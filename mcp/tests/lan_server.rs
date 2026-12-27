@@ -1427,23 +1427,42 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
     let last = other.len() - 1;
     other[last] ^= 0x01;
     let other_sha = sha256_hex(&other);
-    let blocked = post_original(&fix, &token, "IMG_0001.jpg", &other_sha, &other);
-    assert_eq!(blocked.status, 409, "{}", blocked.text());
+    // A different original with the same name is kept beside it under a
+    // deterministic name, and the original already there is untouched.
+    let kept = post_original(&fix, &token, "IMG_0001.jpg", &other_sha, &other);
+    assert_eq!(kept.status, 201, "{}", kept.text());
+    let kept_path = format!("2018/2018-05-06/IMG_0001-{}.jpg", &other_sha[..8]);
+    assert_eq!(kept.json()["status"], "stored");
+    assert_eq!(kept.json()["sha256"], other_sha);
+    assert_eq!(kept.json()["stored_path"], kept_path);
     assert_eq!(
         fs::read(archive.join("2018/2018-05-06/IMG_0001.jpg")).unwrap(),
         jpeg
+    );
+    assert_eq!(fs::read(archive.join(&kept_path)).unwrap(), other);
+    // Sending it again matches the copy already kept under that name.
+    let kept_again = post_original(&fix, &token, "IMG_0001.jpg", &other_sha, &other);
+    assert_eq!(kept_again.status, 200, "{}", kept_again.text());
+    assert_eq!(kept_again.json()["status"], "already_present");
+    assert_eq!(kept_again.json()["stored_path"], kept_path);
+    assert_eq!(
+        fs::read_dir(archive.join("2018/2018-05-06"))
+            .unwrap()
+            .count(),
+        2
     );
 
     let check = post(
         fix.server.port,
         "/v1/originals/check",
         Some(&token),
-        &json!({"sha256": [sha, "missing"]}).to_string(),
+        &json!({"sha256": [sha, other_sha, "missing"]}).to_string(),
     );
     assert_eq!(check.status, 200, "{}", check.text());
     let present = check.json()["present"].as_array().unwrap().clone();
-    assert_eq!(present.len(), 1);
-    assert_eq!(present[0], sha);
+    assert_eq!(present.len(), 2);
+    assert!(present.contains(&json!(sha)));
+    assert!(present.contains(&json!(other_sha)));
     assert_eq!(snapshot(fix.library.path()), before);
     let _ = fs::remove_dir_all(&archive);
 }
