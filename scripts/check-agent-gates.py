@@ -919,6 +919,18 @@ def self_test() -> None:
         ["bash", str(ROOT / "scripts" / "macos-readonly-sandbox.sh"), "--self-test"],
         check=True,
     )
+    host_self = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check-android-host-copy.py"), "--self-test"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if host_self.returncode != 0:
+        raise SystemExit(
+            "self-test: check-android-host-copy.py --self-test failed: "
+            + (host_self.stderr.strip() or host_self.stdout.strip())
+        )
+
     print("check-agent-gates self-test ok")
 
 
@@ -927,6 +939,17 @@ def main() -> int:
         self_test()
         return 0
     errors = collect(ROOT)
+    host_copy = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "check-android-host-copy.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if host_copy.returncode != 0:
+        errors.append(
+            host_copy.stderr.strip()
+            or "scripts/check-android-host-copy.py failed. Fix: name the library computer in the Android connection copy."
+        )
     if errors:
         print("agent gates failed:", file=sys.stderr)
         for error in errors:
