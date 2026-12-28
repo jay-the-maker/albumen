@@ -126,3 +126,43 @@ enum PageSwipe {
     }
 }
 
+
+/// Whether the controls over a movie in the iPhone viewer are showing.
+/// They start shown. A tap on the movie hides them so the picture fills the
+/// screen on its own, and the next tap brings them back. Opening another
+/// item shows them again.
+struct ViewerChrome: Equatable, Sendable {
+    private(set) var visible = true
+
+    init() {}
+
+    mutating func toggle() {
+        visible.toggle()
+    }
+
+    mutating func show() {
+        visible = true
+    }
+}
+
+/// Where an aspect-fit picture lands inside the viewer.
+enum ViewerFill {
+    /// The size a picture of `media` takes when it is fitted, undistorted and
+    /// uncropped, inside `viewport`. A 16:9 movie fills the full height of a
+    /// landscape phone and the full width of a portrait phone.
+    static func aspectFit(media: CGSize, in viewport: CGSize) -> CGSize {
+        guard media.width > 0, media.height > 0, viewport.width > 0, viewport.height > 0 else { return .zero }
+        let scale = min(viewport.width / media.width, viewport.height / media.height)
+        return CGSize(width: media.width * scale, height: media.height * scale)
+    }
+
+    /// True when the fitted picture touches both the top and bottom edges, or
+    /// both the left and right edges, of the viewport.
+    static func fillsOneAxis(media: CGSize, in viewport: CGSize) -> Bool {
+        let fit = aspectFit(media: media, in: viewport)
+        guard fit != .zero else { return false }
+        let fillsHeight = abs(fit.height - viewport.height) < 0.5
+        let fillsWidth = abs(fit.width - viewport.width) < 0.5
+        return fillsHeight || fillsWidth
+    }
+}
