@@ -5449,7 +5449,10 @@ struct UploadQueueScreen: View {
     }
 
     private var snapshot: UploadQueueSnapshot {
-        UploadQueue.snapshot(record: board.phoneBackup, photos: model.photos)
+        UploadQueue.snapshot(
+            record: board.phoneBackup,
+            photos: UploadQueue.localCatalog(phonePhotos: model.localPhonePhotos, shown: model.photos)
+        )
     }
 
     var body: some View {
@@ -5587,7 +5590,7 @@ struct UploadQueueRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityIdentifier("upload-queue-row")
-        .task(id: entry.id) {
+        .task(id: UploadQueue.previewLoadKey(for: entry)) {
             saved = await UploadQueuePreview.saved(for: entry)
         }
     }
@@ -5631,7 +5634,8 @@ enum UploadQueuePreview {
 @MainActor
 enum UploadQueueSample {
     static func apply(to model: LibraryModel) {
-        let photos = model.photos.filter { $0.assetLocalID != nil }
+        let photos = UploadQueue.localCatalog(phonePhotos: model.localPhonePhotos, shown: model.photos)
+            .filter { $0.assetLocalID != nil }
         let picks = Array(photos.prefix(7))
         guard !picks.isEmpty else { return }
         var record = model.backup.phoneBackup

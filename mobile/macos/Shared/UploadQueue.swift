@@ -141,6 +141,27 @@ enum UploadQueue {
         return "\(photo.stamp) · \(kind)"
     }
 
+    /// The photos a queue row can be matched to. This iPhone's own list comes first: it holds
+    /// every photo on the phone, including copies the merged library view leaves out because
+    /// the Mac already indexes them, and it is filled while the saved library is still a summary
+    /// (when the merged list is empty). The merged list follows, for anything else it shows.
+    static func localCatalog(phonePhotos: [LibraryPhoto], shown: [LibraryPhoto]) -> [LibraryPhoto] {
+        guard !phonePhotos.isEmpty else { return shown }
+        var seen = Set(phonePhotos.map(\.id))
+        var out = phonePhotos
+        for photo in shown where seen.insert(photo.id).inserted { out.append(photo) }
+        return out
+    }
+
+    /// What a row's saved-preview load depends on: the queue item and the photo it matched.
+    /// The key changes when the catalog later supplies (or changes) the photo, so the row
+    /// reads its saved preview again instead of keeping the miss from its first pass.
+    static func previewLoadKey(for entry: UploadQueueEntry) -> String {
+        guard let photo = entry.photo else { return entry.id + "|none" }
+        let phoneItem = photo.assetLocalID != nil || photo.id.hasPrefix(PhoneAssetInfo.idPrefix)
+        return entry.id + "|" + photo.id + (phoneItem ? "|phone" : "|library")
+    }
+
     /// The words on the summary row in Devices & Roles that opens the queue.
     static func summaryRowText(record: PhoneBackupRecord) -> String {
         var queued = 0, sending = 0, failed = 0

@@ -164,4 +164,96 @@ final class UploadQueueTests: XCTestCase {
         let snap = UploadQueue.snapshot(record: record, photos: [])
         XCTAssertEqual(UploadQueue.headerCounts(snap), "Backing up 1 · Queued 2 · Failed 1")
     }
+
+    // MARK: Rows match this iPhone's own list, not the merged library view
+
+    func testRowsFindPhoneCopiesTheMergedViewLeavesOut() {
+        // The Mac already indexes the still of this Live Photo, so the merged view drops the phone copy.
+        let live = photo("phone:live", day: "2023-11-14", date: t0, types: ["live_photos"])
+        let edit = photo("phone:edit", name: "IMG_0002.HEIC", day: "2023-11-14", date: t0)
+        let macStill = LibraryPhoto(id: "mac:live", name: "IMG_0001.HEIC", date: t0, day: "2023-11-14", fileURL: nil, assetLocalID: nil)
+        let phonePhotos = [live, edit]
+        let mergedShown = CatalogMerge.phoneCopiesNotInArchive(phonePhotos, statuses: [:], shownByMac: ["phone:live", "phone:edit"]) + [macStill]
+        XCTAssertFalse(mergedShown.contains { $0.id == "phone:live" }, "the merged view leaves out phone copies the Mac indexes")
+
+        var record = PhoneBackupRecord()
+        record.items = [
+            "phone:live": .queued("Waiting for Wi-Fi."),
+            "phone:edit": .failed("The library computer could not be reached."),
+        ]
+        let before = UploadQueue.snapshot(record: record, photos: mergedShown)
+        XCTAssertEqual(before.queued.first?.detail, "No longer listed on this iPhone")
+
+        let catalog = UploadQueue.localCatalog(phonePhotos: phonePhotos, shown: mergedShown)
+        let snap = UploadQueue.snapshot(record: record, photos: catalog)
+        XCTAssertEqual(snap.queued.map(\.id), ["phone:live"])
+        XCTAssertEqual(snap.queued.first?.photo?.id, "phone:live")
+        XCTAssertEqual(snap.queued.first?.title, "Live Photo")
+        XCTAssertNotEqual(snap.queued.first?.detail, "No longer listed on this iPhone")
+        XCTAssertEqual(snap.failed.first?.photo?.id, "phone:edit")
+        XCTAssertEqual(snap.failed.first?.title, "IMG_0002.HEIC")
+    }
+
+    func testRowsFindPhonePhotosWhileTheSavedLibraryIsASummary() {
+        // In summary mode the merged list is empty, but this iPhone's own list is filled.
+        let phonePhotos = [
+            photo("phone:a", day: "2023-11-14", date: t0),
+            photo("phone:v", name: "Video", day: "2023-11-14", date: t0, kind: "video"),
+        ]
+        var record = PhoneBackupRecord()
+        record.items = ["phone:a": .backingUp, "phone:v": .queued(nil), "phone:gone": .failed("x")]
+
+        let summary = UploadQueue.snapshot(record: record, photos: [])
+        XCTAssertTrue((summary.backingUp + summary.queued).allSatisfy { $0.photo == nil })
+
+        let catalog = UploadQueue.localCatalog(phonePhotos: phonePhotos, shown: [])
+        let snap = UploadQueue.snapshot(record: record, photos: catalog)
+        XCTAssertEqual(snap.backingUp.first?.photo?.id, "phone:a")
+        XCTAssertEqual(snap.queued.first?.photo?.id, "phone:v")
+        XCTAssertTrue(snap.queued.first?.detail.hasSuffix(" · Video") ?? false)
+        // A photo really gone from this iPhone still falls back cleanly.
+        XCTAssertNil(snap.failed.first?.photo)
+        XCTAssertEqual(snap.failed.first?.detail, "No longer listed on this iPhone")
+    }
+
+    func testLocalCatalogKeepsPhoneListFirstAndAddsOtherShownPhotosOnce() {
+        let a = photo("phone:a", day: "2023-11-14", date: t0)
+        let lib = LibraryPhoto(id: "lib:file", name: "scan-0001.jpg", date: t0, day: "2023-11-14", fileURL: nil, assetLocalID: nil)
+        XCTAssertEqual(UploadQueue.localCatalog(phonePhotos: [a], shown: [a, lib]).map(\.id), ["phone:a", "lib:file"])
+        // Browsing this iPhone's photos directly: its own list is not merged, the shown list is the phone's.
+        XCTAssertEqual(UploadQueue.localCatalog(phonePhotos: [], shown: [a, lib]).map(\.id), ["phone:a", "lib:file"])
+    }
+
+    // MARK: Saved preview loads again when the photo arrives
+
+    func testPreviewLoadKeyChangesWhenTheCatalogSuppliesThePhoto() {
+        var record = PhoneBackupRecord()
+        record.items = ["phone:a": .queued(nil)]
+        let missing = UploadQueue.snapshot(record: record, photos: []).queued[0]
+        let a = photo("phone:a", day: "2023-11-14", date: t0)
+        let found = UploadQueue.snapshot(record: record, photos: [a]).queued[0]
+        XCTAssertEqual(missing.id, found.id, "same row, so a key of only the id would not reload")
+        XCTAssertNotEqual(UploadQueue.previewLoadKey(for: missing), UploadQueue.previewLoadKey(for: found))
+        // The same photo gives the same key, so the row does not reload on unrelated redraws.
+        let again = UploadQueue.snapshot(record: record, photos: [a]).queued[0]
+        XCTAssertEqual(UploadQueue.previewLoadKey(for: found), UploadQueue.previewLoadKey(for: again))
+    }
+
+    func testPreviewLoadKeyFollowsWhichSavedPreviewThePhotoReads() {
+        var record = PhoneBackupRecord()
+        record.items = ["phone:a": .queued(nil), "lib:file": .queued(nil)]
+        let phoneCopy = photo("phone:a", day: "2023-11-14", date: t0)
+        let libraryFile = LibraryPhoto(id: "lib:file", name: "scan-0001.jpg", date: t0, day: "2023-11-14", fileURL: nil, assetLocalID: nil)
+        let snap = UploadQueue.snapshot(record: record, photos: [phoneCopy, libraryFile])
+        let keys = Dictionary(uniqueKeysWithValues: snap.queued.map { ($0.id, UploadQueue.previewLoadKey(for: $0)) })
+        XCTAssertEqual(keys["phone:a"], "phone:a|phone:a|phone")
+        XCTAssertEqual(keys["lib:file"], "lib:file|lib:file|library")
+
+        // A different queue item never shares a key.
+        record.items = ["phone:b": .queued(nil)]
+        let other = UploadQueue.snapshot(record: record, photos: []).queued[0]
+        record.items = ["phone:a": .queued(nil)]
+        let missing = UploadQueue.snapshot(record: record, photos: []).queued[0]
+        XCTAssertNotEqual(UploadQueue.previewLoadKey(for: other), UploadQueue.previewLoadKey(for: missing))
+    }
 }
