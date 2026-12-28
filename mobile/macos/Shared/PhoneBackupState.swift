@@ -15,7 +15,9 @@ enum PhoneBackupItemState: Equatable, Sendable {
 
     var encoded: String {
         switch self {
-        case .queued: return "queued"
+        case let .queued(note):
+            if let note, !note.isEmpty { return "queued: " + note }
+            return "queued"
         case .backingUp: return "backingUp"
         case .backedUp: return "backedUp"
         case let .failed(reason): return "failed: " + reason
@@ -24,6 +26,7 @@ enum PhoneBackupItemState: Equatable, Sendable {
 
     static func decode(_ text: String) -> PhoneBackupItemState? {
         if text == "queued" { return .queued(nil) }
+        if text.hasPrefix("queued: ") { return .queued(String(text.dropFirst(8))) }
         if text == "backingUp" { return .queued(nil) }
         if text == "backedUp" { return .backedUp }
         if text.hasPrefix("failed: ") { return .failed(String(text.dropFirst(8))) }
@@ -45,9 +48,13 @@ enum PhoneBackupLabel {
             case .backedUp:
                 return (BackupStatus.backedUp.title, BackupStatus.backedUp.detail)
             case .backingUp:
-                return ("Backing up", "Sending the original to your archive and checking its fingerprint.")
+                return ("Backing up", "Uploading the original to your archive and verifying its fingerprint.")
             case let .queued(note):
-                return ("Queued for backup", note ?? "It will be sent to your archive shortly.")
+                if let note, !note.isEmpty {
+                    let title = note.hasPrefix("Retrying") ? "Retrying backup" : "Queued for backup"
+                    return (title, note)
+                }
+                return ("Queued for backup", "Waiting for its turn to upload on Wi-Fi.")
             case let .failed(reason):
                 return ("Backup failed", reason)
             }
@@ -58,7 +65,7 @@ enum PhoneBackupLabel {
         if !automatic {
             return ("Only on this iPhone", "Automatic backup is off. Turn it on in Devices & Roles, or tap Back up now.")
         }
-        return ("Queued for backup", "It will be sent to your archive shortly.")
+        return ("Queued for backup", "Waiting for the next Wi-Fi backup pass.")
     }
 }
 
@@ -78,6 +85,143 @@ struct PhoneBackupRecord: Equatable, Sendable {
     /// good (a bad request, or a name another original already uses). They
     /// keep their failed state even when the archive holds the still.
     var permanentCompanionFailures: Set<String> = []
+    /// Background upload task IDs whose result is already saved in this record.
+    /// A stored completion whose inflight row is gone is applied again only
+    /// when its task ID is not listed here, so a relaunch never loses a
+    /// verified result and never applies one twice.
+    var appliedUploadTaskIDs: [String] = []
+}
+
+/// One candidate original waiting to be sent in a backup pass.
+struct PhoneBackupCandidate: Equatable, Sendable {
+    var photoID: String
+    var localID: String
+    var sha: String
+    var bytes: Int64
+    var modifiedMs: Int64
+}
+
+/// One background URLSession upload task persisted so relaunches can finish
+/// verifying its result and clean up its temporary export file without
+/// deleting files still owned by an active transfer.
+struct PhoneBackupInflightUpload: Codable, Equatable, Sendable {
+    var taskID: String
+    var photoID: String
+    var sha: String
+    var filename: String
+    var filePath: String
+    var companionCount: Int
+}
+
+enum PhoneBackupInflightStore {
+    static let fileName = "phone-backup-inflight.json"
+
+    static func load(directory: URL) -> [PhoneBackupInflightUpload] {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let rows = try? JSONDecoder().decode([PhoneBackupInflightUpload].self, from: data)
+        else { return [] }
+        return rows
+    }
+
+    static func save(_ rows: [PhoneBackupInflightUpload], directory: URL) throws {
+        let file = directory.appendingPathComponent(fileName)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(rows)
+        try data.write(to: file, options: .atomic)
+    }
+
+    static func upsert(_ item: PhoneBackupInflightUpload, directory: URL) {
+        var rows = load(directory: directory)
+        rows.removeAll { $0.taskID == item.taskID }
+        rows.append(item)
+        try? save(rows, directory: directory)
+    }
+
+    @discardableResult
+    static func remove(taskID: String, directory: URL) -> PhoneBackupInflightUpload? {
+        var rows = load(directory: directory)
+        guard let index = rows.firstIndex(where: { $0.taskID == taskID }) else { return nil }
+        let removed = rows.remove(at: index)
+        try? save(rows, directory: directory)
+        return removed
+    }
+}
+
+/// A background upload result saved by the session delegate before the app
+/// applies it, so a relaunch cannot lose a finished upload.
+struct PhoneBackupStoredOutcome: Codable, Equatable, Sendable {
+    var kind: String
+    var serverSha: String?
+    var reason: String?
+    var stopsAll: Bool
+    var code: Int
+}
+
+struct PhoneBackupCompletedUpload: Codable, Equatable, Sendable {
+    var taskID: String
+    var outcome: PhoneBackupStoredOutcome
+    /// The inflight row copied when the result was stored, so the result can
+    /// still be applied if the inflight row is gone by the time it is read.
+    var inflight: PhoneBackupInflightUpload? = nil
+}
+
+enum PhoneBackupCompletedStore {
+    static let fileName = "phone-backup-completed.json"
+    /// The session delegate records finished uploads on the URLSession queue
+    /// while the main actor applies and removes them. Every load, record and
+    /// remove runs under this lock so one read-modify-write cannot overwrite
+    /// another and drop a finished result.
+    private static let lock = NSLock()
+
+    static func load(directory: URL) -> [PhoneBackupCompletedUpload] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadUnlocked(directory: directory)
+    }
+
+    static func save(_ rows: [PhoneBackupCompletedUpload], directory: URL) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try saveUnlocked(rows, directory: directory)
+    }
+
+    static func record(_ item: PhoneBackupCompletedUpload, directory: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        var rows = loadUnlocked(directory: directory)
+        rows.removeAll { $0.taskID == item.taskID }
+        rows.append(item)
+        try? saveUnlocked(rows, directory: directory)
+    }
+
+    static func remove(taskID: String, directory: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        var rows = loadUnlocked(directory: directory)
+        let before = rows.count
+        rows.removeAll { $0.taskID == taskID }
+        if rows.count != before {
+            try? saveUnlocked(rows, directory: directory)
+        }
+    }
+
+    private static func loadUnlocked(directory: URL) -> [PhoneBackupCompletedUpload] {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let rows = try? JSONDecoder().decode([PhoneBackupCompletedUpload].self, from: data)
+        else { return [] }
+        return rows
+    }
+
+    private static func saveUnlocked(_ rows: [PhoneBackupCompletedUpload], directory: URL) throws {
+        let file = directory.appendingPathComponent(fileName)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(rows)
+        try data.write(to: file, options: .atomic)
+    }
 }
 
 enum PhoneBackupRecordStore {
@@ -105,6 +249,9 @@ enum PhoneBackupRecordStore {
         if let permanent = object["permanent_companion_failures"] as? [String] {
             record.permanentCompanionFailures = Set(permanent)
         }
+        if let applied = object["applied_upload_task_ids"] as? [String] {
+            record.appliedUploadTaskIDs = applied
+        }
         return record
     }
 
@@ -121,6 +268,7 @@ enum PhoneBackupRecordStore {
         object["problem"] = record.problem ?? NSNull()
         object["incomplete_companions"] = record.incompleteCompanions.sorted()
         object["permanent_companion_failures"] = record.permanentCompanionFailures.sorted()
+        object["applied_upload_task_ids"] = record.appliedUploadTaskIDs
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
     }
@@ -148,6 +296,30 @@ enum PhoneBackupRecordStore {
 
 /// Decisions the phone backup makes, kept here so they can be tested.
 enum PhoneBackupRules {
+    static let smallFileCutoffBytes: Int64 = 50 * 1024 * 1024
+    static let mediumFileCutoffBytes: Int64 = 250 * 1024 * 1024
+    static let consecutiveTransportFailureLimit = 3
+
+    /// Size bucket so multi-GB videos do not starve dozens of smaller photos
+    /// and clips behind them. Within each bucket, newest items still go first.
+    static func sizeBucket(bytes: Int64) -> Int {
+        if bytes < smallFileCutoffBytes { return 0 }
+        if bytes < mediumFileCutoffBytes { return 1 }
+        return 2
+    }
+
+    /// Orders queued candidates by size bucket (small, medium, large), then
+    /// newest-first within each bucket.
+    static func orderCandidates(_ candidates: [PhoneBackupCandidate]) -> [PhoneBackupCandidate] {
+        candidates.sorted { lhs, rhs in
+            let leftBucket = sizeBucket(bytes: lhs.bytes)
+            let rightBucket = sizeBucket(bytes: rhs.bytes)
+            if leftBucket != rightBucket { return leftBucket < rightBucket }
+            if lhs.modifiedMs != rhs.modifiedMs { return lhs.modifiedMs > rhs.modifiedMs }
+            return lhs.photoID < rhs.photoID
+        }
+    }
+
     /// Whether an upload answer stops the whole pass.
     ///
     /// Pairing refused (401), a role that may not send (403), and no archive
@@ -164,6 +336,22 @@ enum PhoneBackupRules {
         default:
             return false
         }
+    }
+
+    /// Whether the pass should move on to the next queued item after one upload
+    /// fails. A single interrupted or timed-out transfer (code 0) backs off
+    /// that item and continues to the rest of the queue; only repeated
+    /// consecutive transport failures (the archive is genuinely unreachable)
+    /// or hard stop answers (401, 403, no archive chosen) pause the pass.
+    static func shouldContinuePassAfterFailure(
+        code: Int,
+        stopsAll: Bool,
+        consecutiveTransportFailures: Int
+    ) -> Bool {
+        if code == 0 {
+            return consecutiveTransportFailures < consecutiveTransportFailureLimit
+        }
+        return !stopsAll
     }
 
     /// Whether a failed upload of a Live Photo or edited photo will fail the
@@ -202,6 +390,127 @@ enum PhoneBackupRules {
     static func retryDelaySeconds(failures: Int) -> TimeInterval {
         let steps = max(0, min(failures - 1, 16))
         return min(6 * 3600, 60 * pow(2, Double(steps)))
+    }
+
+    /// How long a photo waits before retrying after a transient transport or
+    /// server error: 30 seconds, 1 minute, 2 minutes, and so on, up to 30
+    /// minutes, so other queued items get their turn immediately.
+    static func transientRetryDelaySeconds(failures: Int) -> TimeInterval {
+        let steps = max(0, min(failures - 1, 10))
+        return min(30 * 60, 30 * pow(2, Double(steps)))
+    }
+
+    /// Plain-language status note for an item waiting out automatic retry backoff.
+    static func retryingNote(delaySeconds: TimeInterval) -> String {
+        let rounded = max(1, Int(delaySeconds.rounded()))
+        if rounded < 60 {
+            return "Retrying automatically in \(rounded) seconds."
+        }
+        let minutes = max(1, Int((delaySeconds / 60).rounded()))
+        return minutes == 1 ? "Retrying automatically in 1 minute." : "Retrying automatically in \(minutes) minutes."
+    }
+
+    /// Earliest backoff time that is still in the future. Expired entries are
+    /// ignored so they cannot clamp the same-Wi-Fi retry timer to 15 seconds.
+    static func earliestFutureBackoffMs(_ times: [Int64], nowMs: Int64) -> Int64? {
+        times.filter { $0 > nowMs }.min()
+    }
+
+    /// Delay until the next automatic retry while staying on the same Wi-Fi.
+    /// Returns nil only when no items remain queued or waiting out backoff.
+    static func nextRetryDelaySeconds(
+        hasPendingItems: Bool,
+        earliestBackoffMs: Int64?,
+        nowMs: Int64,
+        defaultInterval: TimeInterval = 60,
+        minInterval: TimeInterval = 15,
+        maxInterval: TimeInterval = 300
+    ) -> TimeInterval? {
+        guard hasPendingItems || earliestBackoffMs != nil else { return nil }
+        let backoffDelay: TimeInterval? = earliestBackoffMs.map { nextMs in
+            let remaining = TimeInterval(nextMs - nowMs) / 1000.0
+            return min(maxInterval, max(minInterval, remaining))
+        }
+        if hasPendingItems {
+            if let backoffDelay {
+                return min(defaultInterval, backoffDelay)
+            }
+            return min(maxInterval, max(minInterval, defaultInterval))
+        }
+        return backoffDelay
+    }
+
+    /// Removes orphaned temporary export files in the backup scratch folder
+    /// while preserving any file currently owned by an active background upload.
+    @discardableResult
+    static func cleanOrphanedExports(in scratch: URL, keeping activeFilePaths: Set<String>) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: scratch,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let keep = Set(activeFilePaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        var removed = 0
+        for entry in entries {
+            let path = entry.standardizedFileURL.path
+            if keep.contains(path) { continue }
+            if (try? fm.removeItem(at: entry)) != nil {
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    /// How many applied background task IDs the backup record remembers.
+    static let appliedUploadTaskIDLimit = 500
+
+    /// Whether an inflight row may be treated as lost after a session snapshot.
+    ///
+    /// A row is lost only when it already existed before the snapshot was
+    /// taken, this process is not still waiting on it, the session no longer
+    /// knows the task, and no result was stored for it. A row added while the
+    /// snapshot was in flight belongs to an upload that just started.
+    static func inflightRowIsLost(
+        taskID: String,
+        existedBeforeSnapshot: Bool,
+        ownedByThisProcess: Bool,
+        knownToSession: Bool,
+        hasStoredResult: Bool
+    ) -> Bool {
+        _ = taskID
+        return existedBeforeSnapshot && !ownedByThisProcess && !knownToSession && !hasStoredResult
+    }
+
+    /// Whether a stored background result whose inflight row is gone still
+    /// belongs to the photo's current attempt.
+    ///
+    /// If a newer attempt for the same photo is in flight, that attempt owns
+    /// the photo. If the photo is already backed up, only a verified success
+    /// for a single-file photo may be applied again, because it leaves the
+    /// photo backed up; a failure, cancellation or companion result would
+    /// undo the newer success.
+    static func storedResultStillCurrent(
+        newerAttemptInflight: Bool,
+        photoBackedUp: Bool,
+        verifiedSuccess: Bool,
+        singleFile: Bool
+    ) -> Bool {
+        if newerAttemptInflight { return false }
+        if photoBackedUp { return verifiedSuccess && singleFile }
+        return true
+    }
+
+    /// Records that a background upload result is saved, keeping the list bounded.
+    static func rememberAppliedUpload(taskID: String, in applied: [String]) -> [String] {
+        var next = applied.filter { $0 != taskID }
+        next.append(taskID)
+        if next.count > appliedUploadTaskIDLimit {
+            next.removeFirst(next.count - appliedUploadTaskIDLimit)
+        }
+        return next
     }
 
     /// Whether a photo is waiting out its retry delay. "Back up now" ignores

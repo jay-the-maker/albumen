@@ -19,6 +19,7 @@ struct AlbumenIOSApp: App {
 
 struct IOSRoot: View {
     @StateObject private var model = LibraryModel()
+    @Environment(\.scenePhase) private var scenePhase
     @State private var picking = false
     @State private var heldFolder: URL?
     @State private var phase: PhonePhase = .starting
@@ -63,6 +64,11 @@ struct IOSRoot: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             model.wakeReach()
             Task { await phone.refresh(force: false) }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                PhoneBackupRunner.shared.schedule(reason: "active", delay: 1)
+            }
         }
         .sheet(isPresented: $showConnect) {
             ConnectMacSheet(message: $pairingMessage, scanGeneration: $scanGeneration) { code, roles, name in
