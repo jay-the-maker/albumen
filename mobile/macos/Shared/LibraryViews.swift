@@ -2320,6 +2320,9 @@ struct PhotoViewer: View {
     @State private var zoom = ViewerZoom()
     /// A Live Photo still plays its paired movie while this is on.
     @State private var playLive = false
+    /// On iPhone a movie fills the whole viewer and the controls float over it.
+    /// A tap on the movie hides them, and the next tap brings them back.
+    @State private var chrome = ViewerChrome()
 
     private var list: [LibraryPhoto] { model.viewerList }
 
@@ -2329,40 +2332,20 @@ struct PhotoViewer: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-            VStack(spacing: 12) {
-                topControls
-                Spacer()
-                viewerBody
-                Spacer()
-                if let current = model.viewer {
-                    Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
-                        .font(.callout)
-                        .foregroundStyle(AlbumenTheme.ink)
-                    BackupCaption(board: model.backup, photo: current)
-                    if edited != nil {
-                        Text(showOriginal
-                            ? "Untouched original. The file was not changed."
-                            : "Edit from the sidecar. The original file is unchanged.")
-                            .font(.caption)
-                            .foregroundStyle(AlbumenTheme.mute)
-                    }
-                    if full == nil, model.previewOnly(current) {
-                        Text(ConnectionCopy.originalInline(model.libraryHostName))
-                            .font(.caption)
-                            .foregroundStyle(AlbumenTheme.mute)
-                            .multilineTextAlignment(.center)
-                    }
-                }
+        Group {
+            #if os(iOS)
+            if immersiveMovie {
+                immersiveBody
+            } else {
+                stackedBody
             }
-            .padding(16)
-            if zoom.allowsPaging {
-                pagingButtons
-            }
+            #else
+            stackedBody
+            #endif
         }
         .task(id: model.viewer?.id) {
             zoom = ViewerZoom()
+            chrome.show()
             full = nil
             edited = nil
             showOriginal = false
@@ -2400,6 +2383,124 @@ struct PhotoViewer: View {
             }
         }
     }
+
+    private var stackedBody: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 12) {
+                topControls
+                Spacer()
+                viewerBody
+                Spacer()
+                viewerCaption
+            }
+            .padding(16)
+            if zoom.allowsPaging {
+                pagingButtons
+            }
+        }
+    }
+
+    /// Name, date, position, backup state, and notes under the picture.
+    @ViewBuilder
+    private var viewerCaption: some View {
+        if let current = model.viewer {
+            Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
+                .font(.callout)
+                .foregroundStyle(AlbumenTheme.ink)
+            BackupCaption(board: model.backup, photo: current)
+            if edited != nil {
+                Text(showOriginal
+                    ? "Untouched original. The file was not changed."
+                    : "Edit from the sidecar. The original file is unchanged.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            if full == nil, model.previewOnly(current) {
+                Text(ConnectionCopy.originalInline(model.libraryHostName))
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .multilineTextAlignment(.center)
+            }
+        }
+    }
+
+    #if os(iOS)
+    /// True when the iPhone viewer is showing a movie (or a Live Photo movie)
+    /// that can play, so the movie can fill the screen with the controls over it.
+    private var immersiveMovie: Bool {
+        guard let current = model.viewer else { return false }
+        if playLive, model.thumbs.liveMovieSource(for: current, in: model.photos) != nil {
+            return true
+        }
+        guard MediaPlayback.wantsPlayer(kind: MediaKind.kind(of: current), name: current.name),
+              MediaPlayback.canPlay(name: current.name)
+        else { return false }
+        return model.thumbs.mediaSource(for: current) != nil
+    }
+
+    /// The movie fills the viewer edge to edge, including under the status bar
+    /// and the home indicator. The controls, arrows, caption, and backup line
+    /// float over it inside the safe area, on a soft gradient so they stay
+    /// readable, and never take space away from the movie.
+    private var immersiveBody: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            viewerBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        // Each piece of chrome is an overlay sized to its own content, so the
+        // empty space between them still passes taps and swipes to the movie.
+        .overlay {
+            if chrome.visible {
+                VStack(spacing: 0) {
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.55), Color.black.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 110)
+                    Spacer(minLength: 0)
+                    LinearGradient(
+                        colors: [Color.black.opacity(0), Color.black.opacity(0.6)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 190)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .top) {
+            if chrome.visible {
+                topControls
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .transition(.opacity)
+            }
+        }
+        .overlay {
+            if chrome.visible, zoom.allowsPaging {
+                pagingButtons
+                    .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if chrome.visible {
+                VStack(spacing: 6) {
+                    viewerCaption
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, PhoneVideoView.controlsClearance)
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: chrome.visible)
+        .statusBarHidden(!chrome.visible)
+    }
+    #endif
 
     private var pagingButtons: some View {
         HStack {
@@ -2516,7 +2617,12 @@ struct PhotoViewer: View {
     @ViewBuilder
     private func liveMovieBody(_ source: MediaSource, poster: CGImage?) -> some View {
         #if os(iOS)
-        PhoneVideoView(source: source, poster: poster) { delta in
+        PhoneVideoView(
+            source: source,
+            poster: poster,
+            chromeVisible: chrome.visible,
+            onToggleChrome: { chrome.toggle() }
+        ) { delta in
             step(delta)
         }
         #else
@@ -2552,7 +2658,12 @@ struct PhotoViewer: View {
             .padding(.horizontal, 24)
         } else if let source = model.thumbs.mediaSource(for: current) {
             #if os(iOS)
-            PhoneVideoView(source: source, poster: model.thumbs.image(for: current.id)) { delta in
+            PhoneVideoView(
+                source: source,
+                poster: model.thumbs.image(for: current.id),
+                chromeVisible: chrome.visible,
+                onToggleChrome: { chrome.toggle() }
+            ) { delta in
                 step(delta)
             }
             .id(current.id)
@@ -5286,11 +5397,18 @@ struct PlayerSurface: UIViewRepresentable {
 struct PhoneVideoView: View {
     let source: MediaSource
     var poster: CGImage?
+    var chromeVisible = true
+    var onToggleChrome: () -> Void = {}
     var onSwipe: (Int) -> Void
     @StateObject private var controller = VideoController()
 
+    /// Space kept under the caption so it sits above the play bar.
+    static let controlsClearance: CGFloat = 60
+
     var body: some View {
-        VStack(spacing: 10) {
+        // The movie fills the whole viewer. The play bar floats over its
+        // bottom edge, inside the safe area, instead of sitting below it.
+        ZStack {
             ZStack {
                 if let player = controller.player {
                     PlayerSurface(player: player)
@@ -5303,17 +5421,22 @@ struct PhoneVideoView: View {
                     ProgressView()
                         .tint(.white)
                 }
-                if controller.ready, !controller.isPlaying, controller.failure == nil {
+                if chromeVisible, controller.ready, !controller.isPlaying, controller.failure == nil {
+                    // Not a Button: the play bar already has the "Play" button,
+                    // and a second one would make UI tests and VoiceOver ambiguous.
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 64))
                         .foregroundStyle(.white.opacity(0.9))
                         .shadow(radius: 6)
+                        .contentShape(Circle())
+                        .onTapGesture { controller.togglePlay() }
                         .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
             .contentShape(Rectangle())
-            .onTapGesture { controller.togglePlay() }
+            .onTapGesture { onToggleChrome() }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24).onEnded { drag in
                     let step = PageSwipe.step(
@@ -5324,16 +5447,28 @@ struct PhoneVideoView: View {
                     if step != 0 { onSwipe(step) }
                 }
             )
-            if let failure = controller.failure {
-                Text(failure)
-                    .font(.callout)
-                    .foregroundStyle(AlbumenTheme.ink)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
-            } else {
-                controls
+        }
+        // Overlay on the outer stack, which keeps the safe area, so the play
+        // bar stays above the home indicator while the movie reaches the edge.
+        .overlay(alignment: .bottom) {
+            if chromeVisible {
+                VStack {
+                    if let failure = controller.failure {
+                        Text(failure)
+                            .font(.callout)
+                            .foregroundStyle(AlbumenTheme.ink)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 8)
+                    } else {
+                        controls
+                    }
+                }
+                .transition(.opacity)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeInOut(duration: 0.2), value: chromeVisible)
         .task(id: source) { await controller.load(source) }
         .onDisappear { controller.stop() }
     }
