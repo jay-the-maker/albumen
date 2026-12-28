@@ -236,4 +236,52 @@ final class PhoneBackupReliabilityTests: XCTestCase {
         let loaded = PhoneBackupRecordStore.load(directory: dir)
         XCTAssertEqual(loaded.items["phone:retrying"], .queued(retryingNote))
     }
+
+    /// Expired backoff entries must not pull the same-Wi-Fi retry down to 15 seconds.
+    func testExpiredBackoffDoesNotForceRapidSameWifiRetries() {
+        let now: Int64 = 1_700_000_000_000
+        XCTAssertNil(PhoneBackupRules.earliestFutureBackoffMs([now - 5_000, now], nowMs: now))
+        XCTAssertEqual(PhoneBackupRules.earliestFutureBackoffMs([now - 1_000, now + 90_000, now + 45_000], nowMs: now), now + 45_000)
+        XCTAssertEqual(
+            PhoneBackupRules.nextRetryDelaySeconds(
+                hasPendingItems: true,
+                earliestBackoffMs: PhoneBackupRules.earliestFutureBackoffMs([now - 5_000], nowMs: now),
+                nowMs: now
+            ),
+            60
+        )
+    }
+
+    /// Finished background uploads are stored so launch reconciliation can apply them.
+    func testStoredBackgroundCompletionRoundTrip() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-completed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = PhoneBackupCompletedUpload(
+            taskID: "task-finished",
+            outcome: PhoneBackupStoredOutcome(kind: "stored", serverSha: String(repeating: "a", count: 64), reason: nil, stopsAll: false, code: 200)
+        )
+        PhoneBackupCompletedStore.record(item, directory: dir)
+        XCTAssertEqual(PhoneBackupCompletedStore.load(directory: dir), [item])
+        PhoneBackupCompletedStore.remove(taskID: "task-finished", directory: dir)
+        XCTAssertTrue(PhoneBackupCompletedStore.load(directory: dir).isEmpty)
+    }
+
+    /// Bugbot follow-ups: background handler is installed synchronously, large
+    /// uploads keep the default resource timeout, and launch cleanup keeps
+    /// every inflight export and waits before starting a pass.
+    func testBackgroundSessionFixesFromReview() throws {
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertFalse(backup.contains("timeoutIntervalForResource = 3600"))
+        XCTAssertTrue(backup.contains("PhoneBackupRunner.shared.prepareForLaunch()"))
+        XCTAssertFalse(backup.contains("Task { @MainActor in\n            PhoneBackupRunner.shared.handleBackgroundSessionEvents"))
+        XCTAssertTrue(backup.contains("pendingDetached"))
+        XCTAssertTrue(backup.contains("finishedEventsPending"))
+        XCTAssertTrue(backup.contains("launchCleanupDone"))
+        XCTAssertTrue(backup.contains("Keep every inflight row"))
+        XCTAssertTrue(backup.contains("code >= 500"))
+        XCTAssertTrue(backup.contains("stillInflight"))
+        XCTAssertTrue(backup.contains("earliestFutureBackoffMs"))
+    }
 }

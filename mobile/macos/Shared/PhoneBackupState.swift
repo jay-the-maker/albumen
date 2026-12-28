@@ -144,6 +144,57 @@ enum PhoneBackupInflightStore {
     }
 }
 
+/// A background upload result saved by the session delegate before the app
+/// applies it, so a relaunch cannot lose a finished upload.
+struct PhoneBackupStoredOutcome: Codable, Equatable, Sendable {
+    var kind: String
+    var serverSha: String?
+    var reason: String?
+    var stopsAll: Bool
+    var code: Int
+}
+
+struct PhoneBackupCompletedUpload: Codable, Equatable, Sendable {
+    var taskID: String
+    var outcome: PhoneBackupStoredOutcome
+}
+
+enum PhoneBackupCompletedStore {
+    static let fileName = "phone-backup-completed.json"
+
+    static func load(directory: URL) -> [PhoneBackupCompletedUpload] {
+        let file = directory.appendingPathComponent(fileName)
+        guard let data = try? Data(contentsOf: file),
+              let rows = try? JSONDecoder().decode([PhoneBackupCompletedUpload].self, from: data)
+        else { return [] }
+        return rows
+    }
+
+    static func save(_ rows: [PhoneBackupCompletedUpload], directory: URL) throws {
+        let file = directory.appendingPathComponent(fileName)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(rows)
+        try data.write(to: file, options: .atomic)
+    }
+
+    static func record(_ item: PhoneBackupCompletedUpload, directory: URL) {
+        var rows = load(directory: directory)
+        rows.removeAll { $0.taskID == item.taskID }
+        rows.append(item)
+        try? save(rows, directory: directory)
+    }
+
+    static func remove(taskID: String, directory: URL) {
+        var rows = load(directory: directory)
+        let before = rows.count
+        rows.removeAll { $0.taskID == taskID }
+        if rows.count != before {
+            try? save(rows, directory: directory)
+        }
+    }
+}
+
 enum PhoneBackupRecordStore {
     static let fileName = "phone-backup-state.json"
     static let logName = "phone-backup-log.jsonl"
@@ -324,6 +375,12 @@ enum PhoneBackupRules {
         }
         let minutes = max(1, Int((delaySeconds / 60).rounded()))
         return minutes == 1 ? "Retrying automatically in 1 minute." : "Retrying automatically in \(minutes) minutes."
+    }
+
+    /// Earliest backoff time that is still in the future. Expired entries are
+    /// ignored so they cannot clamp the same-Wi-Fi retry timer to 15 seconds.
+    static func earliestFutureBackoffMs(_ times: [Int64], nowMs: Int64) -> Int64? {
+        times.filter { $0 > nowMs }.min()
     }
 
     /// Delay until the next automatic retry while staying on the same Wi-Fi.
