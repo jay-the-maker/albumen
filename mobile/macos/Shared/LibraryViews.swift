@@ -2426,6 +2426,16 @@ struct PhotoViewer: View {
     }
 
     #if os(iOS)
+    /// The caption and backup line, drawn by the movie player in the same
+    /// bottom stack as its play bar or failure message, so they sit above it
+    /// whatever its height (a wrapped failure, or large Dynamic Type text).
+    private var immersiveCaption: some View {
+        VStack(spacing: 6) {
+            viewerCaption
+        }
+        .padding(.horizontal, 16)
+    }
+
     /// True when the iPhone viewer is showing a movie (or a Live Photo movie)
     /// that can play, so the movie can fill the screen with the controls over it.
     private var immersiveMovie: Bool {
@@ -2461,12 +2471,6 @@ struct PhotoViewer: View {
                     )
                     .frame(height: 110)
                     Spacer(minLength: 0)
-                    LinearGradient(
-                        colors: [Color.black.opacity(0), Color.black.opacity(0.6)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 190)
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -2485,16 +2489,6 @@ struct PhotoViewer: View {
             if chrome.visible, zoom.allowsPaging {
                 pagingButtons
                     .transition(.opacity)
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if chrome.visible {
-                VStack(spacing: 6) {
-                    viewerCaption
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, PhoneVideoView.controlsClearance)
-                .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: chrome.visible)
@@ -2621,9 +2615,12 @@ struct PhotoViewer: View {
             source: source,
             poster: poster,
             chromeVisible: chrome.visible,
-            onToggleChrome: { chrome.toggle() }
-        ) { delta in
-            step(delta)
+            onToggleChrome: { chrome.toggle() },
+            onSwipe: { delta in
+                step(delta)
+            }
+        ) {
+            immersiveCaption
         }
         #else
         LibraryPlayer(source: source)
@@ -2662,9 +2659,12 @@ struct PhotoViewer: View {
                 source: source,
                 poster: model.thumbs.image(for: current.id),
                 chromeVisible: chrome.visible,
-                onToggleChrome: { chrome.toggle() }
-            ) { delta in
-                step(delta)
+                onToggleChrome: { chrome.toggle() },
+                onSwipe: { delta in
+                    step(delta)
+                }
+            ) {
+                immersiveCaption
             }
             .id(current.id)
             #else
@@ -5394,16 +5394,33 @@ struct PlayerSurface: UIViewRepresentable {
     }
 }
 
-struct PhoneVideoView: View {
+struct PhoneVideoView<BottomAccessory: View>: View {
     let source: MediaSource
     var poster: CGImage?
     var chromeVisible = true
     var onToggleChrome: () -> Void = {}
     var onSwipe: (Int) -> Void
+    /// The viewer's caption and backup line. It is laid out in the same bottom
+    /// stack as the play bar or the failure message, directly above it, so the
+    /// two never overlap however tall either one is.
+    let bottomAccessory: BottomAccessory
     @StateObject private var controller = VideoController()
 
-    /// Space kept under the caption so it sits above the play bar.
-    static let controlsClearance: CGFloat = 60
+    init(
+        source: MediaSource,
+        poster: CGImage? = nil,
+        chromeVisible: Bool = true,
+        onToggleChrome: @escaping () -> Void = {},
+        onSwipe: @escaping (Int) -> Void,
+        @ViewBuilder bottomAccessory: () -> BottomAccessory
+    ) {
+        self.source = source
+        self.poster = poster
+        self.chromeVisible = chromeVisible
+        self.onToggleChrome = onToggleChrome
+        self.onSwipe = onSwipe
+        self.bottomAccessory = bottomAccessory()
+    }
 
     var body: some View {
         // The movie fills the whole viewer. The play bar floats over its
@@ -5452,17 +5469,36 @@ struct PhoneVideoView: View {
         // bar stays above the home indicator while the movie reaches the edge.
         .overlay(alignment: .bottom) {
             if chromeVisible {
-                VStack {
+                // One bottom stack: caption and backup line, then the play bar
+                // or the failure message under it. The stack sizes itself to
+                // its content, so a taller failure message or larger Dynamic
+                // Type text pushes the caption up instead of under it.
+                VStack(spacing: 6) {
+                    bottomAccessory
                     if let failure = controller.failure {
                         Text(failure)
                             .font(.callout)
                             .foregroundStyle(AlbumenTheme.ink)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 16)
                             .padding(.bottom, 8)
                     } else {
                         controls
                     }
+                }
+                .frame(maxWidth: .infinity)
+                // A soft scrim behind the whole stack, growing with it, keeps
+                // the caption and the controls readable over the movie.
+                .background(alignment: .bottom) {
+                    LinearGradient(
+                        colors: [Color.black.opacity(0), Color.black.opacity(0.6)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .padding(.top, -36)
+                    .ignoresSafeArea(edges: .bottom)
+                    .allowsHitTesting(false)
                 }
                 .transition(.opacity)
             }

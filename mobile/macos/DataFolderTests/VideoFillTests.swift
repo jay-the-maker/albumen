@@ -26,7 +26,7 @@ final class VideoFillTests: XCTestCase {
 
     func testMoviePlayerFillsTheViewerEdgeToEdge() throws {
         let text = try views()
-        let player = try block(text, from: "struct PhoneVideoView: View {", to: "private var controls: some View {")
+        let player = try block(text, from: "struct PhoneVideoView<", to: "private var controls: some View {")
         XCTAssertTrue(player.contains(".ignoresSafeArea()"), "the movie surface must extend under the status bar and home indicator")
         XCTAssertFalse(player.contains("VStack(spacing: 10)"), "the play bar must not sit in a stack under the movie")
         XCTAssertTrue(player.contains(".overlay(alignment: .bottom)"), "the play bar floats over the bottom of the movie")
@@ -35,7 +35,7 @@ final class VideoFillTests: XCTestCase {
 
     func testMovieSurfaceKeepsAspectWithoutCropping() throws {
         let text = try views()
-        let surface = try block(text, from: "struct PlayerSurface: UIViewRepresentable {", to: "struct PhoneVideoView: View {")
+        let surface = try block(text, from: "struct PlayerSurface: UIViewRepresentable {", to: "struct PhoneVideoView<")
         XCTAssertTrue(surface.contains("videoGravity = .resizeAspect"), "the whole frame is shown, undistorted and uncropped")
         XCTAssertFalse(surface.contains(".resizeAspectFill"))
     }
@@ -45,7 +45,7 @@ final class VideoFillTests: XCTestCase {
         let immersive = try block(text, from: "private var immersiveBody: some View {", to: "private var pagingButtons: some View {")
         XCTAssertTrue(immersive.contains("viewerBody"))
         XCTAssertTrue(immersive.contains(".overlay(alignment: .top)"), "top bar floats over the movie")
-        XCTAssertTrue(immersive.contains(".overlay(alignment: .bottom)"), "caption and backup line float over the movie")
+        XCTAssertTrue(text.contains("bottomAccessory"), "caption and backup line float over the movie, in the player bottom stack")
         XCTAssertTrue(immersive.contains("pagingButtons"), "arrows float over the movie")
         XCTAssertTrue(immersive.contains("LinearGradient"), "a soft scrim keeps the overlaid controls readable")
         XCTAssertFalse(immersive.contains("Spacer()\n                viewerBody"), "the movie is not squeezed between spacers")
@@ -63,7 +63,7 @@ final class VideoFillTests: XCTestCase {
 
     func testTapOnTheMovieTogglesTheControls() throws {
         let text = try views()
-        let player = try block(text, from: "struct PhoneVideoView: View {", to: "private var controls: some View {")
+        let player = try block(text, from: "struct PhoneVideoView<", to: "private var controls: some View {")
         XCTAssertTrue(player.contains(".onTapGesture { onToggleChrome() }"), "a tap on the movie shows or hides the controls")
         // The center play symbol may start playback; the movie surface itself toggles the controls.
         XCTAssertTrue(player.contains(".contentShape(Rectangle())\n            .onTapGesture { onToggleChrome() }"), "the movie surface tap toggles the controls")
@@ -117,5 +117,44 @@ final class VideoFillTests: XCTestCase {
         let squeezed = CGSize(width: 932, height: 195)
         let fit = ViewerFill.aspectFit(media: movie, in: squeezed)
         XCTAssertLessThan(fit.height, 430 * 0.5, "the stacked layout left the movie under half the screen height")
+    }
+
+    func testCaptionAndPlayBarShareOneBottomStack() throws {
+        let text = try views()
+        XCTAssertFalse(text.contains("controlsClearance"), "no fixed gap guesses the height of the play bar")
+
+        // The viewer no longer floats the caption on its own over the movie.
+        let immersive = try block(text, from: "private var immersiveBody: some View {", to: "private var pagingButtons: some View {")
+        XCTAssertFalse(immersive.contains(".overlay(alignment: .bottom)"), "the caption is not a separate bottom overlay")
+        XCTAssertFalse(immersive.contains("viewerCaption"), "the caption is handed to the movie player instead")
+
+        // Both movie call sites (a video, and a Live Photo movie) pass the caption in.
+        XCTAssertEqual(text.components(separatedBy: "            immersiveCaption\n        }").count - 1
+            + text.components(separatedBy: "                immersiveCaption\n            }").count - 1, 2,
+            "the video and the Live Photo movie both draw the caption in the player's bottom stack")
+
+        // The player lays the caption out above its play bar or failure message.
+        let player = try block(text, from: "struct PhoneVideoView<", to: "private var controls: some View {")
+        let stackStart = try XCTUnwrap(player.range(of: "VStack(spacing: 6) {\n                    bottomAccessory"))
+        let stack = String(player[stackStart.lowerBound...])
+        let caption = try XCTUnwrap(stack.range(of: "bottomAccessory"))
+        let failure = try XCTUnwrap(stack.range(of: "if let failure = controller.failure"))
+        let failureText = try XCTUnwrap(stack.range(of: "Text(failure)"))
+        let bar = try XCTUnwrap(stack.range(of: "controls\n"))
+        XCTAssertTrue(caption.lowerBound < failure.lowerBound, "the caption comes before the failure message in the stack")
+        XCTAssertTrue(caption.lowerBound < failureText.lowerBound)
+        XCTAssertTrue(failureText.lowerBound < bar.lowerBound, "the play bar is the last item, under the caption")
+        XCTAssertTrue(stack.contains(".fixedSize(horizontal: false, vertical: true)"), "a wrapped failure message keeps its full height")
+        XCTAssertEqual(player.components(separatedBy: ".overlay(alignment: .bottom)").count - 1, 1, "one bottom overlay holds the whole stack")
+    }
+
+    func testBottomScrimGrowsWithTheBottomStack() throws {
+        let text = try views()
+        let player = try block(text, from: "struct PhoneVideoView<", to: "private var controls: some View {")
+        XCTAssertTrue(player.contains(".background(alignment: .bottom) {"), "the bottom scrim is the background of the bottom stack")
+        XCTAssertTrue(player.contains("LinearGradient"), "a soft scrim keeps the caption and controls readable")
+        let immersive = try block(text, from: "private var immersiveBody: some View {", to: "private var pagingButtons: some View {")
+        XCTAssertFalse(immersive.contains(".frame(height: 190)"), "no fixed-height bottom scrim that a tall stack can outgrow")
+        XCTAssertTrue(immersive.contains(".frame(height: 110)"), "the top scrim stays behind the top bar")
     }
 }
