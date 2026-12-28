@@ -35,6 +35,7 @@ let package = Package(
                 "OfflineLibrary.swift",
                 "PhoneBackupState.swift",
                 "PhoneCaptureTime.swift",
+                "UploadQueue.swift",
                 "PeoplePetsIndexer.swift",
                 "PlaceCluster.swift",
                 "PreviewStore.swift",

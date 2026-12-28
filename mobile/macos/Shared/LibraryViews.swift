@@ -80,6 +80,7 @@ struct LibraryScreen: View {
     @State private var showSettings = false
     #endif
     @State private var showDevices = false
+    @State private var showUploadQueueCheck = false
     @State private var shownPhotos: [LibraryPhoto] = []
     @State private var shownEvents: [LibraryEvent] = []
     @State private var mediaExpanded = true
@@ -225,10 +226,24 @@ struct LibraryScreen: View {
         .sheet(isPresented: $showDevices) {
             DevicesRolesSheet(model: model)
         }
+        .sheet(isPresented: $showUploadQueueCheck) {
+            UploadQueueScreen(model: model)
+        }
         .task {
             // Verification only: open one sheet when a launch asks for it.
             switch ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] {
             case "devices": showDevices = true
+            case "upload-queue":
+                // Verification only: the real queue, opened directly.
+                showUploadQueueCheck = true
+            case "upload-queue-sample":
+                // Verification only: show sample queue rows in memory. Nothing is saved.
+                showUploadQueueCheck = true
+                // Photos load after launch, so keep the sample in place for a short while.
+                for _ in 0..<20 {
+                    UploadQueueSample.apply(to: model)
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
             case "previews": model.showConnectionDetail = true
             default: break
             }
@@ -4283,8 +4298,11 @@ enum MacFolderPanel {
 #endif
 
 /// How the phone backup is going, including a visible reason when it cannot run.
+/// On iPhone the summary row opens the Upload Queue screen, also when nothing is waiting.
 struct PhoneBackupSummary: View {
     @ObservedObject var board: BackupBoard
+    var model: LibraryModel? = nil
+    @State private var showQueue = false
 
     var body: some View {
         let record = board.phoneBackup
@@ -4298,11 +4316,45 @@ struct PhoneBackupSummary: View {
                     .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
                     .accessibilityIdentifier("backup-problem")
             }
+            #if os(iOS)
+            if let model {
+                Button {
+                    showQueue = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(UploadQueue.summaryRowText(record: record))
+                            .foregroundStyle(AlbumenTheme.mute)
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AlbumenTheme.mute)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("backup-progress")
+                .accessibilityHint("Opens the upload queue")
+                .sheet(isPresented: $showQueue) {
+                    UploadQueueScreen(model: model)
+                }
+                .onAppear {
+                    // Verification only: open the queue when a launch asks for it.
+                    if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
+                        showQueue = true
+                    }
+                }
+            } else if queued + sending + failed > 0 {
+                Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .accessibilityIdentifier("backup-progress")
+            }
+            #else
             if queued + sending + failed > 0 {
                 Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
                     .foregroundStyle(AlbumenTheme.mute)
                     .accessibilityIdentifier("backup-progress")
             }
+            #endif
         }
         .font(.caption)
         .fixedSize(horizontal: false, vertical: true)
@@ -4484,7 +4536,7 @@ struct DevicesRolesSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     Text(line)
                         .foregroundStyle(AlbumenTheme.ink)
-                    PhoneBackupSummary(board: model.backup)
+                    PhoneBackupSummary(board: model.backup, model: model)
                     if host.roles.archive, let folder = host.archiveDirectory, !folder.isEmpty {
                         Button("Back up now") {
                             #if os(iOS)
@@ -4503,6 +4555,15 @@ struct DevicesRolesSheet: View {
                         #endif
                     }
                 }
+                #if os(iOS)
+                if backupLine == nil, model.pairedDevice != nil {
+                    // The upload queue stays reachable even while the Backup section is not shown.
+                    Text("Backup")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
+                    PhoneBackupSummary(board: model.backup, model: model)
+                }
+                #endif
             }
             .padding(showsChrome ? 20 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -5543,3 +5604,224 @@ struct PhoneVideoView<BottomAccessory: View>: View {
 }
 #endif
 
+#if canImport(SwiftUI)
+import SwiftUI
+
+/// The iPhone upload queue: what is backing up, what failed and why, and what is waiting.
+/// Rows draw only the preview this device already saved for the grid (R5).
+struct UploadQueueScreen: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var board: BackupBoard
+    @Environment(\.dismiss) private var dismiss
+
+    init(model: LibraryModel) {
+        self.model = model
+        self.board = model.backup
+    }
+
+    private var snapshot: UploadQueueSnapshot {
+        UploadQueue.snapshot(
+            record: board.phoneBackup,
+            photos: UploadQueue.localCatalog(phonePhotos: model.localPhonePhotos, shown: model.photos)
+        )
+    }
+
+    var body: some View {
+        let queue = snapshot
+        NavigationStack {
+            List {
+                Section {
+                    header(queue)
+                }
+                if queue.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Upload queue is empty", systemImage: "checkmark.circle")
+                                .font(.headline)
+                                .foregroundStyle(AlbumenTheme.ink)
+                                .accessibilityIdentifier("upload-queue-empty")
+                            Text(UploadQueue.emptyDetail(queue))
+                                .font(.caption)
+                                .foregroundStyle(AlbumenTheme.mute)
+                        }
+                        .padding(.vertical, 6)
+                    }
+                }
+                ForEach(queue.sections, id: \.group) { section in
+                    Section {
+                        ForEach(section.entries) { entry in
+                            UploadQueueRow(entry: entry, thumbs: model.thumbs) {
+                                backUpNow()
+                            }
+                        }
+                    } header: {
+                        Text("\(section.group.title) (\(section.entries.count))")
+                            .accessibilityIdentifier("upload-queue-section-\(section.group.rawValue)")
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(AlbumenTheme.canvas)
+            .navigationTitle("Upload Queue")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                Button("Done") { dismiss() }
+                    .accessibilityIdentifier("upload-queue-done")
+            }
+        }
+        .desktopMinSize(width: 420, height: 520)
+    }
+
+    @ViewBuilder
+    private func header(_ queue: UploadQueueSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(UploadQueue.headerCounts(queue))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+                .accessibilityIdentifier("upload-queue-counts")
+            if let problem = queue.problem {
+                Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("upload-queue-problem")
+            }
+            if !queue.automatic {
+                Text("Automatic backup is off.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            #if os(iOS)
+            HStack(spacing: 12) {
+                if queue.showsBackUpNow {
+                    Button("Back up now") { backUpNow() }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("upload-queue-back-up-now")
+                }
+                if queue.showsRetryFailed {
+                    Button("Retry failed") { backUpNow() }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("upload-queue-retry-failed")
+                }
+            }
+            #endif
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func backUpNow() {
+        #if os(iOS)
+        PhoneBackupRunner.shared.backUpNow()
+        #endif
+    }
+}
+
+/// One row: saved thumbnail, name, capture date and kind, and the failure or waiting note.
+struct UploadQueueRow: View {
+    let entry: UploadQueueEntry
+    @ObservedObject var thumbs: ThumbnailStore
+    var retry: () -> Void
+    @State private var saved: CGImage?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            thumbnail
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.title)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .lineLimit(1)
+                Text(entry.detail)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .lineLimit(1)
+                if let note = entry.note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(entry.group == .failed ? Color(red: 0.95, green: 0.55, blue: 0.45) : AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+            if entry.group == .backingUp {
+                ProgressView()
+                    .controlSize(.small)
+            }
+            #if os(iOS)
+            if entry.group == .failed {
+                Button("Retry", action: retry)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("upload-queue-retry-item")
+            }
+            #endif
+        }
+        .padding(.vertical, 2)
+        .accessibilityIdentifier("upload-queue-row")
+        .task(id: UploadQueue.previewLoadKey(for: entry)) {
+            saved = await UploadQueuePreview.saved(for: entry)
+        }
+    }
+
+    @ViewBuilder
+    private var thumbnail: some View {
+        if let image = saved ?? entry.photo.flatMap({ thumbs.image(for: $0.id) }) {
+            PlatformImage.view(image)
+                .resizable()
+                .scaledToFill()
+        } else {
+            ZStack {
+                AlbumenTheme.line
+                Image(systemName: entry.detail.contains("Video") ? "play.fill" : "photo")
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+        }
+    }
+}
+
+/// Reads a preview this device already saved. It never asks Photos or the library
+/// computer for one and never opens an original, so the queue cannot build thumbnails.
+enum UploadQueuePreview {
+    static func saved(for entry: UploadQueueEntry) async -> CGImage? {
+        guard let photo = entry.photo else { return nil }
+        return await Task.detached(priority: .utility) { () -> CGImage? in
+            guard let store = PreviewStore.standard() else { return nil }
+            let phoneItem = photo.assetLocalID != nil || photo.id.hasPrefix(PhoneAssetInfo.idPrefix)
+            let space = phoneItem ? PreviewStore.phoneSpace : PreviewStore.photoSpace
+            guard let data = store.data(space: space, key: photo.id) else { return nil }
+            return PreviewImage.decode(data, maxPixel: 256)
+        }.value
+    }
+}
+#endif
+
+/// Verification only. When a launch sets ALBUMEN_OPEN_SHEET=upload-queue-sample,
+/// the first photos this device lists are shown as backing up, failed, and queued,
+/// in memory only, so the Upload Queue screen can be checked with every section.
+/// The backup record on disk is not changed.
+@MainActor
+enum UploadQueueSample {
+    static func apply(to model: LibraryModel) {
+        let photos = UploadQueue.localCatalog(phonePhotos: model.localPhonePhotos, shown: model.photos)
+            .filter { $0.assetLocalID != nil }
+        let picks = Array(photos.prefix(7))
+        guard !picks.isEmpty else { return }
+        var record = model.backup.phoneBackup
+        let states: [PhoneBackupItemState] = [
+            .backingUp,
+            .failed("The library computer could not be reached."),
+            .failed("The original could not be read from Photos."),
+            .queued(nil),
+            .queued("Waiting for Wi-Fi."),
+            .queued(nil),
+            .backedUp,
+        ]
+        for (index, photo) in picks.enumerated() {
+            record.items[photo.id] = states[index % states.count]
+        }
+        model.backup.setPhoneBackup(record)
+    }
+}

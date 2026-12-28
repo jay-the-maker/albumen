@@ -2301,6 +2301,10 @@ final class LibraryModel: ObservableObject {
     // MARK: This iPhone's own photos, in the same view
 
     var hasPhonePhotos: Bool { !phonePhotos.isEmpty }
+
+    /// Every photo this iPhone itself lists, before the merged library view drops copies the
+    /// Mac already indexes. Filled even while the saved library is still a summary.
+    var localPhonePhotos: [LibraryPhoto] { phonePhotos }
     var phoneAccess: PhoneAccess { backup.access }
 
     private func withPhone(_ base: LibraryCatalogSnapshot, detail: LibraryDetail) -> LibraryCatalogSnapshot {
