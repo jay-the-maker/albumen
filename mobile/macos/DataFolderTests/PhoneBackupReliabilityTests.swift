@@ -396,4 +396,39 @@ final class PhoneBackupReliabilityTests: XCTestCase {
         XCTAssertTrue(backup.contains("let before = Set(PhoneBackupInflightStore.load(directory: directory).map { $0.taskID })"))
         XCTAssertTrue(backup.contains("liveUploadTaskIDs.insert(taskID)"))
     }
+
+    /// A stored result whose inflight row is gone is applied only while it
+    /// still belongs to the photo's current attempt, and never replaces a
+    /// newer verified success with an older failure or companion result.
+    func testStaleStoredResultNeverOverwritesNewerState() {
+        // A newer attempt for the same photo owns it.
+        XCTAssertFalse(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: true, photoBackedUp: false, verifiedSuccess: true, singleFile: true))
+        XCTAssertFalse(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: true, photoBackedUp: false, verifiedSuccess: false, singleFile: true))
+        // Already backed up: an old failure, cancellation or companion result is stale.
+        XCTAssertFalse(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: false, photoBackedUp: true, verifiedSuccess: false, singleFile: true))
+        XCTAssertFalse(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: false, photoBackedUp: true, verifiedSuccess: true, singleFile: false))
+        // Already backed up: repeating a verified single-file success changes nothing.
+        XCTAssertTrue(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: false, photoBackedUp: true, verifiedSuccess: true, singleFile: true))
+        // Not retried and not backed up: the result is the recovery.
+        XCTAssertTrue(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: false, photoBackedUp: false, verifiedSuccess: false, singleFile: true))
+        XCTAssertTrue(PhoneBackupRules.storedResultStillCurrent(newerAttemptInflight: false, photoBackedUp: false, verifiedSuccess: true, singleFile: false))
+    }
+
+    /// The runner uses the stored snapshot, checks staleness, and restores
+    /// item state and backoff when the record save fails.
+    func testDetachedCompletionStalenessAndFailedSaveRollback() throws {
+        let backup = try source("iOS/PhoneBackup.swift")
+        let start = try XCTUnwrap(backup.range(of: "private func handleDetachedUploadCompletion(")).lowerBound
+        let handler = String(backup[start...])
+        XCTAssertTrue(handler.contains("?? PhoneBackupCompletedStore.load(directory: directory).first { $0.taskID == taskID }?.inflight"))
+        XCTAssertTrue(handler.contains("PhoneBackupRules.storedResultStillCurrent("))
+        let snapshotAt = try XCTUnwrap(handler.range(of: "let recordBefore = record")).lowerBound
+        let backoffSnapshotAt = try XCTUnwrap(handler.range(of: "let backoffBefore = retryBackoff")).lowerBound
+        let switchAt = try XCTUnwrap(handler.range(of: "switch outcome {")).lowerBound
+        XCTAssertLessThan(snapshotAt, switchAt)
+        XCTAssertLessThan(backoffSnapshotAt, switchAt)
+        XCTAssertTrue(handler.contains("record = recordBefore"))
+        XCTAssertTrue(handler.contains("retryBackoff = backoffBefore"))
+        XCTAssertFalse(handler.contains("record.appliedUploadTaskIDs.removeAll { $0 == taskID }"))
+    }
 }

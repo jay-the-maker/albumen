@@ -464,11 +464,54 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             return true
         }
         let inflightRow = PhoneBackupInflightStore.load(directory: directory).first { $0.taskID == taskID }
-        guard let entry = inflightRow ?? storedInflight else {
+        // The live session callback does not carry the snapshot, so read the
+        // copy saved with the stored completion when the inflight row is gone.
+        let snapshot = storedInflight
+            ?? PhoneBackupCompletedStore.load(directory: directory).first { $0.taskID == taskID }?.inflight
+        guard let entry = inflightRow ?? snapshot else {
             // Nothing maps this task to a photo any more, and it was not
             // recorded as applied. Keep any stored result rather than drop it.
             return false
         }
+        if inflightRow == nil {
+            // The inflight row was discarded (for example swept as lost) and
+            // the photo may have been retried since. Apply this result only
+            // while it still belongs to the photo's current attempt.
+            let newerAttempt = PhoneBackupInflightStore.load(directory: directory).contains {
+                $0.photoID == entry.photoID && $0.taskID != taskID
+            }
+            let verifiedSuccess: Bool = {
+                if case let .stored(serverSha) = outcome { return serverSha.lowercased() == entry.sha.lowercased() }
+                return false
+            }()
+            let alreadyBackedUp = record.items[entry.photoID] == .backedUp
+            if !PhoneBackupRules.storedResultStillCurrent(
+                newerAttemptInflight: newerAttempt,
+                photoBackedUp: alreadyBackedUp,
+                verifiedSuccess: verifiedSuccess,
+                singleFile: entry.companionCount <= 1
+            ) {
+                // Stale: a newer attempt owns the photo, or the photo is
+                // already backed up and this result would undo that. Retire
+                // the result durably without changing the photo's state.
+                let before = record
+                record.appliedUploadTaskIDs = PhoneBackupRules.rememberAppliedUpload(taskID: taskID, in: record.appliedUploadTaskIDs)
+                guard save() else {
+                    record = before
+                    return false
+                }
+                try? FileManager.default.removeItem(atPath: entry.filePath)
+                liveUploadTaskIDs.remove(taskID)
+                PhoneBackupCompletedStore.remove(taskID: taskID, directory: directory)
+                PhoneBackupRecordStore.log("stale-upload-result-ignored", directory: directory, fields: ["sha256": entry.sha])
+                return true
+            }
+        }
+        // Snapshot everything this result may change, so a failed save leaves
+        // the item state, companions and backoff exactly as they were and a
+        // replay does not count the same failure twice.
+        let recordBefore = record
+        let backoffBefore = retryBackoff
         switch outcome {
         case let .stored(serverSha):
             if serverSha.lowercased() == entry.sha.lowercased() {
@@ -517,10 +560,11 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
         record.appliedUploadTaskIDs = PhoneBackupRules.rememberAppliedUpload(taskID: taskID, in: record.appliedUploadTaskIDs)
         guard save() else {
-            // Not durable yet: forget the applied marker so a later attempt
-            // applies the result again, and keep the inflight row, the export
-            // and the stored completion.
-            record.appliedUploadTaskIDs.removeAll { $0 == taskID }
+            // Not durable yet: restore the state from before this result, so a
+            // later attempt applies it again exactly once, and keep the
+            // inflight row, the export and the stored completion.
+            record = recordBefore
+            retryBackoff = backoffBefore
             return false
         }
         PhoneBackupInflightStore.remove(taskID: taskID, directory: directory)

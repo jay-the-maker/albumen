@@ -484,6 +484,25 @@ enum PhoneBackupRules {
         return existedBeforeSnapshot && !ownedByThisProcess && !knownToSession && !hasStoredResult
     }
 
+    /// Whether a stored background result whose inflight row is gone still
+    /// belongs to the photo's current attempt.
+    ///
+    /// If a newer attempt for the same photo is in flight, that attempt owns
+    /// the photo. If the photo is already backed up, only a verified success
+    /// for a single-file photo may be applied again, because it leaves the
+    /// photo backed up; a failure, cancellation or companion result would
+    /// undo the newer success.
+    static func storedResultStillCurrent(
+        newerAttemptInflight: Bool,
+        photoBackedUp: Bool,
+        verifiedSuccess: Bool,
+        singleFile: Bool
+    ) -> Bool {
+        if newerAttemptInflight { return false }
+        if photoBackedUp { return verifiedSuccess && singleFile }
+        return true
+    }
+
     /// Records that a background upload result is saved, keeping the list bounded.
     static func rememberAppliedUpload(taskID: String, in applied: [String]) -> [String] {
         var next = applied.filter { $0 != taskID }
