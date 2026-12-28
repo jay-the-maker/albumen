@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import XCTest
+@testable import AlbumenFolder
+
+final class PhoneBackupReliabilityTests: XCTestCase {
+    private func source(_ relative: String) throws -> String {
+        let here = URL(fileURLWithPath: #filePath)
+        let root = here.deletingLastPathComponent().deletingLastPathComponent()
+        return try String(contentsOf: root.appendingPathComponent(relative), encoding: .utf8)
+    }
+
+    /// A failed or interrupted upload backs off that item and lets the rest of
+    /// the queue proceed instead of stalling every item behind it.
+    func testPassMovesPastFailedItemAndOrdersSmallFilesAheadOfLargeVideos() throws {
+        // One or two transient transport failures do not abort the pass.
+        XCTAssertTrue(
+            PhoneBackupRules.shouldContinuePassAfterFailure(
+                code: 0,
+                stopsAll: true,
+                consecutiveTransportFailures: 1
+            )
+        )
+        XCTAssertTrue(
+            PhoneBackupRules.shouldContinuePassAfterFailure(
+                code: 0,
+                stopsAll: true,
+                consecutiveTransportFailures: 2
+            )
+        )
+        // Three consecutive transport failures indicate the archive is unreachable.
+        XCTAssertFalse(
+            PhoneBackupRules.shouldContinuePassAfterFailure(
+                code: 0,
+                stopsAll: true,
+                consecutiveTransportFailures: 3
+            )
+        )
+        // Auth/config stops still halt immediately; per-item 4xx/5xx continue.
+        XCTAssertFalse(
+            PhoneBackupRules.shouldContinuePassAfterFailure(
+                code: 401,
+                stopsAll: true,
+                consecutiveTransportFailures: 0
+            )
+        )
+        XCTAssertTrue(
+            PhoneBackupRules.shouldContinuePassAfterFailure(
+                code: 500,
+                stopsAll: false,
+                consecutiveTransportFailures: 0
+            )
+        )
+
+        // A 2.26 GB video never starves smaller photos and clips behind it;
+        // within each size bucket, newest items still go first.
+        let hugeVideo = PhoneBackupCandidate(
+            photoID: "phone:huge",
+            localID: "huge",
+            sha: String(repeating: "a", count: 64),
+            bytes: 2_260_000_000,
+            modifiedMs: 3000
+        )
+        let olderPhoto = PhoneBackupCandidate(
+            photoID: "phone:older-photo",
+            localID: "older-photo",
+            sha: String(repeating: "b", count: 64),
+            bytes: 4_500_000,
+            modifiedMs: 1000
+        )
+        let newerPhoto = PhoneBackupCandidate(
+            photoID: "phone:newer-photo",
+            localID: "newer-photo",
+            sha: String(repeating: "c", count: 64),
+            bytes: 6_200_000,
+            modifiedMs: 2000
+        )
+        let mediumClip = PhoneBackupCandidate(
+            photoID: "phone:medium-clip",
+            localID: "medium-clip",
+            sha: String(repeating: "d", count: 64),
+            bytes: 120_000_000,
+            modifiedMs: 2500
+        )
+        let ordered = PhoneBackupRules.orderCandidates([hugeVideo, olderPhoto, newerPhoto, mediumClip])
+        XCTAssertEqual(
+            ordered.map(\.photoID),
+            ["phone:newer-photo", "phone:older-photo", "phone:medium-clip", "phone:huge"]
+        )
+
+        // Transient exponential backoff grows 30s -> 60s -> 120s and caps at 30m.
+        XCTAssertEqual(PhoneBackupRules.transientRetryDelaySeconds(failures: 1), 30)
+        XCTAssertEqual(PhoneBackupRules.transientRetryDelaySeconds(failures: 2), 60)
+        XCTAssertEqual(PhoneBackupRules.transientRetryDelaySeconds(failures: 3), 120)
+        XCTAssertEqual(PhoneBackupRules.transientRetryDelaySeconds(failures: 12), 1800)
+
+        // Background URLSession is wired in PhoneBackup.swift.
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("URLSessionConfiguration.background(withIdentifier:"))
+        XCTAssertTrue(backup.contains("handleEventsForBackgroundURLSession"))
+        XCTAssertTrue(backup.contains("PhoneBackupRules.orderCandidates("))
+        XCTAssertTrue(backup.contains("PhoneBackupRules.shouldContinuePassAfterFailure("))
+    }
+
+    /// Staying on the same Wi-Fi schedules and fires automatic retries whenever
+    /// queued or backed-off items remain.
+    func testSameWifiRetryDelaySchedulesForQueuedAndBackedOffItems() throws {
+        let now: Int64 = 1_700_000_000_000
+        // Nothing pending and no backoff -> no retry timer needed.
+        XCTAssertNil(
+            PhoneBackupRules.nextRetryDelaySeconds(
+                hasPendingItems: false,
+                earliestBackoffMs: nil,
+                nowMs: now
+            )
+        )
+        // Ready queued items remain -> periodic retry at default interval (60s).
+        XCTAssertEqual(
+            PhoneBackupRules.nextRetryDelaySeconds(
+                hasPendingItems: true,
+                earliestBackoffMs: nil,
+                nowMs: now
+            ),
+            60
+        )
+        // Only a backed-off item remains 45s from now -> wake right when backoff ends.
+        XCTAssertEqual(
+            PhoneBackupRules.nextRetryDelaySeconds(
+                hasPendingItems: false,
+                earliestBackoffMs: now + 45_000,
+                nowMs: now
+            ),
+            45
+        )
+        // Very long backoff is clamped to maxInterval so the timer stays responsive.
+        XCTAssertEqual(
+            PhoneBackupRules.nextRetryDelaySeconds(
+                hasPendingItems: false,
+                earliestBackoffMs: now + 3_600_000,
+                nowMs: now
+            ),
+            300
+        )
+        // Immediate/past backoff is clamped to minInterval (15s) to avoid tight loops.
+        XCTAssertEqual(
+            PhoneBackupRules.nextRetryDelaySeconds(
+                hasPendingItems: false,
+                earliestBackoffMs: now - 5_000,
+                nowMs: now
+            ),
+            15
+        )
+
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("scheduleWifiRetryIfNeeded()"))
+        XCTAssertTrue(backup.contains("reason: \"wifi-retry\""))
+        let app = try source("iOS/AlbumenIOSApp.swift")
+        XCTAssertTrue(app.contains("scenePhase"))
+        XCTAssertTrue(app.contains("PhoneBackupRunner.shared.schedule(reason: \"active\""))
+    }
+
+    /// Orphaned temp export files are removed on launch while active background
+    /// upload files are strictly preserved.
+    func testOrphanedTempExportsCleanedWhileActiveBackgroundUploadsPreserved() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-orphan-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let scratch = dir.appendingPathComponent("albumen-backup", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+
+        let activeFile = scratch.appendingPathComponent("active-upload.mov")
+        let orphanOne = scratch.appendingPathComponent("orphan-1.mov")
+        let orphanTwo = scratch.appendingPathComponent("orphan-2.heic")
+        try Data("active".utf8).write(to: activeFile)
+        try Data("orphan1".utf8).write(to: orphanOne)
+        try Data("orphan2".utf8).write(to: orphanTwo)
+
+        // Persist inflight metadata and verify round-trip.
+        let inflight = PhoneBackupInflightUpload(
+            taskID: "task-1",
+            photoID: "phone:vid",
+            sha: String(repeating: "f", count: 64),
+            filename: "IMG_0001.MOV",
+            filePath: activeFile.path,
+            companionCount: 1
+        )
+        PhoneBackupInflightStore.upsert(inflight, directory: dir)
+        XCTAssertEqual(PhoneBackupInflightStore.load(directory: dir), [inflight])
+
+        let removed = PhoneBackupRules.cleanOrphanedExports(
+            in: scratch,
+            keeping: Set(PhoneBackupInflightStore.load(directory: dir).map(\.filePath))
+        )
+        XCTAssertEqual(removed, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: activeFile.path), "active background upload file must stay")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanOne.path), "orphaned export must be removed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphanTwo.path), "orphaned export must be removed")
+
+        let popped = PhoneBackupInflightStore.remove(taskID: "task-1", directory: dir)
+        XCTAssertEqual(popped, inflight)
+        XCTAssertTrue(PhoneBackupInflightStore.load(directory: dir).isEmpty)
+    }
+
+    /// Status copy honestly describes queued, uploading, retrying, and waiting
+    /// states instead of always promising "shortly".
+    func testHonestBackupStatusCopyForQueuedUploadingAndRetryingStates() throws {
+        let queued = PhoneBackupLabel.caption(status: .onlyOnPhone, item: .queued(nil), automatic: true, problem: nil)
+        XCTAssertEqual(queued.title, "Queued for backup")
+        XCTAssertFalse(queued.detail.localizedCaseInsensitiveContains("shortly"))
+
+        let fresh = PhoneBackupLabel.caption(status: .onlyOnPhone, item: nil, automatic: true, problem: nil)
+        XCTAssertEqual(fresh.title, "Queued for backup")
+        XCTAssertFalse(fresh.detail.localizedCaseInsensitiveContains("shortly"))
+
+        let retryingNote = PhoneBackupRules.retryingNote(delaySeconds: 60)
+        XCTAssertEqual(retryingNote, "Retrying automatically in 1 minute.")
+        let retrying = PhoneBackupLabel.caption(status: .onlyOnPhone, item: .queued(retryingNote), automatic: true, problem: nil)
+        XCTAssertEqual(retrying.title, "Retrying backup")
+        XCTAssertEqual(retrying.detail, "Retrying automatically in 1 minute.")
+
+        let uploading = PhoneBackupLabel.caption(status: .onlyOnPhone, item: .backingUp, automatic: true, problem: nil)
+        XCTAssertEqual(uploading.title, "Backing up")
+        XCTAssertTrue(uploading.detail.contains("Uploading"))
+
+        // Queued notes survive record persistence round-trip.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-queued-note-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var record = PhoneBackupRecord()
+        record.items["phone:retrying"] = .queued(retryingNote)
+        try PhoneBackupRecordStore.save(record, directory: dir)
+        let loaded = PhoneBackupRecordStore.load(directory: dir)
+        XCTAssertEqual(loaded.items["phone:retrying"], .queued(retryingNote))
+    }
+}

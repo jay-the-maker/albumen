@@ -7,14 +7,146 @@ import Network
 import Photos
 import UIKit
 
+/// Background URLSession bridge for phone original uploads.
+///
+/// Transfers run through a named background session so iOS keeps uploading
+/// large videos after the app moves to the background or suspends, and wakes
+/// the app when each file completes.
+final class PhoneBackupUploadSession: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
+    static let sessionIdentifier = "photos.albumen.browse.backup.upload"
+
+    private let lock = NSLock()
+    private var session: URLSession!
+    private var buffers: [Int: Data] = [:]
+    private var continuations: [String: CheckedContinuation<PhoneBackupRunner.UploadOutcome, Never>] = [:]
+    private var backgroundCompletionHandler: (() -> Void)?
+    private var detachedCompletion: ((String, PhoneBackupRunner.UploadOutcome) -> Void)?
+
+    override init() {
+        super.init()
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.timeoutIntervalForRequest = 600
+        config.timeoutIntervalForResource = 3600
+        session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }
+
+    func setDetachedCompletionHandler(_ handler: @escaping (String, PhoneBackupRunner.UploadOutcome) -> Void) {
+        lock.lock()
+        detachedCompletion = handler
+        lock.unlock()
+    }
+
+    func setBackgroundCompletionHandler(_ handler: @escaping () -> Void) {
+        lock.lock()
+        backgroundCompletionHandler = handler
+        lock.unlock()
+    }
+
+    func activeTaskIDs() async -> Set<String> {
+        let tasks = await session.allTasks
+        var ids = Set<String>()
+        for task in tasks where task.state == .running || task.state == .suspended {
+            if let id = task.taskDescription, !id.isEmpty {
+                ids.insert(id)
+            }
+        }
+        return ids
+    }
+
+    func upload(request: URLRequest, fileURL: URL, taskID: String) async -> PhoneBackupRunner.UploadOutcome {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(returning: .cancelled)
+                    return
+                }
+                continuations[taskID] = continuation
+                lock.unlock()
+                let task = session.uploadTask(with: request, fromFile: fileURL)
+                task.taskDescription = taskID
+                task.resume()
+            }
+        } onCancel: {
+            // Do not cancel the underlying background URLSessionUploadTask:
+            // let nsurlsessiond finish sending the file and deliver the result
+            // to the detached completion handler.
+            lock.lock()
+            let pending = continuations.removeValue(forKey: taskID)
+            lock.unlock()
+            pending?.resume(returning: .detachedInBackground)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        buffers[dataTask.taskIdentifier, default: Data()].append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskID = task.taskDescription ?? ""
+        lock.lock()
+        let data = buffers.removeValue(forKey: task.taskIdentifier) ?? Data()
+        let continuation = continuations.removeValue(forKey: taskID)
+        let detached = detachedCompletion
+        lock.unlock()
+
+        let outcome: PhoneBackupRunner.UploadOutcome
+        if let error {
+            if PhoneBackupRunner.isCancellation(error) {
+                outcome = .cancelled
+            } else {
+                outcome = .failed(
+                    reason: "\(PhoneBackupRunner.hostName()) could not be reached: \(error.localizedDescription)",
+                    stopsAll: true,
+                    code: 0
+                )
+            }
+        } else {
+            let code = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 200 || code == 201,
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let server = object["sha256"] as? String {
+                outcome = .stored(server)
+            } else {
+                let server = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
+                let stops = PhoneBackupRules.uploadStopsAll(code: code, serverError: server)
+                outcome = .failed(reason: PhoneBackupRunner.reason(code: code, data: data), stopsAll: stops, code: code)
+            }
+        }
+
+        if let continuation {
+            continuation.resume(returning: outcome)
+        } else if !taskID.isEmpty {
+            detached?(taskID, outcome)
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        lock.lock()
+        let done = backgroundCompletionHandler
+        backgroundCompletionHandler = nil
+        lock.unlock()
+        if let done {
+            DispatchQueue.main.async { done() }
+        }
+    }
+}
+
 /// Sends this iPhone's originals to the paired archive.
 ///
-/// Automatic backup runs while the app is open: at launch, whenever the Photos
-/// library changes, and whenever the app comes back to the foreground. A
-/// background processing task asks iOS for time to continue later. Every copy
-/// goes to the archive's own receive path and counts only when the archive
-/// returns the same SHA-256. Each photo's state is recorded so the viewer can
-/// say queued, backing up, backed up, or failed with the reason.
+/// Automatic backup runs at launch, whenever the Photos library changes,
+/// whenever the app becomes active, periodically while queued items remain on
+/// Wi-Fi, and through a background processing task. Original uploads use a
+/// background URLSession so large videos finish even when iOS suspends the
+/// app. Every copy goes to the archive's own receive path and counts only when
+/// the archive returns the same SHA-256.
 @MainActor
 final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChangeObserver {
     static let shared = PhoneBackupRunner()
@@ -32,10 +164,25 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     private var pathKnown = false
     private let monitor = NWPathMonitor()
     private var debounce: Task<Void, Never>?
+    private var retryTimer: Task<Void, Never>?
     private var registeredPhotos = false
-    /// Photos the archive answered with a repeatable 4xx: failure count and
-    /// the earliest time to send them again (milliseconds since 1970).
+    private let uploadSession = PhoneBackupUploadSession()
+    /// Photos waiting out per-item exponential backoff: failure count and the
+    /// earliest time to send them again (milliseconds since 1970).
     private var retryBackoff: [String: (failures: Int, nextAttemptMs: Int64)] = [:]
+
+    override init() {
+        super.init()
+        if let root = try? AlbumenDataFolder.root() {
+            directory = root
+            record = PhoneBackupRecordStore.load(directory: root)
+        }
+        uploadSession.setDetachedCompletionHandler { [weak self] taskID, outcome in
+            Task { @MainActor in
+                self?.handleDetachedUploadCompletion(taskID: taskID, outcome: outcome)
+            }
+        }
+    }
 
     // MARK: Lifecycle
 
@@ -48,13 +195,19 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
     }
 
+    func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping () -> Void) {
+        guard identifier == PhoneBackupUploadSession.sessionIdentifier else {
+            completionHandler()
+            return
+        }
+        uploadSession.setBackgroundCompletionHandler(completionHandler)
+    }
+
     func attach(model: LibraryModel) {
         self.model = model
         if directory == nil, let root = try? AlbumenDataFolder.root() {
             directory = root
             record = PhoneBackupRecordStore.load(directory: root)
-            // A pass cut short by the app closing leaves items "backing up"; they are queued again.
-            for (id, state) in record.items where state == .backingUp { record.items[id] = .queued(nil) }
         }
         guard !started else { publish(); return }
         started = true
@@ -66,7 +219,11 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 self.pathKnown = true
                 self.wifiUp = up
                 if changed, up { self.schedule(reason: "wifi", delay: 1) }
-                if changed, !up { self.markWaiting("Waiting for Wi-Fi.") }
+                if changed, !up {
+                    self.retryTimer?.cancel()
+                    self.retryTimer = nil
+                    self.markWaiting("Waiting for Wi-Fi.")
+                }
             }
         }
         monitor.start(queue: DispatchQueue(label: "albumen.backup.path"))
@@ -81,7 +238,104 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             Task { @MainActor in PhoneBackupRunner.shared.schedule(reason: "foreground", delay: 2) }
         }
         publish()
-        schedule(reason: "launch", delay: 4)
+        Task { @MainActor in
+            await self.reconcileInflightAndCleanScratch()
+            self.schedule(reason: "launch", delay: 2)
+        }
+    }
+
+    private func scratchDirectory() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("albumen-backup", isDirectory: true)
+    }
+
+    private func reconcileInflightAndCleanScratch() async {
+        guard let directory else { return }
+        let activeIDs = await uploadSession.activeTaskIDs()
+        let inflight = PhoneBackupInflightStore.load(directory: directory)
+        var kept: [PhoneBackupInflightUpload] = []
+        var activePhotoIDs = Set<String>()
+        var activeFilePaths = Set<String>()
+        for entry in inflight {
+            if activeIDs.contains(entry.taskID) {
+                kept.append(entry)
+                activePhotoIDs.insert(entry.photoID)
+                activeFilePaths.insert(entry.filePath)
+            }
+        }
+        if kept.count != inflight.count {
+            try? PhoneBackupInflightStore.save(kept, directory: directory)
+        }
+        // Restore "backing up" for active background uploads and reset stale ones.
+        var recordChanged = false
+        for id in activePhotoIDs where record.items[id] != .backingUp {
+            record.items[id] = .backingUp
+            recordChanged = true
+        }
+        for (id, state) in record.items where state == .backingUp && !activePhotoIDs.contains(id) {
+            record.items[id] = .queued(nil)
+            recordChanged = true
+        }
+        if recordChanged {
+            save()
+            publish()
+        }
+        let removed = PhoneBackupRules.cleanOrphanedExports(in: scratchDirectory(), keeping: activeFilePaths)
+        if removed > 0 {
+            PhoneBackupRecordStore.log("cleaned-orphans", directory: directory, fields: ["removed": removed])
+        }
+    }
+
+    private func handleDetachedUploadCompletion(taskID: String, outcome: UploadOutcome) {
+        guard let directory,
+              let entry = PhoneBackupInflightStore.remove(taskID: taskID, directory: directory)
+        else { return }
+        try? FileManager.default.removeItem(atPath: entry.filePath)
+        switch outcome {
+        case let .stored(serverSha):
+            if serverSha.lowercased() == entry.sha.lowercased() {
+                retryBackoff[entry.photoID] = nil
+                if entry.companionCount <= 1 {
+                    record.incompleteCompanions.remove(entry.photoID)
+                    record.permanentCompanionFailures.remove(entry.photoID)
+                    record.items[entry.photoID] = .backedUp
+                    record.lastSuccessMs = nowMs()
+                    PhoneBackupRecordStore.log("item-backed-up", directory: directory, fields: ["sha256": entry.sha, "detached": true])
+                } else {
+                    record.items[entry.photoID] = .queued(nil)
+                }
+            } else {
+                record.items[entry.photoID] = .failed("The archive returned a different fingerprint, so the copy was not accepted.")
+                PhoneBackupRecordStore.log("item-failed", directory: directory, fields: ["sha256": entry.sha, "reason": "fingerprint mismatch", "detached": true])
+            }
+        case .cancelled, .detachedInBackground:
+            record.items[entry.photoID] = .queued(nil)
+        case let .failed(reason, stopsAll, code):
+            if code == 0 {
+                let failures = (retryBackoff[entry.photoID]?.failures ?? 0) + 1
+                let delay = PhoneBackupRules.transientRetryDelaySeconds(failures: failures)
+                retryBackoff[entry.photoID] = (failures, nowMs() + Int64(delay * 1000))
+                record.items[entry.photoID] = .queued(PhoneBackupRules.retryingNote(delaySeconds: delay))
+                PhoneBackupRecordStore.log("item-retry-deferred", directory: directory, fields: ["sha256": entry.sha, "delay_s": Int(delay), "reason": reason, "detached": true])
+            } else {
+                if !stopsAll, PhoneBackupRules.uploadFailureIsRepeatable4xx(code: code) {
+                    let failures = (retryBackoff[entry.photoID]?.failures ?? 0) + 1
+                    let delay = PhoneBackupRules.retryDelaySeconds(failures: failures)
+                    retryBackoff[entry.photoID] = (failures, nowMs() + Int64(delay * 1000))
+                }
+                if PhoneBackupRules.companionFailureIsPermanent(code: code, stopsAll: stopsAll) {
+                    record.incompleteCompanions.remove(entry.photoID)
+                    if entry.companionCount > 1 {
+                        record.permanentCompanionFailures.insert(entry.photoID)
+                    }
+                }
+                record.items[entry.photoID] = .failed(reason)
+                PhoneBackupRecordStore.log("item-failed", directory: directory, fields: ["sha256": entry.sha, "reason": reason, "detached": true])
+            }
+        }
+        save()
+        publish()
+        NotificationCenter.default.post(name: Self.changed, object: nil)
+        schedule(reason: "background-upload-finished", delay: 1)
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
@@ -104,6 +358,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         record.automatic = on
         if let directory {
             PhoneBackupRecordStore.log("automatic", directory: directory, fields: ["on": on])
+        }
+        if !on {
+            retryTimer?.cancel()
+            retryTimer = nil
         }
         save()
         publish()
@@ -134,6 +392,31 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
     }
 
+    private func scheduleWifiRetryIfNeeded() {
+        retryTimer?.cancel()
+        retryTimer = nil
+        guard record.automatic else { return }
+        if pathKnown && !wifiUp { return }
+        let now = nowMs()
+        let hasPending = record.items.values.contains { state in
+            PhoneBackupRules.isQueued(state)
+        }
+        let earliestBackoff = retryBackoff.values.map { $0.nextAttemptMs }.min()
+        guard let delay = PhoneBackupRules.nextRetryDelaySeconds(
+            hasPendingItems: hasPending,
+            earliestBackoffMs: earliestBackoff,
+            nowMs: now
+        ) else {
+            return
+        }
+        retryTimer = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            guard self.record.automatic, !self.pathKnown || self.wifiUp else { return }
+            self.schedule(reason: "wifi-retry", delay: 0)
+        }
+    }
+
     private func submitBackgroundTask() {
         let request = BGProcessingTaskRequest(identifier: Self.backgroundTaskID)
         request.requiresNetworkConnectivity = true
@@ -153,13 +436,6 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     }
 
     // MARK: One pass
-
-    private struct Candidate {
-        var photoID: String
-        var localID: String
-        var sha: String
-        var modifiedMs: Int64
-    }
 
     private func run(reason: String) async {
         registerPhotoObserverIfAllowed()
@@ -184,6 +460,8 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             if rerun {
                 rerun = false
                 schedule(reason: "again", delay: 2)
+            } else {
+                scheduleWifiRetryIfNeeded()
             }
         }
         record.lastRunMs = nowMs()
@@ -201,23 +479,34 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             return
         }
 
+        let activeInflightPhotoIDs = Set(PhoneBackupInflightStore.load(directory: directory).map { $0.photoID })
         let prints = PhoneBackupStore.loadFingerprints(directory: directory)
         let ledger = PhoneBackupStore.loadLedger(directory: directory)
-        var candidates: [Candidate] = []
+        var rawCandidates: [PhoneBackupCandidate] = []
+        let now = nowMs()
         for (photoID, print) in prints {
             guard print.originalOnPhone, let sha = print.sha256?.lowercased(), sha.count == 64 else { continue }
             if ledger.present.contains(sha), !record.incompleteCompanions.contains(photoID) { continue }
+            if activeInflightPhotoIDs.contains(photoID) { continue }
             guard let localID = PhoneAssetInfo.localID(fromPhotoID: photoID) else { continue }
             if PhoneBackupRules.retryDeferred(
                 nextAttemptMs: retryBackoff[photoID]?.nextAttemptMs,
-                nowMs: nowMs(),
+                nowMs: now,
                 manual: manual
             ) {
                 continue
             }
-            candidates.append(Candidate(photoID: photoID, localID: localID, sha: sha, modifiedMs: print.modifiedMs))
+            rawCandidates.append(
+                PhoneBackupCandidate(
+                    photoID: photoID,
+                    localID: localID,
+                    sha: sha,
+                    bytes: print.bytes,
+                    modifiedMs: print.modifiedMs
+                )
+            )
         }
-        candidates.sort { $0.modifiedMs > $1.modifiedMs }
+        var candidates = PhoneBackupRules.orderCandidates(rawCandidates)
         if candidates.isEmpty {
             if record.problem != nil { record.problem = nil }
             save()
@@ -227,11 +516,18 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
 
         // Ask the archive which of these it already holds.
-        let asked = await check(base: paired.baseURL, token: paired.token, hashes: candidates.map(\.sha))
+        let asked = await check(base: paired.baseURL, token: paired.token, hashes: candidates.map { $0.sha })
         switch asked {
         case let .failed(reason, stopsAll):
             if stopsAll {
                 stopAll(problem: reason, candidates: candidates)
+            } else {
+                for item in candidates {
+                    record.items[item.photoID] = .queued("Waiting to reconnect to \(Self.hostName()).")
+                }
+                save()
+                publish()
+                PhoneBackupRecordStore.log("pass-check-deferred", directory: directory, fields: ["reason": reason])
             }
             return
         case .cancelled:
@@ -261,10 +557,11 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         save()
         publish()
 
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-backup", isDirectory: true)
+        let scratch = scratchDirectory()
         try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         var sent = 0
         var failed = 0
+        var consecutiveTransportFailures = 0
         for item in candidates {
             if Task.isCancelled { break }
             record.items[item.photoID] = .backingUp
@@ -286,6 +583,8 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             var itemFailure: String?
             var stopReason: String?
             var cancelled = false
+            var detached = false
+            var detachedFileURL: URL?
             var storedCount = 0
             var permanentCompanionFailure = false
             var lastFailure: UploadOutcome?
@@ -295,7 +594,34 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 save()
             }
             for file in exported {
-                let outcome = await upload(base: paired.baseURL, token: paired.token, filename: file.filename, sha: file.sha, file: file.url, capturedAt: asset.creationDate)
+                let taskID = UUID().uuidString
+                PhoneBackupInflightStore.upsert(
+                    PhoneBackupInflightUpload(
+                        taskID: taskID,
+                        photoID: item.photoID,
+                        sha: file.sha,
+                        filename: file.filename,
+                        filePath: file.url.path,
+                        companionCount: exported.count
+                    ),
+                    directory: directory
+                )
+                let outcome = await upload(
+                    base: paired.baseURL,
+                    token: paired.token,
+                    filename: file.filename,
+                    sha: file.sha,
+                    file: file.url,
+                    capturedAt: asset.creationDate,
+                    manual: manual,
+                    taskID: taskID
+                )
+                if case .detachedInBackground = outcome {
+                    detached = true
+                    detachedFileURL = file.url
+                    break
+                }
+                PhoneBackupInflightStore.remove(taskID: taskID, directory: directory)
                 switch outcome {
                 case let .stored(serverSha):
                     if serverSha.lowercased() != file.sha.lowercased() {
@@ -305,28 +631,53 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     }
                 case .cancelled:
                     cancelled = true
+                case .detachedInBackground:
+                    detached = true
+                    detachedFileURL = file.url
                 case let .failed(reason, stopsAll, code):
                     itemFailure = reason
                     lastFailure = .failed(reason: reason, stopsAll: stopsAll, code: code)
-                    if stopsAll { stopReason = reason }
+                    if stopsAll && code != 0 { stopReason = reason }
                     if PhoneBackupRules.companionFailureIsPermanent(code: code, stopsAll: stopsAll) {
                         permanentCompanionFailure = true
                     }
                 }
-                if itemFailure != nil { break }
+                if itemFailure != nil || cancelled || detached { break }
             }
             // Every exported original leaves the temporary folder, including the
             // ones not sent because an earlier upload failed or was cancelled.
             for file in exported {
+                if detached, file.url == detachedFileURL { continue }
                 try? FileManager.default.removeItem(at: file.url)
             }
-            if case let .failed(_, stopsAll, code)? = lastFailure,
-               !stopsAll, PhoneBackupRules.uploadFailureIsRepeatable4xx(code: code) {
-                let failures = (retryBackoff[item.photoID]?.failures ?? 0) + 1
-                let delay = PhoneBackupRules.retryDelaySeconds(failures: failures)
-                retryBackoff[item.photoID] = (failures, nowMs() + Int64(delay * 1000))
+            if detached {
+                record.items[item.photoID] = .backingUp
+                save()
+                publish()
+                PhoneBackupRecordStore.log("item-detached-background", directory: directory, fields: ["sha256": item.sha])
+                break
+            }
+            if case let .failed(_, stopsAll, code)? = lastFailure {
+                if code == 0 {
+                    consecutiveTransportFailures += 1
+                    let failures = (retryBackoff[item.photoID]?.failures ?? 0) + 1
+                    let delay = PhoneBackupRules.transientRetryDelaySeconds(failures: failures)
+                    retryBackoff[item.photoID] = (failures, nowMs() + Int64(delay * 1000))
+                } else {
+                    consecutiveTransportFailures = 0
+                    if !stopsAll, PhoneBackupRules.uploadFailureIsRepeatable4xx(code: code) {
+                        let failures = (retryBackoff[item.photoID]?.failures ?? 0) + 1
+                        let delay = PhoneBackupRules.retryDelaySeconds(failures: failures)
+                        retryBackoff[item.photoID] = (failures, nowMs() + Int64(delay * 1000))
+                    } else if !stopsAll, code >= 500 {
+                        let failures = (retryBackoff[item.photoID]?.failures ?? 0) + 1
+                        let delay = PhoneBackupRules.transientRetryDelaySeconds(failures: failures)
+                        retryBackoff[item.photoID] = (failures, nowMs() + Int64(delay * 1000))
+                    }
+                }
             }
             if storedCount == exported.count {
+                consecutiveTransportFailures = 0
                 retryBackoff[item.photoID] = nil
                 record.incompleteCompanions.remove(item.photoID)
                 record.permanentCompanionFailures.remove(item.photoID)
@@ -348,9 +699,18 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 break
             }
             if let itemFailure {
-                record.items[item.photoID] = .failed(itemFailure)
-                failed += 1
-                PhoneBackupRecordStore.log("item-failed", directory: directory, fields: ["sha256": item.sha, "reason": itemFailure])
+                if case let .failed(_, _, code)? = lastFailure, code == 0 {
+                    let delay = retryBackoff[item.photoID].map {
+                        max(1, TimeInterval($0.nextAttemptMs - nowMs()) / 1000.0)
+                    } ?? PhoneBackupRules.transientRetryDelaySeconds(failures: 1)
+                    record.items[item.photoID] = .queued(PhoneBackupRules.retryingNote(delaySeconds: delay))
+                    failed += 1
+                    PhoneBackupRecordStore.log("item-retry-deferred", directory: directory, fields: ["sha256": item.sha, "delay_s": Int(delay), "reason": itemFailure])
+                } else {
+                    record.items[item.photoID] = .failed(itemFailure)
+                    failed += 1
+                    PhoneBackupRecordStore.log("item-failed", directory: directory, fields: ["sha256": item.sha, "reason": itemFailure])
+                }
             } else {
                 record.items[item.photoID] = .backedUp
                 record.lastSuccessMs = nowMs()
@@ -368,12 +728,32 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 publish()
                 break
             }
+            if case let .failed(_, stopsAll, code)? = lastFailure,
+               !PhoneBackupRules.shouldContinuePassAfterFailure(
+                   code: code,
+                   stopsAll: stopsAll,
+                   consecutiveTransportFailures: consecutiveTransportFailures
+               ) {
+                for other in candidates where PhoneBackupRules.isQueued(record.items[other.photoID]) {
+                    if case let .queued(note) = record.items[other.photoID], let note, note.hasPrefix("Retrying") {
+                        continue
+                    }
+                    record.items[other.photoID] = .queued("Waiting to reconnect to \(Self.hostName()).")
+                }
+                save()
+                publish()
+                PhoneBackupRecordStore.log("pass-paused-unreachable", directory: directory, fields: ["consecutive": consecutiveTransportFailures])
+                break
+            }
+        }
+        if record.items.values.contains(where: { PhoneBackupRules.isQueued($0) }) {
+            submitBackgroundTask()
         }
         PhoneBackupRecordStore.log("pass-end", directory: directory, fields: ["sent": sent, "failed": failed, "waiting": candidates.count])
         NotificationCenter.default.post(name: Self.changed, object: nil)
     }
 
-    private func stopAll(problem: String, candidates: [Candidate] = []) {
+    private func stopAll(problem: String, candidates: [PhoneBackupCandidate] = []) {
         record.problem = problem
         for item in candidates { record.items[item.photoID] = .failed(problem) }
         if let directory {
@@ -410,9 +790,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         case failed(reason: String, stopsAll: Bool)
     }
 
-    enum UploadOutcome {
+    enum UploadOutcome: Sendable {
         case stored(String)
         case cancelled
+        case detachedInBackground
         case failed(reason: String, stopsAll: Bool, code: Int)
     }
 
@@ -435,20 +816,34 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     held.formUnion(rows.map { $0.lowercased() })
                     continue
                 }
-                return .failed(reason: Self.reason(code: code, data: data), stopsAll: true)
+                let stops = PhoneBackupRules.uploadStopsAll(code: code, serverError: nil)
+                return .failed(reason: Self.reason(code: code, data: data), stopsAll: stops)
             } catch {
                 if Self.isCancellation(error) { return .cancelled }
-                return .failed(reason: "\(Self.hostName()) could not be reached: \(error.localizedDescription)", stopsAll: true)
+                return .failed(reason: "\(Self.hostName()) could not be reached: \(error.localizedDescription)", stopsAll: false)
             }
         }
         return .present(held)
     }
 
-    private func upload(base: String, token: String, filename: String, sha: String, file: URL, capturedAt: Date?) async -> UploadOutcome {
-        guard let url = Self.endpoint(base, "/v1/originals") else { return .failed(reason: "The paired Mac's address is not valid.", stopsAll: true, code: 0) }
+    private func upload(
+        base: String,
+        token: String,
+        filename: String,
+        sha: String,
+        file: URL,
+        capturedAt: Date?,
+        manual: Bool,
+        taskID: String
+    ) async -> UploadOutcome {
+        guard let url = Self.endpoint(base, "/v1/originals") else {
+            return .failed(reason: "The paired Mac's address is not valid.", stopsAll: true, code: 0)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 600
+        request.allowsCellularAccess = manual
+        request.allowsExpensiveNetworkAccess = manual
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(sha, forHTTPHeaderField: "X-Albumen-Sha256")
         request.setValue(filename, forHTTPHeaderField: "X-Albumen-Filename")
@@ -456,24 +851,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         if let captured = PhoneCaptureTime.headerValue(for: capturedAt) {
             request.setValue(captured, forHTTPHeaderField: PhoneCaptureTime.headerField)
         }
-        do {
-            let (data, response) = try await URLSession.shared.upload(for: request, fromFile: file)
-            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200 || code == 201,
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let server = object["sha256"] as? String {
-                return .stored(server)
-            }
-            let server = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
-            let stops = PhoneBackupRules.uploadStopsAll(code: code, serverError: server)
-            return .failed(reason: Self.reason(code: code, data: data), stopsAll: stops, code: code)
-        } catch {
-            if Self.isCancellation(error) { return .cancelled }
-                return .failed(reason: "\(Self.hostName()) could not be reached: \(error.localizedDescription)", stopsAll: true, code: 0)
-        }
+        return await uploadSession.upload(request: request, fileURL: file, taskID: taskID)
     }
 
-    static func reason(code: Int, data: Data) -> String {
+    nonisolated static func reason(code: Int, data: Data) -> String {
         let server = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
         switch code {
         case 401: return "\(hostName()) did not accept this iPhone's pairing. Pair again."
@@ -497,7 +878,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     }
 
     /// The paired library computer's display name, or a neutral phrase.
-    static func hostName() -> String {
+    nonisolated static func hostName() -> String {
         ConnectionCopy.host(LibraryHostName.paired())
     }
 
@@ -565,6 +946,22 @@ final class AlbumenPhoneAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         PhoneBackupRunner.registerBackgroundTask()
+        Task { @MainActor in
+            _ = PhoneBackupRunner.shared
+        }
         return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            PhoneBackupRunner.shared.handleBackgroundSessionEvents(
+                identifier: identifier,
+                completionHandler: completionHandler
+            )
+        }
     }
 }
