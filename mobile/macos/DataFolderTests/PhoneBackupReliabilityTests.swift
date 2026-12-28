@@ -284,4 +284,116 @@ final class PhoneBackupReliabilityTests: XCTestCase {
         XCTAssertTrue(backup.contains("stillInflight"))
         XCTAssertTrue(backup.contains("earliestFutureBackoffMs"))
     }
+
+    private func tempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func completed(_ id: String) -> PhoneBackupCompletedUpload {
+        PhoneBackupCompletedUpload(
+            taskID: id,
+            outcome: PhoneBackupStoredOutcome(kind: "stored", serverSha: String(repeating: "b", count: 64), reason: nil, stopsAll: false, code: 200)
+        )
+    }
+
+    /// The session delegate records results while the main actor removes
+    /// applied ones. Concurrent read-modify-write cycles must not lose a result.
+    func testCompletedStoreKeepsEveryResultUnderConcurrentWrites() throws {
+        let dir = try tempDir("albumen-completed-race")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let count = 200
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            PhoneBackupCompletedStore.record(completed("task-\(index)"), directory: dir)
+        }
+        let stored = Set(PhoneBackupCompletedStore.load(directory: dir).map(\.taskID))
+        XCTAssertEqual(stored.count, count, "every concurrently recorded result must survive")
+
+        // Removals racing with new records: removed IDs disappear, new ones stay.
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            if index % 2 == 0 {
+                PhoneBackupCompletedStore.remove(taskID: "task-\(index)", directory: dir)
+            } else {
+                PhoneBackupCompletedStore.record(completed("late-\(index)"), directory: dir)
+            }
+        }
+        let after = Set(PhoneBackupCompletedStore.load(directory: dir).map(\.taskID))
+        for index in 0..<count {
+            if index % 2 == 0 {
+                XCTAssertFalse(after.contains("task-\(index)"))
+            } else {
+                XCTAssertTrue(after.contains("task-\(index)"), "a removal must not drop another result")
+                XCTAssertTrue(after.contains("late-\(index)"))
+            }
+        }
+    }
+
+    /// A stored completion carries its inflight row, and the applied marker
+    /// survives a record save, so a result stays recoverable and is applied once.
+    func testStoredCompletionKeepsInflightRowAndAppliedMarkerPersists() throws {
+        let dir = try tempDir("albumen-completed-durable")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let inflight = PhoneBackupInflightUpload(
+            taskID: "task-durable",
+            photoID: "phone:clip",
+            sha: String(repeating: "c", count: 64),
+            filename: "IMG_0002.MOV",
+            filePath: dir.appendingPathComponent("export").path,
+            companionCount: 1
+        )
+        var item = completed("task-durable")
+        item.inflight = inflight
+        PhoneBackupCompletedStore.record(item, directory: dir)
+        XCTAssertEqual(PhoneBackupCompletedStore.load(directory: dir).first?.inflight, inflight)
+
+        var record = PhoneBackupRecord()
+        record.appliedUploadTaskIDs = PhoneBackupRules.rememberAppliedUpload(taskID: "task-durable", in: record.appliedUploadTaskIDs)
+        record.items["phone:clip"] = .backedUp
+        try PhoneBackupRecordStore.save(record, directory: dir)
+        let loaded = PhoneBackupRecordStore.load(directory: dir)
+        XCTAssertEqual(loaded.appliedUploadTaskIDs, ["task-durable"])
+        XCTAssertEqual(loaded.items["phone:clip"], .backedUp)
+
+        var many: [String] = []
+        for index in 0..<(PhoneBackupRules.appliedUploadTaskIDLimit + 10) {
+            many = PhoneBackupRules.rememberAppliedUpload(taskID: "t\(index)", in: many)
+        }
+        XCTAssertEqual(many.count, PhoneBackupRules.appliedUploadTaskIDLimit)
+        XCTAssertEqual(many.last, "t\(PhoneBackupRules.appliedUploadTaskIDLimit + 9)")
+    }
+
+    /// The lost-inflight sweep never touches an upload that started after the
+    /// session snapshot began, or one this process is still waiting on.
+    func testLostInflightSweepSparesActiveUploads() {
+        XCTAssertFalse(PhoneBackupRules.inflightRowIsLost(taskID: "new", existedBeforeSnapshot: false, ownedByThisProcess: false, knownToSession: false, hasStoredResult: false))
+        XCTAssertFalse(PhoneBackupRules.inflightRowIsLost(taskID: "live", existedBeforeSnapshot: true, ownedByThisProcess: true, knownToSession: false, hasStoredResult: false))
+        XCTAssertFalse(PhoneBackupRules.inflightRowIsLost(taskID: "known", existedBeforeSnapshot: true, ownedByThisProcess: false, knownToSession: true, hasStoredResult: false))
+        XCTAssertFalse(PhoneBackupRules.inflightRowIsLost(taskID: "stored", existedBeforeSnapshot: true, ownedByThisProcess: false, knownToSession: false, hasStoredResult: true))
+        XCTAssertTrue(PhoneBackupRules.inflightRowIsLost(taskID: "gone", existedBeforeSnapshot: true, ownedByThisProcess: false, knownToSession: false, hasStoredResult: false))
+    }
+
+    /// Durability order and background-task lifetime in the runner source.
+    func testDurabilityAndBackgroundTaskInvariants() throws {
+        let backup = try source("iOS/PhoneBackup.swift")
+        guard let start = backup.range(of: "private func handleDetachedUploadCompletion(") else {
+            return XCTFail("handler missing")
+        }
+        // Skip the already-applied branch, which only finishes cleanup for a
+        // result that an earlier save already made durable.
+        let body = String(backup[start.lowerBound...])
+        let fresh = try XCTUnwrap(body.range(of: "let inflightRow = ")).lowerBound
+        let handler = String(body[fresh...])
+        let saveAt = try XCTUnwrap(handler.range(of: "guard save() else")).lowerBound
+        let inflightAt = try XCTUnwrap(handler.range(of: "PhoneBackupInflightStore.remove(taskID: taskID")).lowerBound
+        let fileAt = try XCTUnwrap(handler.range(of: "removeItem(atPath: entry.filePath)")).lowerBound
+        let completedAt = try XCTUnwrap(handler.range(of: "PhoneBackupCompletedStore.remove(taskID: taskID")).lowerBound
+        XCTAssertLessThan(saveAt, inflightAt, "record is saved before the inflight row is removed")
+        XCTAssertLessThan(saveAt, fileAt, "record is saved before the export is deleted")
+        XCTAssertLessThan(saveAt, completedAt, "record is saved before the stored completion is removed")
+        XCTAssertTrue(backup.contains("await self.waitForLaunchCleanup()"))
+        XCTAssertTrue(backup.contains("let before = Set(PhoneBackupInflightStore.load(directory: directory).map { $0.taskID })"))
+        XCTAssertTrue(backup.contains("liveUploadTaskIDs.insert(taskID)"))
+    }
 }

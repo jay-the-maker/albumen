@@ -161,8 +161,11 @@ final class PhoneBackupUploadSession: NSObject, URLSessionDelegate, URLSessionTa
             continuation.resume(returning: outcome)
         } else if !taskID.isEmpty {
             if let directory = try? AlbumenDataFolder.root() {
+                // Copy the inflight row now, while it still exists, so the
+                // result can be applied later even if that row is gone.
+                let inflight = PhoneBackupInflightStore.load(directory: directory).first { $0.taskID == taskID }
                 PhoneBackupCompletedStore.record(
-                    PhoneBackupCompletedUpload(taskID: taskID, outcome: outcome.stored),
+                    PhoneBackupCompletedUpload(taskID: taskID, outcome: outcome.stored, inflight: inflight),
                     directory: directory
                 )
             }
@@ -226,6 +229,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     /// delete an export that a pass has just written.
     private var launchCleanupDone = false
     private var deferredLaunchSchedule: (reason: String, delay: TimeInterval)?
+    /// Upload tasks this process started and whose result it has not applied
+    /// yet. The lost-inflight sweep never treats these as lost, even when a
+    /// session snapshot taken before the task was created does not list them.
+    private var liveUploadTaskIDs: Set<String> = []
     /// Photos waiting out per-item exponential backoff: failure count and the
     /// earliest time to send them again (milliseconds since 1970).
     private var retryBackoff: [String: (failures: Int, nextAttemptMs: Int64)] = [:]
@@ -367,28 +374,52 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
     }
 
+    /// Suspends until launch cleanup has finished, or until the calling task
+    /// is cancelled (for example when a background task expires).
+    private func waitForLaunchCleanup() async {
+        while !launchCleanupDone && !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
     private func applyStoredCompletions() {
         guard let directory else { return }
         let stored = PhoneBackupCompletedStore.load(directory: directory)
-        let inflightIDs = Set(PhoneBackupInflightStore.load(directory: directory).map { $0.taskID })
         for item in stored {
-            if inflightIDs.contains(item.taskID) {
-                handleDetachedUploadCompletion(taskID: item.taskID, outcome: item.outcome.uploadOutcome)
+            // The stored result is removed only after the backup record that
+            // holds its outcome has been saved.
+            let durable = handleDetachedUploadCompletion(
+                taskID: item.taskID,
+                outcome: item.outcome.uploadOutcome,
+                storedInflight: item.inflight
+            )
+            if durable {
+                PhoneBackupCompletedStore.remove(taskID: item.taskID, directory: directory)
             }
-            PhoneBackupCompletedStore.remove(taskID: item.taskID, directory: directory)
         }
     }
 
     private func sweepLostInflight(eventsFinished: Bool) async {
         guard let directory, eventsFinished else { return }
         applyStoredCompletions()
+        // Rows that exist before the snapshot are the only ones this snapshot
+        // can judge. A pass may start a new upload while allTasks is in flight.
+        let before = Set(PhoneBackupInflightStore.load(directory: directory).map { $0.taskID })
         let known = await uploadSession.knownTaskIDs()
+        applyStoredCompletions()
         let storedIDs = Set(PhoneBackupCompletedStore.load(directory: directory).map { $0.taskID })
         let inflight = PhoneBackupInflightStore.load(directory: directory)
         var kept: [PhoneBackupInflightUpload] = []
         var changed = false
         for entry in inflight {
-            if known.contains(entry.taskID) || storedIDs.contains(entry.taskID) {
+            let lost = PhoneBackupRules.inflightRowIsLost(
+                taskID: entry.taskID,
+                existedBeforeSnapshot: before.contains(entry.taskID),
+                ownedByThisProcess: liveUploadTaskIDs.contains(entry.taskID),
+                knownToSession: known.contains(entry.taskID),
+                hasStoredResult: storedIDs.contains(entry.taskID)
+            )
+            if !lost {
                 kept.append(entry)
                 continue
             }
@@ -408,11 +439,36 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
     }
 
-    private func handleDetachedUploadCompletion(taskID: String, outcome: UploadOutcome) {
-        guard let directory,
-              let entry = PhoneBackupInflightStore.remove(taskID: taskID, directory: directory)
-        else { return }
-        try? FileManager.default.removeItem(atPath: entry.filePath)
+    /// Applies a finished background upload.
+    ///
+    /// Returns true when the outcome is durable: the backup record holding it
+    /// has been saved, or it was already saved earlier. The inflight row, the
+    /// temporary export and the stored completion are removed only after that
+    /// save, so a kill at any point leaves enough on disk to apply the result
+    /// again on the next launch.
+    @discardableResult
+    private func handleDetachedUploadCompletion(
+        taskID: String,
+        outcome: UploadOutcome,
+        storedInflight: PhoneBackupInflightUpload? = nil
+    ) -> Bool {
+        guard let directory else { return false }
+        if record.appliedUploadTaskIDs.contains(taskID) {
+            // Saved before a previous launch stopped between the record save
+            // and the cleanup. Finish the cleanup without applying twice.
+            if let entry = PhoneBackupInflightStore.remove(taskID: taskID, directory: directory) {
+                try? FileManager.default.removeItem(atPath: entry.filePath)
+            }
+            liveUploadTaskIDs.remove(taskID)
+            PhoneBackupCompletedStore.remove(taskID: taskID, directory: directory)
+            return true
+        }
+        let inflightRow = PhoneBackupInflightStore.load(directory: directory).first { $0.taskID == taskID }
+        guard let entry = inflightRow ?? storedInflight else {
+            // Nothing maps this task to a photo any more, and it was not
+            // recorded as applied. Keep any stored result rather than drop it.
+            return false
+        }
         switch outcome {
         case let .stored(serverSha):
             if serverSha.lowercased() == entry.sha.lowercased() {
@@ -459,10 +515,22 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 PhoneBackupRecordStore.log("item-failed", directory: directory, fields: ["sha256": entry.sha, "reason": reason, "detached": true])
             }
         }
-        save()
+        record.appliedUploadTaskIDs = PhoneBackupRules.rememberAppliedUpload(taskID: taskID, in: record.appliedUploadTaskIDs)
+        guard save() else {
+            // Not durable yet: forget the applied marker so a later attempt
+            // applies the result again, and keep the inflight row, the export
+            // and the stored completion.
+            record.appliedUploadTaskIDs.removeAll { $0 == taskID }
+            return false
+        }
+        PhoneBackupInflightStore.remove(taskID: taskID, directory: directory)
+        try? FileManager.default.removeItem(atPath: entry.filePath)
+        liveUploadTaskIDs.remove(taskID)
+        PhoneBackupCompletedStore.remove(taskID: taskID, directory: directory)
         publish()
         NotificationCenter.default.post(name: Self.changed, object: nil)
         schedule(reason: "background-upload-finished", delay: 1)
+        return true
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
@@ -572,8 +640,27 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     private func handleBackground(_ task: BGTask) {
         submitBackgroundTask()
         let work = Task { @MainActor in
-            await self.run(reason: "background")
-            task.setTaskCompleted(success: true)
+            // A pass requested while launch cleanup runs is only deferred.
+            // Stay alive until cleanup finishes and the backup pass has run,
+            // so iOS does not suspend the app before the deferred pass starts.
+            await self.waitForLaunchCleanup()
+            guard !Task.isCancelled else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self.debounce?.cancel()
+            self.debounce = nil
+            self.deferredLaunchSchedule = nil
+            while self.running && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if !Task.isCancelled {
+                await self.run(reason: "background")
+                while self.running && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+            }
+            task.setTaskCompleted(success: !Task.isCancelled)
         }
         task.expirationHandler = {
             work.cancel()
@@ -756,6 +843,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     ),
                     directory: directory
                 )
+                liveUploadTaskIDs.insert(taskID)
                 let outcome = await upload(
                     base: paired.baseURL,
                     token: paired.token,
@@ -773,6 +861,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     break
                 }
                 PhoneBackupInflightStore.remove(taskID: taskID, directory: directory)
+                liveUploadTaskIDs.remove(taskID)
                 switch outcome {
                 case let .stored(serverSha):
                     if serverSha.lowercased() != file.sha.lowercased() {
@@ -932,9 +1021,15 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         if changed { save(); publish() }
     }
 
-    private func save() {
-        guard let directory else { return }
-        try? PhoneBackupRecordStore.save(record, directory: directory)
+    @discardableResult
+    private func save() -> Bool {
+        guard let directory else { return false }
+        do {
+            try PhoneBackupRecordStore.save(record, directory: directory)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func publish() {

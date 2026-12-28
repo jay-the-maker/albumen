@@ -85,6 +85,11 @@ struct PhoneBackupRecord: Equatable, Sendable {
     /// good (a bad request, or a name another original already uses). They
     /// keep their failed state even when the archive holds the still.
     var permanentCompanionFailures: Set<String> = []
+    /// Background upload task IDs whose result is already saved in this record.
+    /// A stored completion whose inflight row is gone is applied again only
+    /// when its task ID is not listed here, so a relaunch never loses a
+    /// verified result and never applies one twice.
+    var appliedUploadTaskIDs: [String] = []
 }
 
 /// One candidate original waiting to be sent in a backup pass.
@@ -157,12 +162,52 @@ struct PhoneBackupStoredOutcome: Codable, Equatable, Sendable {
 struct PhoneBackupCompletedUpload: Codable, Equatable, Sendable {
     var taskID: String
     var outcome: PhoneBackupStoredOutcome
+    /// The inflight row copied when the result was stored, so the result can
+    /// still be applied if the inflight row is gone by the time it is read.
+    var inflight: PhoneBackupInflightUpload? = nil
 }
 
 enum PhoneBackupCompletedStore {
     static let fileName = "phone-backup-completed.json"
+    /// The session delegate records finished uploads on the URLSession queue
+    /// while the main actor applies and removes them. Every load, record and
+    /// remove runs under this lock so one read-modify-write cannot overwrite
+    /// another and drop a finished result.
+    private static let lock = NSLock()
 
     static func load(directory: URL) -> [PhoneBackupCompletedUpload] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadUnlocked(directory: directory)
+    }
+
+    static func save(_ rows: [PhoneBackupCompletedUpload], directory: URL) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try saveUnlocked(rows, directory: directory)
+    }
+
+    static func record(_ item: PhoneBackupCompletedUpload, directory: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        var rows = loadUnlocked(directory: directory)
+        rows.removeAll { $0.taskID == item.taskID }
+        rows.append(item)
+        try? saveUnlocked(rows, directory: directory)
+    }
+
+    static func remove(taskID: String, directory: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        var rows = loadUnlocked(directory: directory)
+        let before = rows.count
+        rows.removeAll { $0.taskID == taskID }
+        if rows.count != before {
+            try? saveUnlocked(rows, directory: directory)
+        }
+    }
+
+    private static func loadUnlocked(directory: URL) -> [PhoneBackupCompletedUpload] {
         let file = directory.appendingPathComponent(fileName)
         guard let data = try? Data(contentsOf: file),
               let rows = try? JSONDecoder().decode([PhoneBackupCompletedUpload].self, from: data)
@@ -170,28 +215,12 @@ enum PhoneBackupCompletedStore {
         return rows
     }
 
-    static func save(_ rows: [PhoneBackupCompletedUpload], directory: URL) throws {
+    private static func saveUnlocked(_ rows: [PhoneBackupCompletedUpload], directory: URL) throws {
         let file = directory.appendingPathComponent(fileName)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(rows)
         try data.write(to: file, options: .atomic)
-    }
-
-    static func record(_ item: PhoneBackupCompletedUpload, directory: URL) {
-        var rows = load(directory: directory)
-        rows.removeAll { $0.taskID == item.taskID }
-        rows.append(item)
-        try? save(rows, directory: directory)
-    }
-
-    static func remove(taskID: String, directory: URL) {
-        var rows = load(directory: directory)
-        let before = rows.count
-        rows.removeAll { $0.taskID == taskID }
-        if rows.count != before {
-            try? save(rows, directory: directory)
-        }
     }
 }
 
@@ -220,6 +249,9 @@ enum PhoneBackupRecordStore {
         if let permanent = object["permanent_companion_failures"] as? [String] {
             record.permanentCompanionFailures = Set(permanent)
         }
+        if let applied = object["applied_upload_task_ids"] as? [String] {
+            record.appliedUploadTaskIDs = applied
+        }
         return record
     }
 
@@ -236,6 +268,7 @@ enum PhoneBackupRecordStore {
         object["problem"] = record.problem ?? NSNull()
         object["incomplete_companions"] = record.incompleteCompanions.sorted()
         object["permanent_companion_failures"] = record.permanentCompanionFailures.sorted()
+        object["applied_upload_task_ids"] = record.appliedUploadTaskIDs
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
     }
@@ -429,6 +462,36 @@ enum PhoneBackupRules {
             }
         }
         return removed
+    }
+
+    /// How many applied background task IDs the backup record remembers.
+    static let appliedUploadTaskIDLimit = 500
+
+    /// Whether an inflight row may be treated as lost after a session snapshot.
+    ///
+    /// A row is lost only when it already existed before the snapshot was
+    /// taken, this process is not still waiting on it, the session no longer
+    /// knows the task, and no result was stored for it. A row added while the
+    /// snapshot was in flight belongs to an upload that just started.
+    static func inflightRowIsLost(
+        taskID: String,
+        existedBeforeSnapshot: Bool,
+        ownedByThisProcess: Bool,
+        knownToSession: Bool,
+        hasStoredResult: Bool
+    ) -> Bool {
+        _ = taskID
+        return existedBeforeSnapshot && !ownedByThisProcess && !knownToSession && !hasStoredResult
+    }
+
+    /// Records that a background upload result is saved, keeping the list bounded.
+    static func rememberAppliedUpload(taskID: String, in applied: [String]) -> [String] {
+        var next = applied.filter { $0 != taskID }
+        next.append(taskID)
+        if next.count > appliedUploadTaskIDLimit {
+            next.removeFirst(next.count - appliedUploadTaskIDLimit)
+        }
+        return next
     }
 
     /// Whether a photo is waiting out its retry delay. "Back up now" ignores
