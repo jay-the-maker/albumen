@@ -16,7 +16,7 @@ This note extends [local-transcription.md](local-transcription.md), which descri
 
 Transcripts written by earlier versions already carried segments. A ready transcript that stored only plain text, with no segments, is given one segment covering the whole text from the start (`start: 0`, `end: 0`).
 
-- The library server migrates stored sidecars and the per-library index under `<ALBUMEN_HOME>/transcripts/` when it starts (on Linux/NAS in the background transcription loop, on macOS once at server start). The Mac app also migrates when its transcription starts.
+- Stored sidecars and the per-library index under `<ALBUMEN_HOME>/transcripts/` are migrated by the library server's background transcription loop on Linux/NAS. On macOS, the Mac app migrates them in its serialized transcription queue before writing any transcript, even when transcription is turned off.
 - The migration is idempotent: a second run finds segments already present and rewrites nothing.
 - `GET /v1/transcripts` also fills in that segment when it answers, so phones receive segment times even before the stored files are migrated.
 - Phones fill in the same segment when they read a saved transcript.
@@ -42,7 +42,7 @@ A model must also be set, either by the environment variable `ALBUMEN_TRANSCRIBE
 { "model": "/path/to/ggml-model.bin" }
 ```
 
-For whisper.cpp the model is a model file. For faster-whisper it is a model folder or file already on the computer. `ffmpeg` on `PATH` is used to read the audio from each video. `ALBUMEN_TRANSCRIBE=0` turns transcription off.
+For whisper.cpp the model is a model file. For faster-whisper it is a model folder or file already on the computer. `ffmpeg` on `PATH` is used to read the audio from each video. `ALBUMEN_TRANSCRIBE=0` (or `false`, `off`, `no`) turns transcription off.
 
 ### Running
 
@@ -68,6 +68,6 @@ When no engine is found, nothing else happens: no dialog, no prompt, and no sugg
 
 ## Checks
 
-- `bash scripts/check-transcript-seek.sh` builds a synthetic video with generated speech that starts six seconds in, transcribes it on the Mac, serves it, and uses a dedicated simulator to tap the search hit and confirm the video opens near the matched segment.
+- `bash scripts/check-transcript-seek.sh` builds the current iPhone app and a synthetic video with generated speech that starts six seconds in, transcribes it on the Mac, serves it, and uses a dedicated simulator to tap the search hit and confirm the video opens near the matched segment.
 - `cargo test -p albumen-mcp --locked --test transcripts_lan` and the `transcription_engine` unit tests cover segment migration, engine detection, output parsing, and storage staying in the data folder.
 - `swift test --filter VideoTranscriptionTests` covers the phone and Mac side, including segment migration.

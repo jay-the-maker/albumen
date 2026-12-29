@@ -5723,6 +5723,12 @@ final class VideoController: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var watchdog: Task<Void, Never>?
     private var failureText = VideoCopy.macUnreachable
+    private var jumpGeneration = 0
+    /// While a transcript seek is pending, whether the video should play when it finishes.
+    @Published private var jumpAutoplay: Bool? = nil
+
+    /// What the play and pause controls show, including during a transcript seek.
+    var showsPlaying: Bool { jumpAutoplay ?? isPlaying }
 
     func load(_ source: MediaSource) async {
         failure = nil
@@ -5859,15 +5865,25 @@ final class VideoController: ObservableObject {
         let target = max(0, seconds)
         position = target
         Self.activateSound()
+        jumpGeneration += 1
+        let generation = jumpGeneration
+        jumpAutoplay = true
         player.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
             toleranceBefore: .zero,
             toleranceAfter: .zero
-        ) { [weak self] _ in
+        ) { [weak self] finished in
             Task { @MainActor in
-                guard let self, let player = self.player else { return }
-                player.play()
-                let now = player.currentTime().seconds
+                guard let self, let current = self.player, current === player,
+                      self.jumpGeneration == generation,
+                      let shouldPlay = self.jumpAutoplay else { return }
+                self.jumpAutoplay = nil
+                if shouldPlay {
+                    current.play()
+                } else {
+                    current.pause()
+                }
+                let now = current.currentTime().seconds
                 if now.isFinite { self.position = now }
             }
         }
@@ -5882,6 +5898,12 @@ final class VideoController: ObservableObject {
 
     func togglePlay() {
         guard let player else { return }
+        if let shouldPlay = jumpAutoplay {
+            jumpAutoplay = !shouldPlay
+            if !shouldPlay { Self.activateSound() }
+            player.pause()
+            return
+        }
         if player.timeControlStatus == .paused {
             Self.activateSound()
             player.play()
@@ -5904,6 +5926,8 @@ final class VideoController: ObservableObject {
     }
 
     func stop() {
+        jumpGeneration += 1
+        jumpAutoplay = nil
         watchdog?.cancel()
         watchdog = nil
         player?.pause()
@@ -6007,7 +6031,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
                     ProgressView()
                         .tint(.white)
                 }
-                if chromeVisible, controller.ready, !controller.isPlaying, controller.failure == nil {
+                if chromeVisible, controller.ready, !controller.showsPlaying, controller.failure == nil {
                     // Not a Button: the play bar already has the "Play" button,
                     // and a second one would make UI tests and VoiceOver ambiguous.
                     Image(systemName: "play.circle.fill")
@@ -6104,14 +6128,14 @@ struct PhoneVideoView<BottomAccessory: View>: View {
             Button {
                 controller.togglePlay()
             } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: controller.showsPlaying ? "pause.fill" : "play.fill")
                     .font(.title3)
                     .frame(width: 36, height: 36)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)
             .disabled(!controller.ready)
-            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+            .accessibilityLabel(controller.showsPlaying ? "Pause" : "Play")
             Text(MediaPlayback.clock(controller.position))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(AlbumenTheme.mute)

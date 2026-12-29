@@ -155,8 +155,20 @@ fn search_dirs(path_var: Option<OsString>) -> Vec<PathBuf> {
 fn find_named(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     dirs.iter()
         .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(name))
-        .find(|candidate| executable(candidate))
+        .find_map(|dir| {
+            let candidate = dir.join(name);
+            if executable(&candidate) {
+                return Some(candidate);
+            }
+            #[cfg(windows)]
+            {
+                let exe = dir.join(format!("{name}.exe"));
+                if executable(&exe) {
+                    return Some(exe);
+                }
+            }
+            None
+        })
 }
 
 /// Pure detection over explicit inputs, so tests need no real engine.
@@ -192,8 +204,19 @@ pub fn detect_with(
     })
 }
 
+/// Matches the Mac app: 0, false, off, and no turn transcription off.
+fn transcription_value_enabled(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "off" | "no"
+    )
+}
+
 fn transcription_enabled() -> bool {
-    !std::env::var("ALBUMEN_TRANSCRIBE").is_ok_and(|v| v.trim() == "0")
+    match std::env::var("ALBUMEN_TRANSCRIBE") {
+        Ok(value) => transcription_value_enabled(&value),
+        Err(_) => true,
+    }
 }
 
 /// Detects a usable local engine on this computer. Reads PATH and settings only.
@@ -634,12 +657,13 @@ impl LocalEngine {
         if let Some(lang) = language {
             cmd.args(["-l", lang]);
         }
-        let (ok, stdout, stderr) = run_capture(cmd, ENGINE_TIMEOUT, self.stop.as_deref())?;
+        let (ok, _, stderr) = run_capture(cmd, ENGINE_TIMEOUT, self.stop.as_deref())?;
         if !ok {
             return Err(format!("speech engine failed: {}", tail(&stderr)));
         }
         let json_path = work.join("out.json");
-        let text = fs::read_to_string(&json_path).unwrap_or(stdout);
+        let text = fs::read_to_string(&json_path)
+            .map_err(|e| format!("speech engine did not write a readable transcript: {e}"))?;
         let (segments, lang) = parse_engine_output(&text)
             .ok_or_else(|| "speech engine output was not understood".to_string())?;
         Ok(output_from_segments(segments, lang))
@@ -662,26 +686,45 @@ impl LocalEngine {
         if let Some(lang) = language {
             cmd.args(["--language", lang]);
         }
-        let first = run_capture(cmd, ENGINE_TIMEOUT, self.stop.as_deref());
-        let mut console = String::new();
-        if let Ok((true, stdout, _)) = &first {
-            console = stdout.clone();
+        let (first_ok, first_stdout, first_stderr) =
+            run_capture(cmd, ENGINE_TIMEOUT, self.stop.as_deref())?;
+        // Only a successful run may provide a transcript. A failed run can
+        // leave partial output behind.
+        if first_ok {
+            if let Some(found) = read_outputs(&out_dir) {
+                return Ok(found);
+            }
+            let parsed = parse_console_lines(&first_stdout);
+            if !parsed.is_empty() {
+                return Ok(output_from_segments(parsed, String::new()));
+            }
         }
-        if let Some(found) = read_outputs(&out_dir) {
-            return Ok(found);
-        }
-        let parsed = parse_console_lines(&console);
-        if !parsed.is_empty() {
-            return Ok(output_from_segments(parsed, String::new()));
+        if self
+            .stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Relaxed))
+        {
+            return Err("stopped".to_string());
         }
         // Some faster-whisper command lines use --model and print timestamped lines.
+        // Use a separate folder so partial output from the first run is never read.
+        let fallback_dir = work.join("fw-fallback");
+        dest::create_dir_all(&fallback_dir).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(&self.detected.program);
         cmd.arg(wav).arg("--model").arg(&self.detected.model);
         if let Some(lang) = language {
             cmd.args(["--language", lang]);
         }
         let (ok, stdout, stderr) = run_capture(cmd, ENGINE_TIMEOUT, self.stop.as_deref())?;
-        if let Some(found) = read_outputs(&out_dir) {
+        if !ok {
+            let detail = if stderr.trim().is_empty() && !first_ok {
+                &first_stderr
+            } else {
+                &stderr
+            };
+            return Err(format!("speech engine failed: {}", tail(detail)));
+        }
+        if let Some(found) = read_outputs(&fallback_dir) {
             return Ok(found);
         }
         let parsed = parse_console_lines(&stdout);
@@ -689,14 +732,18 @@ impl LocalEngine {
             return Ok(output_from_segments(parsed, String::new()));
         }
         if let Some((segments, lang)) = parse_engine_output(&stdout) {
-            return Ok(output_from_segments(segments, lang));
+            if !stdout.trim().is_empty() || first_ok {
+                return Ok(output_from_segments(segments, lang));
+            }
         }
-        if ok && stdout.trim().is_empty() && console.trim().is_empty() {
-            return Ok(output_from_segments(Vec::new(), String::new()));
-        }
+        let detail = if stderr.trim().is_empty() {
+            &first_stderr
+        } else {
+            &stderr
+        };
         Err(format!(
             "speech engine output was not understood: {}",
-            tail(&stderr)
+            tail(detail)
         ))
     }
 }
@@ -979,6 +1026,8 @@ pub fn run_pass(
                 if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
                     break;
                 }
+                // Backoff starts when the failure is recorded.
+                let now = now_ms();
                 let record = TranscriptRecord {
                     v: 1,
                     fingerprint: fingerprint.clone(),
@@ -1053,13 +1102,11 @@ pub fn run_pass(
 /// Does nothing, quietly, when no engine and model are available.
 pub fn start_background(library: PathBuf, home: PathBuf, stop: Arc<AtomicBool>) {
     if cfg!(target_os = "macos") {
-        // The app transcribes here, and it migrates when its transcription
-        // starts. Migrate once more at server start so stored transcripts
-        // gain segment times even when the app is not transcribing.
-        std::thread::spawn(move || {
-            let _ = transcripts::migrate_segments(&home, &library);
-        });
-        let _ = stop;
+        // The Mac app is the only writer of stored transcripts here. It
+        // migrates them in its serialized transcription queue before any
+        // pass, including when transcription is off. Until then, readers
+        // fill in missing segments without rewriting stored files.
+        let _ = (library, home, stop);
         return;
     }
     std::thread::spawn(move || {
@@ -1274,6 +1321,31 @@ mod tests {
         assert!(parse_engine_output("Segmentation fault").is_none());
         assert_eq!(parse_engine_output("").unwrap().0.len(), 0);
     }
+
+    #[test]
+    fn disabled_values_match_the_mac_app() {
+        for value in ["0", "false", " FALSE ", "off", "No"] {
+            assert!(!transcription_value_enabled(value), "{value}");
+        }
+        for value in ["", "1", "true", "on", "yes"] {
+            assert!(transcription_value_enabled(value), "{value}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_windows_ffmpeg_executable() {
+        let bin = tempdir().unwrap();
+        fake_program(bin.path(), "whisper-cli.exe");
+        let ffmpeg = fake_program(bin.path(), "ffmpeg.exe");
+        let model = bin.path().join("model.bin");
+        fs::write(&model, b"model").unwrap();
+        assert!(detect_with(path_of(&[bin.path()]), Some(model), true).is_ok());
+        assert_eq!(
+            find_named(&[bin.path().to_path_buf()], "ffmpeg"),
+            Some(ffmpeg)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1367,5 +1439,126 @@ mod pass_tests {
         let again = run_pass(&home, &library, &engine, None, Duration::ZERO).unwrap();
         assert_eq!(again.skipped, 2, "{again:?}");
         assert_eq!(again.transcribed, 0);
+    }
+
+    fn fake_engine(root: &Path, kind: EngineKind, body: &str) -> LocalEngine {
+        let program = root.join("engine");
+        script(&program, body);
+        LocalEngine {
+            detected: DetectedEngine {
+                kind,
+                program: program.clone(),
+                model: root.join("model.bin"),
+            },
+            home: root.join("data"),
+            ffmpeg: root.join("ffmpeg"),
+            stop: None,
+            version: "test".to_string(),
+        }
+    }
+
+    #[test]
+    fn missing_whisper_json_is_a_failure_not_silence() {
+        let root = tempdir().unwrap();
+        let engine = fake_engine(root.path(), EngineKind::WhisperCpp, "#!/bin/sh\nexit 0\n");
+        let wav = root.path().join("audio.wav");
+        assert!(engine
+            .run_whisper_cpp(&wav, root.path(), None)
+            .unwrap_err()
+            .contains("did not write a readable transcript"));
+    }
+
+    #[test]
+    fn failed_faster_whisper_partial_output_is_not_saved() {
+        let root = tempdir().unwrap();
+        let engine = fake_engine(
+            root.path(),
+            EngineKind::FasterWhisper,
+            "#!/bin/sh\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--output_dir\" ]; then out=\"$2\"; fi; shift; done\nif [ -n \"$out\" ]; then printf '%s' '[{\"start\":0,\"end\":1,\"text\":\"partial\"}]' > \"$out/a.json\"; exit 1; fi\nexit 1\n",
+        );
+        let wav = root.path().join("audio.wav");
+        let work = root.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert!(engine.run_faster_whisper(&wav, &work, None).is_err());
+
+        // A successful fallback still returns its own complete transcript.
+        let work2 = root.path().join("work2");
+        fs::create_dir_all(&work2).unwrap();
+        script(
+            &engine.detected.program,
+            "#!/bin/sh\ncase \" $* \" in *' --model '*) echo '[00:00:02.000 --> 00:00:03.000] complete'; exit 0;; esac\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--output_dir\" ]; then out=\"$2\"; fi; shift; done\nprintf '%s' '[{\"start\":0,\"end\":1,\"text\":\"partial\"}]' > \"$out/a.json\"\nexit 1\n",
+        );
+        let output = engine.run_faster_whisper(&wav, &work2, None).unwrap();
+        assert_eq!(output.text, "complete");
+        assert_eq!(output.segments[0].start, 2.0);
+    }
+
+    #[test]
+    fn stopped_faster_whisper_does_not_run_fallback() {
+        let root = tempdir().unwrap();
+        let marker = root.path().join("fallback-ran");
+        let body = format!(
+            "#!/bin/sh\ncase \" $* \" in *' --model '*) touch '{}';; esac\nsleep 5\n",
+            marker.display()
+        );
+        let mut engine = fake_engine(root.path(), EngineKind::FasterWhisper, &body);
+        engine.stop = Some(Arc::new(AtomicBool::new(true)));
+        let wav = root.path().join("audio.wav");
+        let work = root.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        assert_eq!(
+            engine.run_faster_whisper(&wav, &work, None).unwrap_err(),
+            "stopped"
+        );
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn retry_backoff_starts_when_transcription_fails() {
+        struct Failing;
+        impl TranscriptionEngine for Failing {
+            fn engine_id(&self) -> &str {
+                "test"
+            }
+            fn engine_version(&self) -> &str {
+                "test"
+            }
+            fn is_available(&self) -> bool {
+                true
+            }
+            fn transcribe(
+                &self,
+                _video: &Path,
+                _language: Option<&str>,
+            ) -> Result<TranscriptionOutput, String> {
+                std::thread::sleep(Duration::from_millis(30));
+                FAILED_AT.store(now_ms(), Ordering::SeqCst);
+                Err("failed".to_string())
+            }
+        }
+        static FAILED_AT: AtomicU64 = AtomicU64::new(0);
+
+        let root = tempdir().unwrap();
+        let library = root.path().join("library");
+        let home = root.path().join("data");
+        fs::create_dir_all(&library).unwrap();
+        let video = library.join("talk.mp4");
+        fs::write(&video, b"video").unwrap();
+        let catalog = home
+            .join("catalog")
+            .join(crate::library_scan::library_key(&library));
+        fs::create_dir_all(&catalog).unwrap();
+        fs::write(
+            catalog.join("photos.jsonl"),
+            "{\"library\":\"x\"}\n{\"path\":\"talk.mp4\"}\n",
+        )
+        .unwrap();
+        let report = run_pass(&home, &library, &Failing, None, Duration::ZERO).unwrap();
+        assert_eq!(report.failed, 1);
+        let fp = file_sha256(&video).unwrap();
+        let record = transcripts::load_sidecar(&home, &library, &fp)
+            .unwrap()
+            .unwrap();
+        assert!(record.next_retry_at_ms >= FAILED_AT.load(Ordering::SeqCst) + retry_delay_ms(1));
     }
 }
