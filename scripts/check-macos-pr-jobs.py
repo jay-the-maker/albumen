@@ -11,17 +11,14 @@ from __future__ import annotations
 
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 MAX_MACOS_PR_JOBS = 3
 JOB_HEADER = re.compile(r"(?m)^  ([A-Za-z0-9_-]+):\n")
-RUNS_ON = re.compile(r"(?m)^    runs-on:\s*(.+)$")
-JOB_IF = re.compile(r"(?m)^    if:\s*(.+)$")
-MATRIX_OS_LIST = re.compile(r"(?m)^        (?:os|runner):\s*\[([^\]]+)\]")
-MATRIX_INCLUDE_RUNNER = re.compile(r"(?m)^          - (?:os|runner):\s*(\S+)\s*$")
-MATRIX_EXCLUDE_VALUE = re.compile(r"(?m)^          - (?:os|runner):\s*(.+)$")
+RUNNER_KEYS = ("os", "runner")
 
 
 def on_block(text: str) -> str:
@@ -61,31 +58,105 @@ def job_chunks(text: str) -> list[tuple[str, str]]:
     return list(zip(parts[1::2], parts[2::2]))
 
 
+def strip_comment(value: str) -> str:
+    in_single = False
+    in_double = False
+    for index, char in enumerate(value):
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "#" and not in_single and not in_double:
+            return value[:index].rstrip()
+    return value.rstrip()
+
+
 def unquote(value: str) -> str:
-    value = value.strip()
+    value = strip_comment(value).strip()
     if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
         return value[1:-1]
     return value
 
 
+def indent_of(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def parse_inline_list(value: str) -> list[str]:
+    inner = value.strip()
+    if inner.startswith("[") and inner.endswith("]"):
+        inner = inner[1:-1]
+    items = []
+    for item in inner.split(","):
+        runner = unquote(item)
+        if runner:
+            items.append(runner)
+    return items
+
+
+def collect_block_list(lines: list[str], start: int, parent_indent: int) -> tuple[list[str], int]:
+    items: list[str] = []
+    index = start
+    while index < len(lines):
+        line = lines[index]
+        if not line.strip() or line.lstrip().startswith("#"):
+            index += 1
+            continue
+        if indent_of(line) <= parent_indent:
+            break
+        stripped = strip_comment(line).strip()
+        if stripped.startswith("- "):
+            items.append(unquote(stripped[2:]))
+        index += 1
+    return items, index
+
+
+def mapping_value(lines: list[str], index: int, key: str) -> tuple[list[str], int] | None:
+    line = strip_comment(lines[index])
+    match = re.match(rf"^(\s*)(?:- )?{key}:\s*(.*)$", line)
+    if not match:
+        return None
+    rest = match.group(2).strip()
+    if rest.startswith("["):
+        return parse_inline_list(rest), index + 1
+    if rest:
+        return [unquote(rest)], index + 1
+    return collect_block_list(lines, index + 1, indent_of(lines[index]))
+
+
 def matrix_runners(chunk: str) -> list[str]:
+    lines = chunk.splitlines()
     runners: list[str] = []
-    runs = RUNS_ON.search(chunk)
-    if runs:
-        runs_on = unquote(runs.group(1))
-        if "matrix." not in runs_on:
-            runners.append(runs_on)
-    for match in MATRIX_OS_LIST.finditer(chunk):
-        for item in match.group(1).split(","):
-            runner = unquote(item)
-            if runner:
-                runners.append(runner)
-    for match in MATRIX_INCLUDE_RUNNER.finditer(chunk):
-        runners.append(unquote(match.group(1)))
+    index = 0
+    while index < len(lines):
+        raw = lines[index]
+        stripped = strip_comment(raw).strip()
+        if stripped.startswith("runs-on:"):
+            rest = stripped.split(":", 1)[1].strip()
+            if rest.startswith("["):
+                runners.extend(parse_inline_list(rest))
+            elif rest and "matrix." not in rest:
+                runners.append(unquote(rest))
+            elif not rest:
+                items, index = collect_block_list(lines, index + 1, indent_of(raw))
+                runners.extend(item for item in items if "matrix." not in item)
+                continue
+        for key in RUNNER_KEYS:
+            parsed = mapping_value(lines, index, key)
+            if parsed is None:
+                continue
+            values, next_index = parsed
+            runners.extend(values)
+            index = next_index
+            break
+        else:
+            index += 1
+            continue
+        continue
     seen: set[str] = set()
     unique: list[str] = []
     for runner in runners:
-        if runner not in seen:
+        if runner and runner not in seen:
             seen.add(runner)
             unique.append(runner)
     return unique
@@ -95,10 +166,17 @@ def is_macos(runner: str) -> bool:
     return runner.startswith("macos")
 
 
+def job_if(chunk: str) -> str:
+    for line in chunk.splitlines():
+        stripped = strip_comment(line)
+        if stripped.startswith("    if:"):
+            return unquote(stripped.split(":", 1)[1])
+    return ""
+
+
 def macos_skipped_on_pull_request(chunk: str) -> bool:
-    condition = JOB_IF.search(chunk)
-    if condition:
-        text = " ".join(unquote(condition.group(1)).split())
+    text = " ".join(job_if(chunk).split())
+    if text:
         push_only = (
             "github.event_name == 'push'" in text
             or 'github.event_name == "push"' in text
@@ -110,19 +188,16 @@ def macos_skipped_on_pull_request(chunk: str) -> bool:
     if "exclude:" not in chunk:
         return False
     exclude = chunk.split("exclude:", 1)[1]
-    for match in MATRIX_EXCLUDE_VALUE.finditer("exclude:\n" + exclude):
-        value = unquote(match.group(1))
-        if value.startswith("macos"):
-            return True
-        if "pull_request" in value and "macos" in value:
-            return True
-    return "pull_request" in exclude and "macos" in exclude
+    return "macos" in exclude and (
+        "pull_request" in exclude or re.search(r"macos-\S+", exclude) is not None
+    )
 
 
 def job_label(job_id: str, chunk: str, runner: str) -> str:
-    name = re.search(r"(?m)^    name:\s*(.+)$", chunk)
-    if name:
-        return f"{unquote(name.group(1))} [{runner}]"
+    for line in chunk.splitlines():
+        stripped = strip_comment(line)
+        if stripped.startswith("    name:"):
+            return f"{unquote(stripped.split(':', 1)[1])} [{runner}]"
     return f"{job_id} [{runner}]"
 
 
@@ -157,7 +232,73 @@ def errors(workflows: Path = WORKFLOWS) -> list[str]:
     ]
 
 
+def write_fixture(directory: Path, name: str, body: str) -> None:
+    (directory / name).write_text(body, encoding="utf-8")
+
+
+def self_test() -> None:
+    current = macos_pr_jobs(WORKFLOWS)
+    if len(current) != 3:
+        raise SystemExit(f"self-test: current tree counted {len(current)} macOS PR jobs, expected 3")
+
+    cases = {
+        "block-list.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os:
+          - ubuntu-24.04
+          - macos-15
+""",
+        "scalar.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: macos-15
+""",
+        "reordered-include.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - label: macos
+            os: macos-15  # arm64
+""",
+        "commented-runs-on.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: macos-15  # apple silicon
+""",
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for name, body in cases.items():
+            write_fixture(directory, name, body)
+            jobs = macos_pr_jobs(directory)
+            if not any("macos-15" in job for job in jobs):
+                raise SystemExit(f"self-test: {name} hid a macOS runner: {jobs}")
+            (directory / name).unlink()
+    print("check-macos-pr-jobs self-test ok")
+
+
 def main() -> int:
+    if "--self-test" in sys.argv:
+        self_test()
+        return 0
     jobs = macos_pr_jobs(WORKFLOWS)
     print(f"macOS jobs triggered by pull_request: {len(jobs)}")
     for item in jobs:
