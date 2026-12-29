@@ -239,11 +239,14 @@ pub fn serve(library: &Path) -> Result<(), String> {
 pub fn serve_with_stay_open(library: &Path, stay_open: bool) -> Result<(), String> {
     let home = crate::paths::default_data_dir().0;
     let options = LanOptions::from_env(&home);
-    let mut running = start(library, &home, options)?;
     let keep_open = stay_open
         || std::env::var("ALBUMEN_LAN_STAY_OPEN")
             .ok()
             .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+    if keep_open {
+        install_stop_handlers();
+    }
+    let mut running = start(library, &home, options)?;
     if keep_open {
         wait_until_terminated();
     } else {
@@ -262,7 +265,7 @@ extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-fn wait_until_terminated() {
+fn install_stop_handlers() {
     #[cfg(unix)]
     {
         STOP_REQUESTED.store(false, Ordering::SeqCst);
@@ -277,6 +280,12 @@ fn wait_until_terminated() {
                 handle_stop_signal as *const () as libc::sighandler_t,
             );
         }
+    }
+}
+
+fn wait_until_terminated() {
+    #[cfg(unix)]
+    {
         while !STOP_REQUESTED.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(100));
         }
