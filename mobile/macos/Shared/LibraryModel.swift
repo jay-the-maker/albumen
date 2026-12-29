@@ -63,6 +63,9 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var collectionRevision = 0
     @Published private(set) var catalogRevision = 0
     @Published private(set) var marksRevision = 0
+    @Published private(set) var transcripts: [String: VideoTranscriptSummary] = [:]
+    @Published private(set) var transcriptsRevision = 0
+    private var transcriptionGeneration = 0
     @Published private(set) var geoPoints: [GeoPoint] = []
     @Published var placeIDs: Set<String>?
     @Published var showingPlaces = false
@@ -193,6 +196,73 @@ final class LibraryModel: ObservableObject {
         else { return }
         replaceMarks(AnnotationDecoder.items(from: data))
         reapplyQueuedAnnotations()
+    }
+
+    private func replaceTranscripts(_ loaded: [String: VideoTranscriptSummary]) {
+        guard loaded != transcripts else { return }
+        transcripts = loaded
+        transcriptsRevision += 1
+    }
+
+    func reloadTranscripts() async {
+        #if os(macOS)
+        if let rootURL = libraryURL {
+            let loaded = await Task.detached(priority: .utility) { () -> [String: VideoTranscriptSummary] in
+                guard let dataRoot = try? AlbumenDataFolder.root(),
+                      let index = try? VideoTranscriptStore.loadLibraryIndex(dataRoot: dataRoot, libraryRoot: rootURL)
+                else { return [:] }
+                return VideoTranscriptStore.summaries(from: index)
+            }.value
+            replaceTranscripts(loaded)
+            return
+        }
+        #endif
+        guard let paired = pairedMac,
+              let request = RemoteLibraryRequest.transcripts(base: paired.baseURL, token: paired.token)
+        else { return }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200
+        else { return }
+        replaceTranscripts(VideoTranscriptStore.parseRemoteResponse(data))
+    }
+
+    func beginVideoTranscription() {
+        #if os(macOS)
+        guard VideoTranscriptionPolicy.isEnabled(),
+              let rootURL = libraryURL
+        else { return }
+        transcriptionGeneration += 1
+        let generation = transcriptionGeneration
+        let videos: [VideoTranscriptionCandidate] = macBase.photos.compactMap { photo in
+            guard let fileURL = photo.fileURL,
+                  MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name)
+            else { return nil }
+            return VideoTranscriptionCandidate(relativePath: photo.id, fileURL: fileURL)
+        }
+        guard !videos.isEmpty else { return }
+        Task.detached(priority: VideoTranscriptionPolicy.defaultTaskPriority) { [weak self] in
+            guard let dataRoot = try? AlbumenDataFolder.root() else { return }
+            let engine = AppleOnDeviceTranscriptionEngine()
+            let report = try? await VideoTranscriptionIndexer.runPass(
+                videos: videos,
+                libraryRoot: rootURL,
+                dataRoot: dataRoot,
+                engine: engine,
+                throttleDelayMs: VideoTranscriptionPolicy.defaultThrottleDelayMs
+            ) { summaries in
+                Task { @MainActor [weak self] in
+                    guard let self, self.transcriptionGeneration == generation else { return }
+                    self.replaceTranscripts(summaries)
+                }
+            }
+            if let summaries = report?.summaries {
+                await MainActor.run { [weak self] in
+                    guard let self, self.transcriptionGeneration == generation else { return }
+                    self.replaceTranscripts(summaries)
+                }
+            }
+        }
+        #endif
     }
 
     func sidecarReport(for photo: LibraryPhoto) async -> SidecarReport? {
@@ -399,6 +469,9 @@ final class LibraryModel: ObservableObject {
             session.switchLibrary(to: url.path)
             storeCatalog(.empty)
             annotations = [:]
+            transcripts = [:]
+            transcriptsRevision += 1
+            transcriptionGeneration += 1
             openDay = nil
             viewer = nil
         }
@@ -638,6 +711,7 @@ final class LibraryModel: ObservableObject {
         reloadPlaces()
         reloadPeople()
         beginPeopleIndex()
+        beginVideoTranscription()
     }
 
     private struct PlacesKey: Equatable {
@@ -1292,6 +1366,9 @@ final class LibraryModel: ObservableObject {
             session.switchLibrary(to: paired.baseURL)
             storeCatalog(.empty)
             annotations = [:]
+            transcripts = [:]
+            transcriptsRevision += 1
+            transcriptionGeneration += 1
             openDay = nil
             viewer = nil
         }
@@ -1366,6 +1443,7 @@ final class LibraryModel: ObservableObject {
                     await flushQueuedEdits()
                     guard generation == remoteGeneration else { return }
                     await reloadMarks()
+                    await reloadTranscripts()
                     await loadRemotePlaces(paired)
                     await loadRemotePeople(paired)
                     await reloadOrganize()
@@ -1474,6 +1552,7 @@ final class LibraryModel: ObservableObject {
         rejectedMergePairs = Set(prepared.people.rejectedPairs)
         peopleRevision += 1
         replaceMarks(prepared.marks)
+        replaceTranscripts(prepared.transcripts)
         session.switchLibrary(to: paired.baseURL)
         session.showCached(macBase.photos.map(\.id))
         busy = false
@@ -2742,7 +2821,8 @@ final class LibraryModel: ObservableObject {
         async let smart = Self.fetchBody(RemoteLibraryRequest.smartAlbums(base: paired.baseURL, token: paired.token))
         async let people = Self.fetchBody(RemoteLibraryRequest.people(base: paired.baseURL, token: paired.token, summary: true))
         async let marks = Self.fetchBody(RemoteLibraryRequest.annotations(base: paired.baseURL, token: paired.token))
-        let loaded = await (events, albums, smart, Data?.none, people, marks)
+        async let transcriptData = Self.fetchBody(RemoteLibraryRequest.transcripts(base: paired.baseURL, token: paired.token))
+        let loaded = await (events, albums, smart, Data?.none, people, marks, transcriptData)
         let current = pairedMac ?? paired
         let catalogText = latestCatalog
         let savedAtMs = OfflineEditQueue.nowMs()
@@ -2768,7 +2848,8 @@ final class LibraryModel: ObservableObject {
                 smartAlbums: text(loaded.2),
                 places: text(loaded.3),
                 people: text(loaded.4),
-                annotations: text(loaded.5)
+                annotations: text(loaded.5),
+                transcripts: text(loaded.6)
             )
             try? LibrarySnapshotStore.save(snapshot, directory: root)
         }.value

@@ -63,6 +63,9 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 echo "== R1: a phone backup is filed by capture day: override, EXIF/QuickTime, device capture time, folder hint"
 if cargo test -p albumen-ingest --locked --target-dir "$RUNS/wt-cargo" --lib archive_receive && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhoneCaptureTimeTests); then pass "capture-date filing"; else fail "capture-date filing"; fi
 
+echo "== R2/R3/R5: local video transcription stays in data folder and finds spoken phrases"
+if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test transcripts_lan && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter VideoTranscriptionTests); then pass "R2/R3/R5 local video transcription"; else fail "R2/R3/R5 local video transcription"; fi
+
 echo "== leftover processes started by this run"
 AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
 LEAKED="$(comm -13 <(printf '%s\n' "$BASELINE_PROCS") <(printf '%s\n' "$AFTER_PROCS") | sed '/^$/d')"

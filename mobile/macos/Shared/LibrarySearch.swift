@@ -4,6 +4,12 @@ import Foundation
 
 /// A live filter over the catalog already in memory. It does not open the
 /// photo folder.
+/// A short excerpt from a video's transcript that matched a search query.
+struct TranscriptMatchSnippet: Equatable, Sendable {
+    let text: String
+    let startSeconds: Double
+}
+
 enum LibrarySearch {
     struct Query: Equatable, Sendable {
         var text: String
@@ -18,11 +24,12 @@ enum LibrarySearch {
         _ photos: [LibraryPhoto],
         marks: [String: PhotoMark],
         query: Query,
-        albums: [NamedAlbum] = []
+        albums: [NamedAlbum] = [],
+        transcripts: [String: VideoTranscriptSummary] = [:]
     ) -> [LibraryPhoto] {
         let parsed = parse(query)
         return photos.filter { photo in
-            matches(photo, marks: marks, parsed: parsed, albums: albums)
+            matches(photo, marks: marks, parsed: parsed, albums: albums, transcripts: transcripts)
         }
     }
 
@@ -30,13 +37,59 @@ enum LibrarySearch {
         _ events: [LibraryEvent],
         marks: [String: PhotoMark],
         query: Query,
-        albums: [NamedAlbum] = []
+        albums: [NamedAlbum] = [],
+        transcripts: [String: VideoTranscriptSummary] = [:]
     ) -> [LibraryEvent] {
         events.compactMap { event in
-            let kept = photos(event.photos, marks: marks, query: query, albums: albums)
+            let kept = photos(event.photos, marks: marks, query: query, albums: albums, transcripts: transcripts)
             if kept.isEmpty { return nil }
             return LibraryEvent(id: event.id, day: event.day, title: event.title, photos: kept)
         }
+    }
+
+    /// Returns a concise matching transcript snippet and timestamp when `query`
+    /// matches spoken words in `photoID`'s transcript.
+    static func transcriptSnippet(
+        for photoID: String,
+        query: Query,
+        transcripts: [String: VideoTranscriptSummary]
+    ) -> TranscriptMatchSnippet? {
+        let parsed = parse(query)
+        guard !parsed.terms.isEmpty,
+              let summary = transcripts[photoID],
+              !summary.text.isEmpty
+        else { return nil }
+        let fullLower = summary.text.lowercased()
+        guard parsed.terms.allSatisfy({ fullLower.contains($0) }) else { return nil }
+        if let segment = summary.segments.first(where: { seg in
+            let lower = seg.text.lowercased()
+            return parsed.terms.contains(where: { lower.contains($0) })
+        }) {
+            return TranscriptMatchSnippet(
+                text: trimSnippet(segment.text, around: parsed.terms.first),
+                startSeconds: max(0, segment.start)
+            )
+        }
+        return TranscriptMatchSnippet(
+            text: trimSnippet(summary.text, around: parsed.terms.first),
+            startSeconds: max(0, summary.segments.first?.start ?? 0)
+        )
+    }
+
+    private static func trimSnippet(_ text: String, around term: String?, maxChars: Int = 56) -> String {
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count > maxChars else { return cleaned }
+        if let term, let range = cleaned.range(of: term, options: .caseInsensitive) {
+            let matchStart = cleaned.distance(from: cleaned.startIndex, to: range.lowerBound)
+            let windowStart = max(0, matchStart - 16)
+            let startIdx = cleaned.index(cleaned.startIndex, offsetBy: windowStart)
+            let endIdx = cleaned.index(startIdx, offsetBy: min(maxChars, cleaned.distance(from: startIdx, to: cleaned.endIndex)))
+            let prefix = windowStart > 0 ? "…" : ""
+            let suffix = endIdx < cleaned.endIndex ? "…" : ""
+            return prefix + cleaned[startIdx..<endIdx].trimmingCharacters(in: .whitespaces) + suffix
+        }
+        let endIdx = cleaned.index(cleaned.startIndex, offsetBy: maxChars)
+        return cleaned[..<endIdx].trimmingCharacters(in: .whitespaces) + "…"
     }
 
     private struct Parsed: Sendable {
@@ -84,7 +137,8 @@ enum LibrarySearch {
         _ photo: LibraryPhoto,
         marks: [String: PhotoMark],
         parsed: Parsed,
-        albums: [NamedAlbum]
+        albums: [NamedAlbum],
+        transcripts: [String: VideoTranscriptSummary]
     ) -> Bool {
         let mark = marks[photo.id]
         if parsed.favorites && mark?.favorite != true {
@@ -96,7 +150,7 @@ enum LibrarySearch {
         if parsed.terms.isEmpty {
             return true
         }
-        let haystack = fields(photo)
+        let haystack = fields(photo, transcripts: transcripts)
         return parsed.terms.allSatisfy { term in
             if haystack.contains(where: { $0.contains(term) }) {
                 return true
@@ -107,7 +161,7 @@ enum LibrarySearch {
         }
     }
 
-    private static func fields(_ photo: LibraryPhoto) -> [String] {
+    private static func fields(_ photo: LibraryPhoto, transcripts: [String: VideoTranscriptSummary]) -> [String] {
         var fields = [photo.name.lowercased()]
         let path = photo.fileURL?.path ?? photo.id
         let parts = path.split(separator: "/").map { $0.lowercased() }
@@ -128,6 +182,9 @@ enum LibrarySearch {
                 fields.append(monthNames[month - 1])
                 fields.append(String(monthNames[month - 1].prefix(3)))
             }
+        }
+        if let transcript = transcripts[photo.id]?.text, !transcript.isEmpty {
+            fields.append(transcript.lowercased())
         }
         return fields
     }

@@ -517,6 +517,14 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/annotations", token: token, timeout: 20)
     }
 
+    static func transcripts(base: String, token: String, query: String? = nil) -> URLRequest? {
+        let params: [(String, String)] = {
+            guard let query, !query.isEmpty else { return [] }
+            return [("q", query)]
+        }()
+        return authorized(base: base, path: "/v1/transcripts", token: token, query: params, timeout: 20)
+    }
+
     static func updateAnnotation(
         base: String,
         token: String,

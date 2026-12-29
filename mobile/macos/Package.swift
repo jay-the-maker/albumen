@@ -41,6 +41,7 @@ let package = Package(
                 "PlaceCluster.swift",
                 "PreviewStore.swift",
                 "PreviewSync.swift",
+                "VideoTranscription.swift",
                 "VisionCluster.swift",
                 "Sha256.swift",
                 "SidecarInspect.swift",
