@@ -165,7 +165,9 @@ final class AlbumenUITests: XCTestCase {
         snap("50-settings-previews")
         let usage = app.staticTexts["preview-usage"]
         XCTAssertTrue(usage.exists, "Settings shows no preview usage")
-        XCTAssertTrue(app.buttons["preview-cap"].exists || app.otherElements["preview-cap"].exists || app.menuButtons["preview-cap"].exists, "no size limit control")
+        XCTAssertTrue(app.textFields["preview-cap-input"].exists, "no size limit field")
+        XCTAssertTrue(app.sliders["preview-cap-slider"].exists, "no size limit slider")
+        XCTAssertTrue(app.staticTexts["preview-free-space"].exists, "Settings shows no free space")
         let deadline = Date().addingTimeInterval(300)
         var status = ""
         while Date() < deadline {

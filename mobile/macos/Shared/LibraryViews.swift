@@ -4111,6 +4111,24 @@ struct AppVersionLabel: View {
 /// How much room the saved previews take on this device, and a limit the person can change.
 struct PreviewSettingsSection: View {
     @ObservedObject var sync: PreviewSync
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var storage = PreviewStorage(available: nil, total: nil)
+    @State private var loaded = false
+    @State private var text = ""
+    @State private var sliderDraft: Int64?
+    @State private var dragging = false
+    @FocusState private var editing: Bool
+
+    private var maximum: Int64 {
+        PreviewCap.maximum(storage, used: sync.savedBytes, current: sync.capBytes)
+    }
+
+    // A saved limit stays as chosen if free space later drops. The slider still shows it.
+    private var sliderMaximum: Int64 {
+        max(maximum, sync.capBytes)
+    }
+
+    private var shown: Int64 { sliderDraft ?? sync.capBytes }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4130,19 +4148,150 @@ struct PreviewSettingsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("preview-status")
             }
-            Menu {
-                ForEach(PreviewCap.choices, id: \.self) { choice in
-                    Button(PreviewCap.label(choice)) { sync.setCap(choice) }
+            HStack(spacing: 8) {
+                Label("Size limit", systemImage: "internaldrive")
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .accessibilityIdentifier("preview-cap")
+                Spacer(minLength: 8)
+                TextField("GB", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 130)
+                    .focused($editing)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                    .onSubmit { finishEditing() }
+                    .accessibilityLabel("Size limit in gigabytes")
+                    .accessibilityIdentifier("preview-cap-input")
+                Text("GB")
+                    .foregroundStyle(AlbumenTheme.ink)
+                if editing || hasPendingText {
+                    Button("Done") { finishEditing() }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("preview-cap-done")
                 }
-            } label: {
-                Label("Size limit: \(PreviewCap.label(sync.capBytes))", systemImage: "internaldrive")
             }
-            .accessibilityIdentifier("preview-cap")
+            Slider(
+                value: Binding(
+                    get: { PreviewCap.sliderPosition(shown, maximum: sliderMaximum) },
+                    set: { position in
+                        let upper = sliderMaximum
+                        // The slider ends at the device maximum or at a preserved saved limit.
+                        // Moving within that range never raises the limit above either.
+                        let value = PreviewCap.sliderValue(position, maximum: upper)
+                        sliderDraft = value
+                        text = PreviewCap.inputText(value)
+                        if !dragging {
+                            apply(value)
+                            sliderDraft = nil
+                        }
+                    }
+                ),
+                in: 0...1,
+                onEditingChanged: { started in
+                    if started {
+                        dragging = true
+                        editing = false
+                        refreshStorage()
+                    } else {
+                        if let draft = sliderDraft {
+                            apply(draft)
+                            sliderDraft = nil
+                            dragging = false
+                            text = PreviewCap.inputText(sync.capBytes)
+                        } else {
+                            // A slider touch that did not change its value keeps the typed number.
+                            dragging = false
+                            commitText()
+                        }
+                    }
+                }
+            )
+            .tint(AlbumenTheme.select)
+            .disabled(!loaded || sliderMaximum <= PreviewCap.minimum)
+            .accessibilityLabel("Size limit")
+            .accessibilityValue(PreviewCap.label(shown))
+            .accessibilityIdentifier("preview-cap-slider")
+            HStack {
+                Text(PreviewCap.label(PreviewCap.minimum))
+                Spacer()
+                Text(PreviewCap.label(sliderMaximum))
+                    .accessibilityIdentifier("preview-cap-maximum")
+            }
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.mute)
+            if loaded, let available = storage.available {
+                Text(spaceLine(available))
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("preview-free-space")
+            }
+            Text("Lowering the limit removes the least recently viewed previews first. Your original photos stay where they are.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
             Text("Made again this launch: \(PreviewMetrics.rebuilds)")
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
                 .accessibilityIdentifier("preview-rebuilds")
         }
+        .onAppear {
+            refreshStorage()
+            text = PreviewCap.inputText(sync.capBytes)
+            loaded = true
+        }
+        .onChange(of: editing) { wasEditing, isEditing in
+            if wasEditing && !isEditing && !dragging { commitText() }
+        }
+        .onChange(of: sync.savedBytes) { _, _ in refreshStorage() }
+        .onChange(of: sync.capBytes) { _, value in
+            if !editing && sliderDraft == nil { text = PreviewCap.inputText(value) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Brief interruptions keep an unfinished entry as it is.
+            if phase == .active { refreshStorage() }
+        }
+        .onDisappear { finishEditing() }
+    }
+
+    private var hasPendingText: Bool {
+        loaded && sliderDraft == nil && !dragging && text != PreviewCap.inputText(sync.capBytes)
+    }
+
+    private func spaceLine(_ available: Int64) -> String {
+        if let total = storage.total, total > 0 {
+            return "\(PreviewCap.spaceText(available)) free of \(PreviewCap.spaceText(total)) on this device"
+        }
+        return "\(PreviewCap.spaceText(available)) free on this device"
+    }
+
+    private func refreshStorage() {
+        storage = sync.storage()
+    }
+
+    private func apply(_ value: Int64) {
+        guard value != sync.capBytes else { return }
+        sync.setCap(value)
+    }
+
+    private func commitText() {
+        guard loaded else { return }
+        if let draft = sliderDraft {
+            apply(draft)
+            sliderDraft = nil
+            dragging = false
+        } else if text != PreviewCap.inputText(sync.capBytes) {
+            refreshStorage()
+            apply(PreviewCap.resolve(text, current: sync.capBytes, maximum: maximum))
+        }
+        text = PreviewCap.inputText(sync.capBytes)
+    }
+
+    private func finishEditing() {
+        commitText()
+        editing = false
     }
 }
 

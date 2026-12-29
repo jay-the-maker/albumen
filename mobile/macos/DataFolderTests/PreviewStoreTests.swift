@@ -180,7 +180,7 @@ final class PreviewStoreTests: XCTestCase {
         XCTAssertLessThan(elapsed, 2.0, "world pins took \(elapsed) s")
     }
 
-    func testTheSizeLimitHasChoicesAndALabel() {
+    func testTheSizeLimitHasADefaultAndALabel() {
         let defaults = UserDefaults(suiteName: "albumen-preview-cap-test")!
         defaults.removePersistentDomain(forName: "albumen-preview-cap-test")
         XCTAssertEqual(PreviewCap.current(defaults), PreviewCap.standard)
@@ -188,8 +188,7 @@ final class PreviewStoreTests: XCTestCase {
         XCTAssertEqual(PreviewCap.current(defaults), 2_000_000_000)
         XCTAssertEqual(PreviewCap.label(2_000_000_000), "2 GB")
         XCTAssertEqual(PreviewCap.label(500_000_000), "500 MB")
-        XCTAssertTrue(PreviewCap.choices.contains(PreviewCap.standard))
-        XCTAssertEqual(PreviewCap.choices, PreviewCap.choices.sorted())
+        XCTAssertEqual(PreviewCap.clamp(PreviewCap.standard, maximum: 64_000_000_000), PreviewCap.standard)
     }
 
     func testAMacWhoseIdWasRepairedIsStillTheSameLibraryButAnotherLibraryStartsOver() {
@@ -344,5 +343,225 @@ final class PreviewSyncTests: XCTestCase {
         XCTAssertFalse(body.contains("FileThumbnail"), "a phone never makes a preview from an original")
         XCTAssertFalse(body.contains("URLSession"), "drawing a tile makes no request of its own")
         XCTAssertFalse(body.contains("RemoteLibraryRequest.media"), "a grid never pulls an original")
+    }
+}
+
+final class PreviewCapTests: XCTestCase {
+    private let gb: Int64 = 1_000_000_000
+    private let english = Locale(identifier: "en_US")
+    private var suite = ""
+    private var defaults: UserDefaults!
+
+    override func setUp() {
+        super.setUp()
+        suite = "albumen-custom-cap-test"
+        defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+    }
+
+    override func tearDown() {
+        defaults.removePersistentDomain(forName: suite)
+        defaults = nil
+        super.tearDown()
+    }
+
+    func testDefaultAndEarlierChoicesCarryOverUnchanged() async throws {
+        await MainActor.run {
+            XCTAssertEqual(PreviewCap.current(defaults), 4 * gb)
+            XCTAssertNil(defaults.object(forKey: PreviewCap.defaultsKey), "reading the default saves nothing")
+            for choice: Int64 in [1, 2, 4, 8, 16] {
+                defaults.set(NSNumber(value: choice * gb), forKey: "albumen.previews.capBytes")
+                let sync = PreviewSync(store: nil, defaults: defaults)
+                XCTAssertEqual(sync.capBytes, choice * gb)
+                XCTAssertEqual((defaults.object(forKey: PreviewCap.defaultsKey) as? NSNumber)?.int64Value, choice * gb)
+            }
+            defaults.set(NSNumber(value: -3), forKey: PreviewCap.defaultsKey)
+            XCTAssertEqual(PreviewCap.current(defaults), PreviewCap.standard)
+            defaults.set("not a number", forKey: PreviewCap.defaultsKey)
+            XCTAssertEqual(PreviewCap.current(defaults), PreviewCap.standard)
+        }
+    }
+
+    func testMaximumFollowsTheDeviceSpaceAndSavedPreviews() {
+        let phone = PreviewStorage(available: 300 * gb, total: 512 * gb)
+        XCTAssertEqual(PreviewCap.maximum(phone, used: 12 * gb, current: 16 * gb), 312 * gb)
+        let small = PreviewStorage(available: 9 * gb + 350_000_000, total: 64 * gb)
+        XCTAssertEqual(PreviewCap.maximum(small, used: 2 * gb, current: 4 * gb), 11 * gb + 300_000_000)
+        let bounded = PreviewStorage(available: 100 * gb, total: 128 * gb)
+        XCTAssertEqual(PreviewCap.maximum(bounded, used: 40 * gb, current: 4 * gb), 128 * gb)
+        XCTAssertEqual(PreviewCap.maximum(PreviewStorage(available: 0, total: 64 * gb), used: 0, current: 4 * gb), gb)
+        XCTAssertEqual(PreviewCap.maximum(PreviewStorage(available: .max, total: nil), used: gb, current: gb),
+                       (Int64.max / 100_000_000) * 100_000_000)
+        XCTAssertEqual(PreviewCap.maximum(PreviewStorage(available: nil, total: nil), used: 0, current: 8 * gb), 8 * gb)
+
+        let directory = scratch("capacity")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let actual = PreviewCap.storage(at: directory)
+        XCTAssertGreaterThan(actual.available ?? 0, 0)
+        XCTAssertGreaterThan(actual.total ?? 0, 0)
+    }
+
+    func testTypedLimitsAreClampedToTheDeviceRange() {
+        let maximum = 312 * gb + 400_000_000
+        func value(_ text: String, current: Int64 = 4_000_000_000) -> Int64 {
+            PreviewCap.resolve(text, current: current, maximum: maximum, locale: english)
+        }
+        XCTAssertEqual(value("64"), 64 * gb)
+        XCTAssertEqual(value(" 37.25 GB "), 37 * gb + 250_000_000)
+        XCTAssertEqual(value(".5"), gb)
+        XCTAssertEqual(value("137."), 137 * gb)
+        XCTAssertEqual(value("0"), gb)
+        XCTAssertEqual(value("-8"), gb)
+        XCTAssertEqual(value("99999"), maximum)
+        XCTAssertEqual(value(String(repeating: "9", count: 400)), maximum)
+        for invalid in ["", "  ", "abc", "nan", "inf", ".", "-", "1.2.3", "12abc", "0x10", "1e3", "--4"] {
+            XCTAssertEqual(value(invalid), 4 * gb, invalid)
+        }
+        XCTAssertEqual(value("1,000"), maximum)
+        XCTAssertEqual(PreviewCap.resolve("150,000", current: 4 * gb, maximum: 200_000 * gb, locale: english), 150_000 * gb)
+        XCTAssertEqual(value("100,5"), 100 * gb + 500_000_000)
+        XCTAssertEqual(value("12,34,5"), 4 * gb)
+        for small in ["0,500", ",500", "-0,500", "+0,500", "0,50", "0,5000"] {
+            XCTAssertEqual(value(small), gb, small)
+        }
+        XCTAssertEqual(value("01,500"), gb + 500_000_000)
+        XCTAssertEqual(value("1234,500"), maximum)
+        XCTAssertEqual(PreviewCap.resolve("1234,500", current: 4 * gb, maximum: 2_000 * gb, locale: english),
+                       1_234 * gb + 500_000_000)
+        XCTAssertEqual(value("12,34,500"), 4 * gb)
+        XCTAssertEqual(PreviewCap.resolve("0.500", current: 4 * gb, maximum: maximum, locale: Locale(identifier: "de_DE")), gb)
+        XCTAssertEqual(PreviewCap.resolve(".500", current: 4 * gb, maximum: maximum, locale: Locale(identifier: "de_DE")), gb)
+        XCTAssertEqual(PreviewCap.resolve("01.500", current: 4 * gb, maximum: maximum, locale: Locale(identifier: "de_DE")),
+                       gb + 500_000_000)
+        let de = Locale(identifier: "de_DE")
+        XCTAssertEqual(PreviewCap.resolve("1.000", current: 4 * gb, maximum: maximum, locale: de), maximum)
+        XCTAssertEqual(PreviewCap.resolve("120.5", current: 4 * gb, maximum: maximum, locale: de), 120 * gb + 500_000_000)
+        XCTAssertEqual(PreviewCap.resolve("1.000,5", current: 4 * gb, maximum: 2_000 * gb, locale: de), 1_000 * gb + 500_000_000)
+
+        let german = Locale(identifier: "de_DE")
+        XCTAssertEqual(PreviewCap.resolve("37,25", current: 4 * gb, maximum: maximum, locale: german),
+                       37 * gb + 250_000_000)
+        XCTAssertEqual(PreviewCap.inputText(37 * gb + 250_000_000, locale: german), "37,25")
+        // A saved choice remains when there is now less free space, until the person changes it.
+        XCTAssertEqual(PreviewCap.resolve("64", current: 64 * gb, maximum: 20 * gb, locale: english), 64 * gb)
+        XCTAssertEqual(PreviewCap.resolve("", current: 64 * gb, maximum: 20 * gb, locale: english), 64 * gb)
+        XCTAssertEqual(PreviewCap.resolve("70", current: 64 * gb, maximum: 20 * gb, locale: english), 20 * gb)
+        XCTAssertEqual(PreviewCap.label(64 * gb), "64 GB")
+        XCTAssertEqual(PreviewCap.label(37 * gb + 250_000_000), "37.25 GB")
+        XCTAssertEqual(PreviewCap.label(500_000_000), "500 MB")
+    }
+
+    func testSliderReachesBothEndsAndRoundTrips() {
+        let maximum = 311 * gb + 700_000_000
+        XCTAssertEqual(PreviewCap.sliderValue(0, maximum: maximum), gb)
+        XCTAssertEqual(PreviewCap.sliderValue(1, maximum: maximum), maximum)
+        for choice: Int64 in [1, 2, 4, 8, 16, 37, 64, 128, 256] {
+            let position = PreviewCap.sliderPosition(choice * gb, maximum: maximum)
+            XCTAssertEqual(PreviewCap.sliderValue(position, maximum: maximum), choice * gb)
+        }
+        XCTAssertEqual(PreviewCap.sliderPosition(gb, maximum: gb), 0)
+        XCTAssertEqual(PreviewCap.sliderValue(0.5, maximum: gb), gb)
+        XCTAssertEqual(PreviewCap.clamp(900 * gb, maximum: maximum), maximum)
+        XCTAssertEqual(PreviewCap.clamp(-1, maximum: maximum), gb)
+    }
+
+    @MainActor
+    func testCustomLimitPersistsAcrossLaunches() throws {
+        let sync = PreviewSync(store: nil, defaults: defaults)
+        let custom = PreviewCap.resolve("37.25", current: sync.capBytes, maximum: 300 * gb, locale: english)
+        sync.setCap(custom)
+        let reopened = try XCTUnwrap(UserDefaults(suiteName: suite))
+        XCTAssertEqual(PreviewCap.current(reopened), 37 * gb + 250_000_000)
+        XCTAssertEqual(PreviewSync(store: nil, defaults: reopened).capBytes, 37 * gb + 250_000_000)
+        sync.setCap(512 * gb)
+        XCTAssertEqual(PreviewSync(store: nil, defaults: reopened).capBytes, 512 * gb)
+    }
+
+    /// Records large byte counts in the temporary index without filling the test machine's disk.
+    private func largeStore(_ directory: URL, count: Int) throws -> PreviewStore {
+        let store = try PreviewStore(directory: directory)
+        for index in 0..<count {
+            XCTAssertTrue(store.put(space: PreviewStore.photoSpace, key: "p/\(index).jpg", data: jpegLike(index)))
+        }
+        let db = try PreviewDatabase(path: directory.appendingPathComponent("previews.sqlite").path)
+        for index in 0..<count {
+            try db.run(
+                "UPDATE item SET bytes = ?1, used_ms = ?2 WHERE key = ?3",
+                [.int(8 * gb), .int(Int64(1_000 + index)), .text("p/\(index).jpg")]
+            )
+        }
+        return store
+    }
+
+    @MainActor
+    func testEvictionHonorsLimitsAboveSixteenGigabytes() async throws {
+        let directory = scratch("custom-evict")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try largeStore(directory, count: 10) // 80 GB recorded
+        defaults.set(NSNumber(value: 16 * gb), forKey: PreviewCap.defaultsKey)
+        let sync = PreviewSync(store: store, defaults: defaults)
+        XCTAssertEqual(sync.savedBytes, 80 * gb)
+
+        func change(_ limit: Int64) async {
+            let before = sync.revision
+            sync.setCap(limit)
+            for _ in 0..<200 {
+                if sync.revision > before { break }
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertGreaterThan(sync.revision, before)
+        }
+
+        await change(64 * gb)
+        XCTAssertEqual(store.usage().bytes, 64 * gb)
+        XCTAssertEqual(store.usage().photos, 8)
+        XCTAssertFalse(store.hasPreview(key: "p/0.jpg"))
+        XCTAssertFalse(store.hasPreview(key: "p/1.jpg"))
+        XCTAssertTrue(store.hasPreview(key: "p/2.jpg"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: store.blobURL(PreviewPack.hashOf(jpegLike(0))).path))
+
+        await change(100 * gb)
+        XCTAssertEqual(store.usage().bytes, 64 * gb)
+
+        await change(37 * gb + 250_000_000)
+        XCTAssertEqual(store.usage().bytes, 32 * gb)
+        XCTAssertEqual(store.usage().photos, 4)
+        XCTAssertFalse(store.hasPreview(key: "p/5.jpg"))
+        XCTAssertNotNil(store.data(space: PreviewStore.photoSpace, key: "p/6.jpg"))
+
+        // Two quick changes end at the last one, without dropping previews for an earlier queued limit.
+        await change(32 * gb)
+        sync.setCap(24 * gb)
+        let later = sync.revision
+        sync.setCap(30 * gb)
+        for _ in 0..<200 {
+            if sync.revision >= later + 2 { break }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(sync.capBytes, 30 * gb)
+        XCTAssertEqual(store.usage().bytes, 24 * gb)
+        XCTAssertEqual(PreviewSync(store: store, defaults: defaults).capBytes, 30 * gb)
+    }
+
+    @MainActor
+    func testSyncAboveSixteenGigabytesPausesAndResumesAtTheCustomLimit() async throws {
+        let directory = scratch("custom-sync")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = try largeStore(directory, count: 3) // 24 GB recorded
+        let identity = PreviewSync.Identity(base: "http://10.0.0.5:63185", token: "t", libraryName: "Photos", hostID: "host-1234567")
+        let fake = FakeMac()
+        let data = jpegLike(20)
+        fake.packs = [(body: packBody([(1, "new/1.jpg", data)]), cursor: 1, done: true)]
+        fake.last = 1
+        PreviewCap.set(24 * gb, defaults: defaults)
+        let sync = PreviewSync(store: store, transport: fake.transport(), defaults: defaults)
+        let paused = await sync.pass(identity)
+        XCTAssertEqual(paused, .paused)
+        XCTAssertEqual(fake.packRequests.count, 0)
+
+        sync.setCap(64 * gb)
+        let raised = await sync.pass(identity)
+        XCTAssertEqual(raised, .caughtUp)
+        XCTAssertTrue(store.hasPreview(key: "new/1.jpg"))
     }
 }
