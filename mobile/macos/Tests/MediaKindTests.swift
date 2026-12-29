@@ -76,4 +76,33 @@ final class MediaKindTests: XCTestCase {
         XCTAssertEqual(resolved.kind, "photo")
         XCTAssertTrue(resolved.types.isEmpty)
     }
+
+    func testSpatialIsItsOwnFilterType() {
+        XCTAssertTrue(MediaKind.order.contains("spatial"))
+        XCTAssertEqual(MediaKind.title("spatial"), "Spatial")
+        XCTAssertFalse(MediaKind.symbol("spatial").isEmpty)
+        let spatialPhoto = LibraryPhoto(
+            id: "IMG_0100.HEIC", name: "IMG_0100.HEIC", date: nil, day: "2026-01-01", fileURL: nil, assetLocalID: nil,
+            mediaTypes: ["spatial"]
+        )
+        let spatialVideo = LibraryPhoto(
+            id: "IMG_0101.MOV", name: "IMG_0101.MOV", date: nil, day: "2026-01-01", fileURL: nil, assetLocalID: nil,
+            kind: "video", mediaTypes: ["videos", "spatial"]
+        )
+        let plain = LibraryPhoto(id: "IMG_0102.HEIC", name: "IMG_0102.HEIC", date: nil, day: "2026-01-01", fileURL: nil, assetLocalID: nil)
+        let all = [spatialPhoto, spatialVideo, plain]
+        XCTAssertEqual(MediaKind.counts(all)["spatial"], 2)
+        XCTAssertEqual(MediaKind.filter(all, slug: "spatial").map(\.id), ["IMG_0100.HEIC", "IMG_0101.MOV"])
+    }
+
+    func testPhoneSpatialAssetsJoinTheSpatialType() {
+        var photo = PhoneAssetInfo(localID: "spatial-photo", created: nil, isVideo: false)
+        photo.spatial = true
+        XCTAssertEqual(photo.libraryPhoto(day: "2026-01-01").mediaTypes, ["spatial"])
+        var video = PhoneAssetInfo(localID: "spatial-video", created: nil, isVideo: true)
+        video.spatial = true
+        XCTAssertEqual(video.libraryPhoto(day: "2026-01-01").mediaTypes, ["videos", "spatial"])
+        let plain = PhoneAssetInfo(localID: "plain", created: nil, isVideo: false)
+        XCTAssertEqual(plain.libraryPhoto(day: "2026-01-01").mediaTypes, [])
+    }
 }
