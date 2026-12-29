@@ -111,7 +111,7 @@ if [[ ! -s /var/lib/albumen/lan-server.json ]]; then
 fi
 sleep 1
 kill -0 "$server"
-echo "packaged server running as $(ps -o user= -p "$server" | tr -d ' ') on port $(python3 -c 'import json;print(json.load(open("/var/lib/albumen/lan-server.json"))["port"])')"
+echo "packaged server running as $(ps -o user= -C albumen-mcp | sed -n 2p | tr -d ' ') on port $(python3 -c 'import json;print(json.load(open("/var/lib/albumen/lan-server.json"))["port"])')"
 link="$(runuser -u albumen -- env ALBUMEN_HOME=/var/lib/albumen /usr/bin/albumen-mcp --pair-link)"
 [[ "$link" == albumen://pair?v=1* ]] || { echo "FAIL: pairing link from packaged server" >&2; exit 1; }
 echo "pairing link minted from the packaged server"
@@ -147,8 +147,14 @@ PY
 # The installed albumen-mcp passes the remote-library check.
 (cd /src && ALBUMEN_MCP_BIN=/usr/bin/albumen-mcp bash scripts/check-remote-library.sh)
 
+# Stop the whole wrapper, including its background catalog walk, as systemd does.
+pkill -TERM -u albumen -f 'albumen-mcp --library /srv/photos' || true
 kill -TERM "$server" 2>/dev/null || true
 for _ in $(seq 1 50); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
+sleep 0.5
+if pgrep -u albumen -f 'albumen-mcp --library /srv/photos' >/dev/null; then
+  echo "FAIL: packaged server processes still running after SIGTERM" >&2; pgrep -a -u albumen || true; exit 1
+fi
 if [[ -e /var/lib/albumen/lan-server.json ]]; then
   echo "FAIL: lan-server.json left behind after SIGTERM" >&2; exit 1
 fi
