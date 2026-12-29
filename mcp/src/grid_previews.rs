@@ -565,7 +565,8 @@ fn render_external(
                 TOOL_TIMEOUT,
             )
             .is_some_and(|output| output.status.success() && out.is_file())
-        } else if let Some(ffmpeg) = find_tool("ffmpeg") {
+        } else {
+            let ffmpeg = find_tool("ffmpeg")?;
             let filter = format!(
                 "scale='if(gt(iw,ih),-2,{GRID_SHORT_EDGE})':'if(gt(iw,ih),{GRID_SHORT_EDGE},-2)'"
             );
@@ -578,8 +579,6 @@ fn render_external(
                 TOOL_TIMEOUT,
             )
             .is_some_and(|output| output.status.success() && out.is_file())
-        } else {
-            return None;
         }
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let ffmpeg = find_tool("ffmpeg");
