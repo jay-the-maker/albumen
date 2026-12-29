@@ -36,16 +36,11 @@ actual="$(perl "${installed}/exiftool" -ver)"
 [[ -f "$tarball" ]] || fail "installer did not cache the tarball"
 
 sum="$(file_sha256 "$tarball")"
+# Either pinned archive is a valid install. The installer falls back when the
+# GitHub tag archive fails or serves bytes that miss the pin, and a later
+# probe of that URL does not show which source the installer used.
 if [[ "$sum" != "$GITHUB_SHA256" && "$sum" != "$RELEASE_SHA256" ]]; then
   fail "cached tarball SHA-256 ${sum} matches neither pinned 13.59 archive"
-fi
-
-# The GitHub tag archive is the primary source. When that URL answers, the
-# cached bytes have to be that archive, not an unpinned download.
-github_code="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 30 \
-  "https://github.com/exiftool/exiftool/archive/refs/tags/${VERSION}.tar.gz" || true)"
-if [[ "$github_code" == "200" && "$sum" != "$GITHUB_SHA256" ]]; then
-  fail "GitHub tag archive returned 200, but the cache is not the pinned GitHub tarball"
 fi
 
 # A replaced cache file must not be reused. The installer downloads again
