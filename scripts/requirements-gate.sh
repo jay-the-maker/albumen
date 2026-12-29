@@ -33,6 +33,9 @@ echo "== device roles model"
 cargo build -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" || fail "build albumen-mcp"
 if python3 scripts/device-roles-model.py "$RUNS/wt-cargo/debug/albumen-mcp" "${ALBUMEN_MODEL_SEED:-20261224}"; then pass "device-roles model"; else fail "device-roles model"; fi
 
+echo "== R2/R3/R5: local video transcription stays in data folder and finds spoken phrases"
+if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test transcripts_lan && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter VideoTranscriptionTests); then pass "R2/R3/R5 local video transcription"; else fail "R2/R3/R5 local video transcription"; fi
+
 echo "== R8: archive Mac restarts its library server"
 if bash scripts/check-archive-server.sh; then pass "R8 archive server restart"; else fail "R8 archive server restart"; fi
 
@@ -62,9 +65,6 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 
 echo "== R1: a phone backup is filed by capture day: override, EXIF/QuickTime, device capture time, folder hint"
 if cargo test -p albumen-ingest --locked --target-dir "$RUNS/wt-cargo" --lib archive_receive && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhoneCaptureTimeTests); then pass "capture-date filing"; else fail "capture-date filing"; fi
-
-echo "== R2/R3/R5: local video transcription stays in data folder and finds spoken phrases"
-if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test transcripts_lan && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter VideoTranscriptionTests); then pass "R2/R3/R5 local video transcription"; else fail "R2/R3/R5 local video transcription"; fi
 
 echo "== leftover processes started by this run"
 AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
