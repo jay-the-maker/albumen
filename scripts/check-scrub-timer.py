@@ -34,6 +34,7 @@ def main():
                 "/run/systemd/system": systemd,
                 "/srv/albumen": base / "srv",
                 "/etc/albumen": base / "etc",
+                "/etc/systemd/system": base / "etc-systemd",
             }.items():
                 text = text.replace(old, str(new))
             (base / name).write_text(text)
@@ -116,9 +117,12 @@ def main():
         state.write_text("masked-runtime")
         run("postinst", "configure", "0.1.0")
         expect("masked-runtime", "runtime mask is preserved")
-        state.write_text("disabled")
-        run("postinst", "configure", "0.1.0")
-        expect("enabled", "later configure after runtime mask")
+        link = base / "etc-systemd" / "timers.target.wants" / "albumen-scrub.timer"
+        if not link.is_symlink() or str(link.readlink()) != "/usr/lib/systemd/system/albumen-scrub.timer":
+            raise SystemExit("FAIL: runtime mask did not preserve persistent timer enablement")
+        if (data / ".scrub-timer-resume").exists():
+            raise SystemExit("FAIL: runtime mask left a deferred enable")
+        print("ok: runtime mask records persistent enablement for the next boot")
 
 
 if __name__ == "__main__":

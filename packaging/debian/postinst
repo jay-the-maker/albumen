@@ -54,7 +54,6 @@ if [ "$1" = "configure" ]; then
     # Enable the weekly scrub timer on a fresh install, on the first upgrade
     # that brings the timer, and after a deconfigure that found it enabled.
     # Later upgrades keep the administrator's choice.
-    timer_pending=no
     if [ "$fresh" = yes ] || [ ! -e "$DATA_DIR/.scrub-timer-initialized" ] || [ -e "$DATA_DIR/.scrub-timer-resume" ]; then
       timer_enabled=no
       timer_state=$(systemctl is-enabled albumen-scrub.timer 2>/dev/null || true)
@@ -64,9 +63,14 @@ if [ "$1" = "configure" ]; then
           timer_enabled=masked
           ;;
         masked-runtime)
-          # A runtime mask ends at reboot. Enable the timer on a later configure.
+          # Preserve the runtime mask for this boot, and record persistent
+          # enablement so the timer starts normally after the next reboot.
+          mkdir -p /etc/systemd/system/timers.target.wants
+          timer_link=/etc/systemd/system/timers.target.wants/albumen-scrub.timer
+          if [ ! -e "$timer_link" ] && [ ! -L "$timer_link" ]; then
+            ln -s /usr/lib/systemd/system/albumen-scrub.timer "$timer_link"
+          fi
           timer_enabled=masked
-          timer_pending=yes
           ;;
         *)
           for attempt in 1 2 3; do
@@ -90,11 +94,7 @@ if [ "$1" = "configure" ]; then
       fi
     fi
     touch "$DATA_DIR/.scrub-timer-initialized"
-    if [ "$timer_pending" = yes ]; then
-      touch "$DATA_DIR/.scrub-timer-resume"
-    else
-      rm -f "$DATA_DIR/.scrub-timer-resume"
-    fi
+    rm -f "$DATA_DIR/.scrub-timer-resume"
   fi
 fi
 
