@@ -18,6 +18,7 @@ let package = Package(
             ],
             sources: [
                 "Annotations.swift",
+                "AppVersionText.swift",
                 "BackupStatus.swift",
                 "BrowserState.swift",
                 "CaptureDate.swift",
