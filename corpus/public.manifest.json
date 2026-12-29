@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "source": "heic.fyi and raw.pixls.us",
+  "note": "The two CC0 files used by ingest/tests/public_fixtures.rs. Bytes are not committed. CI fetches them with scripts/fetch-commons-corpus.py --corpus public.",
+  "files": [
+    {
+      "local_name": "exif-gps-date.heic",
+      "url": "https://heic.fyi/samples/exif-gps-date.heic",
+      "size": 191464,
+      "sha1": "dc4383fabf22d098262ad2dec1d0126ad8e16eeb",
+      "sha256": "01fd9fa28d09885d8482d01a5b36d88dc89fde3b7cfeaca50b70f8314d2c63d1"
+    },
+    {
+      "local_name": "IMG_1361.DNG",
+      "url": "https://raw.pixls.us/getfile.php/4264/raw/IMG_1361.DNG",
+      "size": 29195592,
+      "sha1": "c05401ea559cffb1b5c1332f4689cec241830d2b",
+      "sha256": "e91e77a4533ed7cce551d83330676ea5c47dd5e55fb38adda7819366afdbdfc2"
+    }
+  ]
+}

@@ -28,7 +28,7 @@ jobs:
   agent-gates:
     name: agent gates
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -37,6 +37,7 @@ jobs:
           python3 scripts/check-agent-gates.py --self-test
           python3 scripts/check-agent-gates.py
           bash scripts/test-install-exiftool.sh
+          python3 scripts/test-fetch-fixtures.py
 
   ingest:
     name: ingest round-trip (${{ matrix.label }})
@@ -124,6 +125,30 @@ jobs:
         shell: bash
         run: bash scripts/ensure-ffmpeg.sh
 
+      - name: Public fixture directory
+        shell: bash
+        run: echo "ALBUMEN_PUBLIC_FIXTURES=$RUNNER_TEMP/public-fixtures" >> "$GITHUB_ENV"
+
+      - name: Restore the public fixtures
+        id: public-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/public-fixtures
+          key: public-fixtures-v1-${{ hashFiles('corpus/public.manifest.json') }}
+
+      - name: Download the public fixtures (cache miss)
+        if: steps.public-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public fetch "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Verify the public fixtures
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public verify "$ALBUMEN_PUBLIC_FIXTURES"
+
       - name: Round-trip originals through the local filesystem and MinIO
         shell: bash
         env:
@@ -167,6 +192,27 @@ jobs:
 
       - name: ffmpeg for the synthetic Live Photo
         run: bash scripts/ensure-ffmpeg.sh
+
+      - name: Public fixture directory
+        run: echo "ALBUMEN_PUBLIC_FIXTURES=$RUNNER_TEMP/public-fixtures" >> "$GITHUB_ENV"
+
+      - name: Restore the public fixtures
+        id: public-cache-windows
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/public-fixtures
+          key: public-fixtures-v1-${{ hashFiles('corpus/public.manifest.json') }}
+
+      - name: Download the public fixtures (cache miss)
+        if: steps.public-cache-windows.outputs.cache-hit != 'true'
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public fetch "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Verify the public fixtures
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public verify "$ALBUMEN_PUBLIC_FIXTURES"
 
       - name: Test the workspace
         env:

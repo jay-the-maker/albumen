@@ -24,7 +24,7 @@ The license is read from each file's own row in the raw.pixls.us repository list
 
 The `RAW corpus round-trip` job follows the same steps as the Commons and media jobs:
 1. Restores `actions/cache`, keyed by `hashFiles('corpus/raw.manifest.json')` with no restore-keys.
-2. On a cache miss, runs `--corpus raw fetch`.
+2. On a cache miss, runs `--corpus raw fetch`. The fetcher tries the `fixtures-v1` GitHub release first, then raw.pixls.us, and checks size, SHA-1, and SHA-256 either way.
 3. Always runs `verify`: any size, SHA-1 or SHA-256 mismatch, or any missing or extra file, fails hard and is never re-run.
 4. Runs `cargo test -p albumen-ingest --test commons_corpus raw_corpus_round_trip` with `ALBUMEN_RAW_CORPUS_REQUIRED=1`.
 
