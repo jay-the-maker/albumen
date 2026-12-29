@@ -4552,6 +4552,7 @@ struct DevicesRolesSheet: View {
                             set: { PhoneBackupRunner.shared.setAutomatic($0) }
                         ))
                         .accessibilityIdentifier("automatic-backup")
+                        RemoteSyncSettingsSection(model: model)
                         #endif
                     }
                 }

@@ -1295,22 +1295,50 @@ final class LibraryModel: ObservableObject {
             openDay = nil
             viewer = nil
         }
+        var activePaired = paired
+        var triedFailover = false
         var lastSeen = remoteSeen
         while generation == remoteGeneration && !Task.isCancelled {
-            let info = await Self.fetchLibrary(paired)
+            let info = await Self.fetchLibrary(activePaired)
             guard generation == remoteGeneration else { return }
             switch info {
             case .unauthorized:
                 noteNeedsPairing()
                 return
             case .unreachable:
+                if !triedFailover, !activePaired.hostID.isEmpty {
+                    triedFailover = true
+                    switch await resolveReachableEndpoint(allowCellular: true, allowConstrained: true) {
+                    case let .resolved(hit):
+                        guard generation == remoteGeneration else { return }
+                        rememberEndpoints(hit.endpoints, hostID: activePaired.hostID, workingURL: hit.baseURL)
+                        if hit.baseURL != activePaired.baseURL {
+                            activePaired.baseURL = hit.baseURL
+                            applyRetargetInPlace(hit.baseURL)
+                            lastSeen = -1
+                        }
+                        continue
+                    case .unauthorized:
+                        guard generation == remoteGeneration else { return }
+                        noteNeedsPairing()
+                        return
+                    case .unreachable:
+                        break
+                    }
+                }
                 noteUnreachable()
                 return
             case let .ready(library):
+                triedFailover = false
                 rememberHost(library.hostID)
+                rememberEndpoints(
+                    library.endpoints,
+                    hostID: library.hostID.isEmpty ? activePaired.hostID : library.hostID,
+                    workingURL: activePaired.baseURL
+                )
                 let scanning = library.scanning
                 if !scanning || library.seen != lastSeen || macBase.photos.isEmpty {
-                    switch await Self.fetchCatalog(paired) {
+                    switch await Self.fetchCatalog(activePaired) {
                     case .unauthorized:
                         noteNeedsPairing()
                         return
@@ -1366,10 +1394,10 @@ final class LibraryModel: ObservableObject {
                     await flushQueuedEdits()
                     guard generation == remoteGeneration else { return }
                     await reloadMarks()
-                    await loadRemotePlaces(paired)
-                    await loadRemotePeople(paired)
+                    await loadRemotePlaces(activePaired)
+                    await loadRemotePeople(activePaired)
                     await reloadOrganize()
-                    await archiveLibrary(paired)
+                    await archiveLibrary(activePaired)
                     applyReach(reach.reached())
                     refreshPreviewCacheSize()
                     onMacOnline?()
@@ -1506,6 +1534,92 @@ final class LibraryModel: ObservableObject {
         }
     }
 
+    private var bonjourEndpoints: [String] = []
+
+    func rememberBonjourEndpoint(_ baseURL: String) {
+        guard let clean = EndpointBook.normalize(baseURL) else { return }
+        bonjourEndpoints.removeAll { $0 == clean }
+        bonjourEndpoints.insert(clean, at: 0)
+        if bonjourEndpoints.count > 8 {
+            bonjourEndpoints = Array(bonjourEndpoints.prefix(8))
+        }
+        if let hostID = pairedMac?.hostID, !hostID.isEmpty {
+            rememberEndpoints([clean], hostID: hostID, workingURL: nil)
+        }
+    }
+
+    func rememberEndpoints(_ endpoints: [String], hostID: String, workingURL: String?) {
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        var book = EndpointBookStore.load(directory: root)
+        let before = book
+        book.merge(discovered: endpoints, hostID: hostID, workingURL: workingURL)
+        if book != before {
+            try? EndpointBookStore.save(book, directory: root)
+        }
+    }
+
+    func currentEndpointBook() -> EndpointBook {
+        guard let root = try? AlbumenDataFolder.root() else { return EndpointBook() }
+        return EndpointBookStore.load(directory: root)
+    }
+
+    func addManualEndpoint(_ raw: String) async -> (added: String?, error: String?) {
+        guard let root = try? AlbumenDataFolder.root() else {
+            return (nil, "Could not open Albumen's data folder.")
+        }
+        var book = EndpointBookStore.load(directory: root)
+        let defaultPort = pairedMac.flatMap { EndpointBook.port(of: $0.baseURL) }
+        guard let clean = book.addManual(raw, defaultPort: defaultPort) else {
+            return (nil, "Enter a valid address, such as 100.64.1.2:47821 or host.ts.net.")
+        }
+        if let hostID = pairedMac?.hostID, !hostID.isEmpty, book.hostID.isEmpty {
+            book.hostID = hostID
+        }
+        try? EndpointBookStore.save(book, directory: root)
+        wakeReach()
+        return (clean, nil)
+    }
+
+    func removeManualEndpoint(_ url: String) {
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        var book = EndpointBookStore.load(directory: root)
+        book.removeManual(url)
+        try? EndpointBookStore.save(book, directory: root)
+    }
+
+    func resolveReachableEndpoint(allowCellular: Bool, allowConstrained: Bool) async -> EndpointResolutionOutcome {
+        guard let current = pairedMac, !current.hostID.isEmpty else { return .unreachable }
+        let book = currentEndpointBook()
+        let candidates = book.orderedCandidates(bonjour: bonjourEndpoints, currentBase: current.baseURL)
+        guard !candidates.isEmpty else { return .unreachable }
+        let token = current.token
+        let hostID = current.hostID
+        return await EndpointResolver.resolve(
+            candidates: candidates,
+            savedHostID: hostID
+        ) { candidate in
+            await EndpointResolver.httpProbe(
+                baseURL: candidate,
+                token: token,
+                savedHostID: hostID,
+                allowCellular: allowCellular,
+                allowConstrained: allowConstrained
+            )
+        }
+    }
+
+    private func applyRetargetInPlace(_ baseURL: String) {
+        guard var current = pairedMac, current.baseURL != baseURL, !baseURL.isEmpty else { return }
+        current.baseURL = baseURL
+        pairedMac = current
+        remoteSeen = -1
+        thumbs.useRemote(base: baseURL, token: current.token, resetMemory: false)
+        if let root = try? AlbumenDataFolder.root() {
+            try? PairingStore.save(current, directory: root)
+        }
+        startPreviewSync()
+    }
+
     func retarget(baseURL: String) {
         guard var current = pairedMac, current.baseURL != baseURL, !baseURL.isEmpty else { return }
         current.baseURL = baseURL
@@ -1543,6 +1657,8 @@ final class LibraryModel: ObservableObject {
                 return (nil, PairingFailureNote.message(statusCode: nil, networkDescription: nil))
             }
             if statusCode == 200, let paired = RemoteLibraryRequest.pairedMac(json: data, baseURL: base) {
+                let endpoints = RemoteLibraryRequest.pairedEndpoints(json: data)
+                rememberEndpoints(endpoints, hostID: paired.hostID, workingURL: base)
                 return (paired, "")
             }
             return (nil, PairingFailureNote.message(statusCode: statusCode, networkDescription: nil))

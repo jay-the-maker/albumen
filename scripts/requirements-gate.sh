@@ -63,6 +63,9 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 echo "== R1: a phone backup is filed by capture day: override, EXIF/QuickTime, device capture time, folder hint"
 if cargo test -p albumen-ingest --locked --target-dir "$RUNS/wt-cargo" --lib archive_receive && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhoneCaptureTimeTests); then pass "capture-date filing"; else fail "capture-date filing"; fi
 
+echo "== R1/R3/R9: remote sync endpoint book, identity pinning, cellular policy, and non-LAN auth"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter RemoteSyncTests) && cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib lan::tests::authenticated_non_lan_peer_accepted_and_unauthenticated_rejected; then pass "remote sync policy and auth"; else fail "remote sync policy and auth"; fi
+
 echo "== leftover processes started by this run"
 AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
 LEAKED="$(comm -13 <(printf '%s\n' "$BASELINE_PROCS") <(printf '%s\n' "$AFTER_PROCS") | sed '/^$/d')"
