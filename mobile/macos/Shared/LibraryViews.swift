@@ -151,6 +151,14 @@ struct LibraryScreen: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             if sizeClass == .compact {
                 compactBody
@@ -2122,13 +2130,55 @@ struct PhoneStatusLine: View {
             guard let index = board.index, !index.complete else { return nil }
             return index.percent
         }()
-        if let text = PhoneStatusText.line(
+        let text = PhoneStatusText.line(
             connection: model.connectionPill,
             access: board.access,
             indexPercent: percent,
             counts: board.counts,
             photoCount: model.photos.count
-        ) {
+        )
+        #if os(iOS)
+        let notice: BackupNotice? = model.pairedDevice != nil
+            ? BackupNotice.library(record: board.phoneBackup, counts: board.counts)
+            : nil
+        let isBackupCountsSummary = model.connectionPill.isEmpty
+            && board.access == .allowed
+            && percent == nil
+            && board.counts.phoneTotal > 0
+        if text != nil || notice != nil {
+            VStack(spacing: 4) {
+                if let text, !(notice != nil && isBackupCountsSummary) {
+                    Button {
+                        if !model.connectionPill.isEmpty {
+                            model.showConnectionDetail = true
+                            model.refreshPreviewCacheSize()
+                        }
+                    } label: {
+                        Text(text)
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    if let percent {
+                        ProgressView(value: Double(percent), total: 100)
+                            .tint(AlbumenTheme.mute)
+                    }
+                }
+                if let notice {
+                    BackupNoticeButton(
+                        model: model,
+                        notice: notice,
+                        identifier: "library-backup-notice"
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+        #else
+        if let text {
             VStack(spacing: 4) {
                 Button {
                     if !model.connectionPill.isEmpty {
@@ -2151,6 +2201,7 @@ struct PhoneStatusLine: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
         }
+        #endif
     }
 }
 
@@ -2167,6 +2218,111 @@ struct FingerprintStatusLine: View {
         }
     }
 }
+
+#if os(iOS)
+/// One compact, full-width backup notice that opens the Upload Queue screen.
+struct BackupQueueRequest: Identifiable {
+    let id = UUID()
+    let detail: String?
+}
+
+struct BackupQueueOpener {
+    let open: (String?) -> Void
+}
+
+private struct BackupQueueOpenerKey: EnvironmentKey {
+    static let defaultValue: BackupQueueOpener? = nil
+}
+
+extension EnvironmentValues {
+    var openBackupQueue: BackupQueueOpener? {
+        get { self[BackupQueueOpenerKey.self] }
+        set { self[BackupQueueOpenerKey.self] = newValue }
+    }
+}
+
+/// The screen owns the sheet, so finishing a backup can hide its notice
+/// without closing the Upload Queue the person is reading.
+struct BackupQueueHost: ViewModifier {
+    let model: LibraryModel
+    @State private var request: BackupQueueRequest?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openBackupQueue, BackupQueueOpener { detail in
+                request = BackupQueueRequest(detail: detail)
+            })
+            .sheet(item: $request) { request in
+                UploadQueueScreen(model: model, selectedPhotoDetail: request.detail)
+            }
+    }
+}
+
+extension View {
+    func backupQueueHost(model: LibraryModel) -> some View {
+        modifier(BackupQueueHost(model: model))
+    }
+}
+
+struct BackupNoticeButton: View {
+    @Environment(\.openBackupQueue) private var openBackupQueue
+    @ObservedObject var model: LibraryModel
+    let notice: BackupNotice
+    let identifier: String
+    var centered: Bool = false
+    var tint: Color? = nil
+    var autoOpenFromEnvironment: Bool = false
+    var selectedPhotoDetail: String? = nil
+
+    private static let warningColor = Color(red: 0.95, green: 0.72, blue: 0.32)
+
+    private var foreground: Color {
+        if notice.isWarning { return Self.warningColor }
+        return tint ?? AlbumenTheme.mute
+    }
+
+    var body: some View {
+        Button {
+            openQueue()
+        } label: {
+            HStack(spacing: 6) {
+                if centered { Spacer(minLength: 0) }
+                Image(systemName: notice.symbol)
+                    .font(.caption.weight(.medium))
+                    .accessibilityHidden(true)
+                Text(notice.text)
+                    .font(.caption)
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !centered { Spacer(minLength: 8) }
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.8)
+                    .accessibilityHidden(true)
+                if centered { Spacer(minLength: 0) }
+            }
+            .foregroundStyle(foreground)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: centered ? .center : .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityHint("Opens the upload queue")
+        .onAppear {
+            guard autoOpenFromEnvironment else { return }
+            // Verification only: open the queue when a launch asks for it.
+            if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
+                openQueue()
+            }
+        }
+    }
+
+    private func openQueue() {
+        openBackupQueue?.open(selectedPhotoDetail)
+    }
+
+}
+#endif
 
 /// One badge per item. Colour is never the only signal: each status has its own symbol and its own words for VoiceOver.
 struct BackupBadge: View {
@@ -2201,6 +2357,13 @@ struct BackupSummaryBar: View {
 
     private let order: [BackupStatus] = [.onlyOnPhone, .backedUp, .onMacOnly, .checking, .iCloudOnly]
 
+    #if os(iOS)
+    private var libraryNotice: BackupNotice? {
+        guard model.pairedDevice != nil else { return nil }
+        return BackupNotice.library(record: board.phoneBackup, counts: board.counts)
+    }
+    #endif
+
     var body: some View {
         switch board.access {
         case .askable:
@@ -2210,12 +2373,24 @@ struct BackupSummaryBar: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
         case .denied:
-            Text("Allow Photos access in Settings to see which photos on this iPhone are backed up.")
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Allow Photos access in Settings to see which photos on this iPhone are backed up.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                #if os(iOS)
+                if let notice = libraryNotice {
+                    BackupNoticeButton(
+                        model: model,
+                        notice: notice,
+                        identifier: "library-backup-summary"
+                    )
+                }
+                #endif
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
         case .allowed where board.counts.phoneTotal > 0:
             VStack(alignment: .leading, spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -2232,10 +2407,25 @@ struct BackupSummaryBar: View {
                         }
                     }
                 }
+                #if os(iOS)
+                if model.backupFilter == nil, let notice = libraryNotice {
+                    BackupNoticeButton(
+                        model: model,
+                        notice: notice,
+                        identifier: "library-backup-summary"
+                    )
+                } else {
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                #else
                 Text(line)
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
+                #endif
                 if let line = board.index?.phoneLine {
                     Text(line)
                         .font(.caption.weight(.medium))
@@ -2253,7 +2443,19 @@ struct BackupSummaryBar: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
         default:
+            #if os(iOS)
+            if let notice = libraryNotice {
+                BackupNoticeButton(
+                    model: model,
+                    notice: notice,
+                    identifier: "library-backup-summary"
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+            #else
             EmptyView()
+            #endif
         }
     }
 
@@ -2269,21 +2471,57 @@ struct BackupSummaryBar: View {
 struct BackupCaption: View {
     @ObservedObject var board: BackupBoard
     let photo: LibraryPhoto
+    var model: LibraryModel? = nil
 
     var body: some View {
         if let status = board.badge(for: photo) {
-            let words = PhoneBackupLabel.caption(
-                status: status,
-                item: photo.assetLocalID == nil ? nil : board.phoneBackup.items[photo.id],
-                automatic: board.phoneBackup.automatic,
-                problem: board.phoneBackup.problem
-            )
-            Label("\(words.title). \(words.detail)", systemImage: status.symbol)
-                .font(.caption)
-                .foregroundStyle(BackupBadge.tint(status))
-                .multilineTextAlignment(.center)
+            let item = photo.assetLocalID == nil ? nil : board.phoneBackup.items[photo.id]
+            #if os(iOS)
+            if let model {
+                let notice = BackupNotice.viewer(
+                    status: status,
+                    item: item,
+                    record: board.phoneBackup
+                )
+                let tint = (status == .onlyOnPhone && item == .backedUp)
+                    ? BackupBadge.tint(.backedUp)
+                    : BackupBadge.tint(status)
+                let words = PhoneBackupLabel.caption(
+                    status: status,
+                    item: item,
+                    automatic: board.phoneBackup.automatic,
+                    problem: board.phoneBackup.problem
+                )
+                BackupNoticeButton(
+                    model: model,
+                    notice: notice,
+                    identifier: "viewer-backup-notice",
+                    centered: true,
+                    tint: tint,
+                    selectedPhotoDetail: "\(words.title). \(words.detail)"
+                )
                 .padding(.horizontal, 16)
+            } else {
+                captionLabel(status: status, item: item)
+            }
+            #else
+            captionLabel(status: status, item: item)
+            #endif
         }
+    }
+
+    private func captionLabel(status: BackupStatus, item: PhoneBackupItemState?) -> some View {
+        let words = PhoneBackupLabel.caption(
+            status: status,
+            item: item,
+            automatic: board.phoneBackup.automatic,
+            problem: board.phoneBackup.problem
+        )
+        return Label("\(words.title). \(words.detail)", systemImage: status.symbol)
+            .font(.caption)
+            .foregroundStyle(BackupBadge.tint(status))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16)
     }
 }
 
@@ -2396,6 +2634,14 @@ struct PhotoViewer: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             #if os(iOS)
             if immersiveMovie {
@@ -2472,7 +2718,7 @@ struct PhotoViewer: View {
             Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
                 .font(.callout)
                 .foregroundStyle(AlbumenTheme.ink)
-            BackupCaption(board: model.backup, photo: current)
+            BackupCaption(board: model.backup, photo: current, model: model)
             if edited != nil {
                 Text(showOriginal
                     ? "Untouched original. The file was not changed."
@@ -4513,7 +4759,6 @@ enum MacFolderPanel {
 struct PhoneBackupSummary: View {
     @ObservedObject var board: BackupBoard
     var model: LibraryModel? = nil
-    @State private var showQueue = false
 
     var body: some View {
         let record = board.phoneBackup
@@ -4522,44 +4767,33 @@ struct PhoneBackupSummary: View {
         let sending = states.filter { $0 == .backingUp }.count
         let failed = states.filter { if case .failed = $0 { return true } else { return false } }.count
         VStack(alignment: .leading, spacing: 4) {
+            #if os(iOS)
+            if let model {
+                BackupNoticeButton(
+                    model: model,
+                    notice: BackupNotice.make(record: record),
+                    identifier: "backup-progress",
+                    autoOpenFromEnvironment: true
+                )
+            } else {
+                if let problem = record.problem, !problem.isEmpty {
+                    let notice = BackupNotice.make(record: record)
+                    Label(notice.text, systemImage: notice.symbol)
+                        .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
+                        .accessibilityIdentifier("backup-problem")
+                }
+                if queued + sending + failed > 0 {
+                    Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .accessibilityIdentifier("backup-progress")
+                }
+            }
+            #else
             if let problem = record.problem, !problem.isEmpty {
                 Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
                     .accessibilityIdentifier("backup-problem")
             }
-            #if os(iOS)
-            if let model {
-                Button {
-                    showQueue = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(UploadQueue.summaryRowText(record: record))
-                            .foregroundStyle(AlbumenTheme.mute)
-                        Spacer(minLength: 8)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AlbumenTheme.mute)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("backup-progress")
-                .accessibilityHint("Opens the upload queue")
-                .sheet(isPresented: $showQueue) {
-                    UploadQueueScreen(model: model)
-                }
-                .onAppear {
-                    // Verification only: open the queue when a launch asks for it.
-                    if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
-                        showQueue = true
-                    }
-                }
-            } else if queued + sending + failed > 0 {
-                Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
-                    .foregroundStyle(AlbumenTheme.mute)
-                    .accessibilityIdentifier("backup-progress")
-            }
-            #else
             if queued + sending + failed > 0 {
                 Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
                     .foregroundStyle(AlbumenTheme.mute)
@@ -4634,6 +4868,14 @@ struct DevicesRolesSheet: View {
     @State private var directoryError: String?
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             if showsChrome {
                 NavigationStack {
@@ -5902,10 +6144,12 @@ struct UploadQueueScreen: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var board: BackupBoard
     @Environment(\.dismiss) private var dismiss
+    let selectedPhotoDetail: String?
 
-    init(model: LibraryModel) {
+    init(model: LibraryModel, selectedPhotoDetail: String? = nil) {
         self.model = model
         self.board = model.backup
+        self.selectedPhotoDetail = selectedPhotoDetail
     }
 
     private var snapshot: UploadQueueSnapshot {
@@ -5970,6 +6214,13 @@ struct UploadQueueScreen: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AlbumenTheme.ink)
                 .accessibilityIdentifier("upload-queue-counts")
+            if let selectedPhotoDetail, !selectedPhotoDetail.isEmpty {
+                Text(selectedPhotoDetail)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("upload-queue-photo-detail")
+            }
             if let problem = queue.problem {
                 Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
                     .font(.caption)
