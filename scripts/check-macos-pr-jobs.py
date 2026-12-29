@@ -119,11 +119,15 @@ def macos_skipped_on_pull_request(job: dict) -> bool:
         return "pull_request" in text and "macos" in text
     if isinstance(exclude, list):
         for item in exclude:
-            if isinstance(item, dict) and any(
-                isinstance(value, str) and value.startswith("macos")
-                for value in item.values()
-            ):
-                return True
+            if not isinstance(item, dict):
+                continue
+            for value in item.values():
+                if not isinstance(value, str):
+                    continue
+                if value.startswith("macos"):
+                    return True
+                if "pull_request" in value and "macos" in value:
+                    return True
     return False
 
 
