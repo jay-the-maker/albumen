@@ -1,0 +1,19 @@
+#!/bin/sh
+# Stop the library server before the package files leave. Photo folders stay as they are.
+set -e
+
+if [ "$1" = "remove" ]; then
+  # Remember the removal so a later reinstall enables and starts the service again.
+  if [ -d /var/lib/albumen ]; then
+    touch /var/lib/albumen/.removed || true
+  fi
+fi
+
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+  if [ -d /run/systemd/system ]; then
+    systemctl stop albumen.service >/dev/null 2>&1 || true
+    systemctl disable albumen.service >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

@@ -1,0 +1,36 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Start the Albumen library server for the systemd service albumen.service.
+# ALBUMEN_LIBRARY comes from /etc/albumen/albumen.env. The photo folder is
+# only read; catalogs, thumbnails, and pairing records go to ALBUMEN_HOME.
+#
+# --serve-lan serves the saved catalog and does not walk the library itself,
+# so this wrapper keeps the catalog current: it walks the library once at
+# start and again every ALBUMEN_SCAN_INTERVAL seconds (default 900).
+set -eu
+
+library=${ALBUMEN_LIBRARY:-/srv/albumen/library}
+interval=${ALBUMEN_SCAN_INTERVAL:-900}
+
+if [ ! -d "$library" ]; then
+  echo "albumen: the library folder $library does not exist or is not mounted." >&2
+  echo "albumen: set ALBUMEN_LIBRARY in /etc/albumen/albumen.env, then run: systemctl restart albumen" >&2
+  exit 1
+fi
+
+case "$interval" in
+  ''|*[!0-9]*) interval=900 ;;
+esac
+[ "$interval" -ge 60 ] || interval=60
+
+# The walk runs in the background so phones can connect while a large
+# library is still being walked. systemd stops it together with the server.
+(
+  while :; do
+    /usr/bin/albumen-mcp --library "$library" --scan-stream >/dev/null 2>&1 ||
+      echo "albumen: walking $library did not finish; trying again in $interval seconds" >&2
+    sleep "$interval"
+  done
+) &
+
+exec /usr/bin/albumen-mcp --library "$library" --serve-lan --stay-open
