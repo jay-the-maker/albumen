@@ -38,6 +38,7 @@
 		B200000000000000000000D7 /* PhoneCaptureTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000D7 /* PhoneCaptureTime.swift */; };
 		B200000000000000000000E1 /* UploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E1 /* UploadQueue.swift */; };
 		B200000000000000000000E2 /* AppVersionText.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E2 /* AppVersionText.swift */; };
+		B200000000000000000000EA /* VideoTranscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000EA /* VideoTranscription.swift */; };
 		B20000000000000000000008 /* AlbumenMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000009 /* AlbumenMacApp.swift */; };
 		B200000000000000000000E4 /* RemoteSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E4 /* RemoteSync.swift */; };
 		B200000000000000000000E3 /* RemoteSyncViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E3 /* RemoteSyncViews.swift */; };
@@ -73,6 +74,7 @@
 		B300000000000000000000D7 /* PhoneCaptureTime.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000D7 /* PhoneCaptureTime.swift */; };
 		B300000000000000000000E1 /* UploadQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E1 /* UploadQueue.swift */; };
 		B300000000000000000000E2 /* AppVersionText.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E2 /* AppVersionText.swift */; };
+		B300000000000000000000EA /* VideoTranscription.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000EA /* VideoTranscription.swift */; };
 		B3000000000000000000009B /* PhoneLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000009B /* PhoneLibrary.swift */; };
 		B300000000000000000000E4 /* RemoteSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E4 /* RemoteSync.swift */; };
 		B300000000000000000000E3 /* RemoteSyncViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E3 /* RemoteSyncViews.swift */; };
@@ -116,6 +118,7 @@
 		F100000000000000000000D7 /* PhoneCaptureTime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneCaptureTime.swift; sourceTree = "<group>"; };
 		F100000000000000000000E1 /* UploadQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UploadQueue.swift; sourceTree = "<group>"; };
 		F100000000000000000000E2 /* AppVersionText.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppVersionText.swift; sourceTree = "<group>"; };
+		F100000000000000000000EA /* VideoTranscription.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoTranscription.swift; sourceTree = "<group>"; };
 		F1000000000000000000009B /* PhoneLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneLibrary.swift; sourceTree = "<group>"; };
 		F100000000000000000000E4 /* RemoteSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSync.swift; sourceTree = "<group>"; };
 		F100000000000000000000E3 /* RemoteSyncViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSyncViews.swift; sourceTree = "<group>"; };
@@ -183,6 +186,7 @@
 				F100000000000000000000D7 /* PhoneCaptureTime.swift */,
 				F100000000000000000000E1 /* UploadQueue.swift */,
 				F100000000000000000000E2 /* AppVersionText.swift */,
+				F100000000000000000000EA /* VideoTranscription.swift */,
 				F10000000000000000000003 /* DataFolder.swift */,
 				F100000000000000000000E4 /* RemoteSync.swift */,
 				F100000000000000000000E3 /* RemoteSyncViews.swift */,
@@ -369,6 +373,7 @@
 				B200000000000000000000D7 /* PhoneCaptureTime.swift in Sources */,
 				B200000000000000000000E1 /* UploadQueue.swift in Sources */,
 				B200000000000000000000E2 /* AppVersionText.swift in Sources */,
+				B200000000000000000000EA /* VideoTranscription.swift in Sources */,
 				B20000000000000000000003 /* DataFolder.swift in Sources */,
 				B200000000000000000000E4 /* RemoteSync.swift in Sources */,
 				B200000000000000000000E3 /* RemoteSyncViews.swift in Sources */,
@@ -410,6 +415,7 @@
 				B300000000000000000000D7 /* PhoneCaptureTime.swift in Sources */,
 				B300000000000000000000E1 /* UploadQueue.swift in Sources */,
 				B300000000000000000000E2 /* AppVersionText.swift in Sources */,
+				B300000000000000000000EA /* VideoTranscription.swift in Sources */,
 				B30000000000000000000003 /* DataFolder.swift in Sources */,
 				B300000000000000000000E4 /* RemoteSync.swift in Sources */,
 				B300000000000000000000E3 /* RemoteSyncViews.swift in Sources */,

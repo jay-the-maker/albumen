@@ -816,6 +816,7 @@ fn dispatch(
         | "/v1/media"
         | "/v1/sidecars"
         | "/v1/annotations"
+        | "/v1/transcripts"
         | "/v1/places"
         | "/v1/places/clusters"
         | "/v1/places/photos"
@@ -883,6 +884,7 @@ fn dispatch_library(
         ("/v1/sidecars", "GET") => sidecars(query, state),
         ("/v1/annotations", "GET") => annotations_get(state),
         ("/v1/annotations", "POST") => annotations_post(body, state),
+        ("/v1/transcripts", "GET") => transcripts_get(query, state),
         ("/v1/events", "GET") => events_get(query, state),
         ("/v1/events", "POST") => events_post(body, state),
         ("/v1/albums", "GET") => albums_get(state),
@@ -1438,6 +1440,20 @@ fn sidecars(query: &str, state: &State) -> Out {
     match crate::sidecars::describe(&state.library, &relative) {
         Ok(value) => json_out(200, value),
         Err(status) => fail(status, "that path is not in the library"),
+    }
+}
+
+fn transcripts_get(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that request is not valid");
+    };
+    let q = query_param(&pairs, "q");
+    match crate::transcripts::list(&state.home, &state.library, q.as_deref()) {
+        Ok(value) => json_out(200, value),
+        Err(crate::transcripts::TranscriptError::InsideLibrary) => {
+            fail(500, "transcripts folder cannot live inside the library")
+        }
+        Err(_) => fail(500, "transcripts could not be read"),
     }
 }
 
