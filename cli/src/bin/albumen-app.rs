@@ -122,12 +122,17 @@ fn running_server(home: Option<&Path>, own_exe: &Path) -> Option<u16> {
     }
     // List this install's listeners again: probing the launch ports can take
     // a few seconds, and a server of this install may start listening meanwhile.
-    if let Some(port) = status_server(home, &albumen_listener_ports(own_exe)) {
+    // Keep the ports from the first listing too, in case a listing fails.
+    let mut own_ports = own_ports;
+    for port in albumen_listener_ports(own_exe) {
+        if !own_ports.contains(&port) {
+            own_ports.push(port);
+        }
+    }
+    if let Some(port) = status_server(home, &own_ports) {
         return Some(port);
     }
-    albumen_listener_ports(own_exe)
-        .into_iter()
-        .find(|&port| serves_albumen(port))
+    own_ports.into_iter().find(|&port| serves_albumen(port))
 }
 
 /// The port in the server status file, when that file names a process that is
