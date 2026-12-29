@@ -9,78 +9,79 @@ those jobs start when the matching paths change.
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 MAX_MACOS_PR_JOBS = 3
+JOB_HEADER = re.compile(r"(?m)^  ([A-Za-z0-9_-]+):\n")
+RUNS_ON = re.compile(r"(?m)^    runs-on:\s*(.+)$")
+JOB_IF = re.compile(r"(?m)^    if:\s*(.+)$")
+MATRIX_OS_LIST = re.compile(r"(?m)^        (?:os|runner):\s*\[([^\]]+)\]")
+MATRIX_INCLUDE_RUNNER = re.compile(r"(?m)^          - (?:os|runner):\s*(\S+)\s*$")
+MATRIX_EXCLUDE_VALUE = re.compile(r"(?m)^          - (?:os|runner):\s*(.+)$")
 
 
-def load_workflow(path: Path) -> dict:
-    try:
-        import yaml
-    except ImportError as exc:
-        raise SystemExit(
-            "PyYAML is required to parse the workflows. "
-            "Fix: python3 -m pip install pyyaml"
-        ) from exc
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise SystemExit(f"{path}: workflow is not a mapping")
-    return data
+def on_block(text: str) -> str:
+    lines = text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if line.startswith("on:"):
+            start = index
+            break
+    if start is None:
+        return ""
+    block = [lines[start]]
+    for line in lines[start + 1 :]:
+        if line and not line[0].isspace():
+            break
+        block.append(line)
+    return "\n".join(block)
 
 
-def workflow_on(data: dict):
-    # PyYAML 1.1 loads the key `on` as boolean True.
-    if "on" in data:
-        return data["on"]
-    return data.get(True)
-
-
-def triggers_pull_request(on) -> bool:
-    if on == "pull_request":
+def triggers_pull_request(text: str) -> bool:
+    block = on_block(text)
+    if re.search(r"(?m)^on:\s*pull_request\s*$", block):
         return True
-    if isinstance(on, list):
-        return "pull_request" in on
-    if isinstance(on, dict):
-        return "pull_request" in on
-    return False
+    if re.search(r"(?m)^on:\s*\[.*\bpull_request\b", block):
+        return True
+    return bool(re.search(r"(?m)^  pull_request\s*:", block))
 
 
-def as_list(value) -> list:
-    if value is None:
+def job_chunks(text: str) -> list[tuple[str, str]]:
+    if text.startswith("jobs:\n"):
+        body = text[len("jobs:\n") :]
+    elif "\njobs:\n" in text:
+        body = text.split("\njobs:\n", 1)[1]
+    else:
         return []
-    if isinstance(value, list):
-        return value
-    return [value]
+    parts = JOB_HEADER.split(body)
+    return list(zip(parts[1::2], parts[2::2]))
 
 
-def matrix_runners(job: dict) -> list[str]:
-    runs_on = job.get("runs-on")
-    strategy = job.get("strategy") or {}
-    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+def unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+        return value[1:-1]
+    return value
+
+
+def matrix_runners(chunk: str) -> list[str]:
     runners: list[str] = []
-
-    if isinstance(matrix, dict):
-        for key in ("os", "runner"):
-            for item in as_list(matrix.get(key)):
-                if isinstance(item, str):
-                    runners.append(item)
-        for item in as_list(matrix.get("include")):
-            if not isinstance(item, dict):
-                continue
-            for key in ("os", "runner"):
-                value = item.get(key)
-                if isinstance(value, str):
-                    runners.append(value)
-
-    if isinstance(runs_on, str) and "matrix." not in runs_on:
-        runners.append(runs_on)
-    elif isinstance(runs_on, list):
-        runners.extend(str(item) for item in runs_on)
-
-    # Keep order, drop duplicates.
+    runs = RUNS_ON.search(chunk)
+    if runs:
+        runs_on = unquote(runs.group(1))
+        if "matrix." not in runs_on:
+            runners.append(runs_on)
+    for match in MATRIX_OS_LIST.finditer(chunk):
+        for item in match.group(1).split(","):
+            runner = unquote(item)
+            if runner:
+                runners.append(runner)
+    for match in MATRIX_INCLUDE_RUNNER.finditer(chunk):
+        runners.append(unquote(match.group(1)))
     seen: set[str] = set()
     unique: list[str] = []
     for runner in runners:
@@ -94,70 +95,66 @@ def is_macos(runner: str) -> bool:
     return runner.startswith("macos")
 
 
-def macos_skipped_on_pull_request(job: dict) -> bool:
-    condition = job.get("if")
-    if isinstance(condition, str):
-        text = " ".join(condition.split())
+def macos_skipped_on_pull_request(chunk: str) -> bool:
+    condition = JOB_IF.search(chunk)
+    if condition:
+        text = " ".join(unquote(condition.group(1)).split())
         push_only = (
             "github.event_name == 'push'" in text
             or 'github.event_name == "push"' in text
             or "github.event_name != 'pull_request'" in text
             or 'github.event_name != "pull_request"' in text
         )
-        if push_only and ("macos" in text or "matrix." in text):
+        if push_only:
             return True
-        if push_only and "matrix" not in text and "macos" not in text:
-            return True
-
-    strategy = job.get("strategy") or {}
-    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
-    if not isinstance(matrix, dict):
+    if "exclude:" not in chunk:
         return False
-    exclude = matrix.get("exclude")
-    if isinstance(exclude, str):
-        text = " ".join(exclude.split())
-        return "pull_request" in text and "macos" in text
-    if isinstance(exclude, list):
-        for item in exclude:
-            if not isinstance(item, dict):
-                continue
-            for value in item.values():
-                if not isinstance(value, str):
-                    continue
-                if value.startswith("macos"):
-                    return True
-                if "pull_request" in value and "macos" in value:
-                    return True
-    return False
+    exclude = chunk.split("exclude:", 1)[1]
+    for match in MATRIX_EXCLUDE_VALUE.finditer("exclude:\n" + exclude):
+        value = unquote(match.group(1))
+        if value.startswith("macos"):
+            return True
+        if "pull_request" in value and "macos" in value:
+            return True
+    return "pull_request" in exclude and "macos" in exclude
 
 
-def job_label(job_id: str, job: dict, runner: str) -> str:
-    name = job.get("name")
-    if isinstance(name, str) and name:
-        return f"{name} [{runner}]"
+def job_label(job_id: str, chunk: str, runner: str) -> str:
+    name = re.search(r"(?m)^    name:\s*(.+)$", chunk)
+    if name:
+        return f"{unquote(name.group(1))} [{runner}]"
     return f"{job_id} [{runner}]"
 
 
 def macos_pr_jobs(workflows: Path) -> list[str]:
     found: list[str] = []
-    for path in sorted(workflows.glob("*.yml")) + sorted(workflows.glob("*.yaml")):
-        data = load_workflow(path)
-        if not triggers_pull_request(workflow_on(data)):
+    paths = sorted(workflows.glob("*.yml")) + sorted(workflows.glob("*.yaml"))
+    for path in paths:
+        text = path.read_text(encoding="utf-8")
+        if not triggers_pull_request(text):
             continue
-        jobs = data.get("jobs") or {}
-        if not isinstance(jobs, dict):
-            continue
-        for job_id, job in jobs.items():
-            if not isinstance(job, dict):
-                continue
-            skip_macos = macos_skipped_on_pull_request(job)
-            for runner in matrix_runners(job):
+        for job_id, chunk in job_chunks(text):
+            skip_macos = macos_skipped_on_pull_request(chunk)
+            for runner in matrix_runners(chunk):
                 if not is_macos(runner):
                     continue
                 if skip_macos:
                     continue
-                found.append(f"{path.name}: {job_label(str(job_id), job, runner)}")
+                found.append(f"{path.name}: {job_label(job_id, chunk, runner)}")
     return found
+
+
+def errors(workflows: Path = WORKFLOWS) -> list[str]:
+    jobs = macos_pr_jobs(workflows)
+    if len(jobs) <= MAX_MACOS_PR_JOBS:
+        return []
+    listed = ", ".join(jobs)
+    return [
+        f"{len(jobs)} macOS jobs can start from pull_request; the maximum is "
+        f"{MAX_MACOS_PR_JOBS}. Jobs: {listed}. "
+        "Fix: keep pull-request macOS jobs at 3 or fewer. Cross-platform "
+        "macOS legs run on push to main."
+    ]
 
 
 def main() -> int:
@@ -165,11 +162,9 @@ def main() -> int:
     print(f"macOS jobs triggered by pull_request: {len(jobs)}")
     for item in jobs:
         print(f"  {item}")
-    if len(jobs) > MAX_MACOS_PR_JOBS:
-        print(
-            f"FAIL: {len(jobs)} macOS pull_request jobs; the maximum is {MAX_MACOS_PR_JOBS}",
-            file=sys.stderr,
-        )
+    failed = errors()
+    if failed:
+        print(f"FAIL: {failed[0]}", file=sys.stderr)
         return 1
     print(f"PASS: {len(jobs)} <= {MAX_MACOS_PR_JOBS}")
     return 0
