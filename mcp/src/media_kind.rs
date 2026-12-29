@@ -433,10 +433,18 @@ fn spatial_candidate(ext: &str) -> bool {
 /// is only read.
 fn spatial_capture(file: &mut File, ext: &str) -> Option<bool> {
     let len = file.seek(SeekFrom::End(0)).ok()?;
+    if len == 0 {
+        // An empty file may still be receiving its contents.
+        return None;
+    }
     let photo = matches!(ext, "heic" | "heif" | "hif");
     let mut found = false;
+    let mut metadata = false;
     let mut readable = true;
     walk_boxes(file, 0, len, 0, &mut readable, &mut |kind| {
+        if (photo && (kind == *b"meta" || kind == *b"moov")) || (!photo && kind == *b"moov") {
+            metadata = true;
+        }
         if photo && kind == *b"ster" {
             found = true;
         }
@@ -448,7 +456,8 @@ fn spatial_capture(file: &mut File, ext: &str) -> Option<bool> {
     if found {
         return Some(true);
     }
-    readable.then_some(false)
+    // A copy that ends between boxes may not include its metadata yet.
+    (readable && metadata).then_some(false)
 }
 
 const CONTAINERS: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"grpl"];
@@ -489,7 +498,10 @@ fn walk_boxes(
         } else if size == 0 {
             size = end - at;
         }
-        if size < header_len || at + size > end {
+        if size < header_len || size > end - at {
+            // The file may be incomplete. Leave it unmarked so a later pass
+            // checks it again once more of its contents are available.
+            *readable = false;
             return true;
         }
         let body = at + header_len;
@@ -1081,5 +1093,74 @@ mod tests {
             video["media_types"],
             serde_json::json!(["videos", "spatial"])
         );
+    }
+
+    #[test]
+    fn incomplete_spatial_candidates_are_checked_again() {
+        assert_eq!(probe_bytes("empty.mov", &[]).spatial, None);
+
+        let full_movie = movie(&[bx(b"lhvC", &[1, 0, 0, 0])], false);
+        assert_eq!(probe_bytes("partial.mov", &full_movie[..45]).spatial, None);
+        // The first two boxes are ftyp (24 bytes) and mdat (13 bytes).
+        for end in [37, 38, 40] {
+            assert_eq!(probe_bytes("partial.mov", &full_movie[..end]).spatial, None);
+        }
+        // Cut inside the trailing movie metadata as well.
+        assert_eq!(
+            probe_bytes("partial.mov", &full_movie[..full_movie.len() - 2]).spatial,
+            None
+        );
+        assert_eq!(probe_bytes("complete.mov", &full_movie).spatial, Some(true));
+
+        let full_heif = heif(Some(b"ster"), &[0; 16]);
+        let group_at = full_heif.windows(4).position(|w| w == b"grpl").unwrap();
+        assert_eq!(
+            probe_bytes("partial.heic", &full_heif[..group_at + 6]).spatial,
+            None
+        );
+        assert_eq!(probe_bytes("complete.heic", &full_heif).spatial, Some(true));
+
+        let alternate = heif(Some(b"altr"), &[0; 16]);
+        assert_eq!(
+            probe_bytes("partial.heic", &alternate[..alternate.len() - 2]).spatial,
+            None
+        );
+        assert_eq!(
+            probe_bytes("alternate.heic", &alternate).spatial,
+            Some(false)
+        );
+        assert_eq!(
+            probe_bytes("plain.mov", &movie(&[], false)).spatial,
+            Some(false)
+        );
+
+        // A saved unknown result is filled in on the next enrichment pass.
+        let dir =
+            std::env::temp_dir().join(format!("albumen-spatial-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let library = dir.join("library");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = library.join("copy.mov");
+        let catalog = data.join("photos.jsonl");
+        std::fs::write(&file, &full_movie[..40]).unwrap();
+        std::fs::write(&catalog, "{\"path\":\"copy.mov\",\"name\":\"copy.mov\"}\n").unwrap();
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        super::enrich(&library, &catalog, &shutdown).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&catalog).unwrap().trim()).unwrap();
+        assert!(saved.get("spatial").is_none());
+
+        std::fs::write(&file, &full_movie).unwrap();
+        super::enrich(&library, &catalog, &shutdown).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&catalog).unwrap().trim()).unwrap();
+        assert_eq!(saved["spatial"], serde_json::json!(true));
+        assert_eq!(
+            saved["media_types"],
+            serde_json::json!(["videos", "spatial"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
