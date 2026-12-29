@@ -151,6 +151,14 @@ struct LibraryScreen: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             if sizeClass == .compact {
                 compactBody
@@ -2202,7 +2210,51 @@ struct FingerprintStatusLine: View {
 
 #if os(iOS)
 /// One compact, full-width backup notice that opens the Upload Queue screen.
+struct BackupQueueRequest: Identifiable {
+    let id = UUID()
+    let detail: String?
+}
+
+struct BackupQueueOpener {
+    let open: (String?) -> Void
+}
+
+private struct BackupQueueOpenerKey: EnvironmentKey {
+    static let defaultValue: BackupQueueOpener? = nil
+}
+
+extension EnvironmentValues {
+    var openBackupQueue: BackupQueueOpener? {
+        get { self[BackupQueueOpenerKey.self] }
+        set { self[BackupQueueOpenerKey.self] = newValue }
+    }
+}
+
+/// The screen owns the sheet, so finishing a backup can hide its notice
+/// without closing the Upload Queue the person is reading.
+struct BackupQueueHost: ViewModifier {
+    let model: LibraryModel
+    @State private var request: BackupQueueRequest?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openBackupQueue, BackupQueueOpener { detail in
+                request = BackupQueueRequest(detail: detail)
+            })
+            .sheet(item: $request) { request in
+                UploadQueueScreen(model: model, selectedPhotoDetail: request.detail)
+            }
+    }
+}
+
+extension View {
+    func backupQueueHost(model: LibraryModel) -> some View {
+        modifier(BackupQueueHost(model: model))
+    }
+}
+
 struct BackupNoticeButton: View {
+    @Environment(\.openBackupQueue) private var openBackupQueue
     @ObservedObject var model: LibraryModel
     let notice: BackupNotice
     let identifier: String
@@ -2210,7 +2262,6 @@ struct BackupNoticeButton: View {
     var tint: Color? = nil
     var autoOpenFromEnvironment: Bool = false
     var selectedPhotoDetail: String? = nil
-    @State private var showQueue = false
 
     private static let warningColor = Color(red: 0.95, green: 0.72, blue: 0.32)
 
@@ -2221,7 +2272,7 @@ struct BackupNoticeButton: View {
 
     var body: some View {
         Button {
-            showQueue = true
+            openQueue()
         } label: {
             HStack(spacing: 6) {
                 if centered { Spacer(minLength: 0) }
@@ -2246,17 +2297,19 @@ struct BackupNoticeButton: View {
         .buttonStyle(.plain)
         .accessibilityIdentifier(identifier)
         .accessibilityHint("Opens the upload queue")
-        .sheet(isPresented: $showQueue) {
-            UploadQueueScreen(model: model, selectedPhotoDetail: selectedPhotoDetail)
-        }
         .onAppear {
             guard autoOpenFromEnvironment else { return }
             // Verification only: open the queue when a launch asks for it.
             if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
-                showQueue = true
+                openQueue()
             }
         }
     }
+
+    private func openQueue() {
+        openBackupQueue?.open(selectedPhotoDetail)
+    }
+
 }
 #endif
 
@@ -2570,6 +2623,14 @@ struct PhotoViewer: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             #if os(iOS)
             if immersiveMovie {
@@ -4774,6 +4835,14 @@ struct DevicesRolesSheet: View {
     @State private var directoryError: String?
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             if showsChrome {
                 NavigationStack {
