@@ -111,7 +111,12 @@ fn running_server(home: Option<&Path>) -> Option<u16> {
     if let Some(port) = LAUNCH_PORTS.into_iter().find(|&port| serves_albumen(port)) {
         return Some(port);
     }
-    status_server(home)
+    if let Some(port) = status_server(home) {
+        return Some(port);
+    }
+    albumen_listener_ports()
+        .into_iter()
+        .find(|&port| serves_albumen(port))
 }
 
 /// The port in the server status file, when that file names a process that is
@@ -141,6 +146,83 @@ fn data_home() -> Option<PathBuf> {
         }
     }
     albumen_ingest::platform_dirs().ok().map(|(_, data)| data)
+}
+
+/// Ports on this computer that a process named albumen.exe listens on, from
+/// `GetExtendedTcpTable`. Finds a folder chooser that picked its own port
+/// because every launch port was busy.
+#[cfg(windows)]
+fn albumen_listener_ports() -> Vec<u16> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let mut size: u32 = 0;
+    let first = unsafe {
+        GetExtendedTcpTable(
+            std::ptr::null_mut(),
+            &mut size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if first != ERROR_INSUFFICIENT_BUFFER || size < 4 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u32; (size as usize).div_ceil(4)];
+    let second = unsafe {
+        GetExtendedTcpTable(
+            buf.as_mut_ptr().cast(),
+            &mut size,
+            0,
+            u32::from(AF_INET),
+            TCP_TABLE_OWNER_PID_LISTENER,
+            0,
+        )
+    };
+    if second != 0 {
+        return Vec::new();
+    }
+    let count = buf[0] as usize;
+    let rows = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr().add(1).cast::<MIB_TCPROW_OWNER_PID>(), count)
+    };
+    let mut ports = Vec::new();
+    for row in rows {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, row.dwOwningPid) };
+        if handle.is_null() {
+            continue;
+        }
+        let mut name = [0u16; 1024];
+        let mut len = name.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, name.as_mut_ptr(), &mut len) };
+        unsafe { CloseHandle(handle) };
+        if ok == 0 {
+            continue;
+        }
+        let path = String::from_utf16_lossy(&name[..len as usize]);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("");
+        if file.eq_ignore_ascii_case("albumen.exe") {
+            // The port is stored in network byte order in the low two bytes.
+            let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
+
+#[cfg(not(windows))]
+fn albumen_listener_ports() -> Vec<u16> {
+    Vec::new()
 }
 
 fn port_is_free(port: u16) -> bool {
