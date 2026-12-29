@@ -824,12 +824,35 @@ jobs:
           ARTIFACT: ${{ matrix.artifact }}
         run: bash scripts/package-release.sh "$TARGET" "$ARTIFACT"
 
+      - name: Build the Start menu launcher for the MSIX package
+        if: runner.os == 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" -p albumen --bin albumen-app
+
+      - name: Package the unsigned MSIX
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: powershell -NoProfile -File scripts/package-msix.ps1 -BinDir "target/$env:TARGET/release" -OutDir . -Artifact $env:ARTIFACT
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.artifact }}
           path: |
             ${{ matrix.artifact }}.tar.gz
             ${{ matrix.artifact }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: release-${{ matrix.artifact }}-msix
+          path: |
+            ${{ matrix.artifact }}.msix
+            ${{ matrix.artifact }}.msix.sha256
           if-no-files-found: error
 
   install-quickstart:

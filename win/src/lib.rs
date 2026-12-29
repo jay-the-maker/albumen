@@ -554,3 +554,40 @@ pub fn volume_serial_number(path: &Path) -> std::io::Result<u64> {
         "volume serial number is not available on this platform",
     ))
 }
+
+/// Package family name of the calling process, from `GetCurrentPackageFamilyName`.
+///
+/// `None` when the process has no package identity, which is every process
+/// started from the plain binaries or the release archive. A process started
+/// from an installed MSIX package, including a child it starts from inside the
+/// package, returns `Some(family)`.
+#[cfg(windows)]
+pub fn package_family_name() -> Option<String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER};
+    use windows_sys::Win32::Storage::Packaging::Appx::GetCurrentPackageFamilyName;
+
+    let mut len: u32 = 0;
+    let first = unsafe { GetCurrentPackageFamilyName(&mut len, std::ptr::null_mut()) };
+    if first == APPMODEL_ERROR_NO_PACKAGE || first != ERROR_INSUFFICIENT_BUFFER || len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let second = unsafe { GetCurrentPackageFamilyName(&mut len, buf.as_mut_ptr()) };
+    if second != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(
+        OsString::from_wide(&buf[..end])
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+/// Package family name of the calling process. Only Windows has packages.
+#[cfg(not(windows))]
+pub fn package_family_name() -> Option<String> {
+    None
+}
