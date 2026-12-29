@@ -179,3 +179,16 @@ if [[ "$SNAPSHOT_BEFORE" != "$SNAPSHOT_AFTER" ]]; then
   echo "FAIL: library folder was modified!" >&2
   exit 1
 fi
+
+# 6. Verify SIGTERM triggers clean shutdown and removes lan-server.json.
+kill -TERM "$SERVER_PID"
+for _ in $(seq 1 50); do
+  kill -0 "$SERVER_PID" 2>/dev/null || break
+  sleep 0.1
+done
+wait "$SERVER_PID" 2>/dev/null || true
+SERVER_PID=""
+if [[ -f "$HOME_DIR/lan-server.json" ]]; then
+  echo "FAIL: lan-server.json was not removed on SIGTERM" >&2
+  exit 1
+fi

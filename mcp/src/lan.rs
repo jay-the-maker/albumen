@@ -245,14 +245,48 @@ pub fn serve_with_stay_open(library: &Path, stay_open: bool) -> Result<(), Strin
             .ok()
             .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
     if keep_open {
+        wait_until_terminated();
+    } else {
+        crate::library_scan::watch_parent_process();
+        wait_stdin();
+    }
+    running.shutdown();
+    Ok(())
+}
+
+#[cfg(unix)]
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn wait_until_terminated() {
+    #[cfg(unix)]
+    {
+        STOP_REQUESTED.store(false, Ordering::SeqCst);
+        // SAFETY: handle_stop_signal only stores to an AtomicBool (async-signal-safe).
+        unsafe {
+            libc::signal(
+                libc::SIGTERM,
+                handle_stop_signal as *const () as libc::sighandler_t,
+            );
+            libc::signal(
+                libc::SIGINT,
+                handle_stop_signal as *const () as libc::sighandler_t,
+            );
+        }
+        while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    #[cfg(not(unix))]
+    {
         loop {
             thread::park();
         }
     }
-    crate::library_scan::watch_parent_process();
-    wait_stdin();
-    running.shutdown();
-    Ok(())
 }
 
 /// Mint a one-time pairing link from a running local server whose status file
