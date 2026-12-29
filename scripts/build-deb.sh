@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build the Ubuntu/Debian package for Albumen.
 # The package installs albumen, albumen-mcp, and albumen-receive, plus a
-# systemd service that serves the library to a paired iPhone.
+# systemd service that serves the library to a paired iPhone, and a weekly
+# low-priority scrub timer.
 # Photo folders are only read. Albumen state stays in /var/lib/albumen.
 #
 # Usage:
@@ -62,6 +63,9 @@ for name in albumen albumen-mcp albumen-receive; do
 done
 install -m 0755 "$pkg/albumen-library-server" "$stage/usr/lib/albumen/albumen-library-server"
 install -m 0644 "$pkg/albumen.service" "$stage/usr/lib/systemd/system/albumen.service"
+install -m 0755 "$pkg/albumen-scrub" "$stage/usr/lib/albumen/albumen-scrub"
+install -m 0644 "$pkg/albumen-scrub.service" "$stage/usr/lib/systemd/system/albumen-scrub.service"
+install -m 0644 "$pkg/albumen-scrub.timer" "$stage/usr/lib/systemd/system/albumen-scrub.timer"
 install -m 0644 "$pkg/albumen.env" "$stage/etc/albumen/albumen.env"
 install -m 0644 "$root/LICENSE" "$stage/usr/share/doc/albumen/copyright"
 install -m 0644 "$pkg/conffiles" "$stage/DEBIAN/conffiles"

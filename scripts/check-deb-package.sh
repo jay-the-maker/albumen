@@ -48,9 +48,10 @@ fi
 for pkg in ffmpeg avahi-daemon avahi-utils; do
   grep -Eq "(^|[ ,])${pkg}([ ,]|\$)" <<<"$recommends" || { echo "FAIL: $pkg is not in Recommends: $recommends" >&2; exit 1; }
 done
-if grep -q 'scrub' <<<"$contents"; then
-  echo "FAIL: the package ships scrub wiring, but main has no scrub command" >&2; exit 1
-fi
+for path in ./usr/lib/albumen/albumen-scrub ./usr/lib/systemd/system/albumen-scrub.service \
+  ./usr/lib/systemd/system/albumen-scrub.timer; do
+  grep -q " ${path}\$" <<<"$contents" || { echo "FAIL: $path is not in the package" >&2; exit 1; }
+done
 echo "package metadata ok: Depends: $depends | Recommends: $recommends"
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
@@ -87,6 +88,12 @@ grep -q '^ExecStart=/usr/lib/albumen/albumen-library-server$' /usr/lib/systemd/s
 grep -q -- '--serve-lan --stay-open' /usr/lib/albumen/albumen-library-server
 command -v ffmpeg >/dev/null || { echo "FAIL: Recommends did not install ffmpeg" >&2; exit 1; }
 echo "install ok: binaries, albumen user, default library, service unit"
+test -x /usr/lib/albumen/albumen-scrub || { echo "FAIL: scrub wrapper missing" >&2; exit 1; }
+grep -q '^OnCalendar=weekly$' /usr/lib/systemd/system/albumen-scrub.timer || { echo "FAIL: scrub timer is not weekly" >&2; exit 1; }
+grep -q '^IOSchedulingClass=idle$' /usr/lib/systemd/system/albumen-scrub.service || { echo "FAIL: scrub service is not idle IO" >&2; exit 1; }
+grep -q '^ExecStart=/usr/lib/albumen/albumen-scrub$' /usr/lib/systemd/system/albumen-scrub.service || { echo "FAIL: scrub service ExecStart" >&2; exit 1; }
+/usr/bin/albumen scrub --help >/dev/null || { echo "FAIL: installed albumen has no scrub command" >&2; exit 1; }
+echo "scrub timer installed: weekly, idle IO, albumen scrub"
 
 # Point the one config file at a synthetic library outside the default.
 mkdir -p /srv/photos/2026/05
@@ -163,6 +170,12 @@ after="$(cd /srv/photos && find . -type f -exec sha256sum {} + | sort)"
 extra="$(cd /srv/photos && find . -mindepth 1 ! -path './2026' ! -path './2026/05' ! -path './2026/05/IMG_0001.jpg')"
 [[ -z "$extra" ]] || { echo "FAIL: unexpected files in the library folder: $extra" >&2; exit 1; }
 echo "library folder unchanged; packaged server stopped cleanly"
+
+# The packaged scrub wrapper runs as the albumen user and leaves the library unchanged.
+runuser -u albumen -- env ALBUMEN_HOME=/var/lib/albumen ALBUMEN_LIBRARY=/srv/photos   /usr/lib/albumen/albumen-scrub || { echo "FAIL: packaged scrub exited nonzero on a healthy library" >&2; exit 1; }
+test -f /var/lib/albumen/scrub/report.txt || { echo "FAIL: scrub report missing" >&2; exit 1; }
+[[ "$before" == "$(cd /srv/photos && find . -type f -exec sha256sum {} + | sort)" ]] || { echo "FAIL: scrub changed the library folder" >&2; exit 1; }
+echo "packaged scrub ran as albumen and left the library folder unchanged"
 
 apt-get remove -y -qq albumen >/dev/null
 apt-get purge -y -qq albumen >/dev/null

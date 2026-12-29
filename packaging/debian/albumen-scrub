@@ -1,0 +1,15 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Run one batch of the Albumen scrub for the systemd timer albumen-scrub.timer.
+# ALBUMEN_LIBRARY comes from /etc/albumen/albumen.env. Photo folders and
+# archive folders are only read; scrub writes only in ALBUMEN_HOME.
+set -eu
+
+library=${ALBUMEN_LIBRARY:-/srv/albumen/library}
+
+if [ ! -d "$library" ]; then
+  # Nothing to check while the library folder is missing or not mounted.
+  exit 0
+fi
+
+exec /usr/bin/albumen scrub --library "$library"

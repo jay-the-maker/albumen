@@ -53,6 +53,8 @@ No accounts, no nags, sane defaults, and installs like a normal Ubuntu app.
 
 - While the Mac is the archive, the Mac app keeps its library server running and starts it again if it stops. A login item is offered and stays off until the person turns it on.
   - `bash scripts/check-archive-server.sh`
+- `albumen scrub` re-fingerprints recorded archive copies, rebuilds missing or corrupt thumbnails and transcript sidecars in the data folder, keeps a cursor so a large library is covered over several runs, and leaves photo folders unchanged. The Ubuntu package runs it weekly from `albumen-scrub.timer`.
+  - `bash scripts/check-scrub.sh`
 
 ## R9. General case
 
