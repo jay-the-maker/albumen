@@ -25,6 +25,7 @@ Only the CI corpus job calls this. Default scan, index and search never touch
 the network.
 """
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -108,6 +109,14 @@ def source_urls(entry):
     return urls
 
 
+def remove_file(path):
+    # chmod 0o444 marks the file read-only on Windows, and unlink then fails
+    # until that attribute is cleared.
+    if path.exists():
+        os.chmod(path, 0o644)
+        path.unlink()
+
+
 def download_url(entry, url, tmp):
     last_error = None
     for attempt in range(1, HTTP_ATTEMPTS + 1):
@@ -120,8 +129,14 @@ def download_url(entry, url, tmp):
                         break
                     out.write(chunk)
             return None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as err:
-            tmp.unlink(missing_ok=True)
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            http.client.HTTPException,
+        ) as err:
+            remove_file(tmp)
             last_error = err
             code = getattr(err, "code", None)
             transient = code is None or code == 429 or code >= 500
@@ -145,7 +160,7 @@ def download(entry, dest):
             continue
         bad = check(entry, tmp)
         if bad:
-            tmp.unlink(missing_ok=True)
+            remove_file(tmp)
             sys.exit(f"commons-corpus mismatch name={entry['local_name']} {' '.join(bad)}")
         os.chmod(tmp, 0o444)
         os.replace(tmp, dest)
@@ -259,7 +274,7 @@ def main(argv):
             if dest.is_file() and not check(entry, dest):
                 continue
             if dest.exists():
-                dest.unlink()
+                remove_file(dest)
             print(f"commons-corpus fetch name={entry['local_name']} bytes={entry['size']}")
             download(entry, dest)
             time.sleep(1)
