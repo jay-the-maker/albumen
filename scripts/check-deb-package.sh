@@ -160,7 +160,7 @@ if [[ -e /var/lib/albumen/lan-server.json ]]; then
 fi
 after="$(cd /srv/photos && find . -type f -exec sha256sum {} + | sort)"
 [[ "$before" == "$after" ]] || { echo "FAIL: the library folder changed" >&2; exit 1; }
-extra="$(find /srv/photos -mindepth 1 ! -path './2026' ! -path './2026/05' ! -path './2026/05/IMG_0001.jpg')"
+extra="$(cd /srv/photos && find . -mindepth 1 ! -path './2026' ! -path './2026/05' ! -path './2026/05/IMG_0001.jpg')"
 [[ -z "$extra" ]] || { echo "FAIL: unexpected files in the library folder: $extra" >&2; exit 1; }
 echo "library folder unchanged; packaged server stopped cleanly"
 
