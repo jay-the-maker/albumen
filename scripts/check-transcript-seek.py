@@ -138,6 +138,22 @@ def main() -> int:
     server = None
     result = 1
     try:
+        # Build the phone app from this checkout so the check never drives a stale build.
+        log("building the iPhone app")
+        ios_log = WORK / "ios-build.log"
+        with open(ios_log, "w") as f:
+            r = subprocess.run([
+                "xcodebuild", "build",
+                "-project", str(ROOT / "mobile/macos/Albumen.xcodeproj"),
+                "-scheme", "AlbumenIOS", "-configuration", "Debug",
+                "-destination", "generic/platform=iOS Simulator",
+                "-derivedDataPath", str(RUNS / "transcript-seek-ios"),
+                "CODE_SIGNING_ALLOWED=NO",
+            ], stdout=f, stderr=subprocess.STDOUT, cwd=ROOT, timeout=1800)
+        if r.returncode != 0:
+            errors = [l for l in ios_log.read_text(errors="replace").splitlines() if "error:" in l]
+            raise RuntimeError(f"iPhone app build failed; see {ios_log}\n" + "\n".join(errors[:8]))
+
         log("generating synthetic spoken video and photos")
         make_fixtures(lib)
         before = manifest(lib)
@@ -209,8 +225,7 @@ def main() -> int:
             raise RuntimeError(f"pairing code failed {code}")
         code, paired = http("POST", base + "/v1/pair", None, {"token": minted["token"], "device_name": "Simulator"})
         if code != 200:
-            # try alternate body
-            raise RuntimeError(f"pair failed {code} {paired} minted={minted}")
+            raise RuntimeError(f"pair failed {code}")
         token = paired["token"]
         for _ in range(90):
             code, info = http("GET", base + "/v1/library", token)
