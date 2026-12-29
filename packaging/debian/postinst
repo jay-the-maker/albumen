@@ -31,10 +31,16 @@ if [ "$1" = "configure" ]; then
     fi
   fi
 
+  # Read and clear the removal marker on every configure, with or without systemd.
+  fresh=no
+  if [ -z "${2:-}" ] || [ -e "$DATA_DIR/.removed" ]; then
+    fresh=yes
+  fi
+  rm -f "$DATA_DIR/.removed"
+
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ -z "${2:-}" ] || [ -e "$DATA_DIR/.removed" ]; then
-      rm -f "$DATA_DIR/.removed"
+    if [ "$fresh" = yes ]; then
       # First install, or install after removal: enable and start the library server.
       systemctl enable albumen.service >/dev/null 2>&1 || true
       systemctl start albumen.service >/dev/null 2>&1 || true
