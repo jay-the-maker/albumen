@@ -44,7 +44,7 @@ final class LanContractTests: XCTestCase {
         XCTAssertEqual(counts["raw"], 1)
         XCTAssertEqual(counts["videos"], 1)
         XCTAssertEqual(counts["panoramas"], 0)
-        XCTAssertEqual(counts.count, 8)
+        XCTAssertEqual(counts.count, 9)
     }
 
     func testAnnotationsOriginalsPairingAndDevices() throws {

@@ -4,7 +4,7 @@ import Foundation
 
 public enum MediaKind {
     public static let order = [
-        "videos", "panoramas", "slomo", "live_photos", "spatial_3d", "raw", "screenshots", "animated",
+        "videos", "panoramas", "slomo", "live_photos", "spatial", "spatial_3d", "raw", "screenshots", "animated",
     ]
 
     public static func kind(forName name: String) -> String {
