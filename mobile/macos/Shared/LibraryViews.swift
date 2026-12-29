@@ -1335,6 +1335,17 @@ struct LibraryScreen: View {
                     #if os(iOS)
                     if SpeedProbe.enabled { SpeedProbe.shared.openStarted(photo.id) }
                     #endif
+                    if filterQuery.isActive, let snippet = transcriptSnippets[photo.id],
+                       MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name)
+                    {
+                        model.transcriptJump = TranscriptJump(
+                            photoID: photo.id,
+                            segmentStart: snippet.startSeconds,
+                            phrase: snippet.text
+                        )
+                    } else {
+                        model.transcriptJump = nil
+                    }
                     model.viewer = photo
                 }
             }
@@ -2962,7 +2973,8 @@ struct PhotoViewer: View {
                 onToggleChrome: { chrome.toggle() },
                 onSwipe: { delta in
                     step(delta)
-                }
+                },
+                jump: model.transcriptJump?.photoID == current.id ? model.transcriptJump : nil
             ) {
                 immersiveCaption
             }
@@ -3016,6 +3028,7 @@ struct PhotoViewer: View {
     private func step(_ delta: Int) {
         guard !list.isEmpty else { return }
         let next = (index + delta + list.count) % list.count
+        model.transcriptJump = nil
         model.viewer = list[next]
         full = nil
         report = nil
@@ -4323,6 +4336,7 @@ struct ConnectionDetailSheet: View {
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
                 PreviewSettingsSection(sync: model.previewSync)
+                TranscriptionStatusLine(model: model)
                 if let connectMac {
                     Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
                         .buttonStyle(.borderedProminent)
@@ -4364,6 +4378,24 @@ struct AppVersionLabel: View {
             .frame(maxWidth: .infinity, alignment: .center)
             .accessibilityLabel(AppVersionText.accessibilityLabel(info: info))
             .accessibilityIdentifier("app-version")
+    }
+}
+
+/// One quiet line in Settings saying whether videos can be transcribed on the
+/// library computer, for example "Transcription: needs a speech engine".
+struct TranscriptionStatusLine: View {
+    @ObservedObject var model: LibraryModel
+
+    var body: some View {
+        Group {
+            if !model.transcriptionStatusLabel.isEmpty {
+                Text(model.transcriptionStatusLabel)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .accessibilityIdentifier("transcription-status")
+            }
+        }
+        .task { await model.reloadTranscripts() }
     }
 }
 
@@ -4677,6 +4709,7 @@ struct LibrarySettingsSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     Text("Albumen keeps its own files in its data folder.")
                         .foregroundStyle(AlbumenTheme.mute)
+                    TranscriptionStatusLine(model: model)
                     LanStayAvailableToggle()
                     HStack {
                         Button("Choose folder…", action: chooseFolder)
@@ -5690,6 +5723,12 @@ final class VideoController: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var watchdog: Task<Void, Never>?
     private var failureText = VideoCopy.macUnreachable
+    private var jumpGeneration = 0
+    /// While a transcript seek is pending, whether the video should play when it finishes.
+    @Published private var jumpAutoplay: Bool? = nil
+
+    /// What the play and pause controls show, including during a transcript seek.
+    var showsPlaying: Bool { jumpAutoplay ?? isPlaying }
 
     func load(_ source: MediaSource) async {
         failure = nil
@@ -5762,6 +5801,9 @@ final class VideoController: ObservableObject {
     }
 
     private func attach(_ item: AVPlayerItem) {
+        // A new player replaces any transcript seek still pending on the old one.
+        jumpGeneration += 1
+        jumpAutoplay = nil
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         self.player = player
@@ -5819,8 +5861,52 @@ final class VideoController: ObservableObject {
         }
     }
 
+    /// Starts playback at `seconds`, used when a transcript search hit opens
+    /// the video at the moment the words were spoken.
+    func play(from seconds: Double) {
+        guard let player else { return }
+        let target = max(0, seconds)
+        position = target
+        Self.activateSound()
+        jumpGeneration += 1
+        let generation = jumpGeneration
+        jumpAutoplay = true
+        player.seek(
+            to: CMTime(seconds: target, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, let current = self.player, current === player,
+                      self.jumpGeneration == generation,
+                      let shouldPlay = self.jumpAutoplay else { return }
+                self.jumpAutoplay = nil
+                if shouldPlay {
+                    current.play()
+                } else {
+                    current.pause()
+                }
+                let now = current.currentTime().seconds
+                if now.isFinite { self.position = now }
+            }
+        }
+    }
+
+    /// The player's current time in seconds, read directly from the player.
+    var currentSeconds: Double {
+        guard let player else { return position }
+        let now = player.currentTime().seconds
+        return now.isFinite ? now : position
+    }
+
     func togglePlay() {
         guard let player else { return }
+        if let shouldPlay = jumpAutoplay {
+            jumpAutoplay = !shouldPlay
+            if !shouldPlay { Self.activateSound() }
+            player.pause()
+            return
+        }
         if player.timeControlStatus == .paused {
             Self.activateSound()
             player.play()
@@ -5843,6 +5929,8 @@ final class VideoController: ObservableObject {
     }
 
     func stop() {
+        jumpGeneration += 1
+        jumpAutoplay = nil
         watchdog?.cancel()
         watchdog = nil
         player?.pause()
@@ -5895,7 +5983,13 @@ struct PhoneVideoView<BottomAccessory: View>: View {
     /// stack as the play bar or the failure message, directly above it, so the
     /// two never overlap however tall either one is.
     let bottomAccessory: BottomAccessory
+    /// When set, playback starts just before this matched segment.
+    var jump: TranscriptJump? = nil
     @StateObject private var controller = VideoController()
+    @State private var jumpApplied = false
+    @State private var jumpSource: MediaSource? = nil
+    @State private var shownPhrase: String? = nil
+    @State private var phraseGeneration = 0
 
     init(
         source: MediaSource,
@@ -5903,6 +5997,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         chromeVisible: Bool = true,
         onToggleChrome: @escaping () -> Void = {},
         onSwipe: @escaping (Int) -> Void,
+        jump: TranscriptJump? = nil,
         @ViewBuilder bottomAccessory: () -> BottomAccessory
     ) {
         self.source = source
@@ -5910,7 +6005,23 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         self.chromeVisible = chromeVisible
         self.onToggleChrome = onToggleChrome
         self.onSwipe = onSwipe
+        self.jump = jump
         self.bottomAccessory = bottomAccessory()
+    }
+
+    private func applyJumpIfReady() {
+        guard let jump, !jumpApplied, controller.ready, controller.failure == nil else { return }
+        jumpApplied = true
+        controller.play(from: jump.playbackStart)
+        phraseGeneration += 1
+        let generation = phraseGeneration
+        withAnimation(.easeInOut(duration: 0.2)) { shownPhrase = jump.phrase }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if phraseGeneration == generation {
+                withAnimation(.easeInOut(duration: 0.4)) { shownPhrase = nil }
+            }
+        }
     }
 
     var body: some View {
@@ -5929,7 +6040,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
                     ProgressView()
                         .tint(.white)
                 }
-                if chromeVisible, controller.ready, !controller.isPlaying, controller.failure == nil {
+                if chromeVisible, controller.ready, !controller.showsPlaying, controller.failure == nil {
                     // Not a Button: the play bar already has the "Play" button,
                     // and a second one would make UI tests and VoiceOver ambiguous.
                     Image(systemName: "play.circle.fill")
@@ -5996,7 +6107,32 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.2), value: chromeVisible)
-        .task(id: source) { await controller.load(source) }
+        .overlay(alignment: .top) {
+            if let phrase = shownPhrase {
+                Text("\u{201C}\(phrase)\u{201D}")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .padding(.horizontal, 24)
+                    .padding(.top, 72)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("transcript-match-phrase")
+            }
+        }
+        .task(id: source) {
+            if let previous = jumpSource, previous != source {
+                jumpApplied = false
+            }
+            jumpSource = source
+            await controller.load(source)
+            applyJumpIfReady()
+        }
+        .onChange(of: controller.ready) { _, _ in applyJumpIfReady() }
         .onDisappear { controller.stop() }
     }
 
@@ -6005,17 +6141,19 @@ struct PhoneVideoView<BottomAccessory: View>: View {
             Button {
                 controller.togglePlay()
             } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: controller.showsPlaying ? "pause.fill" : "play.fill")
                     .font(.title3)
                     .frame(width: 36, height: 36)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)
             .disabled(!controller.ready)
-            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+            .accessibilityLabel(controller.showsPlaying ? "Pause" : "Play")
             Text(MediaPlayback.clock(controller.position))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityIdentifier("video-position")
+                .accessibilityValue(String(format: "%.2f", controller.currentSeconds))
             Slider(
                 value: Binding(
                     get: { MediaPlayback.fraction(position: controller.position, duration: controller.duration) },

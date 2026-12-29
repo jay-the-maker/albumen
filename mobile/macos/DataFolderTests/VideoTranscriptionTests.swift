@@ -527,3 +527,108 @@ private actor TranscriptionEvents {
         }
     }
 }
+
+final class TranscriptSeekTests: XCTestCase {
+    private func summary(_ segments: [TranscriptSegment], text: String? = nil) -> VideoTranscriptSummary {
+        VideoTranscriptSummary(
+            fingerprint: String(repeating: "a", count: 64),
+            text: text ?? segments.map(\.text).joined(separator: " "),
+            segments: segments,
+            language: "en_US"
+        )
+    }
+
+    func testHitUsesTheSegmentWhereThePhraseIsSpoken() {
+        let s = summary([
+            TranscriptSegment(start: 0.0, end: 2.5, text: "Welcome to the garden."),
+            TranscriptSegment(start: 6.0, end: 9.0, text: "The orange kayak crossed the river."),
+            TranscriptSegment(start: 9.5, end: 12.0, text: "Then we had lunch."),
+        ])
+        let snippet = LibrarySearch.transcriptSnippet(
+            for: "talk.mp4",
+            query: LibrarySearch.Query(text: "orange kayak", favoritesOnly: false),
+            transcripts: ["talk.mp4": s]
+        )
+        XCTAssertEqual(snippet?.startSeconds, 6.0)
+        let jump = TranscriptJump(photoID: "talk.mp4", segmentStart: snippet!.startSeconds, phrase: snippet!.text)
+        XCTAssertEqual(jump.playbackStart, 5.0, accuracy: 0.001)
+    }
+
+    func testSegmentWithEveryTermWinsOverAnEarlierPartialMatch() {
+        let segments = [
+            TranscriptSegment(start: 1.0, end: 2.0, text: "An orange tree"),
+            TranscriptSegment(start: 7.0, end: 9.0, text: "the orange kayak"),
+        ]
+        let match = LibrarySearch.matchedSegment(terms: ["orange", "kayak"], segments: segments)
+        XCTAssertEqual(match?.start, 7.0)
+        let partial = LibrarySearch.matchedSegment(terms: ["kayak", "sunset"], segments: segments)
+        XCTAssertEqual(partial?.start, 7.0)
+        XCTAssertNil(LibrarySearch.matchedSegment(terms: ["mountain"], segments: segments))
+    }
+
+    func testPlaybackStartNeverGoesBelowZero() {
+        XCTAssertEqual(LibrarySearch.transcriptPlaybackStart(segmentStart: 0.4), 0)
+        XCTAssertEqual(LibrarySearch.transcriptPlaybackStart(segmentStart: 0), 0)
+        XCTAssertEqual(LibrarySearch.transcriptPlaybackStart(segmentStart: 12.25), 11.25, accuracy: 0.001)
+        XCTAssertEqual(LibrarySearch.transcriptPlaybackStart(segmentStart: .nan), 0)
+    }
+
+    func testPlainTextTranscriptGetsOneSegmentFromTheStart() {
+        let filled = VideoTranscriptStore.filledSegments(status: .ready, text: "Hello there", segments: [])
+        XCTAssertEqual(filled, [TranscriptSegment(start: 0, end: 0, text: "Hello there")])
+        XCTAssertEqual(VideoTranscriptStore.filledSegments(status: .noSpeech, text: "", segments: []), [])
+        let timed = [TranscriptSegment(start: 3, end: 4, text: "kept")]
+        XCTAssertEqual(VideoTranscriptStore.filledSegments(status: .ready, text: "kept", segments: timed), timed)
+
+        let remote = """
+        {"v":1,"items":[{"path":"a.mp4","fingerprint":"x","text":"Only plain text here","language":"en"}]}
+        """
+        let parsed = VideoTranscriptStore.parseRemoteResponse(Data(remote.utf8))
+        XCTAssertEqual(parsed["a.mp4"]?.segments.first?.start, 0)
+        XCTAssertEqual(parsed["a.mp4"]?.segments.count, 1)
+    }
+
+    func testStoredPlainTextTranscriptIsMigratedOnce() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-migrate-\(UUID().uuidString)", isDirectory: true)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        let data = root.appendingPathComponent("data", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fp = String(repeating: "b", count: 64)
+        var record = VideoTranscriptRecord(
+            v: 1, fingerprint: fp, status: .ready, text: "Plain text only", segments: [],
+            language: "en_US", engine: "legacy", engineVersion: "0", updatedAtMs: 1,
+            attempts: 1, nextRetryAtMs: 0, lastError: nil, contentSha256: ""
+        )
+        record.contentSha256 = record.computeContentSha256()
+        let url = try VideoTranscriptStore.sidecarURL(dataRoot: data, libraryRoot: library, fingerprint: fp)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // Write the legacy shape without a segments key at all.
+        var object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as! [String: Any]
+        object.removeValue(forKey: "segments")
+        try JSONSerialization.data(withJSONObject: object).write(to: url)
+
+        XCTAssertEqual(try VideoTranscriptStore.migrateSegments(dataRoot: data, libraryRoot: library), 1)
+        guard case let .valid(migrated) = try VideoTranscriptStore.loadSidecar(
+            dataRoot: data, libraryRoot: library, fingerprint: fp
+        ) else {
+            return XCTFail("migrated sidecar should load as valid")
+        }
+        XCTAssertEqual(migrated.segments, [TranscriptSegment(start: 0, end: 0, text: "Plain text only")])
+        let before = try Data(contentsOf: url)
+        XCTAssertEqual(try VideoTranscriptStore.migrateSegments(dataRoot: data, libraryRoot: library), 0)
+        XCTAssertEqual(try Data(contentsOf: url), before)
+    }
+
+    func testTranscriptionStatusLabelIsReadFromTheServerResponse() {
+        let body = """
+        {"v":1,"items":[],"transcription":{"state":"needs_engine","label":"Transcription: needs a speech engine"}}
+        """
+        XCTAssertEqual(
+            VideoTranscriptStore.parseRemoteStatus(Data(body.utf8)),
+            "Transcription: needs a speech engine"
+        )
+        XCTAssertEqual(VideoTranscriptStore.parseRemoteStatus(Data("{\"v\":1,\"items\":[]}".utf8)), "")
+    }
+}

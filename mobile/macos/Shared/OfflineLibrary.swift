@@ -452,6 +452,7 @@ struct PreparedSavedLibrary: @unchecked Sendable {
     var people: PeopleStore.File
     var marks: [String: PhotoMark]
     var transcripts: [String: VideoTranscriptSummary] = [:]
+    var transcriptionStatus: String = ""
 
     /// An older snapshot kept every located photo and every album's photo list,
     /// tens of megabytes of text. Reading that again on launch is what a phone
@@ -481,7 +482,8 @@ struct PreparedSavedLibrary: @unchecked Sendable {
                 ? PeopleStore.File(processed: [], clusters: [])
                 : PeopleStore.decode(snapshot.people.data(using: .utf8) ?? Data()),
             marks: AnnotationDecoder.items(from: snapshot.annotations.data(using: .utf8) ?? Data()),
-            transcripts: VideoTranscriptStore.parseRemoteResponse(snapshot.transcripts.data(using: .utf8) ?? Data())
+            transcripts: VideoTranscriptStore.parseRemoteResponse(snapshot.transcripts.data(using: .utf8) ?? Data()),
+            transcriptionStatus: VideoTranscriptStore.parseRemoteStatus(snapshot.transcripts.data(using: .utf8) ?? Data())
         )
     }
 }

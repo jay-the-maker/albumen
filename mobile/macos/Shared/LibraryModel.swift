@@ -30,6 +30,13 @@ final class LibraryModel: ObservableObject {
     @Published var section: Section = .events
     @Published var openDay: String?
     @Published var viewer: LibraryPhoto?
+    /// Set when a search hit that matched spoken words opens a video: the
+    /// viewer starts playback just before the matched segment and shows the
+    /// matched phrase briefly. Cleared when the viewer moves to another item.
+    @Published var transcriptJump: TranscriptJump? = nil
+    /// Status line from the library computer, such as
+    /// "Transcription: needs a speech engine". Empty when unknown.
+    @Published private(set) var transcriptionStatusLabel: String = ""
     @Published var sourceLabel = ""
     @Published var busy = false
     @Published var macUnreachable = false
@@ -200,6 +207,12 @@ final class LibraryModel: ObservableObject {
         reapplyQueuedAnnotations()
     }
 
+    func setTranscriptionStatus(_ label: String) {
+        if transcriptionStatusLabel != label {
+            transcriptionStatusLabel = label
+        }
+    }
+
     private func replaceTranscripts(_ loaded: [String: VideoTranscriptSummary]) {
         guard loaded != transcripts else { return }
         transcripts = loaded
@@ -212,6 +225,11 @@ final class LibraryModel: ObservableObject {
         let remote = remoteGeneration
         let generation = transcriptionGeneration
         #if os(macOS)
+        if libraryURL != nil {
+            setTranscriptionStatus(
+                VideoTranscriptionPolicy.isEnabled() ? "Transcription: on" : "Transcription: off"
+            )
+        }
         if let rootURL = libraryURL {
             let loaded = await Task.detached(priority: .utility) { () -> [String: VideoTranscriptSummary] in
                 guard let dataRoot = try? AlbumenDataFolder.root(),
@@ -241,6 +259,7 @@ final class LibraryModel: ObservableObject {
               !Task.isCancelled
         else { return }
         replaceTranscripts(VideoTranscriptStore.parseRemoteResponse(data))
+        setTranscriptionStatus(VideoTranscriptStore.parseRemoteStatus(data))
     }
 
     func beginVideoTranscription() {
@@ -269,6 +288,7 @@ final class LibraryModel: ObservableObject {
         }
         transcriptionTask = VideoTranscriptionQueue.shared.enqueue {
             guard let dataRoot = try? AlbumenDataFolder.root() else { return }
+            try? VideoTranscriptStore.migrateSegments(dataRoot: dataRoot, libraryRoot: rootURL)
             if let saved = try? VideoTranscriptStore.loadLibraryIndex(dataRoot: dataRoot, libraryRoot: rootURL) {
                 await publish(VideoTranscriptStore.summaries(from: saved))
             }
@@ -1615,6 +1635,7 @@ final class LibraryModel: ObservableObject {
         peopleRevision += 1
         replaceMarks(prepared.marks)
         replaceTranscripts(prepared.transcripts)
+        setTranscriptionStatus(prepared.transcriptionStatus)
         session.switchLibrary(to: paired.baseURL)
         session.showCached(macBase.photos.map(\.id))
         busy = false
