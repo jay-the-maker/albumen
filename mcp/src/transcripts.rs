@@ -549,7 +549,6 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), TranscriptError> 
     Ok(())
 }
 
-
 /// Gives a ready transcript that has text but no timed segments one segment
 /// covering the whole text from the start. Returns true when it changed.
 /// Transcripts written by earlier versions always carried segments, so this

@@ -260,13 +260,10 @@ pub fn status(home: &Path) -> TranscriptionStatus {
             label: NEEDS_ENGINE.to_string(),
             engine: None,
             detail: Some(match reason {
-                Unavailable::NoEngine => {
-                    "No local speech engine was found on PATH.".to_string()
+                Unavailable::NoEngine => "No local speech engine was found on PATH.".to_string(),
+                Unavailable::NoModel { kind } => {
+                    format!("{} was found, and no model file is set.", kind.id())
                 }
-                Unavailable::NoModel { kind } => format!(
-                    "{} was found, and no model file is set.",
-                    kind.id()
-                ),
                 Unavailable::ModelMissing { kind, .. } => format!(
                     "{} was found, and the model path that is set does not exist.",
                     kind.id()
@@ -697,7 +694,10 @@ impl LocalEngine {
         if ok && stdout.trim().is_empty() && console.trim().is_empty() {
             return Ok(output_from_segments(Vec::new(), String::new()));
         }
-        Err(format!("speech engine output was not understood: {}", tail(&stderr)))
+        Err(format!(
+            "speech engine output was not understood: {}",
+            tail(&stderr)
+        ))
     }
 }
 
@@ -710,7 +710,10 @@ fn read_outputs(dir: &Path) -> Option<TranscriptionOutput> {
         .collect();
     files.sort();
     for ext in ["json", "srt"] {
-        for file in files.iter().filter(|p| p.extension().is_some_and(|e| e == ext)) {
+        for file in files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|e| e == ext))
+        {
             let Ok(text) = fs::read_to_string(file) else {
                 continue;
             };
@@ -792,7 +795,9 @@ fn now_ms() -> u64 {
 
 /// Same backoff as the Mac app: 60 s, 5 m, 30 m, 2 h, 12 h, capped at 24 h.
 pub fn retry_delay_ms(attempts: u32) -> u64 {
-    const STEPS: [u64; 6] = [60_000, 300_000, 1_800_000, 7_200_000, 43_200_000, 86_400_000];
+    const STEPS: [u64; 6] = [
+        60_000, 300_000, 1_800_000, 7_200_000, 43_200_000, 86_400_000,
+    ];
     let index = (attempts.max(1) as usize - 1).min(STEPS.len() - 1);
     STEPS[index]
 }
@@ -809,7 +814,13 @@ fn file_sha256(path: &Path) -> Option<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Some(
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
 }
 
 fn mtime_ms(meta: &fs::Metadata) -> i64 {
@@ -997,7 +1008,8 @@ pub fn run_pass(
                         updated_at_ms: now,
                     },
                 );
-                transcripts::save_library_index(home, library, &index).map_err(|e| format!("{e:?}"))?;
+                transcripts::save_library_index(home, library, &index)
+                    .map_err(|e| format!("{e:?}"))?;
                 dirty = false;
                 report.failed += 1;
                 continue;
@@ -1121,7 +1133,12 @@ mod tests {
         fake_program(bin.path(), "faster-whisper");
         fake_program(bin.path(), "ffmpeg");
         let model = tempdir().unwrap();
-        let found = detect_with(path_of(&[bin.path()]), Some(model.path().to_path_buf()), true).unwrap();
+        let found = detect_with(
+            path_of(&[bin.path()]),
+            Some(model.path().to_path_buf()),
+            true,
+        )
+        .unwrap();
         assert_eq!(found.kind, EngineKind::FasterWhisper);
         fake_program(bin.path(), "whisper-cli");
         let file = bin.path().join("m.bin");
@@ -1221,7 +1238,8 @@ mod tests {
         assert_eq!(segments[0].start, 0.06);
         assert_eq!(segments[1].end, 6.25);
 
-        let wrapped = r#"{"language": "fr", "segments": [{"start": 1.0, "end": 2.0, "text": "Bonjour"}]}"#;
+        let wrapped =
+            r#"{"language": "fr", "segments": [{"start": 1.0, "end": 2.0, "text": "Bonjour"}]}"#;
         let (segments, language) = parse_engine_output(wrapped).unwrap();
         assert_eq!(language, "fr");
         assert_eq!(segments[0].text, "Bonjour");
