@@ -4064,31 +4064,18 @@ struct ConnectionDetailSheet: View {
     }
 }
 
-/// The app version and build, read from the bundle, so a tester can tell
-/// which build is installed.
-enum AppVersionText {
-    static func line(info: [String: Any]?) -> String {
-        let version = (info?["CFBundleShortVersionString"] as? String) ?? ""
-        let build = (info?["CFBundleVersion"] as? String) ?? ""
-        switch (version.isEmpty, build.isEmpty) {
-        case (false, false): return "Version \(version) (\(build))"
-        case (false, true): return "Version \(version)"
-        case (true, false): return "Build \(build)"
-        case (true, true): return ""
-        }
-    }
-}
-
 struct AppVersionLabel: View {
     var body: some View {
-        let line = AppVersionText.line(info: Bundle.main.infoDictionary)
-        if !line.isEmpty {
-            Text(line)
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityIdentifier("app-version")
-        }
+        let info = Bundle.main.infoDictionary
+        Text(AppVersionText.line(info: info))
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.mute)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .accessibilityLabel(AppVersionText.accessibilityLabel(info: info))
+            .accessibilityIdentifier("app-version")
     }
 }
 
@@ -4568,6 +4555,12 @@ struct DevicesRolesSheet: View {
             }
             .padding(showsChrome ? 20 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            AppVersionLabel()
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(AlbumenTheme.canvas)
         }
         .background(AlbumenTheme.canvas)
     }
