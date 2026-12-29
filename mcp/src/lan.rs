@@ -3668,6 +3668,7 @@ fn is_usable_hostname(host: &str) -> bool {
     })
 }
 
+#[cfg(any(unix, test))]
 fn combine_host_with_resolv_conf(short_host: &str, resolv_conf: &str) -> Vec<String> {
     let short = short_host
         .trim()
