@@ -545,6 +545,9 @@ fn run_capture(
     timeout: Duration,
     stop: Option<&AtomicBool>,
 ) -> Result<(bool, String, String), String> {
+    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+        return Err("stopped".to_string());
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -710,8 +713,29 @@ impl LocalEngine {
         // Use a separate folder so partial output from the first run is never read.
         let fallback_dir = work.join("fw-fallback");
         dest::create_dir_all(&fallback_dir).map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(&self.detected.program);
-        cmd.arg(wav).arg("--model").arg(&self.detected.model);
+        // Some command lines write the transcript beside the input audio.
+        // Discard anything the first attempt left there.
+        let adjacent = [
+            wav.with_extension("json"),
+            wav.with_extension("srt"),
+            wav.with_file_name(format!(
+                "{}.json",
+                wav.file_name().unwrap_or_default().to_string_lossy()
+            )),
+            wav.with_file_name(format!(
+                "{}.srt",
+                wav.file_name().unwrap_or_default().to_string_lossy()
+            )),
+        ];
+        for path in &adjacent {
+            dest::remove_file_best_effort(path);
+        }
+        let absolute = |path: &Path| std::path::absolute(path).map_err(|e| e.to_string());
+        let mut cmd = Command::new(absolute(&self.detected.program)?);
+        cmd.current_dir(absolute(&fallback_dir)?)
+            .arg(absolute(wav)?)
+            .arg("--model")
+            .arg(absolute(&self.detected.model)?);
         if let Some(lang) = language {
             cmd.args(["--language", lang]);
         }
@@ -726,6 +750,27 @@ impl LocalEngine {
         }
         if let Some(found) = read_outputs(&fallback_dir) {
             return Ok(found);
+        }
+        for path in &adjacent {
+            if path.is_file() {
+                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+                let (segments, lang) = parse_engine_output(&text)
+                    .ok_or_else(|| "speech engine output was not understood".to_string())?;
+                return Ok(output_from_segments(segments, lang));
+            }
+        }
+        let wrote_fallback_file = fs::read_dir(&fallback_dir)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    matches!(
+                        e.path().extension().and_then(|x| x.to_str()),
+                        Some("json") | Some("srt")
+                    )
+                })
+            })
+            .unwrap_or(false);
+        if wrote_fallback_file {
+            return Err("speech engine output was not understood".to_string());
         }
         let parsed = parse_console_lines(&stdout);
         if !parsed.is_empty() {
@@ -1351,12 +1396,25 @@ mod tests {
 #[cfg(test)]
 mod pass_tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
     fn script(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Write through a child process so parallel tests cannot inherit an
+        // open handle to the executable ("Text file busy").
+        use std::io::Write;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
     }
 
     fn listing(dir: &Path) -> Vec<(PathBuf, u64, SystemTime)> {

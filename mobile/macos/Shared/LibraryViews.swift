@@ -5989,6 +5989,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
     @State private var jumpApplied = false
     @State private var jumpSource: MediaSource? = nil
     @State private var shownPhrase: String? = nil
+    @State private var phraseGeneration = 0
 
     init(
         source: MediaSource,
@@ -6012,10 +6013,14 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         guard let jump, !jumpApplied, controller.ready, controller.failure == nil else { return }
         jumpApplied = true
         controller.play(from: jump.playbackStart)
+        phraseGeneration += 1
+        let generation = phraseGeneration
         withAnimation(.easeInOut(duration: 0.2)) { shownPhrase = jump.phrase }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            withAnimation(.easeInOut(duration: 0.4)) { shownPhrase = nil }
+            if phraseGeneration == generation {
+                withAnimation(.easeInOut(duration: 0.4)) { shownPhrase = nil }
+            }
         }
     }
 
