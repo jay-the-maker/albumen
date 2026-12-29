@@ -31,12 +31,11 @@ if [ "$1" = "configure" ]; then
     fi
   fi
 
-  # Read and clear the removal marker on every configure, with or without systemd.
+  # A first install, or an install after removal, enables and starts the service.
   fresh=no
   if [ -z "${2:-}" ] || [ -e "$DATA_DIR/.removed" ]; then
     fresh=yes
   fi
-  rm -f "$DATA_DIR/.removed"
 
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -44,6 +43,9 @@ if [ "$1" = "configure" ]; then
       # First install, or install after removal: enable and start the library server.
       systemctl enable albumen.service >/dev/null 2>&1 || true
       systemctl start albumen.service >/dev/null 2>&1 || true
+      # Clear the removal marker only after the service is enabled and started,
+      # so a configure that stops early still counts as a reinstall when retried.
+      rm -f "$DATA_DIR/.removed"
     else
       # Upgrade: keep the administrator's enabled or disabled choice, and
       # restart the server only when it is running.
