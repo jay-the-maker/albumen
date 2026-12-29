@@ -1502,10 +1502,10 @@ final class LibraryModel: ObservableObject {
                 lastSeen = library.seen
                 remoteSeen = library.seen
                 if !scanning {
-                    await reloadTranscripts()
                     await flushQueuedEdits()
                     guard generation == remoteGeneration else { return }
                     await reloadMarks()
+                    await reloadTranscripts()
                     await loadRemotePlaces(activePaired)
                     await loadRemotePeople(activePaired)
                     await reloadOrganize()
