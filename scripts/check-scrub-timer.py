@@ -25,7 +25,7 @@ def main():
             "#!/bin/sh\n"
             'if [ "$2" = albumen-scrub.timer ]; then\n'
             '  case "$1" in\n'
-            '    enable) echo enabled > "$TIMER_STATE" ;;\n'
+            '    enable) if [ -n "${FAIL_TIMER_ENABLE:-}" ]; then exit 1; fi; echo enabled > "$TIMER_STATE" ;;\n'
             '    disable) echo disabled > "$TIMER_STATE" ;;\n'
             '    is-enabled) cat "$TIMER_STATE" ;;\n'
             "  esac\n"
@@ -83,6 +83,22 @@ def main():
         run("postinst", "configure")
         expect("enabled", "fresh install")
 
+
+        state.write_text("disabled")
+        (data / ".scrub-timer-initialized").unlink()
+        env["FAIL_TIMER_ENABLE"] = "1"
+        run("postinst", "configure", "0.1.0")
+        expect("disabled", "failed first enable")
+        del env["FAIL_TIMER_ENABLE"]
+        run("postinst", "configure", "0.1.0")
+        expect("enabled", "upgrade retries a failed first enable")
+        run("prerm", "deconfigure")
+        env["FAIL_TIMER_ENABLE"] = "1"
+        run("postinst", "configure", "0.1.0")
+        expect("disabled", "failed enable after deconfigure")
+        del env["FAIL_TIMER_ENABLE"]
+        run("postinst", "configure", "0.1.0")
+        expect("enabled", "later configure retries after deconfigure")
 
 if __name__ == "__main__":
     main()

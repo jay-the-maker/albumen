@@ -55,11 +55,15 @@ if [ "$1" = "configure" ]; then
     # that brings the timer, and after a deconfigure that found it enabled.
     # Later upgrades keep the administrator's choice.
     if [ "$fresh" = yes ] || [ ! -e "$DATA_DIR/.scrub-timer-initialized" ] || [ -e "$DATA_DIR/.scrub-timer-resume" ]; then
-      systemctl enable albumen-scrub.timer >/dev/null 2>&1 || true
-      systemctl start albumen-scrub.timer >/dev/null 2>&1 || true
+      if systemctl enable albumen-scrub.timer >/dev/null 2>&1; then
+        systemctl start albumen-scrub.timer >/dev/null 2>&1 || true
+        touch "$DATA_DIR/.scrub-timer-initialized"
+        rm -f "$DATA_DIR/.scrub-timer-resume"
+      elif [ -e "$DATA_DIR/.scrub-timer-initialized" ]; then
+        # Retry enabling on the next configure.
+        touch "$DATA_DIR/.scrub-timer-resume" || true
+      fi
     fi
-    touch "$DATA_DIR/.scrub-timer-initialized"
-    rm -f "$DATA_DIR/.scrub-timer-resume"
   fi
 fi
 
