@@ -262,8 +262,18 @@ final class AlbumenUITests: XCTestCase {
             // Each switch is reported twice by accessibility (two widths, same place).
             // Count each place once.
             var places: [CGFloat: String] = [:]
-            for i in 0..<app.switches.count {
-                let sw = app.switches.element(boundBy: i)
+            let switches = (0..<app.switches.count).map { app.switches.element(boundBy: $0) }
+            // Backup settings are separate from device roles and remain available offline.
+            let backupSettings = switches.filter {
+                $0.identifier == "cellular-backup" || $0.identifier == "automatic-backup"
+                    || $0.label == "Back up over cellular" || $0.label == "Automatic backup on Wi-Fi"
+            }
+            let backupRows = backupSettings.map { $0.frame.minY }
+            XCTAssertTrue(backupSettings.contains {
+                $0.identifier == "cellular-backup" || $0.label == "Back up over cellular"
+            }, "cellular backup setting missing")
+            for sw in switches {
+                if backupRows.contains(where: { abs($0 - sw.frame.minY) < 1 }) { continue }
                 let y = (sw.frame.minY * 2).rounded() / 2
                 if places[y] == nil { places[y] = "\(sw.value ?? "")" }
             }

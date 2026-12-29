@@ -185,6 +185,7 @@ struct IOSRoot: View {
                 // A stale advertisement can carry the right id and a port nobody is serving.
                 // Follow it only when that address answers as the paired archive.
                 guard await LanDiscovery.answersAsArchive(base: base, token: saved.token, hostID: saved.hostID) else { return }
+                library.rememberBonjourEndpoint(base)
                 guard let latest = library.pairedDevice, latest.baseURL != base else { return }
                 library.retarget(baseURL: base)
                 library.wakeReach()
@@ -264,6 +265,9 @@ struct IOSRoot: View {
                 if let directory = try? AlbumenDataFolder.root() {
                     try? PairingStore.save(saved, directory: directory)
                     try? DeviceRoleStore.save(roles, directory: directory)
+                    var book = EndpointBookStore.load(directory: directory)
+                    book.merge(discovered: payload.urls, hostID: saved.hostID, workingURL: saved.baseURL)
+                    try? EndpointBookStore.save(book, directory: directory)
                 }
                 paired = saved
                 showConnect = false
@@ -291,6 +295,7 @@ struct IOSRoot: View {
     private func unpair() {
         if let directory = try? AlbumenDataFolder.root() {
             PairingStore.unpair(directory: directory)
+            EndpointBookStore.clear(directory: directory)
         }
         paired = nil
         model.disconnectMac()

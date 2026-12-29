@@ -82,6 +82,7 @@ struct LibraryScreen: View {
     @State private var showDevices = false
     @State private var showUploadQueueCheck = false
     @State private var shownPhotos: [LibraryPhoto] = []
+    @State private var transcriptSnippets: [String: TranscriptMatchSnippet] = [:]
     @State private var shownEvents: [LibraryEvent] = []
     @State private var mediaExpanded = true
     @State private var albumsExpanded = true
@@ -1283,6 +1284,7 @@ struct LibraryScreen: View {
                     flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
                     previewOnlyIDs: Set(gridPhotos.filter { model.previewOnly($0) }.map(\.id)),
                     selected: selectedPhotos,
+                    transcriptSnippets: filterQuery.isActive ? transcriptSnippets : [:],
                     emptyText: gridPhotos.isEmpty && LibraryContent.decide(
                         itemCount: gridPhotos.count,
                         needsFullCatalog: true,
@@ -1589,7 +1591,7 @@ struct LibraryScreen: View {
     }
 
     private var filterToken: String {
-        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
+        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.transcriptsRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
     }
 
     private var mediaToken: String {
@@ -1622,6 +1624,7 @@ struct LibraryScreen: View {
         guard query.isActive || collection.isActive else {
             shownPhotos = []
             shownEvents = []
+            transcriptSnippets = [:]
             return
         }
         let day = model.openDay
@@ -1629,9 +1632,10 @@ struct LibraryScreen: View {
         let events = model.events
         let marks = model.annotations
         let albums = VisionClusterer.albums(from: model.peopleClusters)
+        let transcripts = model.transcripts
         let filtered = await Task.detached(priority: .userInitiated) {
-            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums)
-            let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums)
+            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums, transcripts: transcripts)
+            let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums, transcripts: transcripts)
             if collection.flaggedOnly {
                 photos = photos.filter { marks[$0.id]?.flagged == true }
             }
@@ -1643,10 +1647,19 @@ struct LibraryScreen: View {
                 let ids = Set(collection.smartIDs)
                 photos = photos.filter { ids.contains($0.id) }
             }
-            return (photos, events)
+            var snippets: [String: TranscriptMatchSnippet] = [:]
+            if query.isActive, !transcripts.isEmpty {
+                for photo in photos {
+                    if let snippet = LibrarySearch.transcriptSnippet(for: photo.id, query: query, transcripts: transcripts) {
+                        snippets[photo.id] = snippet
+                    }
+                }
+            }
+            return (photos, events, snippets)
         }.value
         shownPhotos = filtered.0
         shownEvents = filtered.1
+        transcriptSnippets = filtered.2
         if mediaSlug != nil, filterQuery.isActive {
             await applyMediaFilter()
         }
@@ -1883,6 +1896,7 @@ struct PhotoGrid: View {
     var flaggedIDs: Set<String> = []
     var previewOnlyIDs: Set<String> = []
     var selected: Set<String> = []
+    var transcriptSnippets: [String: TranscriptMatchSnippet] = [:]
     var emptyText = "No photos to show."
     var setKeyPhoto: ((LibraryPhoto) -> Void)?
     var removeFromPerson: ((LibraryPhoto) -> Void)?
@@ -1921,6 +1935,7 @@ struct PhotoGrid: View {
                                 flagged: flaggedIDs.contains(photo.id),
                                 previewOnly: previewOnlyIDs.contains(photo.id),
                                 selected: selected.contains(photo.id),
+                                transcriptSnippet: transcriptSnippets[photo.id],
                                 side: metrics?.tile
                             )
                         }
@@ -1968,6 +1983,7 @@ struct PhotoTile: View {
     var flagged = false
     var previewOnly = false
     var selected = false
+    var transcriptSnippet: TranscriptMatchSnippet? = nil
     /// Set on a phone: the tile is a square of exactly this size with no caption.
     var side: CGFloat? = nil
 
@@ -2014,9 +2030,22 @@ struct PhotoTile: View {
                 .frame(maxWidth: side == nil ? .infinity : nil)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: side == nil ? 4 : 0))
-                MediaBadges(photo: photo)
-                    .padding(6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                if let snippet = transcriptSnippet {
+                    Text("\u{201C}\(snippet.text)\u{201D}")
+                        .font(.caption2)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.black.opacity(0.68))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .accessibilityIdentifier("transcript-snippet")
+                } else {
+                    MediaBadges(photo: photo)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                }
                 if let board {
                     BackupBadge(board: board, photo: photo)
                         .padding(6)
@@ -4692,6 +4721,10 @@ struct DevicesRolesSheet: View {
                         .font(.headline)
                         .foregroundStyle(AlbumenTheme.ink)
                     PhoneBackupSummary(board: model.backup, model: model)
+                }
+                if model.pairedDevice != nil {
+                    // Keep remote connection settings available while the library computer is unreachable.
+                    RemoteSyncSettingsSection(model: model)
                 }
                 #endif
             }
