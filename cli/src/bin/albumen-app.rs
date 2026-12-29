@@ -82,7 +82,8 @@ fn main() {
             }
         }
         if fixed_port.is_none()
-            && (status_server(home.as_deref()).is_some() || started.elapsed() > FALLBACK_WAIT)
+            && (status_server(home.as_deref(), &albumen_listener_ports(&own_exe)).is_some()
+                || started.elapsed() > FALLBACK_WAIT)
         {
             break;
         }
@@ -109,30 +110,33 @@ fn hide_console(_command: &mut Command) {}
 /// Port of the library server started by an earlier Start menu launch, if it
 /// is still running.
 fn running_server(home: Option<&Path>, own_exe: &Path) -> Option<u16> {
-    if let Some(port) = LAUNCH_PORTS.into_iter().find(|&port| serves_albumen(port)) {
-        return Some(port);
-    }
-    if let Some(port) = status_server(home) {
-        return Some(port);
-    }
-    // Only this install's own albumen.exe, so another copy of Albumen on the
+    // Only listeners owned by this install's own albumen.exe count, on the
+    // launch ports and on any other port, so another copy of Albumen on the
     // same computer keeps its own library.
-    albumen_listener_ports(own_exe)
+    let own_ports = albumen_listener_ports(own_exe);
+    if let Some(port) = LAUNCH_PORTS
         .into_iter()
-        .find(|&port| serves_albumen(port))
+        .find(|&port| listener_is_own(port, &own_ports) && serves_albumen(port))
+    {
+        return Some(port);
+    }
+    if let Some(port) = status_server(home, &own_ports) {
+        return Some(port);
+    }
+    own_ports.into_iter().find(|&port| serves_albumen(port))
 }
 
 /// The port in the server status file, when that file names a process that is
 /// still running and that port serves the Albumen page. The file is removed
 /// when the server stops, and a file left by a crash names a process that is
 /// gone, unless another program has since been given the same process id.
-fn status_server(home: Option<&Path>) -> Option<u16> {
+fn status_server(home: Option<&Path>, own_ports: &[u16]) -> Option<u16> {
     let home = home?;
     let text = std::fs::read_to_string(home.join("lan-server.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
     let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
-    if pid_alive(pid) && serves_albumen(port) {
+    if pid_alive(pid) && listener_is_own(port, own_ports) && serves_albumen(port) {
         Some(port)
     } else {
         None
@@ -211,7 +215,6 @@ fn albumen_listener_ports(own_exe: &Path) -> Vec<u16> {
             continue;
         }
         let path = String::from_utf16_lossy(&name[..len as usize]);
-        let file = path.rsplit(['\\', '/']).next().unwrap_or("");
         let same_install = std::fs::canonicalize(&path)
             .map(|p| p == own_exe)
             .unwrap_or(false);
@@ -229,6 +232,18 @@ fn albumen_listener_ports(own_exe: &Path) -> Vec<u16> {
 #[cfg(not(windows))]
 fn albumen_listener_ports(_own_exe: &Path) -> Vec<u16> {
     Vec::new()
+}
+
+/// True when this install's own albumen.exe listens on the port. Other
+/// platforms do not ship this launcher and cannot list listener owners.
+#[cfg(windows)]
+fn listener_is_own(port: u16, own_ports: &[u16]) -> bool {
+    own_ports.contains(&port)
+}
+
+#[cfg(not(windows))]
+fn listener_is_own(_port: u16, _own_ports: &[u16]) -> bool {
+    true
 }
 
 fn port_is_free(port: u16) -> bool {
