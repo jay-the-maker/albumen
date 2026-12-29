@@ -442,7 +442,7 @@ fn spatial_capture(file: &mut File, ext: &str) -> Option<bool> {
     let mut metadata = false;
     let mut readable = true;
     walk_boxes(file, 0, len, 0, &mut readable, &mut |kind| {
-        if (photo && (kind == *b"meta" || kind == *b"moov")) || (!photo && kind == *b"moov") {
+        if (photo && kind == *b"meta") || (!photo && kind == *b"moov") {
             metadata = true;
         }
         if photo && kind == *b"ster" {
@@ -497,6 +497,16 @@ fn walk_boxes(
             header_len = 16;
         } else if size == 0 {
             size = end - at;
+        }
+        let traversed = kind == *b"meta"
+            || kind == *b"stsd"
+            || CONTAINERS.contains(&&kind)
+            || VISUAL_ENTRIES.contains(&&kind);
+        if header[..4] == [0, 0, 0, 0] && traversed {
+            // An open-ended metadata box can end on a child boundary while
+            // the file is still being copied. Keep any marker found inside it,
+            // but do not save a negative result.
+            *readable = false;
         }
         if size < header_len || size > end - at {
             // The file may be incomplete. Leave it unmarked so a later pass
@@ -1092,6 +1102,37 @@ mod tests {
         assert_eq!(
             video["media_types"],
             serde_json::json!(["videos", "spatial"])
+        );
+    }
+
+    #[test]
+    fn ambiguous_negative_spatial_results_remain_pending() {
+        let full_movie = movie(&[bx(b"lhvC", &[1, 0, 0, 0])], false);
+        let moov_at = full_movie.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let mut open_movie = full_movie.clone();
+        open_movie[moov_at..moov_at + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let trak_at = full_movie.windows(4).position(|w| w == b"trak").unwrap() - 4;
+        assert_eq!(
+            probe_bytes("open-partial.mov", &open_movie[..trak_at]).spatial,
+            None
+        );
+        assert_eq!(
+            probe_bytes("open-complete.mov", &open_movie).spatial,
+            Some(true)
+        );
+
+        // A final open-ended data box does not hide metadata already read.
+        let plain = movie(&[], true);
+        assert_eq!(probe_bytes("plain-first.mov", &plain).spatial, Some(false));
+
+        let photo = heif(Some(b"ster"), &[0; 16]);
+        let ftyp_len = u32::from_be_bytes(photo[..4].try_into().unwrap()) as usize;
+        let sequence_start = cat(&[photo[..ftyp_len].to_vec(), bx(b"moov", &[])]);
+        assert_eq!(probe_bytes("sequence.heic", &sequence_start).spatial, None);
+        let sequence_full = cat(&[sequence_start, photo[ftyp_len..].to_vec()]);
+        assert_eq!(
+            probe_bytes("sequence.heic", &sequence_full).spatial,
+            Some(true)
         );
     }
 
