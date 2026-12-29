@@ -40,6 +40,7 @@ def log(msg: str) -> None:
 
 
 def run(cmd, **kw):
+    kw.setdefault("timeout", 900)
     return subprocess.run([str(c) for c in cmd], capture_output=True, text=True, **kw)
 
 
@@ -87,7 +88,7 @@ def make_fixtures(lib: Path) -> None:
         "ffmpeg", "-loglevel", "error", "-y",
         "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30:duration=16",
         "-i", speech,
-        "-filter_complex", f"[1:a]adelay={LEAD_SILENCE * 1000}:all=1,apad=whole_dur=16[a]",
+        "-filter_complex", f"[1:a]adelay={LEAD_SILENCE * 1000}:all=1,apad[a]",
         "-map", "0:v", "-map", "[a]", "-t", "16",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
         lib / "garden-talk.mp4",
