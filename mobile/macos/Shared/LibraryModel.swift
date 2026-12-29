@@ -66,6 +66,8 @@ final class LibraryModel: ObservableObject {
     @Published private(set) var transcripts: [String: VideoTranscriptSummary] = [:]
     @Published private(set) var transcriptsRevision = 0
     private var transcriptionGeneration = 0
+    private var transcriptionTask: Task<Void, Never>?
+    private var transcriptReloadGeneration = 0
     @Published private(set) var geoPoints: [GeoPoint] = []
     @Published var placeIDs: Set<String>?
     @Published var showingPlaces = false
@@ -205,6 +207,10 @@ final class LibraryModel: ObservableObject {
     }
 
     func reloadTranscripts() async {
+        transcriptReloadGeneration += 1
+        let reload = transcriptReloadGeneration
+        let remote = remoteGeneration
+        let generation = transcriptionGeneration
         #if os(macOS)
         if let rootURL = libraryURL {
             let loaded = await Task.detached(priority: .utility) { () -> [String: VideoTranscriptSummary] in
@@ -213,6 +219,10 @@ final class LibraryModel: ObservableObject {
                 else { return [:] }
                 return VideoTranscriptStore.summaries(from: index)
             }.value
+            guard reload == transcriptReloadGeneration, remote == remoteGeneration,
+                  generation == transcriptionGeneration, libraryURL?.path == rootURL.path,
+                  !Task.isCancelled
+            else { return }
             replaceTranscripts(loaded)
             return
         }
@@ -223,25 +233,46 @@ final class LibraryModel: ObservableObject {
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, http.statusCode == 200
         else { return }
+        #if os(macOS)
+        guard libraryURL == nil else { return }
+        #endif
+        guard reload == transcriptReloadGeneration, remote == remoteGeneration,
+              generation == transcriptionGeneration, pairedMac == paired,
+              !Task.isCancelled
+        else { return }
         replaceTranscripts(VideoTranscriptStore.parseRemoteResponse(data))
     }
 
     func beginVideoTranscription() {
         #if os(macOS)
-        guard VideoTranscriptionPolicy.isEnabled(),
-              let rootURL = libraryURL
-        else { return }
+        guard let rootURL = libraryURL else { return }
         transcriptionGeneration += 1
         let generation = transcriptionGeneration
-        let videos: [VideoTranscriptionCandidate] = macBase.photos.compactMap { photo in
+        let remote = remoteGeneration
+        let enabled = VideoTranscriptionPolicy.isEnabled()
+        let videos: [VideoTranscriptionCandidate] = !enabled ? [] : macBase.photos.compactMap { photo in
             guard let fileURL = photo.fileURL,
                   MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name)
             else { return nil }
             return VideoTranscriptionCandidate(relativePath: photo.id, fileURL: fileURL)
         }
-        guard !videos.isEmpty else { return }
-        Task.detached(priority: VideoTranscriptionPolicy.defaultTaskPriority) { [weak self] in
+        let publish: @Sendable ([String: VideoTranscriptSummary]) async -> Void = { [weak self] summaries in
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self,
+                      self.transcriptionGeneration == generation,
+                      self.remoteGeneration == remote,
+                      self.libraryURL?.path == rootURL.path
+                else { return }
+                self.replaceTranscripts(summaries)
+            }
+        }
+        transcriptionTask = VideoTranscriptionQueue.shared.enqueue {
             guard let dataRoot = try? AlbumenDataFolder.root() else { return }
+            if let saved = try? VideoTranscriptStore.loadLibraryIndex(dataRoot: dataRoot, libraryRoot: rootURL) {
+                await publish(VideoTranscriptStore.summaries(from: saved))
+            }
+            guard enabled, !videos.isEmpty, !Task.isCancelled else { return }
             let engine = AppleOnDeviceTranscriptionEngine()
             let report = try? await VideoTranscriptionIndexer.runPass(
                 videos: videos,
@@ -250,16 +281,13 @@ final class LibraryModel: ObservableObject {
                 engine: engine,
                 throttleDelayMs: VideoTranscriptionPolicy.defaultThrottleDelayMs
             ) { summaries in
-                Task { @MainActor [weak self] in
-                    guard let self, self.transcriptionGeneration == generation else { return }
-                    self.replaceTranscripts(summaries)
-                }
+                Task { await publish(summaries) }
             }
             if let summaries = report?.summaries {
-                await MainActor.run { [weak self] in
-                    guard let self, self.transcriptionGeneration == generation else { return }
-                    self.replaceTranscripts(summaries)
-                }
+                await publish(summaries)
+            } else if !Task.isCancelled,
+                      let saved = try? VideoTranscriptStore.loadLibraryIndex(dataRoot: dataRoot, libraryRoot: rootURL) {
+                await publish(VideoTranscriptStore.summaries(from: saved))
             }
         }
         #endif
@@ -472,6 +500,8 @@ final class LibraryModel: ObservableObject {
             transcripts = [:]
             transcriptsRevision += 1
             transcriptionGeneration += 1
+            transcriptionTask?.cancel()
+            transcriptionTask = nil
             openDay = nil
             viewer = nil
         }
@@ -1369,6 +1399,8 @@ final class LibraryModel: ObservableObject {
             transcripts = [:]
             transcriptsRevision += 1
             transcriptionGeneration += 1
+            transcriptionTask?.cancel()
+            transcriptionTask = nil
             openDay = nil
             viewer = nil
         }

@@ -204,7 +204,7 @@ enum VideoTranscriptStore {
 
     static func libraryIndexURL(dataRoot: URL, libraryRoot: URL) throws -> URL {
         let root = try transcriptsRoot(dataRoot: dataRoot, libraryRoot: libraryRoot)
-        let key = LibraryIdentity.key(libraryRoot.resolvingSymlinksInPath().standardizedFileURL.path)
+        let key = LibraryIdentity.key(libraryRoot.path)
         return root
             .appendingPathComponent("libraries", isDirectory: true)
             .appendingPathComponent("\(key).json")
@@ -383,6 +383,28 @@ struct VideoTranscriptionPassReport: Equatable, Sendable {
     var rebuiltCorrupted: Int = 0
     var engineUnavailable: Bool = false
     var summaries: [String: VideoTranscriptSummary] = [:]
+}
+
+/// Runs one transcription pass at a time across library windows. A new pass
+/// cancels the previous one and waits until it has saved its index, so two
+/// passes never write over each other or transcribe the same video together.
+@MainActor
+final class VideoTranscriptionQueue {
+    static let shared = VideoTranscriptionQueue()
+    private var tail: Task<Void, Never>?
+
+    @discardableResult
+    func enqueue(_ work: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let previous = tail
+        previous?.cancel()
+        let task = Task.detached(priority: VideoTranscriptionPolicy.defaultTaskPriority) {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await work()
+        }
+        tail = task
+        return task
+    }
 }
 
 /// Incremental, resumable, fingerprint-keyed video transcription worker.

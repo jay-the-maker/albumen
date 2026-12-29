@@ -121,7 +121,9 @@ fn segments_from_json(value: Option<&Value>) -> Vec<TranscriptSegment> {
     let Some(arr) = value.and_then(Value::as_array) else {
         return Vec::new();
     };
-    arr.iter().filter_map(TranscriptSegment::from_json).collect()
+    arr.iter()
+        .filter_map(TranscriptSegment::from_json)
+        .collect()
 }
 
 impl TranscriptRecord {
@@ -145,7 +147,10 @@ impl TranscriptRecord {
 
     fn from_json(value: &Value) -> Option<Self> {
         let v = value.get("v").and_then(Value::as_u64)? as u32;
-        let fingerprint = value.get("fingerprint").and_then(Value::as_str)?.to_string();
+        let fingerprint = value
+            .get("fingerprint")
+            .and_then(Value::as_str)?
+            .to_string();
         let status = value.get("status").and_then(Value::as_str)?.to_string();
         let text = value.get("text").and_then(Value::as_str)?.to_string();
         let segments = segments_from_json(value.get("segments"));
@@ -203,7 +208,10 @@ impl LibraryTranscriptEntry {
     }
 
     fn from_json(value: &Value) -> Option<Self> {
-        let fingerprint = value.get("fingerprint").and_then(Value::as_str)?.to_string();
+        let fingerprint = value
+            .get("fingerprint")
+            .and_then(Value::as_str)?
+            .to_string();
         let size = value.get("size").and_then(Value::as_u64).unwrap_or(0);
         let mtime_ms = value.get("mtime_ms").and_then(Value::as_i64).unwrap_or(0);
         let status = value.get("status").and_then(Value::as_str)?.to_string();
@@ -433,10 +441,12 @@ pub fn load_library_index(
             items: BTreeMap::new(),
         });
     };
-    Ok(LibraryTranscriptIndex::from_json(&value).unwrap_or(LibraryTranscriptIndex {
-        v: 1,
-        items: BTreeMap::new(),
-    }))
+    Ok(
+        LibraryTranscriptIndex::from_json(&value).unwrap_or(LibraryTranscriptIndex {
+            v: 1,
+            items: BTreeMap::new(),
+        }),
+    )
 }
 
 pub fn save_library_index(
@@ -689,4 +699,3 @@ mod tests {
         assert_eq!(listed["items"].as_array().unwrap().len(), 0);
     }
 }
-

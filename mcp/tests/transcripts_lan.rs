@@ -216,4 +216,3 @@ fn lan_serves_transcripts_to_paired_device_and_leaves_library_untouched() {
         .collect();
     assert_eq!(before, after);
 }
-

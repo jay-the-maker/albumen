@@ -480,3 +480,50 @@ final class VideoTranscriptionTests: XCTestCase {
     #endif
 }
 
+
+
+final class VideoTranscriptionReviewTests: XCTestCase {
+    @MainActor
+    func testNewPassWaitsForCancelledPassToFinish() async throws {
+        let queue = VideoTranscriptionQueue()
+        let events = TranscriptionEvents()
+        let first = queue.enqueue {
+            await events.add("first started")
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+            await events.add("first saved")
+        }
+        await events.waitForFirst()
+        let skipped = queue.enqueue { await events.add("skipped") }
+        let last = queue.enqueue { await events.add("last") }
+        await first.value
+        await skipped.value
+        await last.value
+        let recorded = await events.values
+        XCTAssertEqual(recorded, ["first started", "first saved", "last"])
+    }
+
+    func testLibraryIndexUsesTheSameLexicalPathAsTheServer() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("albumen-transcript-key-\(UUID().uuidString)", isDirectory: true)
+        let library = root.appendingPathComponent("library", isDirectory: true)
+        let alias = root.appendingPathComponent("alias", isDirectory: true)
+        let data = root.appendingPathComponent("data", isDirectory: true)
+        try FileManager.default.createDirectory(at: library, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: library)
+        let url = try VideoTranscriptStore.libraryIndexURL(dataRoot: data, libraryRoot: alias)
+        XCTAssertEqual(url.lastPathComponent, LibraryIdentity.key(alias.path) + ".json")
+    }
+}
+
+private actor TranscriptionEvents {
+    var values: [String] = []
+    func add(_ value: String) { values.append(value) }
+    func waitForFirst() async {
+        while values.isEmpty {
+            try? await Task.sleep(nanoseconds: 1_000_000)
+        }
+    }
+}
