@@ -23,9 +23,9 @@ use serde_json::{json, Value};
     about = "MCP server for an Albumen library. Read-only unless write flags are set. Writes also require --apply or --execute. Organizing writes use --enable-organize and stay in the data folder. No delete tool."
 )]
 struct Cli {
-    /// Library directory. Files here are not modified.
+    /// Library directory. Files here are not modified. Required for every mode except `--pair-link`.
     #[arg(long)]
-    library: PathBuf,
+    library: Option<PathBuf>,
     /// Offer the export tool. Off unless this flag is present.
     #[arg(long)]
     enable_export: bool,
@@ -68,6 +68,12 @@ struct Cli {
     /// This does not scan the library.
     #[arg(long)]
     serve_lan: bool,
+    /// Keep `--serve-lan` running when stdin is closed (for systemd and headless Linux/NAS services).
+    #[arg(long)]
+    stay_open: bool,
+    /// Mint a one-time pairing link from a running local library server and print it.
+    #[arg(long)]
+    pair_link: bool,
     /// Score these visual queries against the index in the data folder and exit.
     /// The value is a JSON list of `{query, threshold}` objects. Prints one JSON
     /// object and writes nothing in the photo folder.
@@ -100,8 +106,24 @@ fn semantic_hits(library: &std::path::Path, specs: &str) -> Result<(), String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.pair_link {
+        return match albumen_mcp::lan::mint_pairing_link_from_home() {
+            Ok(link) => {
+                println!("{link}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("albumen-mcp: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    let Some(library_path) = cli.library else {
+        eprintln!("albumen-mcp: --library is required");
+        return ExitCode::from(2);
+    };
     if cli.serve_lan {
-        return match albumen_mcp::lan::serve(&cli.library) {
+        return match albumen_mcp::lan::serve_with_stay_open(&library_path, cli.stay_open) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("albumen-mcp: {err}");
@@ -110,7 +132,7 @@ fn main() -> ExitCode {
         };
     }
     if let Some(specs) = cli.semantic_hits.as_deref() {
-        return match semantic_hits(&cli.library, specs) {
+        return match semantic_hits(&library_path, specs) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("albumen-mcp: {err}");
@@ -119,7 +141,7 @@ fn main() -> ExitCode {
         };
     }
     if cli.catalog {
-        return match albumen_mcp::library_scan::stream_catalog(&cli.library) {
+        return match albumen_mcp::library_scan::stream_catalog(&library_path) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("albumen-mcp: {err}");
@@ -128,7 +150,7 @@ fn main() -> ExitCode {
         };
     }
     let library = match Library::new(
-        cli.library,
+        library_path,
         cli.enable_export,
         cli.enable_upload,
         cli.apply || cli.execute,

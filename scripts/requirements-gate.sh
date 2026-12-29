@@ -79,6 +79,9 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 echo "== R2/R3/R5: local video transcription stays in data folder and finds spoken phrases"
 if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test transcripts_lan && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter VideoTranscriptionTests); then pass "R2/R3/R5 local video transcription"; else fail "R2/R3/R5 local video transcription"; fi
 
+echo "== R2/R5/R7/R9: headless remote library server (--stay-open, --pair-link, JPEG+PNG previews)"
+if ALBUMEN_MCP_BIN="$RUNS/wt-cargo/debug/albumen-mcp" bash scripts/check-remote-library.sh; then pass "R2/R5/R7/R9 remote library server"; else fail "R2/R5/R7/R9 remote library server"; fi
+
 echo "== R10: iPhone speed measurement analysis (the full measurement is a separate nightly check)"
 if python3 -B scripts/measure-ios-speed.py --self-test; then pass "R10 speed measurement analysis"; else fail "R10 speed measurement analysis"; fi
 
