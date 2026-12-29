@@ -421,6 +421,18 @@ final class PreviewCapTests: XCTestCase {
         XCTAssertEqual(PreviewCap.resolve("150,000", current: 4 * gb, maximum: 200_000 * gb, locale: english), 150_000 * gb)
         XCTAssertEqual(value("100,5"), 100 * gb + 500_000_000)
         XCTAssertEqual(value("12,34,5"), 4 * gb)
+        for small in ["0,500", ",500", "-0,500", "+0,500", "0,50", "0,5000"] {
+            XCTAssertEqual(value(small), gb, small)
+        }
+        XCTAssertEqual(value("01,500"), gb + 500_000_000)
+        XCTAssertEqual(value("1234,500"), maximum)
+        XCTAssertEqual(PreviewCap.resolve("1234,500", current: 4 * gb, maximum: 2_000 * gb, locale: english),
+                       1_234 * gb + 500_000_000)
+        XCTAssertEqual(value("12,34,500"), 4 * gb)
+        XCTAssertEqual(PreviewCap.resolve("0.500", current: 4 * gb, maximum: maximum, locale: Locale(identifier: "de_DE")), gb)
+        XCTAssertEqual(PreviewCap.resolve(".500", current: 4 * gb, maximum: maximum, locale: Locale(identifier: "de_DE")), gb)
+        XCTAssertEqual(PreviewCap.resolve("01.500", current: 4 * gb, maximum: maximum, locale: Locale(identifier: "de_DE")),
+                       gb + 500_000_000)
         let de = Locale(identifier: "de_DE")
         XCTAssertEqual(PreviewCap.resolve("1.000", current: 4 * gb, maximum: maximum, locale: de), maximum)
         XCTAssertEqual(PreviewCap.resolve("120.5", current: 4 * gb, maximum: maximum, locale: de), 120 * gb + 500_000_000)

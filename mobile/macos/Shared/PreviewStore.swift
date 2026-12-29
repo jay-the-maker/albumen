@@ -97,20 +97,23 @@ enum PreviewCap {
                 let parts = cleaned.components(separatedBy: separator)
                 cleaned = parts[0].replacingOccurrences(of: grouping, with: "")
                 if parts.count > 1 { cleaned += separator + parts.dropFirst().joined(separator: separator) }
-            } else if grouping == "," && cleaned.filter({ $0 == "," }).count == 1
+            } else if (grouping == "," || grouping == ".")
+                        && cleaned.components(separatedBy: grouping).count == 2
                         && !cleaned.contains(separator) {
-                // A single comma that is not a thousands separator can still mark a decimal.
-                let parts = cleaned.components(separatedBy: ",")
-                if parts[1].count != 3 {
+                // A single alternate separator that is not a thousands separator can still mark a decimal.
+                let parts = cleaned.components(separatedBy: grouping)
+                var whole = parts[0]
+                if let first = whole.first, first == "+" || first == "-" || first == "−" {
+                    whole.removeFirst()
+                }
+                let digits = whole.compactMap { asciiDigit($0) }
+                let numeric = digits.count == whole.count
+                let unambiguous = numeric && (digits.isEmpty || digits[0] == "0" || digits.count > 3)
+                if parts[1].count != 3 || unambiguous {
                     cleaned = parts[0] + separator + parts[1]
                 } else {
                     return current
                 }
-            } else if grouping == "." && cleaned.filter({ $0 == "." }).count == 1
-                        && !cleaned.contains(separator)
-                        && cleaned.components(separatedBy: ".").last?.count != 3 {
-                // A dot that is not a thousands separator marks a decimal here as well.
-                cleaned = cleaned.replacingOccurrences(of: ".", with: separator)
             } else {
                 return current
             }
