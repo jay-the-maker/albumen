@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Write IPTC Core onto copies of the committed CC0 JPEG and HEIC.
-# Image-ExifTool 13.59 produces the same bytes on every run. The SHA-256 pins
-# are in tests/fixtures/LICENSES.md and fixtures/SHA256SUMS.
+# The XMP packet records XMPToolkit as Image::ExifTool 13.59, the release that
+# wrote the committed copies, so another ExifTool release writes the same bytes.
+# The SHA-256 pins are in tests/fixtures/LICENSES.md and fixtures/SHA256SUMS.
 set -euo pipefail
 trap 'echo "write-iptc-core.sh failed: status $? line ${BASH_LINENO[0]:-?}" >&2' ERR
 
@@ -39,6 +40,7 @@ cp "$root/fixtures/heic/IMG_0002.heic" "$dest/IMG_0011.heic"
 
 # Dates are fixed so the XMP packet does not pick up the clock.
 exiftool -overwrite_original -m \
+  -XMP-x:XMPToolkit="Image::ExifTool 13.59" \
   -EXIF:ModifyDate="2012:06:15 10:30:00" \
   -XMP-xmp:ModifyDate="2012:06:15T10:30:00" \
   -XMP-xmp:MetadataDate="2012:06:15T10:30:00" \
@@ -65,6 +67,7 @@ exiftool -overwrite_original -m \
 # passed on stdin so a Windows path is not part of the write.
 exiftool -iptc -b "$(native "$dest/IMG_0010.jpg")" >"$dest/iptc.bin"
 exiftool -overwrite_original -m \
+  -XMP-x:XMPToolkit="Image::ExifTool 13.59" \
   -EXIF:IPTC-NAA"<=-" \
   -EXIF:ModifyDate="2012:06:15 10:30:00" \
   -XMP-xmp:ModifyDate="2012:06:15T10:30:00" \

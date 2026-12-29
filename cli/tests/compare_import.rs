@@ -3,23 +3,18 @@
 //! `albumen compare-import` reads both trees and writes neither.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[test]
 fn compare_import_reports_json_without_writing_either_tree() {
-    if let Some(dir) = exiftool_dir() {
-        let path = std::env::var("PATH").unwrap_or_default();
-        let dir = dir.display().to_string();
-        if !path.split(':').any(|entry| entry == dir) {
-            let mut next = dir;
-            if !path.is_empty() {
-                next.push(':');
-                next.push_str(&path);
-            }
-            std::env::set_var("PATH", next);
-        }
+    if let Some(dir) = installed_exiftool_dir() {
+        prepend_path(&dir);
     }
+    assert!(
+        exiftool_runs(),
+        "compare-import reads capture days with ExifTool, and exiftool is not on PATH. Run: export PATH=\"$(bash scripts/install-exiftool.sh):$PATH\""
+    );
     let tmp = tempfile::tempdir().unwrap();
     let reference = tmp.path().join("reference");
     let destination = tmp.path().join("destination");
@@ -66,10 +61,42 @@ fn compare_import_reports_json_without_writing_either_tree() {
     assert_eq!(snapshot(&destination), before_destination);
 }
 
-fn exiftool_dir() -> Option<std::path::PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = std::path::PathBuf::from(home).join(".cache/albumen/Image-ExifTool-13.59");
+/// The directory `scripts/install-exiftool.sh` extracts Image-ExifTool 13.59 into:
+/// `$XDG_CACHE_HOME/albumen`, or `$HOME/.cache/albumen` when `XDG_CACHE_HOME` is unset.
+fn installed_exiftool_dir() -> Option<PathBuf> {
+    let cache = match std::env::var_os("XDG_CACHE_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(std::env::var_os("HOME")?).join(".cache"),
+    };
+    let dir = cache.join("albumen/Image-ExifTool-13.59");
     dir.join("exiftool").is_file().then_some(dir)
+}
+
+fn prepend_path(dir: &Path) {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|entry| entry == dir) {
+        return;
+    }
+    let mut entries = vec![dir.to_path_buf()];
+    entries.extend(std::env::split_paths(&path));
+    if let Ok(joined) = std::env::join_paths(entries) {
+        std::env::set_var("PATH", joined);
+    }
+}
+
+/// The lookup `albumen compare-import` uses: `exiftool` on `PATH`, or
+/// `exiftool.cmd` on Windows.
+fn exiftool_runs() -> bool {
+    let program = if cfg!(windows) {
+        "exiftool.cmd"
+    } else {
+        "exiftool"
+    };
+    Command::new(program)
+        .arg("-ver")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false)
 }
 
 fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
