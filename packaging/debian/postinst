@@ -33,8 +33,9 @@ if [ "$1" = "configure" ]; then
 
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    if [ -z "${2:-}" ]; then
-      # First install: enable and start the library server.
+    if [ -z "${2:-}" ] || [ -e "$DATA_DIR/.removed" ]; then
+      rm -f "$DATA_DIR/.removed"
+      # First install, or install after removal: enable and start the library server.
       systemctl enable albumen.service >/dev/null 2>&1 || true
       systemctl start albumen.service >/dev/null 2>&1 || true
     else
