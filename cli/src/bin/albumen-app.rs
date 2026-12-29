@@ -8,21 +8,29 @@
 //! Albumen writes its catalog, thumbnails, and remembered folder in its own
 //! data folder. The photo folder is only read.
 //!
-//! `browse` keeps serving after the browser tab closes. When a library
-//! server from an earlier launch is still running, a new launch opens that
-//! server in the browser instead of starting a second one.
+//! Browse keeps serving after the browser tab closes. When the library
+//! server from an earlier Start menu launch is still running, a new launch
+//! opens that server in the browser instead of starting a second one.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// The port a Start menu launch asks `browse` to use, so a later launch can
-/// find a server that is still waiting for a folder to be chosen.
-const LAUNCH_PORT: u16 = 47831;
+/// The ports a Start menu launch asks browse to use, the first free one, so a
+/// later launch can find a server that is still waiting for a folder.
+const LAUNCH_PORTS: std::ops::RangeInclusive<u16> = 47831..=47839;
+
+/// How long a launch waits for the server it started to answer.
+const START_WAIT: Duration = Duration::from_secs(20);
+
+/// When every launch port was busy and browse picked its own port, how long a
+/// launch keeps other launches waiting for a folder chooser, which writes no
+/// status file, to start listening.
+const FALLBACK_WAIT: Duration = Duration::from_secs(3);
 
 fn main() {
     let Ok(exe) = std::env::current_exe() else {
@@ -36,78 +44,145 @@ fn main() {
     } else {
         "albumen"
     });
+    let home = data_home();
 
-    if let Some(port) = running_server(&albumen) {
+    // One launch at a time checks for a running server and starts one, so two
+    // launches at the same moment do not start two servers.
+    let guard = LaunchGuard::acquire();
+    if let Some(port) = running_server(home.as_deref()) {
+        drop(guard);
         open_browser(&format!("http://127.0.0.1:{port}/"));
         return;
     }
 
     let mut command = Command::new(&albumen);
-    command.args(["browse", "--port", &LAUNCH_PORT.to_string()]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: the console binary runs without a console window.
-        command.creation_flags(0x0800_0000);
+    command.arg("browse");
+    let fixed_port = LAUNCH_PORTS.into_iter().find(|&port| port_is_free(port));
+    if let Some(port) = fixed_port {
+        command.args(["--port", &port.to_string()]);
     }
-    match command.status() {
+    hide_console(&mut command);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => std::process::exit(1),
+    };
+
+    // Hold the guard until the new server answers, so a launch that arrives
+    // meanwhile finds it instead of starting another one.
+    let started = Instant::now();
+    let deadline = started + START_WAIT;
+    while Instant::now() < deadline {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if let Some(port) = fixed_port {
+            if serves_albumen(port) {
+                break;
+            }
+        }
+        if fixed_port.is_none()
+            && (status_server(home.as_deref()).is_some() || started.elapsed() > FALLBACK_WAIT)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drop(guard);
+
+    match child.wait() {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(_) => std::process::exit(1),
     }
 }
 
-/// Port of an Albumen library server that is still running, if there is one.
-///
-/// Looks at the port in `lan-server.json` in the data folder, then the saved
-/// port in `lan-port.txt`, then the port this launcher asks for.
-fn running_server(albumen: &Path) -> Option<u16> {
-    let mut ports = Vec::new();
-    if let Some(home) = data_home(albumen) {
-        if let Some(port) = status_port(&home.join("lan-server.json")) {
-            ports.push(port);
-        }
-        if let Some(port) = read_port(&home.join("lan-port.txt")) {
-            ports.push(port);
-        }
+#[cfg(windows)]
+fn hide_console(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: the console binary runs without a console window.
+    command.creation_flags(0x0800_0000);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_command: &mut Command) {}
+
+/// Port of the library server started by an earlier Start menu launch, if it
+/// is still running.
+fn running_server(home: Option<&Path>) -> Option<u16> {
+    if let Some(port) = LAUNCH_PORTS.into_iter().find(|&port| serves_albumen(port)) {
+        return Some(port);
     }
-    ports.push(LAUNCH_PORT);
-    ports.into_iter().find(|&port| serves_albumen(port))
+    status_server(home)
 }
 
-/// The data folder, as `albumen platform-dirs` reports it. Creates nothing.
-fn data_home(albumen: &Path) -> Option<PathBuf> {
-    let mut command = Command::new(albumen);
-    command.arg("platform-dirs");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000);
-    }
-    let output = command.output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.lines()
-        .find_map(|line| line.trim().strip_prefix("data: "))
-        .map(|path| PathBuf::from(path.trim()))
-}
-
-fn read_port(path: &Path) -> Option<u16> {
-    std::fs::read_to_string(path).ok()?.trim().parse().ok()
-}
-
-fn status_port(path: &Path) -> Option<u16> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// The port in the server status file, when that file names a process that is
+/// still running and that port serves the Albumen page. The file is removed
+/// when the server stops, and a file left by a crash names a process that is
+/// gone, unless another program has since been given the same process id.
+fn status_server(home: Option<&Path>) -> Option<u16> {
+    let home = home?;
+    let text = std::fs::read_to_string(home.join("lan-server.json")).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    u16::try_from(value.get("port")?.as_u64()?).ok()
+    let pid = u32::try_from(value.get("pid")?.as_u64()?).ok()?;
+    let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
+    if pid_alive(pid) && serves_albumen(port) {
+        Some(port)
+    } else {
+        None
+    }
 }
 
-/// True when 127.0.0.1:port answers `GET /` with the Albumen page.
+/// The data folder: ALBUMEN_HOME when it is set, otherwise the platform
+/// data folder, which is the package LocalState folder when packaged.
+/// Creates nothing.
+fn data_home() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("ALBUMEN_HOME") {
+        if !home.is_empty() {
+            return Some(PathBuf::from(home));
+        }
+    }
+    albumen_ingest::platform_dirs().ok().map(|(_, data)| data)
+}
+
+fn port_is_free(port: u16) -> bool {
+    TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_ok()
+}
+
+#[cfg(windows)]
+fn pid_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return false;
+    }
+    let mut code: u32 = 0;
+    let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+    unsafe { CloseHandle(handle) };
+    ok != 0 && code == STILL_ACTIVE as u32
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(any(windows, unix)))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+/// True when 127.0.0.1:port answers GET / with the Albumen page.
 fn serves_albumen(port: u16) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    // Short timeouts: another program holding a launch port may accept the
+    // connection and never answer.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(700)));
     if stream
         .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .is_err()
@@ -121,11 +196,55 @@ fn serves_albumen(port: u16) -> bool {
 }
 
 fn open_browser(url: &str) {
-    if cfg!(windows) {
-        let _ = Command::new("explorer").arg(url).spawn();
+    let mut command = if cfg!(windows) {
+        Command::new("explorer")
     } else if cfg!(target_os = "macos") {
-        let _ = Command::new("open").arg(url).spawn();
+        Command::new("open")
     } else {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        Command::new("xdg-open")
+    };
+    let _ = command.arg(url).spawn();
+}
+
+/// A named mutex held while a launch looks for a running server and starts
+/// one. Other platforms do not ship this launcher and take no lock.
+struct LaunchGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+impl LaunchGuard {
+    #[cfg(windows)]
+    fn acquire() -> Self {
+        use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let name: Vec<u16> = "Local\\AlbumenStartMenuLaunch\0".encode_utf16().collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if !handle.is_null() {
+            let waited = unsafe { WaitForSingleObject(handle, 30_000) };
+            if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+                // Another launch held it too long. Carry on rather than fail.
+            }
+        }
+        Self { handle }
+    }
+
+    #[cfg(not(windows))]
+    fn acquire() -> Self {
+        Self {}
+    }
+}
+
+impl Drop for LaunchGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if !self.handle.is_null() {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::Threading::ReleaseMutex;
+            unsafe {
+                ReleaseMutex(self.handle);
+                CloseHandle(self.handle);
+            }
+        }
     }
 }
