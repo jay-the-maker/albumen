@@ -4539,7 +4539,6 @@ struct DevicesRolesSheet: View {
                             set: { PhoneBackupRunner.shared.setAutomatic($0) }
                         ))
                         .accessibilityIdentifier("automatic-backup")
-                        RemoteSyncSettingsSection(model: model)
                         #endif
                     }
                 }
@@ -4550,6 +4549,10 @@ struct DevicesRolesSheet: View {
                         .font(.headline)
                         .foregroundStyle(AlbumenTheme.ink)
                     PhoneBackupSummary(board: model.backup, model: model)
+                }
+                if model.pairedDevice != nil {
+                    // Keep remote connection settings available while the library computer is unreachable.
+                    RemoteSyncSettingsSection(model: model)
                 }
                 #endif
             }
