@@ -1169,7 +1169,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     }
 
     private func check(base: String, token: String, hashes: [String], manual: Bool) async -> CheckOutcome {
-        guard let url = Self.endpoint(base, "/v1/originals/check") else { return .failed(reason: "The paired Mac's address is not valid.", stopsAll: true) }
+        guard let url = Self.endpoint(base, "/v1/originals/check") else { return .failed(reason: "The paired library's address is not valid.", stopsAll: true) }
         var held = Set<String>()
         for start in stride(from: 0, to: hashes.count, by: 500) {
             let slice = Array(hashes[start..<min(start + 500, hashes.count)])

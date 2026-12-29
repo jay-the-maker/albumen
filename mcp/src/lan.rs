@@ -230,13 +230,98 @@ impl Drop for RunningLan {
 
 /// Listen until stdin closes, then stop. Used by `albumen-mcp --serve-lan`.
 pub fn serve(library: &Path) -> Result<(), String> {
+    serve_with_stay_open(library, false)
+}
+
+/// Serve the library on the local network. When `stay_open` is true (or
+/// `ALBUMEN_LAN_STAY_OPEN=1`), keep running even when stdin is closed, so
+/// headless Linux/NAS and systemd services stay up until terminated.
+pub fn serve_with_stay_open(library: &Path, stay_open: bool) -> Result<(), String> {
     let home = crate::paths::default_data_dir().0;
     let options = LanOptions::from_env(&home);
     let mut running = start(library, &home, options)?;
+    let keep_open = stay_open
+        || std::env::var("ALBUMEN_LAN_STAY_OPEN")
+            .ok()
+            .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+    if keep_open {
+        loop {
+            thread::park();
+        }
+    }
     crate::library_scan::watch_parent_process();
     wait_stdin();
     running.shutdown();
     Ok(())
+}
+
+/// Mint a one-time pairing link from a running local server whose status file
+/// lives in `home`. Calls loopback `POST /v1/admin/pairing` with the saved
+/// admin token and returns the parsed JSON response.
+pub fn mint_pairing_link(home: &Path) -> Result<Value, String> {
+    let status_path = home.join(STATUS_FILE);
+    let raw = fs::read_to_string(&status_path).map_err(|_| {
+        format!(
+            "no running library server found (missing {})",
+            status_path.display()
+        )
+    })?;
+    let status: Value =
+        serde_json::from_str(&raw).map_err(|_| "lan-server.json is not valid JSON".to_string())?;
+    let port = status["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "lan-server.json is missing a valid port".to_string())?;
+    let admin_token = status["admin_token"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| "lan-server.json is missing admin_token".to_string())?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|err| format!("could not reach library server on 127.0.0.1:{port}: {err}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "POST /v1/admin/pairing HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {admin_token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|err| format!("could not send pairing request: {err}"))?;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .map_err(|err| format!("could not read pairing response: {err}"))?;
+    let text = String::from_utf8(response)
+        .map_err(|_| "library server returned non-UTF-8 response".to_string())?;
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+        return Err("library server returned an incomplete HTTP response".to_string());
+    };
+    let status_line = head.lines().next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err(format!(
+            "library server refused pairing mint (HTTP {code}): {}",
+            body.trim()
+        ));
+    }
+    serde_json::from_str(body)
+        .map_err(|_| "library server returned invalid pairing JSON".to_string())
+}
+
+/// Mint a one-time pairing link from the default data folder and return its `albumen://pair?...` URL.
+pub fn mint_pairing_link_from_home() -> Result<String, String> {
+    let home = crate::paths::default_data_dir().0;
+    let payload = mint_pairing_link(&home)?;
+    payload["link"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .ok_or_else(|| "pairing response did not include a link".to_string())
 }
 
 /// Bind the listener and serve until [`RunningLan::shutdown`].
@@ -363,7 +448,7 @@ pub fn choose_listen_port(explicit: Option<u16>, saved: Option<u16>) -> Option<u
     Some(PREFERRED_LAN_PORT)
 }
 
-/// `dns-sd -R` arguments that publish `_albumen._tcp` with this Mac's device id.
+/// `dns-sd -R` arguments that publish `_albumen._tcp` with this computer's device id.
 pub fn bonjour_register_command(instance: &str, port: u16, device_id: &str) -> Vec<String> {
     vec![
         "dns-sd".to_string(),
@@ -371,6 +456,18 @@ pub fn bonjour_register_command(instance: &str, port: u16, device_id: &str) -> V
         instance.to_string(),
         "_albumen._tcp".to_string(),
         "local".to_string(),
+        port.to_string(),
+        format!("id={device_id}"),
+        "txtvers=1".to_string(),
+    ]
+}
+
+/// `avahi-publish-service` arguments that publish `_albumen._tcp` on Linux/NAS.
+pub fn avahi_register_command(instance: &str, port: u16, device_id: &str) -> Vec<String> {
+    vec![
+        "avahi-publish-service".to_string(),
+        instance.to_string(),
+        "_albumen._tcp".to_string(),
         port.to_string(),
         format!("id={device_id}"),
         "txtvers=1".to_string(),
@@ -422,7 +519,31 @@ fn start_bonjour(
             .stderr(std::process::Stdio::null());
         command.spawn().ok()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let has_avahi = std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join("avahi-publish-service").is_file())
+        });
+        if !has_avahi {
+            return None;
+        }
+        let mut args = avahi_register_command(instance, port, device_id);
+        if !legacy_ids.is_empty() {
+            args.push(format!("legacy={}", legacy_ids.join(",")));
+        }
+        let program = args.remove(0);
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg("trap 'kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null' EXIT; \"$0\" \"$@\" >/dev/null 2>&1 & pid=$!; cat >/dev/null")
+            .arg(program)
+            .args(&args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.spawn().ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (instance, port, device_id, legacy_ids);
         None
@@ -622,7 +743,7 @@ fn handle_connection(mut stream: TcpStream, peer: SocketAddr, state: Arc<State>)
     if current >= state.max_connections {
         let _ = write_out(
             &mut stream,
-            &fail(503, "this Mac is busy with other library requests"),
+            &fail(503, "this library server is busy with other requests"),
         );
         return;
     }
@@ -1036,7 +1157,7 @@ fn pair(body: &[u8], state: &State) -> Out {
             .position(|device| device.client_id.as_deref() == Some(id.as_str()))
     });
     if existing.is_none() && records.devices.len() >= state.max_devices {
-        return fail(403, "remove a paired device on your Mac first");
+        return fail(403, "remove a paired device on your library computer first");
     }
     let device_token = match random_bytes(32) {
         Ok(bytes) => base64url(&bytes),

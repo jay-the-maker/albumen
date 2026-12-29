@@ -546,26 +546,41 @@ fn render_external(
     let edge = (GRID_SHORT_EDGE * 2).to_string();
     let quality = GRID_QUALITY.to_string();
     let made = if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        let sips = find_tool("sips")?;
-        run_with_timeout(
-            Command::new(sips)
-                .args([
-                    "-Z",
-                    &edge,
-                    "-s",
-                    "format",
-                    "jpeg",
-                    "-s",
-                    "formatOptions",
-                    &quality,
-                ])
-                .arg(file)
-                .arg("--out")
-                .arg(&out),
-            TOOL_TIMEOUT,
-        )
-        .filter(|output| output.status.success())
-        .is_some()
+        if let Some(sips) = find_tool("sips") {
+            run_with_timeout(
+                Command::new(sips)
+                    .args([
+                        "-Z",
+                        &edge,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        &quality,
+                    ])
+                    .arg(file)
+                    .arg("--out")
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else if let Some(ffmpeg) = find_tool("ffmpeg") {
+            let filter = format!(
+                "scale='if(gt(iw,ih),-2,{GRID_SHORT_EDGE})':'if(gt(iw,ih),{GRID_SHORT_EDGE},-2)'"
+            );
+            run_with_timeout(
+                Command::new(&ffmpeg)
+                    .args(["-nostdin", "-v", "error", "-y", "-i"])
+                    .arg(file)
+                    .args(["-frames:v", "1", "-vf", &filter, "-q:v", "5"])
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else {
+            return None;
+        }
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let ffmpeg = find_tool("ffmpeg");
         let ffmpeg_ok = ffmpeg.is_some_and(|ffmpeg| {
@@ -943,27 +958,43 @@ pub fn screen_preview(library: &Path, home: &Path, relative: &str) -> Result<Vec
     } else {
         let out = scratch.join(format!("screen-{}.jpg", std::process::id()));
         let edge = SCREEN_EDGE.to_string();
-        let sips = find_tool("sips")
-            .ok_or_else(|| "no way to preview this kind of file here".to_string())?;
-        let ok = run_with_timeout(
-            Command::new(&sips)
-                .args([
-                    "-Z",
-                    &edge,
-                    "-s",
-                    "format",
-                    "jpeg",
-                    "-s",
-                    "formatOptions",
-                    "82",
-                ])
-                .arg(&path)
-                .arg("--out")
-                .arg(&out),
-            TOOL_TIMEOUT,
-        )
-        .is_some_and(|output| output.status.success());
+        let ok = if let Some(sips) = find_tool("sips") {
+            run_with_timeout(
+                Command::new(&sips)
+                    .args([
+                        "-Z",
+                        &edge,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        "82",
+                    ])
+                    .arg(&path)
+                    .arg("--out")
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else if let Some(ffmpeg) = find_tool("ffmpeg") {
+            let filter = format!(
+                "scale='if(gt(iw,ih),min({SCREEN_EDGE},iw),-2)':'if(gt(iw,ih),-2,min({SCREEN_EDGE},ih))'"
+            );
+            run_with_timeout(
+                Command::new(&ffmpeg)
+                    .args(["-nostdin", "-v", "error", "-y", "-i"])
+                    .arg(&path)
+                    .args(["-frames:v", "1", "-vf", &filter, "-q:v", "4"])
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else {
+            return Err("no way to preview this kind of file here".to_string());
+        };
         if !ok {
+            dest::remove_file_best_effort(&out);
             return Err("this computer could not make a screen preview".to_string());
         }
         let bytes = std::fs::read(&out).map_err(|err| err.to_string())?;
@@ -1224,5 +1255,37 @@ mod tests {
         let err = run_pass(&library, &home, &catalog, 1, &stop, &Progress::default());
         assert!(err.is_err());
         let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn a_screen_preview_works_for_png_with_ffmpeg_or_sips() {
+        if find_tool("sips").is_none() && find_tool("ffmpeg").is_none() {
+            return;
+        }
+        let library = temp("screen-png-lib");
+        let home = temp("screen-png-home");
+        let rel = "2026/05/sample.png";
+        let file = library.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Valid 1x1 red PNG (no png feature needed in the image crate).
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+            0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&file, png).unwrap();
+
+        let first = screen_preview(&library, &home, rel).unwrap();
+        assert_eq!(&first[..2], b"\xff\xd8");
+        assert!(screen_file(&home, rel).is_file());
+
+        let second = screen_preview(&library, &home, rel).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read(&file).unwrap(), png);
+
+        let _ = std::fs::remove_dir_all(&library);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

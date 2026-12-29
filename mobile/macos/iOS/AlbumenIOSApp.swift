@@ -99,7 +99,7 @@ struct IOSRoot: View {
                 showConnect = true
             } label: {
                 VStack(spacing: 4) {
-                    Text("Connect to Mac")
+                    Text("Connect to Library")
                         .font(.headline)
                     Text("Scan QR Code")
                         .font(.caption)

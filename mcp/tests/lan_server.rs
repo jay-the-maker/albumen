@@ -2763,3 +2763,50 @@ fn ambiguous_device_ids_are_refused_and_an_edit_lands_only_on_its_target() {
     assert_eq!(kept["devices"][0]["roles"]["viewer"], false);
     assert_eq!(kept["devices"][0]["roles"]["source"], true);
 }
+
+#[test]
+fn mint_pairing_link_reads_status_file_and_pairs_a_viewer() {
+    let fix = Fixture::boot(LanOptions::testing(vec!["198.51.100.8".parse().unwrap()]));
+    let minted = albumen_mcp::lan::mint_pairing_link(fix.home.path()).unwrap();
+    let link = minted["link"].as_str().unwrap();
+    assert!(link.starts_with("albumen://pair?v=1&"), "{link}");
+    let code = minted["token"].as_str().unwrap();
+    assert!(!code.is_empty());
+
+    let paired = post(
+        fix.server.port,
+        "/v1/pair",
+        None,
+        &json!({
+            "token": code,
+            "device_name": "Remote iPhone",
+            "device_type": "iphone",
+            "roles": {"archive": false, "source": false, "viewer": true}
+        })
+        .to_string(),
+    );
+    assert_eq!(paired.status, 200, "{}", paired.text());
+    let token = paired.json()["token"].as_str().unwrap().to_string();
+
+    let lib = get(fix.server.port, "/v1/library", Some(&token));
+    assert_eq!(lib.status, 200, "{}", lib.text());
+    let lib_json = lib.json();
+    assert!(lib_json["host_id"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(lib_json["endpoints"].is_array());
+}
+
+#[test]
+fn avahi_register_command_publishes_albumen_service_and_device_id() {
+    let cmd = albumen_mcp::lan::avahi_register_command("Home NAS", 47821, "dev-123");
+    assert_eq!(
+        cmd,
+        vec![
+            "avahi-publish-service",
+            "Home NAS",
+            "_albumen._tcp",
+            "47821",
+            "id=dev-123",
+            "txtvers=1",
+        ]
+    );
+}
