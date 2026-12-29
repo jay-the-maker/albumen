@@ -14,7 +14,8 @@ if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
     systemctl stop albumen.service >/dev/null 2>&1 || true
     systemctl disable albumen.service >/dev/null 2>&1 || true
     if [ "$1" = "deconfigure" ] && [ -d /var/lib/albumen ]; then
-      if systemctl is-enabled albumen-scrub.timer 2>/dev/null | grep -q '^enabled$'; then
+      timer_state=$(systemctl is-enabled albumen-scrub.timer 2>/dev/null || true)
+      if [ "$timer_state" = enabled ] || { [ "$timer_state" = masked-runtime ] && [ -L /etc/systemd/system/timers.target.wants/albumen-scrub.timer ]; }; then
         touch /var/lib/albumen/.scrub-timer-resume || true
       fi
     fi

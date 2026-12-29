@@ -125,5 +125,12 @@ def main():
         print("ok: runtime mask records persistent enablement for the next boot")
 
 
+        run("prerm", "deconfigure")
+        if not (data / ".scrub-timer-resume").exists():
+            raise SystemExit("FAIL: deconfigure lost enablement under a runtime mask")
+        run("postinst", "configure", "0.1.0")
+        expect("enabled", "configure after deconfigure under a runtime mask")
+
+
 if __name__ == "__main__":
     main()
