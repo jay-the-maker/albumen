@@ -1041,7 +1041,13 @@ pub fn run_pass(
 /// Does nothing, quietly, when no engine and model are available.
 pub fn start_background(library: PathBuf, home: PathBuf, stop: Arc<AtomicBool>) {
     if cfg!(target_os = "macos") {
-        let _ = (library, home, stop);
+        // The app transcribes here, and it migrates when its transcription
+        // starts. Migrate once more at server start so stored transcripts
+        // gain segment times even when the app is not transcribing.
+        std::thread::spawn(move || {
+            let _ = transcripts::migrate_segments(&home, &library);
+        });
+        let _ = stop;
         return;
     }
     std::thread::spawn(move || {
@@ -1252,8 +1258,9 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod pass_tests {
+    #![cfg(unix)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
