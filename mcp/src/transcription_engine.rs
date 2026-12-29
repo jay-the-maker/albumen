@@ -784,6 +784,9 @@ impl LocalEngine {
             return Err("speech engine output was not understood".to_string());
         }
         if let Some((segments, lang)) = parse_engine_output(&stdout) {
+            if unreadable_adjacent && segments.is_empty() {
+                return Err("speech engine output was not understood".to_string());
+            }
             // A successful fallback with no output means the audio had no speech.
             return Ok(output_from_segments(segments, lang));
         }
