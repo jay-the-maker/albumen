@@ -45,6 +45,9 @@ if cargo test -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib a_grid
 echo "== R5/R10: day and viewer stay open after refresh, phone-local tiles are sharp"
 if bash scripts/check-day-refresh.sh; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
 
+echo "== R5/R9: custom phone preview storage limit, persistence and eviction"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PreviewCapTests); then pass "custom preview storage limit"; else fail "custom preview storage limit"; fi
+
 echo "== R5: pairing follows a port change only for the same device id"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testPairingFollowsAPortChangeOnlyForTheSameDeviceId && swift test --scratch-path "$RUNS/swifttest-roles" --filter testSavedThumbnailsAreReadableWithNoServer); then pass "pairing id and offline thumbnail cache"; else fail "pairing id and offline thumbnail cache"; fi
 
