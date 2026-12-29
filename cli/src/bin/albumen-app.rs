@@ -45,11 +45,12 @@ fn main() {
         "albumen"
     });
     let home = data_home();
+    let own_exe = std::fs::canonicalize(&albumen).unwrap_or_else(|_| albumen.clone());
 
     // One launch at a time checks for a running server and starts one, so two
     // launches at the same moment do not start two servers.
     let guard = LaunchGuard::acquire();
-    if let Some(port) = running_server(home.as_deref()) {
+    if let Some(port) = running_server(home.as_deref(), &own_exe) {
         drop(guard);
         open_browser(&format!("http://127.0.0.1:{port}/"));
         return;
@@ -107,14 +108,16 @@ fn hide_console(_command: &mut Command) {}
 
 /// Port of the library server started by an earlier Start menu launch, if it
 /// is still running.
-fn running_server(home: Option<&Path>) -> Option<u16> {
+fn running_server(home: Option<&Path>, own_exe: &Path) -> Option<u16> {
     if let Some(port) = LAUNCH_PORTS.into_iter().find(|&port| serves_albumen(port)) {
         return Some(port);
     }
     if let Some(port) = status_server(home) {
         return Some(port);
     }
-    albumen_listener_ports()
+    // Only this install's own albumen.exe, so another copy of Albumen on the
+    // same computer keeps its own library.
+    albumen_listener_ports(own_exe)
         .into_iter()
         .find(|&port| serves_albumen(port))
 }
@@ -152,7 +155,7 @@ fn data_home() -> Option<PathBuf> {
 /// `GetExtendedTcpTable`. Finds a folder chooser that picked its own port
 /// because every launch port was busy.
 #[cfg(windows)]
-fn albumen_listener_ports() -> Vec<u16> {
+fn albumen_listener_ports(own_exe: &Path) -> Vec<u16> {
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
@@ -209,7 +212,10 @@ fn albumen_listener_ports() -> Vec<u16> {
         }
         let path = String::from_utf16_lossy(&name[..len as usize]);
         let file = path.rsplit(['\\', '/']).next().unwrap_or("");
-        if file.eq_ignore_ascii_case("albumen.exe") {
+        let same_install = std::fs::canonicalize(&path)
+            .map(|p| p == own_exe)
+            .unwrap_or(false);
+        if same_install {
             // The port is stored in network byte order in the low two bytes.
             let port = u16::from_be((row.dwLocalPort & 0xffff) as u16);
             if !ports.contains(&port) {
@@ -221,7 +227,7 @@ fn albumen_listener_ports() -> Vec<u16> {
 }
 
 #[cfg(not(windows))]
-fn albumen_listener_ports() -> Vec<u16> {
+fn albumen_listener_ports(_own_exe: &Path) -> Vec<u16> {
     Vec::new()
 }
 
@@ -255,7 +261,8 @@ fn pid_alive(_pid: u32) -> bool {
     true
 }
 
-/// True when 127.0.0.1:port answers GET / with the Albumen page.
+/// True when 127.0.0.1:port answers GET / with the Albumen browse page.
+/// `albumen gui` is also titled Albumen, but its page has no browse body class.
 fn serves_albumen(port: u16) -> bool {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(500)) else {
@@ -274,7 +281,9 @@ fn serves_albumen(port: u16) -> bool {
     let mut body = Vec::new();
     let _ = stream.take(256 * 1024).read_to_end(&mut body);
     let text = String::from_utf8_lossy(&body);
-    text.starts_with("HTTP/1.1 200") && text.contains("<title>Albumen</title>")
+    text.starts_with("HTTP/1.1 200")
+        && text.contains("<title>Albumen</title>")
+        && text.contains("class=\"albumen-browse\"")
 }
 
 fn open_browser(url: &str) {
