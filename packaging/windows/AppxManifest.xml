@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: Apache-2.0
+  Template for the Albumen MSIX package. scripts/package-msix.ps1 fills the
+  @...@ placeholders. The identity values come from Partner Center, under the
+  app's Product management, Product identity page:
+    IDENTITY_NAME          Package/Identity/Name
+    PUBLISHER              Package/Identity/Publisher (CN=...)
+    PUBLISHER_DISPLAY_NAME Package/Properties/PublisherDisplayName
+  Until those exist, the placeholders below are used, and the package is only
+  for local testing.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="@IDENTITY_NAME@"
+    Publisher="@PUBLISHER@"
+    Version="@VERSION@"
+    ProcessorArchitecture="@ARCH@" />
+
+  <Properties>
+    <DisplayName>Albumen Photo Library</DisplayName>
+    <PublisherDisplayName>@PUBLISHER_DISPLAY_NAME@</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="Albumen" Executable="albumen-app.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Albumen Photo Library"
+        Description="Your photo library, stored where you choose."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <!-- A packaged desktop app runs with the user's own rights, so it reads the
+         photo folders the user points it at, including other drives and network
+         shares, with no permission prompt and no privacy setting to turn on. -->
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

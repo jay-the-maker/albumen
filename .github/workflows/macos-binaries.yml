@@ -78,6 +78,21 @@ jobs:
           ARTIFACT: ${{ matrix.artifact }}
         run: bash scripts/package-release.sh "$TARGET" "$ARTIFACT"
 
+      - name: Build the Start menu launcher for the MSIX package
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked --target "$TARGET" -p albumen --bin albumen-app
+
+      - name: Package the unsigned MSIX
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: powershell -NoProfile -File scripts/package-msix.ps1 -BinDir "target/$env:TARGET/release" -OutDir . -Artifact $env:ARTIFACT -Arch $(if ($env:TARGET -like 'aarch64-*') { 'arm64' } else { 'x64' })
+
       - name: Sign the binaries and the tarball
         shell: bash
         env:
@@ -118,6 +133,9 @@ jobs:
         run: |
           shopt -s nullglob
           files=("${ARTIFACT}.tar.gz" "${ARTIFACT}.tar.gz.sha256")
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            files+=("${ARTIFACT}.msix" "${ARTIFACT}.msix.sha256")
+          fi
           for bundle in "${ARTIFACT}".*.bundle; do
             files+=("$bundle")
           done
