@@ -751,12 +751,16 @@ impl LocalEngine {
         if let Some(found) = read_outputs(&fallback_dir) {
             return Ok(found);
         }
+        let mut unreadable_adjacent = false;
         for path in &adjacent {
             if path.is_file() {
-                let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
-                let (segments, lang) = parse_engine_output(&text)
-                    .ok_or_else(|| "speech engine output was not understood".to_string())?;
-                return Ok(output_from_segments(segments, lang));
+                if let Some((segments, lang)) = fs::read_to_string(path)
+                    .ok()
+                    .and_then(|text| parse_engine_output(&text))
+                {
+                    return Ok(output_from_segments(segments, lang));
+                }
+                unreadable_adjacent = true;
             }
         }
         let wrote_fallback_file = fs::read_dir(&fallback_dir)
@@ -775,6 +779,9 @@ impl LocalEngine {
         let parsed = parse_console_lines(&stdout);
         if !parsed.is_empty() {
             return Ok(output_from_segments(parsed, String::new()));
+        }
+        if unreadable_adjacent && stdout.trim().is_empty() {
+            return Err("speech engine output was not understood".to_string());
         }
         if let Some((segments, lang)) = parse_engine_output(&stdout) {
             // A successful fallback with no output means the audio had no speech.
