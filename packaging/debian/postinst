@@ -33,8 +33,15 @@ if [ "$1" = "configure" ]; then
 
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable albumen.service >/dev/null 2>&1 || true
-    systemctl restart albumen.service >/dev/null 2>&1 || true
+    if [ -z "${2:-}" ]; then
+      # First install: enable and start the library server.
+      systemctl enable albumen.service >/dev/null 2>&1 || true
+      systemctl start albumen.service >/dev/null 2>&1 || true
+    else
+      # Upgrade: keep the administrator's enabled or disabled choice, and
+      # restart the server only when it is running.
+      systemctl try-restart albumen.service >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
