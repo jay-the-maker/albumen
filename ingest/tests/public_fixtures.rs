@@ -9,7 +9,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
 
 use albumen_ingest::{
     copy_verify, discover, exiftool_command, export_tree, sha256_hex, BlobStore, DirectoryTree,
@@ -111,49 +110,52 @@ fn licenses_text() -> String {
 }
 
 fn fetch_pinned(fixture: &Fixture) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("albumen-public-{}", &fixture.sha256[..16]));
-    fs::create_dir_all(&dir).expect("cache dir");
+    let dir = match std::env::var_os("ALBUMEN_PUBLIC_FIXTURES") {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let dir = std::env::temp_dir().join("albumen-public-fixtures");
+            fetch_public_fixtures(&dir);
+            dir
+        }
+    };
     let path = dir.join(fixture.filename);
-    if path.is_file() && sha256_hex(&path).ok().as_deref() == Some(fixture.sha256) {
-        return path;
-    }
-    if path.exists() {
-        fs::remove_file(&path).expect("drop bad cache");
-    }
-    let mut last_error = String::from("curl was not run");
-    for attempt in 1..=5 {
-        let output = Command::new("curl")
-            .args(["-fsSL", "--retry", "3", "--retry-delay", "2", "-o"])
-            .arg(&path)
-            .arg(fixture.url)
-            .output();
-        match output {
-            Ok(output) if output.status.success() => {
-                let actual = sha256_hex(&path).expect("hash download");
-                assert_eq!(
-                    actual, fixture.sha256,
-                    "SHA-256 mismatch for {} from {}",
-                    fixture.filename, fixture.url
-                );
-                return path;
-            }
-            Ok(output) => {
-                last_error = format!(
-                    "curl exit {}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            Err(err) => last_error = err.to_string(),
-        }
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-        }
-        std::thread::sleep(Duration::from_secs(attempt));
-    }
-    panic!(
-        "download of {} failed after 5 attempts: {last_error}",
-        fixture.url
+    assert!(
+        path.is_file(),
+        "missing {} in {}",
+        fixture.filename,
+        dir.display()
+    );
+    let actual = sha256_hex(&path).expect("hash fixture");
+    assert_eq!(
+        actual, fixture.sha256,
+        "SHA-256 mismatch for {}",
+        fixture.filename
+    );
+    path
+}
+
+fn fetch_public_fixtures(dir: &Path) {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/fetch-commons-corpus.py");
+    let python = ["python3", "python"]
+        .into_iter()
+        .find(|name| {
+            Command::new(name)
+                .arg("--version")
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false)
+        })
+        .expect("python3 or python is required to fetch public fixtures");
+    let output = Command::new(python)
+        .arg(&script)
+        .args(["--corpus", "public", "fetch"])
+        .arg(dir)
+        .output()
+        .unwrap_or_else(|err| panic!("run fixture fetcher: {err}"));
+    assert!(
+        output.status.success(),
+        "fixture fetcher failed: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 
