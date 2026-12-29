@@ -959,6 +959,7 @@ def self_test() -> None:
             + (host_self.stderr.strip() or host_self.stdout.strip())
         )
 
+    macos_pr_jobs().self_test()
     print("check-agent-gates self-test ok")
 
 
