@@ -66,6 +66,8 @@ Nothing is hardcoded to one person's setup.
 
 Grid-scroll and open-photo latency. Targets not yet set.
 
+The [iPhone speed baseline](docs/design/speed-baseline.md) records measured simulator results and proposed targets.
+
 Proposed, not yet approved: on a synthetic library, visible grid tiles are filled from thumbnails within 2 seconds after the grid appears. This proposal is recorded because the R10 target is not set.
 
 - `bash scripts/check-grid-thumbnails.sh`

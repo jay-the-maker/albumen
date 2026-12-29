@@ -19,11 +19,12 @@ use serde_json::{json, Value};
 
 pub const EPOCH: i64 = 1;
 
-pub const SLUGS: [&str; 8] = [
+pub const SLUGS: [&str; 9] = [
     "videos",
     "panoramas",
     "slomo",
     "live_photos",
+    "spatial",
     "spatial_3d",
     "raw",
     "screenshots",
@@ -50,6 +51,8 @@ pub struct Facts {
     pub height: Option<u32>,
     pub fps: Option<f64>,
     pub animated: Option<bool>,
+    /// Spatial capture: a stereo-pair HEIC/HEIF, or an MV-HEVC spatial video.
+    pub spatial: Option<bool>,
 }
 
 pub fn extension(name: &str) -> String {
@@ -128,8 +131,15 @@ pub fn attach(line: &mut Value, name: &str, siblings: &[&str], facts: &Facts) {
         comment,
         siblings,
     );
+    let mut tags = tags;
+    if facts.spatial == Some(true) && !tags.contains(&"spatial") {
+        tags.push("spatial");
+    }
     line["kind"] = json!(kind_for(name));
     line["media_types"] = json!(tags);
+    if let Some(spatial) = facts.spatial {
+        line["spatial"] = json!(spatial);
+    }
     if let Some(width) = facts.width {
         line["width"] = json!(width);
     }
@@ -255,7 +265,11 @@ pub fn saved_facts(catalog: &Path) -> BTreeMap<String, Facts> {
             return;
         };
         let facts = facts_of(value);
-        if facts.width.is_some() || facts.fps.is_some() || facts.animated.is_some() {
+        if facts.width.is_some()
+            || facts.fps.is_some()
+            || facts.animated.is_some()
+            || facts.spatial.is_some()
+        {
             found.insert(path.to_string(), facts);
         }
     });
@@ -312,7 +326,8 @@ pub fn enrich(library: &Path, catalog: &Path, shutdown: &AtomicBool) -> Result<(
         let want_slomo =
             VIDEO_EXT.contains(&ext.as_str()) && facts.fps.is_none() && !slomo(&name, None);
         let want_webp = ext == "webp" && facts.animated.is_none();
-        if want_size || want_slomo || want_webp {
+        let want_spatial = facts.spatial.is_none() && spatial_candidate(&ext);
+        if want_size || want_slomo || want_webp || want_spatial {
             if let Some(path) = value.get("path").and_then(Value::as_str) {
                 if let Some(probed_facts) = probe(library, path, &ext) {
                     if facts.width.is_none() {
@@ -324,6 +339,9 @@ pub fn enrich(library: &Path, catalog: &Path, shutdown: &AtomicBool) -> Result<(
                     }
                     if facts.animated.is_none() {
                         facts.animated = probed_facts.animated;
+                    }
+                    if facts.spatial.is_none() {
+                        facts.spatial = probed_facts.spatial;
                     }
                 }
             }
@@ -363,7 +381,11 @@ fn probe(library: &Path, relative: &str, ext: &str) -> Option<Facts> {
         height: None,
         fps: None,
         animated: None,
+        spatial: None,
     };
+    if spatial_candidate(ext) {
+        facts.spatial = spatial_capture(&mut file, ext);
+    }
     if let Some((width, height)) = image_size(head) {
         facts.width = Some(width);
         facts.height = Some(height);
@@ -393,6 +415,132 @@ fn probe(library: &Path, relative: &str, ext: &str) -> Option<Facts> {
         }
     }
     Some(facts)
+}
+
+/// Files whose container can mark a spatial capture.
+fn spatial_candidate(ext: &str) -> bool {
+    matches!(ext, "heic" | "heif" | "hif" | "mov" | "mp4" | "m4v")
+}
+
+/// Spatial capture detection from the container, without decoding pixels.
+///
+/// A spatial photo (HEIC/HEIF) lists a stereo pair in its meta box: a group
+/// list (grpl) holding a stereo-pair entity group (ster). A spatial video
+/// (QuickTime/MP4) carries MV-HEVC: the video sample entry hvc1/hev1 holds an
+/// L-HEVC decoder configuration record (lhvC) for the second eye, and Apple
+/// spatial videos also carry a video extended usage box (vexu). Only box
+/// headers are read, by seeking, so large videos cost a few reads. The file
+/// is only read.
+fn spatial_capture(file: &mut File, ext: &str) -> Option<bool> {
+    let len = file.seek(SeekFrom::End(0)).ok()?;
+    if len == 0 {
+        // An empty file may still be receiving its contents.
+        return None;
+    }
+    let photo = matches!(ext, "heic" | "heif" | "hif");
+    let mut found = false;
+    let mut metadata = false;
+    let mut readable = true;
+    walk_boxes(file, 0, len, 0, &mut readable, &mut |kind| {
+        if (photo && kind == *b"meta") || (!photo && kind == *b"moov") {
+            metadata = true;
+        }
+        if photo && kind == *b"ster" {
+            found = true;
+        }
+        if !photo && (kind == *b"lhvC" || kind == *b"vexu") {
+            found = true;
+        }
+        !found
+    });
+    if found {
+        return Some(true);
+    }
+    // A copy that ends between boxes may not include its metadata yet.
+    (readable && metadata).then_some(false)
+}
+
+const CONTAINERS: [&[u8; 4]; 6] = [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"grpl"];
+const VISUAL_ENTRIES: [&[u8; 4]; 4] = [b"hvc1", b"hev1", b"hvc2", b"hev2"];
+
+/// Visit box types in [start, end). visit returns false to stop.
+fn walk_boxes(
+    file: &mut File,
+    start: u64,
+    end: u64,
+    depth: u8,
+    readable: &mut bool,
+    visit: &mut dyn FnMut([u8; 4]) -> bool,
+) -> bool {
+    if depth > 12 {
+        return true;
+    }
+    let mut at = start;
+    while at + 8 <= end {
+        let mut header = [0u8; 16];
+        if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut header[..8]).is_err() {
+            *readable = false;
+            return false;
+        }
+        let mut size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let kind = [header[4], header[5], header[6], header[7]];
+        let mut header_len = 8u64;
+        if size == 1 {
+            if file.read_exact(&mut header[8..16]).is_err() {
+                *readable = false;
+                return false;
+            }
+            size = u64::from_be_bytes([
+                header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+                header[15],
+            ]);
+            header_len = 16;
+        } else if size == 0 {
+            size = end - at;
+        }
+        let traversed = kind == *b"meta"
+            || kind == *b"stsd"
+            || CONTAINERS.contains(&&kind)
+            || VISUAL_ENTRIES.contains(&&kind);
+        if header[..4] == [0, 0, 0, 0] && traversed {
+            // An open-ended metadata box can end on a child boundary while
+            // the file is still being copied. Keep any marker found inside it,
+            // but do not save a negative result.
+            *readable = false;
+        }
+        if size < header_len || size > end - at {
+            // The file may be incomplete. Leave it unmarked so a later pass
+            // checks it again once more of its contents are available.
+            *readable = false;
+            return true;
+        }
+        let body = at + header_len;
+        let stop = at + size;
+        if !visit(kind) {
+            return false;
+        }
+        let child = if kind == *b"meta" {
+            Some(body + 4)
+        } else if CONTAINERS.contains(&&kind) {
+            Some(body)
+        } else if kind == *b"stsd" {
+            Some(body + 8)
+        } else if VISUAL_ENTRIES.contains(&&kind) {
+            // VisualSampleEntry: 8 bytes of sample entry fields, then 70 bytes of visual fields.
+            Some(body + 78)
+        } else {
+            None
+        };
+        if let Some(child_start) = child {
+            if child_start < stop
+                && !walk_boxes(file, child_start, stop, depth + 1, readable, visit)
+            {
+                return false;
+            }
+        }
+        at = stop;
+    }
+    true
 }
 
 pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -497,7 +645,7 @@ fn tags_of(value: &Value) -> Vec<String> {
         .unwrap_or("");
     let facts = facts_of(value);
     let comment = value.get("user_comment").and_then(Value::as_str);
-    media_types(
+    let mut tags: Vec<String> = media_types(
         name,
         facts.width,
         facts.height,
@@ -508,7 +656,11 @@ fn tags_of(value: &Value) -> Vec<String> {
     )
     .into_iter()
     .map(str::to_string)
-    .collect()
+    .collect();
+    if facts.spatial == Some(true) && !tags.iter().any(|tag| tag == "spatial") {
+        tags.push("spatial".to_string());
+    }
+    tags
 }
 
 fn summary_of(value: &Value, tags: &[String]) -> Value {
@@ -544,6 +696,7 @@ fn facts_of(value: &Value) -> Facts {
             .map(|n| n as u32),
         fps: value.get("fps").and_then(Value::as_f64),
         animated: value.get("animated").and_then(Value::as_bool),
+        spatial: value.get("spatial").and_then(Value::as_bool),
     }
 }
 
@@ -824,6 +977,231 @@ mod tests {
         })
         .unwrap();
         assert_eq!(day["count"], 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.iter().flatten().copied().collect()
+    }
+
+    /// A minimal HEIF: ftyp, meta (hdlr, and grpl with one group), mdat.
+    fn heif(group: Option<&[u8; 4]>, mdat: &[u8]) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"heic\0\0\0\0mif1heic");
+        let mut meta_body = vec![0, 0, 0, 0];
+        meta_body.extend(bx(b"hdlr", b"\0\0\0\0\0\0\0\0pict"));
+        if let Some(group) = group {
+            let mut ster = vec![0, 0, 0, 0];
+            ster.extend_from_slice(&7u32.to_be_bytes());
+            ster.extend_from_slice(&2u32.to_be_bytes());
+            ster.extend_from_slice(&1u32.to_be_bytes());
+            ster.extend_from_slice(&2u32.to_be_bytes());
+            meta_body.extend(bx(b"grpl", &bx(group, &ster)));
+        }
+        cat(&[ftyp, bx(b"meta", &meta_body), bx(b"mdat", mdat)])
+    }
+
+    /// A minimal QuickTime movie with one hvc1 video sample entry.
+    fn movie(entry_children: &[Vec<u8>], moov_first: bool) -> Vec<u8> {
+        let mut entry = vec![0u8; 78];
+        entry.extend(cat(entry_children));
+        let mut stsd = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd.extend(bx(b"hvc1", &entry));
+        let stbl = bx(b"stbl", &bx(b"stsd", &stsd));
+        let minf = bx(b"minf", &stbl);
+        let mdia = bx(b"mdia", &minf);
+        let trak = bx(b"trak", &mdia);
+        let moov = bx(b"moov", &cat(&[bx(b"mvhd", &[0; 100]), trak]));
+        let ftyp = bx(b"ftyp", b"qt  \0\0\0\0qt  ");
+        let mdat = bx(b"mdat", &[1, 2, 3, 4, 5]);
+        if moov_first {
+            cat(&[ftyp, moov, mdat])
+        } else {
+            cat(&[ftyp, mdat, moov])
+        }
+    }
+
+    fn probe_bytes(name: &str, bytes: &[u8]) -> Facts {
+        let dir =
+            std::env::temp_dir().join(format!("albumen-spatial-{}-{}", std::process::id(), name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let facts = probe(&dir, name, &extension(name)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        facts
+    }
+
+    #[test]
+    fn spatial_photos_and_videos_are_detected_from_their_container() {
+        let stereo = probe_bytes("IMG_0001.HEIC", &heif(Some(b"ster"), &[0; 16]));
+        assert_eq!(stereo.spatial, Some(true));
+        let alternate = probe_bytes("IMG_0002.heic", &heif(Some(b"altr"), &[0; 16]));
+        assert_eq!(alternate.spatial, Some(false));
+        let plain = probe_bytes("IMG_0003.heic", &heif(None, &[0; 16]));
+        assert_eq!(plain.spatial, Some(false));
+        // The four letters inside picture data are not a stereo group.
+        let mut fake = b"\0\0\0\x10ster".to_vec();
+        fake.extend_from_slice(&[0; 8]);
+        let decoy = probe_bytes("IMG_0004.heic", &heif(None, &fake));
+        assert_eq!(decoy.spatial, Some(false));
+
+        let lhvc = bx(b"lhvC", &[1, 0, 0, 0]);
+        let hvcc = bx(b"hvcC", &[1, 0, 0, 0]);
+        let eyes = bx(b"eyes", &[0, 0, 0, 0, 3]);
+        let vexu = bx(b"vexu", &eyes);
+        for moov_first in [true, false] {
+            let spatial = probe_bytes(
+                "IMG_0010.MOV",
+                &movie(&[hvcc.clone(), lhvc.clone(), vexu.clone()], moov_first),
+            );
+            assert_eq!(spatial.spatial, Some(true), "moov_first={moov_first}");
+            let only_lhvc = probe_bytes(
+                "IMG_0011.mov",
+                &movie(&[hvcc.clone(), lhvc.clone()], moov_first),
+            );
+            assert_eq!(only_lhvc.spatial, Some(true));
+            let only_vexu = probe_bytes(
+                "IMG_0012.mov",
+                &movie(&[hvcc.clone(), vexu.clone()], moov_first),
+            );
+            assert_eq!(only_vexu.spatial, Some(true));
+            let plain = probe_bytes(
+                "IMG_0013.mov",
+                &movie(std::slice::from_ref(&hvcc), moov_first),
+            );
+            assert_eq!(plain.spatial, Some(false));
+        }
+        let jpeg = probe_bytes("IMG_0020.jpg", &[0xff, 0xd8, 0xff, 0xd9]);
+        assert_eq!(jpeg.spatial, None);
+    }
+
+    #[test]
+    fn a_spatial_fact_adds_the_spatial_collection() {
+        let mut line = serde_json::json!({"path": "IMG_0001.HEIC", "name": "IMG_0001.HEIC"});
+        let facts = Facts {
+            width: None,
+            height: None,
+            fps: None,
+            animated: None,
+            spatial: Some(true),
+        };
+        attach(&mut line, "IMG_0001.HEIC", &["IMG_0001.HEIC"], &facts);
+        assert_eq!(line["media_types"], serde_json::json!(["spatial"]));
+        assert_eq!(line["spatial"], serde_json::json!(true));
+        assert!(SLUGS.contains(&"spatial"));
+
+        let mut video = serde_json::json!({"path": "IMG_0010.MOV", "name": "IMG_0010.MOV"});
+        attach(&mut video, "IMG_0010.MOV", &["IMG_0010.MOV"], &facts);
+        assert_eq!(
+            video["media_types"],
+            serde_json::json!(["videos", "spatial"])
+        );
+    }
+
+    #[test]
+    fn ambiguous_negative_spatial_results_remain_pending() {
+        let full_movie = movie(&[bx(b"lhvC", &[1, 0, 0, 0])], false);
+        let moov_at = full_movie.windows(4).position(|w| w == b"moov").unwrap() - 4;
+        let mut open_movie = full_movie.clone();
+        open_movie[moov_at..moov_at + 4].copy_from_slice(&[0, 0, 0, 0]);
+        let trak_at = full_movie.windows(4).position(|w| w == b"trak").unwrap() - 4;
+        assert_eq!(
+            probe_bytes("open-partial.mov", &open_movie[..trak_at]).spatial,
+            None
+        );
+        assert_eq!(
+            probe_bytes("open-complete.mov", &open_movie).spatial,
+            Some(true)
+        );
+
+        // A final open-ended data box does not hide metadata already read.
+        let plain = movie(&[], true);
+        assert_eq!(probe_bytes("plain-first.mov", &plain).spatial, Some(false));
+
+        let photo = heif(Some(b"ster"), &[0; 16]);
+        let ftyp_len = u32::from_be_bytes(photo[..4].try_into().unwrap()) as usize;
+        let sequence_start = cat(&[photo[..ftyp_len].to_vec(), bx(b"moov", &[])]);
+        assert_eq!(probe_bytes("sequence.heic", &sequence_start).spatial, None);
+        let sequence_full = cat(&[sequence_start, photo[ftyp_len..].to_vec()]);
+        assert_eq!(
+            probe_bytes("sequence.heic", &sequence_full).spatial,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn incomplete_spatial_candidates_are_checked_again() {
+        assert_eq!(probe_bytes("empty.mov", &[]).spatial, None);
+
+        let full_movie = movie(&[bx(b"lhvC", &[1, 0, 0, 0])], false);
+        assert_eq!(probe_bytes("partial.mov", &full_movie[..45]).spatial, None);
+        // The first two boxes are ftyp (24 bytes) and mdat (13 bytes).
+        for end in [37, 38, 40] {
+            assert_eq!(probe_bytes("partial.mov", &full_movie[..end]).spatial, None);
+        }
+        // Cut inside the trailing movie metadata as well.
+        assert_eq!(
+            probe_bytes("partial.mov", &full_movie[..full_movie.len() - 2]).spatial,
+            None
+        );
+        assert_eq!(probe_bytes("complete.mov", &full_movie).spatial, Some(true));
+
+        let full_heif = heif(Some(b"ster"), &[0; 16]);
+        let group_at = full_heif.windows(4).position(|w| w == b"grpl").unwrap();
+        assert_eq!(
+            probe_bytes("partial.heic", &full_heif[..group_at + 6]).spatial,
+            None
+        );
+        assert_eq!(probe_bytes("complete.heic", &full_heif).spatial, Some(true));
+
+        let alternate = heif(Some(b"altr"), &[0; 16]);
+        assert_eq!(
+            probe_bytes("partial.heic", &alternate[..alternate.len() - 2]).spatial,
+            None
+        );
+        assert_eq!(
+            probe_bytes("alternate.heic", &alternate).spatial,
+            Some(false)
+        );
+        assert_eq!(
+            probe_bytes("plain.mov", &movie(&[], false)).spatial,
+            Some(false)
+        );
+
+        // A saved unknown result is filled in on the next enrichment pass.
+        let dir =
+            std::env::temp_dir().join(format!("albumen-spatial-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let library = dir.join("library");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        let file = library.join("copy.mov");
+        let catalog = data.join("photos.jsonl");
+        std::fs::write(&file, &full_movie[..40]).unwrap();
+        std::fs::write(&catalog, "{\"path\":\"copy.mov\",\"name\":\"copy.mov\"}\n").unwrap();
+        let shutdown = std::sync::atomic::AtomicBool::new(false);
+        super::enrich(&library, &catalog, &shutdown).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&catalog).unwrap().trim()).unwrap();
+        assert!(saved.get("spatial").is_none());
+
+        std::fs::write(&file, &full_movie).unwrap();
+        super::enrich(&library, &catalog, &shutdown).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&catalog).unwrap().trim()).unwrap();
+        assert_eq!(saved["spatial"], serde_json::json!(true));
+        assert_eq!(
+            saved["media_types"],
+            serde_json::json!(["videos", "spatial"])
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

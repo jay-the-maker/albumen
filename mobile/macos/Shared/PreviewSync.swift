@@ -159,16 +159,27 @@ final class PreviewSync: ObservableObject {
         sleeper?.cancel()
     }
 
+    func storage() -> PreviewStorage {
+        PreviewCap.storage(at: store?.directory)
+    }
+
+    private var capTask: Task<Void, Never>?
+
     func setCap(_ bytes: Int64) {
         PreviewCap.set(bytes, defaults: defaults)
         capBytes = PreviewCap.current(defaults)
         if let store {
-            let limit = capBytes
-            Task { [weak self] in
+            // Run changes in order, and use the latest limit, so a quick series of
+            // changes removes only the previews the final choice no longer holds.
+            let previous = capTask
+            capTask = Task { [weak self] in
+                await previous?.value
+                guard let self else { return }
+                let limit = self.capBytes
                 await Task.detached(priority: .utility) { _ = store.evict(toFit: limit) }.value
-                self?.refreshUsage()
-                self?.revision += 1
-                self?.nudge()
+                self.refreshUsage()
+                self.revision += 1
+                self.nudge()
             }
         }
     }

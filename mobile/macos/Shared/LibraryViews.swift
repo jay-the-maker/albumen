@@ -82,6 +82,7 @@ struct LibraryScreen: View {
     @State private var showDevices = false
     @State private var showUploadQueueCheck = false
     @State private var shownPhotos: [LibraryPhoto] = []
+    @State private var transcriptSnippets: [String: TranscriptMatchSnippet] = [:]
     @State private var shownEvents: [LibraryEvent] = []
     @State private var mediaExpanded = true
     @State private var albumsExpanded = true
@@ -150,6 +151,14 @@ struct LibraryScreen: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             if sizeClass == .compact {
                 compactBody
@@ -1283,6 +1292,7 @@ struct LibraryScreen: View {
                     flaggedIDs: Set(model.annotations.compactMap { path, mark in mark.flagged ? path : nil }),
                     previewOnlyIDs: Set(gridPhotos.filter { model.previewOnly($0) }.map(\.id)),
                     selected: selectedPhotos,
+                    transcriptSnippets: filterQuery.isActive ? transcriptSnippets : [:],
                     emptyText: gridPhotos.isEmpty && LibraryContent.decide(
                         itemCount: gridPhotos.count,
                         needsFullCatalog: true,
@@ -1322,6 +1332,20 @@ struct LibraryScreen: View {
                     }
                     #endif
                     selectedPhotos = [photo.id]
+                    #if os(iOS)
+                    if SpeedProbe.enabled { SpeedProbe.shared.openStarted(photo.id) }
+                    #endif
+                    if filterQuery.isActive, let snippet = transcriptSnippets[photo.id],
+                       MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name)
+                    {
+                        model.transcriptJump = TranscriptJump(
+                            photoID: photo.id,
+                            segmentStart: snippet.startSeconds,
+                            phrase: snippet.text
+                        )
+                    } else {
+                        model.transcriptJump = nil
+                    }
                     model.viewer = photo
                 }
             }
@@ -1589,7 +1613,7 @@ struct LibraryScreen: View {
     }
 
     private var filterToken: String {
-        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
+        "\(model.catalogRevision)|\(model.marksRevision)|\(model.peopleRevision)|\(model.transcriptsRevision)|\(model.favoritesOnly)|\(model.searchText)|\(model.openDay ?? "")|\(model.flaggedOnly)|\(model.albumID ?? "")|\(model.smartAlbumID ?? "")|\(model.collectionRevision)"
     }
 
     private var mediaToken: String {
@@ -1622,6 +1646,7 @@ struct LibraryScreen: View {
         guard query.isActive || collection.isActive else {
             shownPhotos = []
             shownEvents = []
+            transcriptSnippets = [:]
             return
         }
         let day = model.openDay
@@ -1629,9 +1654,10 @@ struct LibraryScreen: View {
         let events = model.events
         let marks = model.annotations
         let albums = VisionClusterer.albums(from: model.peopleClusters)
+        let transcripts = model.transcripts
         let filtered = await Task.detached(priority: .userInitiated) {
-            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums)
-            let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums)
+            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums, transcripts: transcripts)
+            let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums, transcripts: transcripts)
             if collection.flaggedOnly {
                 photos = photos.filter { marks[$0.id]?.flagged == true }
             }
@@ -1643,10 +1669,19 @@ struct LibraryScreen: View {
                 let ids = Set(collection.smartIDs)
                 photos = photos.filter { ids.contains($0.id) }
             }
-            return (photos, events)
+            var snippets: [String: TranscriptMatchSnippet] = [:]
+            if query.isActive, !transcripts.isEmpty {
+                for photo in photos {
+                    if let snippet = LibrarySearch.transcriptSnippet(for: photo.id, query: query, transcripts: transcripts) {
+                        snippets[photo.id] = snippet
+                    }
+                }
+            }
+            return (photos, events, snippets)
         }.value
         shownPhotos = filtered.0
         shownEvents = filtered.1
+        transcriptSnippets = filtered.2
         if mediaSlug != nil, filterQuery.isActive {
             await applyMediaFilter()
         }
@@ -1795,6 +1830,9 @@ struct EventTile: View {
     var body: some View {
         eventBody
             .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+            #if os(iOS)
+            .speedGridProbe(filled: fillValue == "filled")
+            #endif
     }
 
     @ViewBuilder
@@ -1883,6 +1921,7 @@ struct PhotoGrid: View {
     var flaggedIDs: Set<String> = []
     var previewOnlyIDs: Set<String> = []
     var selected: Set<String> = []
+    var transcriptSnippets: [String: TranscriptMatchSnippet] = [:]
     var emptyText = "No photos to show."
     var setKeyPhoto: ((LibraryPhoto) -> Void)?
     var removeFromPerson: ((LibraryPhoto) -> Void)?
@@ -1921,6 +1960,7 @@ struct PhotoGrid: View {
                                 flagged: flaggedIDs.contains(photo.id),
                                 previewOnly: previewOnlyIDs.contains(photo.id),
                                 selected: selected.contains(photo.id),
+                                transcriptSnippet: transcriptSnippets[photo.id],
                                 side: metrics?.tile
                             )
                         }
@@ -1968,12 +2008,16 @@ struct PhotoTile: View {
     var flagged = false
     var previewOnly = false
     var selected = false
+    var transcriptSnippet: TranscriptMatchSnippet? = nil
     /// Set on a phone: the tile is a square of exactly this size with no caption.
     var side: CGFloat? = nil
 
     var body: some View {
         photoBody
             .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+            #if os(iOS)
+            .speedGridProbe(filled: fillValue == "filled")
+            #endif
     }
 
     private var photoBody: some View {
@@ -2014,9 +2058,22 @@ struct PhotoTile: View {
                 .frame(maxWidth: side == nil ? .infinity : nil)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: side == nil ? 4 : 0))
-                MediaBadges(photo: photo)
-                    .padding(6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                if let snippet = transcriptSnippet {
+                    Text("\u{201C}\(snippet.text)\u{201D}")
+                        .font(.caption2)
+                        .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.black.opacity(0.68))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .accessibilityIdentifier("transcript-snippet")
+                } else {
+                    MediaBadges(photo: photo)
+                        .padding(6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                }
                 if let board {
                     BackupBadge(board: board, photo: photo)
                         .padding(6)
@@ -2073,13 +2130,55 @@ struct PhoneStatusLine: View {
             guard let index = board.index, !index.complete else { return nil }
             return index.percent
         }()
-        if let text = PhoneStatusText.line(
+        let text = PhoneStatusText.line(
             connection: model.connectionPill,
             access: board.access,
             indexPercent: percent,
             counts: board.counts,
             photoCount: model.photos.count
-        ) {
+        )
+        #if os(iOS)
+        let notice: BackupNotice? = model.pairedDevice != nil
+            ? BackupNotice.library(record: board.phoneBackup, counts: board.counts)
+            : nil
+        let isBackupCountsSummary = model.connectionPill.isEmpty
+            && board.access == .allowed
+            && percent == nil
+            && board.counts.phoneTotal > 0
+        if text != nil || notice != nil {
+            VStack(spacing: 4) {
+                if let text, !(notice != nil && isBackupCountsSummary) {
+                    Button {
+                        if !model.connectionPill.isEmpty {
+                            model.showConnectionDetail = true
+                            model.refreshPreviewCacheSize()
+                        }
+                    } label: {
+                        Text(text)
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    if let percent {
+                        ProgressView(value: Double(percent), total: 100)
+                            .tint(AlbumenTheme.mute)
+                    }
+                }
+                if let notice {
+                    BackupNoticeButton(
+                        model: model,
+                        notice: notice,
+                        identifier: "library-backup-notice"
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
+        }
+        #else
+        if let text {
             VStack(spacing: 4) {
                 Button {
                     if !model.connectionPill.isEmpty {
@@ -2102,6 +2201,7 @@ struct PhoneStatusLine: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
         }
+        #endif
     }
 }
 
@@ -2118,6 +2218,111 @@ struct FingerprintStatusLine: View {
         }
     }
 }
+
+#if os(iOS)
+/// One compact, full-width backup notice that opens the Upload Queue screen.
+struct BackupQueueRequest: Identifiable {
+    let id = UUID()
+    let detail: String?
+}
+
+struct BackupQueueOpener {
+    let open: (String?) -> Void
+}
+
+private struct BackupQueueOpenerKey: EnvironmentKey {
+    static let defaultValue: BackupQueueOpener? = nil
+}
+
+extension EnvironmentValues {
+    var openBackupQueue: BackupQueueOpener? {
+        get { self[BackupQueueOpenerKey.self] }
+        set { self[BackupQueueOpenerKey.self] = newValue }
+    }
+}
+
+/// The screen owns the sheet, so finishing a backup can hide its notice
+/// without closing the Upload Queue the person is reading.
+struct BackupQueueHost: ViewModifier {
+    let model: LibraryModel
+    @State private var request: BackupQueueRequest?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openBackupQueue, BackupQueueOpener { detail in
+                request = BackupQueueRequest(detail: detail)
+            })
+            .sheet(item: $request) { request in
+                UploadQueueScreen(model: model, selectedPhotoDetail: request.detail)
+            }
+    }
+}
+
+extension View {
+    func backupQueueHost(model: LibraryModel) -> some View {
+        modifier(BackupQueueHost(model: model))
+    }
+}
+
+struct BackupNoticeButton: View {
+    @Environment(\.openBackupQueue) private var openBackupQueue
+    @ObservedObject var model: LibraryModel
+    let notice: BackupNotice
+    let identifier: String
+    var centered: Bool = false
+    var tint: Color? = nil
+    var autoOpenFromEnvironment: Bool = false
+    var selectedPhotoDetail: String? = nil
+
+    private static let warningColor = Color(red: 0.95, green: 0.72, blue: 0.32)
+
+    private var foreground: Color {
+        if notice.isWarning { return Self.warningColor }
+        return tint ?? AlbumenTheme.mute
+    }
+
+    var body: some View {
+        Button {
+            openQueue()
+        } label: {
+            HStack(spacing: 6) {
+                if centered { Spacer(minLength: 0) }
+                Image(systemName: notice.symbol)
+                    .font(.caption.weight(.medium))
+                    .accessibilityHidden(true)
+                Text(notice.text)
+                    .font(.caption)
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !centered { Spacer(minLength: 8) }
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.8)
+                    .accessibilityHidden(true)
+                if centered { Spacer(minLength: 0) }
+            }
+            .foregroundStyle(foreground)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: centered ? .center : .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityHint("Opens the upload queue")
+        .onAppear {
+            guard autoOpenFromEnvironment else { return }
+            // Verification only: open the queue when a launch asks for it.
+            if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
+                openQueue()
+            }
+        }
+    }
+
+    private func openQueue() {
+        openBackupQueue?.open(selectedPhotoDetail)
+    }
+
+}
+#endif
 
 /// One badge per item. Colour is never the only signal: each status has its own symbol and its own words for VoiceOver.
 struct BackupBadge: View {
@@ -2152,6 +2357,13 @@ struct BackupSummaryBar: View {
 
     private let order: [BackupStatus] = [.onlyOnPhone, .backedUp, .onMacOnly, .checking, .iCloudOnly]
 
+    #if os(iOS)
+    private var libraryNotice: BackupNotice? {
+        guard model.pairedDevice != nil else { return nil }
+        return BackupNotice.library(record: board.phoneBackup, counts: board.counts)
+    }
+    #endif
+
     var body: some View {
         switch board.access {
         case .askable:
@@ -2161,12 +2373,24 @@ struct BackupSummaryBar: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 8)
         case .denied:
-            Text("Allow Photos access in Settings to see which photos on this iPhone are backed up.")
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Allow Photos access in Settings to see which photos on this iPhone are backed up.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                #if os(iOS)
+                if let notice = libraryNotice {
+                    BackupNoticeButton(
+                        model: model,
+                        notice: notice,
+                        identifier: "library-backup-summary"
+                    )
+                }
+                #endif
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 8)
         case .allowed where board.counts.phoneTotal > 0:
             VStack(alignment: .leading, spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -2183,10 +2407,25 @@ struct BackupSummaryBar: View {
                         }
                     }
                 }
+                #if os(iOS)
+                if model.backupFilter == nil, let notice = libraryNotice {
+                    BackupNoticeButton(
+                        model: model,
+                        notice: notice,
+                        identifier: "library-backup-summary"
+                    )
+                } else {
+                    Text(line)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                #else
                 Text(line)
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
+                #endif
                 if let line = board.index?.phoneLine {
                     Text(line)
                         .font(.caption.weight(.medium))
@@ -2204,7 +2443,19 @@ struct BackupSummaryBar: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 8)
         default:
+            #if os(iOS)
+            if let notice = libraryNotice {
+                BackupNoticeButton(
+                    model: model,
+                    notice: notice,
+                    identifier: "library-backup-summary"
+                )
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+            }
+            #else
             EmptyView()
+            #endif
         }
     }
 
@@ -2220,21 +2471,57 @@ struct BackupSummaryBar: View {
 struct BackupCaption: View {
     @ObservedObject var board: BackupBoard
     let photo: LibraryPhoto
+    var model: LibraryModel? = nil
 
     var body: some View {
         if let status = board.badge(for: photo) {
-            let words = PhoneBackupLabel.caption(
-                status: status,
-                item: photo.assetLocalID == nil ? nil : board.phoneBackup.items[photo.id],
-                automatic: board.phoneBackup.automatic,
-                problem: board.phoneBackup.problem
-            )
-            Label("\(words.title). \(words.detail)", systemImage: status.symbol)
-                .font(.caption)
-                .foregroundStyle(BackupBadge.tint(status))
-                .multilineTextAlignment(.center)
+            let item = photo.assetLocalID == nil ? nil : board.phoneBackup.items[photo.id]
+            #if os(iOS)
+            if let model {
+                let notice = BackupNotice.viewer(
+                    status: status,
+                    item: item,
+                    record: board.phoneBackup
+                )
+                let tint = (status == .onlyOnPhone && item == .backedUp)
+                    ? BackupBadge.tint(.backedUp)
+                    : BackupBadge.tint(status)
+                let words = PhoneBackupLabel.caption(
+                    status: status,
+                    item: item,
+                    automatic: board.phoneBackup.automatic,
+                    problem: board.phoneBackup.problem
+                )
+                BackupNoticeButton(
+                    model: model,
+                    notice: notice,
+                    identifier: "viewer-backup-notice",
+                    centered: true,
+                    tint: tint,
+                    selectedPhotoDetail: "\(words.title). \(words.detail)"
+                )
                 .padding(.horizontal, 16)
+            } else {
+                captionLabel(status: status, item: item)
+            }
+            #else
+            captionLabel(status: status, item: item)
+            #endif
         }
+    }
+
+    private func captionLabel(status: BackupStatus, item: PhoneBackupItemState?) -> some View {
+        let words = PhoneBackupLabel.caption(
+            status: status,
+            item: item,
+            automatic: board.phoneBackup.automatic,
+            problem: board.phoneBackup.problem
+        )
+        return Label("\(words.title). \(words.detail)", systemImage: status.symbol)
+            .font(.caption)
+            .foregroundStyle(BackupBadge.tint(status))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16)
     }
 }
 
@@ -2347,6 +2634,14 @@ struct PhotoViewer: View {
     }
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             #if os(iOS)
             if immersiveMovie {
@@ -2423,7 +2718,7 @@ struct PhotoViewer: View {
             Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
                 .font(.callout)
                 .foregroundStyle(AlbumenTheme.ink)
-            BackupCaption(board: model.backup, photo: current)
+            BackupCaption(board: model.backup, photo: current, model: model)
             if edited != nil {
                 Text(showOriginal
                     ? "Untouched original. The file was not changed."
@@ -2597,7 +2892,8 @@ struct PhotoViewer: View {
             liveMovieBody(source, poster: displayImage ?? model.thumbs.image(for: current.id))
         } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
             #if os(iOS)
-            ZoomableImage(image: image, zoomScale: $zoom.scale)
+            ZoomableImage(image: image, zoomScale: $zoom.scale,
+                          fullPhotoID: SpeedProbe.enabled && full != nil ? current.id : nil)
                 .id(current.id)
                 .accessibilityIdentifier(full == nil ? "viewer-thumb" : "viewer-preview")
                 .accessibilityValue("\(image.width)x\(image.height)")
@@ -2677,7 +2973,8 @@ struct PhotoViewer: View {
                 onToggleChrome: { chrome.toggle() },
                 onSwipe: { delta in
                     step(delta)
-                }
+                },
+                jump: model.transcriptJump?.photoID == current.id ? model.transcriptJump : nil
             ) {
                 immersiveCaption
             }
@@ -2731,6 +3028,7 @@ struct PhotoViewer: View {
     private func step(_ delta: Int) {
         guard !list.isEmpty else { return }
         let next = (index + delta + list.count) % list.count
+        model.transcriptJump = nil
         model.viewer = list[next]
         full = nil
         report = nil
@@ -2745,6 +3043,7 @@ struct PhotoViewer: View {
 struct ZoomableImage: UIViewRepresentable {
     let image: CGImage
     @Binding var zoomScale: CGFloat
+    var fullPhotoID: String? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -2755,12 +3054,14 @@ struct ZoomableImage: UIViewRepresentable {
         tap.numberOfTapsRequired = 2
         view.addGestureRecognizer(tap)
         view.show(image)
+        if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
         return view
     }
 
     func updateUIView(_ view: ZoomScrollView, context: Context) {
         context.coordinator.parent = self
         view.show(image)
+        if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
@@ -4035,6 +4336,7 @@ struct ConnectionDetailSheet: View {
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
                 PreviewSettingsSection(sync: model.previewSync)
+                TranscriptionStatusLine(model: model)
                 if let connectMac {
                     Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
                         .buttonStyle(.borderedProminent)
@@ -4064,37 +4366,60 @@ struct ConnectionDetailSheet: View {
     }
 }
 
-/// The app version and build, read from the bundle, so a tester can tell
-/// which build is installed.
-enum AppVersionText {
-    static func line(info: [String: Any]?) -> String {
-        let version = (info?["CFBundleShortVersionString"] as? String) ?? ""
-        let build = (info?["CFBundleVersion"] as? String) ?? ""
-        switch (version.isEmpty, build.isEmpty) {
-        case (false, false): return "Version \(version) (\(build))"
-        case (false, true): return "Version \(version)"
-        case (true, false): return "Build \(build)"
-        case (true, true): return ""
-        }
+struct AppVersionLabel: View {
+    var body: some View {
+        let info = Bundle.main.infoDictionary
+        Text(AppVersionText.line(info: info))
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.mute)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .accessibilityLabel(AppVersionText.accessibilityLabel(info: info))
+            .accessibilityIdentifier("app-version")
     }
 }
 
-struct AppVersionLabel: View {
+/// One quiet line in Settings saying whether videos can be transcribed on the
+/// library computer, for example "Transcription: needs a speech engine".
+struct TranscriptionStatusLine: View {
+    @ObservedObject var model: LibraryModel
+
     var body: some View {
-        let line = AppVersionText.line(info: Bundle.main.infoDictionary)
-        if !line.isEmpty {
-            Text(line)
-                .font(.caption)
-                .foregroundStyle(AlbumenTheme.mute)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityIdentifier("app-version")
+        Group {
+            if !model.transcriptionStatusLabel.isEmpty {
+                Text(model.transcriptionStatusLabel)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .accessibilityIdentifier("transcription-status")
+            }
         }
+        .task { await model.reloadTranscripts() }
     }
 }
 
 /// How much room the saved previews take on this device, and a limit the person can change.
 struct PreviewSettingsSection: View {
     @ObservedObject var sync: PreviewSync
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var storage = PreviewStorage(available: nil, total: nil)
+    @State private var loaded = false
+    @State private var text = ""
+    @State private var sliderDraft: Int64?
+    @State private var dragging = false
+    @FocusState private var editing: Bool
+
+    private var maximum: Int64 {
+        PreviewCap.maximum(storage, used: sync.savedBytes, current: sync.capBytes)
+    }
+
+    // A saved limit stays as chosen if free space later drops. The slider still shows it.
+    private var sliderMaximum: Int64 {
+        max(maximum, sync.capBytes)
+    }
+
+    private var shown: Int64 { sliderDraft ?? sync.capBytes }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -4114,19 +4439,150 @@ struct PreviewSettingsSection: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("preview-status")
             }
-            Menu {
-                ForEach(PreviewCap.choices, id: \.self) { choice in
-                    Button(PreviewCap.label(choice)) { sync.setCap(choice) }
+            HStack(spacing: 8) {
+                Label("Size limit", systemImage: "internaldrive")
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .accessibilityIdentifier("preview-cap")
+                Spacer(minLength: 8)
+                TextField("GB", text: $text)
+                    .textFieldStyle(.roundedBorder)
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 130)
+                    .focused($editing)
+                    #if os(iOS)
+                    .keyboardType(.decimalPad)
+                    #endif
+                    .onSubmit { finishEditing() }
+                    .accessibilityLabel("Size limit in gigabytes")
+                    .accessibilityIdentifier("preview-cap-input")
+                Text("GB")
+                    .foregroundStyle(AlbumenTheme.ink)
+                if editing || hasPendingText {
+                    Button("Done") { finishEditing() }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("preview-cap-done")
                 }
-            } label: {
-                Label("Size limit: \(PreviewCap.label(sync.capBytes))", systemImage: "internaldrive")
             }
-            .accessibilityIdentifier("preview-cap")
+            Slider(
+                value: Binding(
+                    get: { PreviewCap.sliderPosition(shown, maximum: sliderMaximum) },
+                    set: { position in
+                        let upper = sliderMaximum
+                        // The slider ends at the device maximum or at a preserved saved limit.
+                        // Moving within that range never raises the limit above either.
+                        let value = PreviewCap.sliderValue(position, maximum: upper)
+                        sliderDraft = value
+                        text = PreviewCap.inputText(value)
+                        if !dragging {
+                            apply(value)
+                            sliderDraft = nil
+                        }
+                    }
+                ),
+                in: 0...1,
+                onEditingChanged: { started in
+                    if started {
+                        dragging = true
+                        editing = false
+                        refreshStorage()
+                    } else {
+                        if let draft = sliderDraft {
+                            apply(draft)
+                            sliderDraft = nil
+                            dragging = false
+                            text = PreviewCap.inputText(sync.capBytes)
+                        } else {
+                            // A slider touch that did not change its value keeps the typed number.
+                            dragging = false
+                            commitText()
+                        }
+                    }
+                }
+            )
+            .tint(AlbumenTheme.select)
+            .disabled(!loaded || sliderMaximum <= PreviewCap.minimum)
+            .accessibilityLabel("Size limit")
+            .accessibilityValue(PreviewCap.label(shown))
+            .accessibilityIdentifier("preview-cap-slider")
+            HStack {
+                Text(PreviewCap.label(PreviewCap.minimum))
+                Spacer()
+                Text(PreviewCap.label(sliderMaximum))
+                    .accessibilityIdentifier("preview-cap-maximum")
+            }
+            .font(.caption)
+            .foregroundStyle(AlbumenTheme.mute)
+            if loaded, let available = storage.available {
+                Text(spaceLine(available))
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("preview-free-space")
+            }
+            Text("Lowering the limit removes the least recently viewed previews first. Your original photos stay where they are.")
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.mute)
+                .fixedSize(horizontal: false, vertical: true)
             Text("Made again this launch: \(PreviewMetrics.rebuilds)")
                 .font(.caption)
                 .foregroundStyle(AlbumenTheme.mute)
                 .accessibilityIdentifier("preview-rebuilds")
         }
+        .onAppear {
+            refreshStorage()
+            text = PreviewCap.inputText(sync.capBytes)
+            loaded = true
+        }
+        .onChange(of: editing) { wasEditing, isEditing in
+            if wasEditing && !isEditing && !dragging { commitText() }
+        }
+        .onChange(of: sync.savedBytes) { _, _ in refreshStorage() }
+        .onChange(of: sync.capBytes) { _, value in
+            if !editing && sliderDraft == nil { text = PreviewCap.inputText(value) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            // Brief interruptions keep an unfinished entry as it is.
+            if phase == .active { refreshStorage() }
+        }
+        .onDisappear { finishEditing() }
+    }
+
+    private var hasPendingText: Bool {
+        loaded && sliderDraft == nil && !dragging && text != PreviewCap.inputText(sync.capBytes)
+    }
+
+    private func spaceLine(_ available: Int64) -> String {
+        if let total = storage.total, total > 0 {
+            return "\(PreviewCap.spaceText(available)) free of \(PreviewCap.spaceText(total)) on this device"
+        }
+        return "\(PreviewCap.spaceText(available)) free on this device"
+    }
+
+    private func refreshStorage() {
+        storage = sync.storage()
+    }
+
+    private func apply(_ value: Int64) {
+        guard value != sync.capBytes else { return }
+        sync.setCap(value)
+    }
+
+    private func commitText() {
+        guard loaded else { return }
+        if let draft = sliderDraft {
+            apply(draft)
+            sliderDraft = nil
+            dragging = false
+        } else if text != PreviewCap.inputText(sync.capBytes) {
+            refreshStorage()
+            apply(PreviewCap.resolve(text, current: sync.capBytes, maximum: maximum))
+        }
+        text = PreviewCap.inputText(sync.capBytes)
+    }
+
+    private func finishEditing() {
+        commitText()
+        editing = false
     }
 }
 
@@ -4253,6 +4709,7 @@ struct LibrarySettingsSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     Text("Albumen keeps its own files in its data folder.")
                         .foregroundStyle(AlbumenTheme.mute)
+                    TranscriptionStatusLine(model: model)
                     LanStayAvailableToggle()
                     HStack {
                         Button("Choose folder…", action: chooseFolder)
@@ -4302,7 +4759,6 @@ enum MacFolderPanel {
 struct PhoneBackupSummary: View {
     @ObservedObject var board: BackupBoard
     var model: LibraryModel? = nil
-    @State private var showQueue = false
 
     var body: some View {
         let record = board.phoneBackup
@@ -4311,44 +4767,33 @@ struct PhoneBackupSummary: View {
         let sending = states.filter { $0 == .backingUp }.count
         let failed = states.filter { if case .failed = $0 { return true } else { return false } }.count
         VStack(alignment: .leading, spacing: 4) {
+            #if os(iOS)
+            if let model {
+                BackupNoticeButton(
+                    model: model,
+                    notice: BackupNotice.make(record: record),
+                    identifier: "backup-progress",
+                    autoOpenFromEnvironment: true
+                )
+            } else {
+                if let problem = record.problem, !problem.isEmpty {
+                    let notice = BackupNotice.make(record: record)
+                    Label(notice.text, systemImage: notice.symbol)
+                        .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
+                        .accessibilityIdentifier("backup-problem")
+                }
+                if queued + sending + failed > 0 {
+                    Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
+                        .foregroundStyle(AlbumenTheme.mute)
+                        .accessibilityIdentifier("backup-progress")
+                }
+            }
+            #else
             if let problem = record.problem, !problem.isEmpty {
                 Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
                     .accessibilityIdentifier("backup-problem")
             }
-            #if os(iOS)
-            if let model {
-                Button {
-                    showQueue = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(UploadQueue.summaryRowText(record: record))
-                            .foregroundStyle(AlbumenTheme.mute)
-                        Spacer(minLength: 8)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(AlbumenTheme.mute)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("backup-progress")
-                .accessibilityHint("Opens the upload queue")
-                .sheet(isPresented: $showQueue) {
-                    UploadQueueScreen(model: model)
-                }
-                .onAppear {
-                    // Verification only: open the queue when a launch asks for it.
-                    if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
-                        showQueue = true
-                    }
-                }
-            } else if queued + sending + failed > 0 {
-                Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
-                    .foregroundStyle(AlbumenTheme.mute)
-                    .accessibilityIdentifier("backup-progress")
-            }
-            #else
             if queued + sending + failed > 0 {
                 Text("Queued \(queued) · Backing up \(sending) · Failed \(failed)")
                     .foregroundStyle(AlbumenTheme.mute)
@@ -4423,6 +4868,14 @@ struct DevicesRolesSheet: View {
     @State private var directoryError: String?
 
     var body: some View {
+        #if os(iOS)
+        backupNoticeHostContent.backupQueueHost(model: model)
+        #else
+        backupNoticeHostContent
+        #endif
+    }
+
+    private var backupNoticeHostContent: some View {
         Group {
             if showsChrome {
                 NavigationStack {
@@ -4563,10 +5016,20 @@ struct DevicesRolesSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     PhoneBackupSummary(board: model.backup, model: model)
                 }
+                if model.pairedDevice != nil {
+                    // Keep remote connection settings available while the library computer is unreachable.
+                    RemoteSyncSettingsSection(model: model)
+                }
                 #endif
             }
             .padding(showsChrome ? 20 : 0)
             .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            AppVersionLabel()
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(AlbumenTheme.canvas)
         }
         .background(AlbumenTheme.canvas)
     }
@@ -5260,6 +5723,12 @@ final class VideoController: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var watchdog: Task<Void, Never>?
     private var failureText = VideoCopy.macUnreachable
+    private var jumpGeneration = 0
+    /// While a transcript seek is pending, whether the video should play when it finishes.
+    @Published private var jumpAutoplay: Bool? = nil
+
+    /// What the play and pause controls show, including during a transcript seek.
+    var showsPlaying: Bool { jumpAutoplay ?? isPlaying }
 
     func load(_ source: MediaSource) async {
         failure = nil
@@ -5332,6 +5801,9 @@ final class VideoController: ObservableObject {
     }
 
     private func attach(_ item: AVPlayerItem) {
+        // A new player replaces any transcript seek still pending on the old one.
+        jumpGeneration += 1
+        jumpAutoplay = nil
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         self.player = player
@@ -5389,8 +5861,52 @@ final class VideoController: ObservableObject {
         }
     }
 
+    /// Starts playback at `seconds`, used when a transcript search hit opens
+    /// the video at the moment the words were spoken.
+    func play(from seconds: Double) {
+        guard let player else { return }
+        let target = max(0, seconds)
+        position = target
+        Self.activateSound()
+        jumpGeneration += 1
+        let generation = jumpGeneration
+        jumpAutoplay = true
+        player.seek(
+            to: CMTime(seconds: target, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, let current = self.player, current === player,
+                      self.jumpGeneration == generation,
+                      let shouldPlay = self.jumpAutoplay else { return }
+                self.jumpAutoplay = nil
+                if shouldPlay {
+                    current.play()
+                } else {
+                    current.pause()
+                }
+                let now = current.currentTime().seconds
+                if now.isFinite { self.position = now }
+            }
+        }
+    }
+
+    /// The player's current time in seconds, read directly from the player.
+    var currentSeconds: Double {
+        guard let player else { return position }
+        let now = player.currentTime().seconds
+        return now.isFinite ? now : position
+    }
+
     func togglePlay() {
         guard let player else { return }
+        if let shouldPlay = jumpAutoplay {
+            jumpAutoplay = !shouldPlay
+            if !shouldPlay { Self.activateSound() }
+            player.pause()
+            return
+        }
         if player.timeControlStatus == .paused {
             Self.activateSound()
             player.play()
@@ -5413,6 +5929,8 @@ final class VideoController: ObservableObject {
     }
 
     func stop() {
+        jumpGeneration += 1
+        jumpAutoplay = nil
         watchdog?.cancel()
         watchdog = nil
         player?.pause()
@@ -5465,7 +5983,13 @@ struct PhoneVideoView<BottomAccessory: View>: View {
     /// stack as the play bar or the failure message, directly above it, so the
     /// two never overlap however tall either one is.
     let bottomAccessory: BottomAccessory
+    /// When set, playback starts just before this matched segment.
+    var jump: TranscriptJump? = nil
     @StateObject private var controller = VideoController()
+    @State private var jumpApplied = false
+    @State private var jumpSource: MediaSource? = nil
+    @State private var shownPhrase: String? = nil
+    @State private var phraseGeneration = 0
 
     init(
         source: MediaSource,
@@ -5473,6 +5997,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         chromeVisible: Bool = true,
         onToggleChrome: @escaping () -> Void = {},
         onSwipe: @escaping (Int) -> Void,
+        jump: TranscriptJump? = nil,
         @ViewBuilder bottomAccessory: () -> BottomAccessory
     ) {
         self.source = source
@@ -5480,7 +6005,23 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         self.chromeVisible = chromeVisible
         self.onToggleChrome = onToggleChrome
         self.onSwipe = onSwipe
+        self.jump = jump
         self.bottomAccessory = bottomAccessory()
+    }
+
+    private func applyJumpIfReady() {
+        guard let jump, !jumpApplied, controller.ready, controller.failure == nil else { return }
+        jumpApplied = true
+        controller.play(from: jump.playbackStart)
+        phraseGeneration += 1
+        let generation = phraseGeneration
+        withAnimation(.easeInOut(duration: 0.2)) { shownPhrase = jump.phrase }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if phraseGeneration == generation {
+                withAnimation(.easeInOut(duration: 0.4)) { shownPhrase = nil }
+            }
+        }
     }
 
     var body: some View {
@@ -5499,7 +6040,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
                     ProgressView()
                         .tint(.white)
                 }
-                if chromeVisible, controller.ready, !controller.isPlaying, controller.failure == nil {
+                if chromeVisible, controller.ready, !controller.showsPlaying, controller.failure == nil {
                     // Not a Button: the play bar already has the "Play" button,
                     // and a second one would make UI tests and VoiceOver ambiguous.
                     Image(systemName: "play.circle.fill")
@@ -5566,7 +6107,32 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.2), value: chromeVisible)
-        .task(id: source) { await controller.load(source) }
+        .overlay(alignment: .top) {
+            if let phrase = shownPhrase {
+                Text("\u{201C}\(phrase)\u{201D}")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .padding(.horizontal, 24)
+                    .padding(.top, 72)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("transcript-match-phrase")
+            }
+        }
+        .task(id: source) {
+            if let previous = jumpSource, previous != source {
+                jumpApplied = false
+            }
+            jumpSource = source
+            await controller.load(source)
+            applyJumpIfReady()
+        }
+        .onChange(of: controller.ready) { _, _ in applyJumpIfReady() }
         .onDisappear { controller.stop() }
     }
 
@@ -5575,17 +6141,19 @@ struct PhoneVideoView<BottomAccessory: View>: View {
             Button {
                 controller.togglePlay()
             } label: {
-                Image(systemName: controller.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: controller.showsPlaying ? "pause.fill" : "play.fill")
                     .font(.title3)
                     .frame(width: 36, height: 36)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.white)
             .disabled(!controller.ready)
-            .accessibilityLabel(controller.isPlaying ? "Pause" : "Play")
+            .accessibilityLabel(controller.showsPlaying ? "Pause" : "Play")
             Text(MediaPlayback.clock(controller.position))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityIdentifier("video-position")
+                .accessibilityValue(String(format: "%.2f", controller.currentSeconds))
             Slider(
                 value: Binding(
                     get: { MediaPlayback.fraction(position: controller.position, duration: controller.duration) },
@@ -5613,10 +6181,12 @@ struct UploadQueueScreen: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var board: BackupBoard
     @Environment(\.dismiss) private var dismiss
+    let selectedPhotoDetail: String?
 
-    init(model: LibraryModel) {
+    init(model: LibraryModel, selectedPhotoDetail: String? = nil) {
         self.model = model
         self.board = model.backup
+        self.selectedPhotoDetail = selectedPhotoDetail
     }
 
     private var snapshot: UploadQueueSnapshot {
@@ -5681,6 +6251,13 @@ struct UploadQueueScreen: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(AlbumenTheme.ink)
                 .accessibilityIdentifier("upload-queue-counts")
+            if let selectedPhotoDetail, !selectedPhotoDetail.isEmpty {
+                Text(selectedPhotoDetail)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("upload-queue-photo-detail")
+            }
             if let problem = queue.problem {
                 Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
                     .font(.caption)

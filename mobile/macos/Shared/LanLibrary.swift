@@ -228,7 +228,14 @@ enum PairingStore {
 
     /// Where the durable copy lives. The iPhone uses the Keychain. Tests swap in their own.
     nonisolated(unsafe) static var backup: PairingBackup? = {
-        #if os(iOS)
+        #if os(iOS) && targetEnvironment(simulator)
+        // Speed measurements use a separate data folder and leave the
+        // simulator's existing pairing as it was.
+        if !(ProcessInfo.processInfo.environment["ALBUMEN_SPEED_LOG"] ?? "").isEmpty {
+            return nil
+        }
+        return KeychainPairingBackup()
+        #elseif os(iOS)
         return KeychainPairingBackup()
         #else
         return nil
@@ -517,6 +524,14 @@ enum RemoteLibraryRequest {
         authorized(base: base, path: "/v1/annotations", token: token, timeout: 20)
     }
 
+    static func transcripts(base: String, token: String, query: String? = nil) -> URLRequest? {
+        let params: [(String, String)] = {
+            guard let query, !query.isEmpty else { return [] }
+            return [("q", query)]
+        }()
+        return authorized(base: base, path: "/v1/transcripts", token: token, query: params, timeout: 20)
+    }
+
     static func updateAnnotation(
         base: String,
         token: String,
@@ -697,6 +712,13 @@ enum RemoteLibraryRequest {
         return PairedMac(baseURL: baseURL, libraryName: name, token: token, deviceID: device, hostID: host)
     }
 
+    static func pairedEndpoints(json data: Data) -> [String] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = object["endpoints"] as? [String]
+        else { return [] }
+        return list.filter { !$0.isEmpty }
+    }
+
     static func endpoint(base: String, path: String, query: [(String, String)] = []) -> URL? {
         var root = base.trimmingCharacters(in: .whitespacesAndNewlines)
         while root.hasSuffix("/") {
@@ -756,6 +778,7 @@ struct RemoteLibraryInfo: Equatable {
     var catalogStatus: String
     var complete: Bool
     var hostID: String
+    var endpoints: [String]
 
     init(
         photoCount: Int,
@@ -763,7 +786,8 @@ struct RemoteLibraryInfo: Equatable {
         seen: Int,
         catalogStatus: String,
         complete: Bool,
-        hostID: String = ""
+        hostID: String = "",
+        endpoints: [String] = []
     ) {
         self.photoCount = photoCount
         self.scanning = scanning
@@ -771,6 +795,7 @@ struct RemoteLibraryInfo: Equatable {
         self.catalogStatus = catalogStatus
         self.complete = complete
         self.hostID = hostID
+        self.endpoints = endpoints
     }
 
     static func parse(_ data: Data) -> RemoteLibraryInfo? {
@@ -779,13 +804,15 @@ struct RemoteLibraryInfo: Equatable {
         let seen = intField(object["seen"]) ?? count
         let scanning = object["scanning"] as? Bool ?? (object["catalog_status"] as? String == "scanning")
         let complete = object["complete"] as? Bool ?? !scanning
+        let endpoints = (object["endpoints"] as? [String] ?? []).filter { !$0.isEmpty }
         return RemoteLibraryInfo(
             photoCount: count,
             scanning: scanning,
             seen: seen,
             catalogStatus: object["catalog_status"] as? String ?? "",
             complete: complete,
-            hostID: object["host_id"] as? String ?? ""
+            hostID: object["host_id"] as? String ?? "",
+            endpoints: endpoints
         )
     }
 

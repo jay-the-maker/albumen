@@ -20,7 +20,7 @@ The phone keeps its own small grid previews, so browsing never waits on the netw
 - `PreviewStore` is a SQLite file and hash-named files under `<data folder>/previews/`, excluded from backup. A pack and its cursor are saved in one transaction, so an interrupted sync resumes where it stopped.
 - Every preview's hash is checked before it is saved. A cursor ahead of the Mac's last sequence means the Mac rebuilt its index, so the phone starts again from 0 and keeps what it has.
 - Browse screens read only from the store. A missing preview shows a quiet placeholder and is fetched once, then shown. The phone never makes a preview from an original.
-- Settings shows the space used and a size limit of 1, 2, 4, 8 or 16 GB (4 GB by default). At the limit syncing pauses. Lowering the limit removes the least recently shown previews first.
+- Settings shows the space used and the device's free space. The person sets the size limit with a slider or by typing a number of GB, from 1 GB up to the device's free space plus the space its saved previews already use (4 GB by default). Earlier saved limits carry over unchanged. At the limit syncing pauses. Lowering the limit removes the least recently shown previews first.
 - Settings also shows how many previews were made again this launch. The phone makes none, so a relaunch shows 0.
 
 ## Device ids
