@@ -23,6 +23,7 @@ import plistlib
 import shutil
 import signal
 import socket
+import uuid
 import sqlite3
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from pathlib import Path
 
 BUNDLE = "photos.albumen.browse.ios"
 SIM_NAME = "Albumen Backup Soak"
-HOST_ID = "soak-test-host-0001"
+HOST_ID = "soak-test-host-0001"  # replaced for every run by a fresh id
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -57,6 +58,20 @@ def sha256_file(path: Path) -> str:
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+# The test talks only to its own local servers, never through an external HTTP proxy.
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def lan_address() -> str:
+    """This computer's LAN IPv4 address, or loopback when there is none."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))  # no packet is sent; this only selects a route
+            return s.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
 
 
 class Soak:
@@ -110,16 +125,17 @@ class Soak:
         made.append(big)
         live = media / "live"
         r = run(["bash", str(ROOT / "scripts" / "synthetic-live-photo.sh"), str(live)])
-        if r.returncode == 0 and (live / "IMG_LIVE.heic").exists():
-            made += [live / "IMG_LIVE.heic", live / "IMG_LIVE.mov"]
-            self.live_supported = True
-        else:
-            self.live_supported = False
-            self.log("note", text="synthetic Live Photo could not be generated; continuing without it")
+        if r.returncode != 0 or not (live / "IMG_LIVE.heic").exists() or not (live / "IMG_LIVE.mov").exists():
+            raise RuntimeError("synthetic Live Photo could not be generated: " + r.stderr.strip()[-500:])
+        made += [live / "IMG_LIVE.heic", live / "IMG_LIVE.mov"]
         self.media = media
         self.initial_media = made
         self.fixtures: dict[str, dict] = {}
         self.track_fixtures(made, "initial")
+        # Generate later batches before any clock starts, so they can be added
+        # immediately while an upload is in progress.
+        tags = ["during"] + (["restart", "relaunch", "drop"] if self.args.mode == "full" else [])
+        self.batches = {tag: self.later_media(tag, 2, True) for tag in tags}
         self.log("note", text="fixtures", files={p.name: p.stat().st_size for p in made})
 
     def track_fixtures(self, paths: list[Path], label: str):
@@ -170,35 +186,43 @@ class Soak:
         self.server = holder
         self.server_pid = pid
         self.procs.append(holder)
-        self.stop_own_bonjour()
         deadline = time.time() + 30
         while time.time() < deadline:
             try:
                 with socket.create_connection(("127.0.0.1", self.server_port), timeout=1):
+                    # The server registers Bonjour before it serves requests.
+                    if not self.stop_own_bonjour(wait=5):
+                        raise RuntimeError("could not find the soak server's Bonjour advertisement")
                     return
             except OSError:
                 time.sleep(0.2)
         raise RuntimeError("test library server did not start")
 
-    def stop_own_bonjour(self):
-        """Stop only the Bonjour advertisement of this soak's server (matched by its port).
+    def stop_own_bonjour(self, wait: float = 0) -> bool:
+        """Stop only the Bonjour advertisement of this soak's server.
 
         Otherwise the app follows the advertisement straight to the server port and
         bypasses the proxy that injects the network drop.
         """
-        time.sleep(0.5)
-        out = run(["ps", "-ax", "-o", "pid=,command="]).stdout
-        for line in out.splitlines():
-            parts = line.strip().split(None, 1)
-            if len(parts) != 2:
-                continue
-            pid, cmd = parts
-            if "dns-sd -R" in cmd and f" local {self.server_port} " in cmd + " " and HOST_ID in cmd:
-                try:
-                    os.kill(int(pid), signal.SIGTERM)
-                    self.log("note", text="stopped the soak server's Bonjour advertisement", pid=int(pid))
-                except ProcessLookupError:
-                    pass
+        end = time.time() + wait
+        while True:
+            out = run(["ps", "-ax", "-o", "pid=,command="]).stdout
+            found = False
+            for line in out.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) != 2:
+                    continue
+                pid, cmd = parts
+                if cmd.startswith("dns-sd -R ") and f" local {self.server_port} " in cmd + " " and f"id={HOST_ID}" in cmd.split():
+                    try:
+                        os.kill(int(pid), signal.SIGTERM)
+                        found = True
+                        self.log("note", text="stopped the soak server's Bonjour advertisement", pid=int(pid))
+                    except ProcessLookupError:
+                        pass
+            if found or time.time() >= end:
+                return found
+            time.sleep(0.2)
 
     def stop_server(self, hard: bool):
         if self.server is None:
@@ -219,7 +243,8 @@ class Soak:
         self.proxy = subprocess.Popen(
             [sys.executable, str(ROOT / "scripts" / "backup-soak-proxy.py"),
              "--listen", str(self.proxy_port), "--target", str(self.server_port),
-             "--control", str(self.control)],
+             "--control", str(self.control),
+             "--uploads", str(self.work / "uploads.jsonl")],
             stdout=open(self.work / "proxy.log", "a"), stderr=subprocess.STDOUT,
         )
         self.procs.append(self.proxy)
@@ -239,11 +264,13 @@ class Soak:
         if token:
             req.add_header("Authorization", "Bearer " + token)
         try:
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with opener.open(req, timeout=20) as r:
                 raw = r.read()
                 return r.status, json.loads(raw or b"{}")
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode(errors="replace")
+        except (urllib.error.URLError, OSError) as e:
+            return 0, str(e)
 
     # ---------- simulator ----------
     def prepare_simulator(self):
@@ -273,6 +300,17 @@ class Soak:
                 raise RuntimeError("could not create the soak simulator: " + r.stderr)
             found = {"udid": r.stdout.strip(), "state": "Shutdown"}
         self.sim = found["udid"]
+        if want:
+            if found.get("name") != SIM_NAME:
+                self.sim = None
+                raise RuntimeError(f"--simulator must be a dedicated '{SIM_NAME}' simulator; the soak resets it")
+        # Every run starts from a fresh synthetic phone: no earlier photos,
+        # pairing or backup record. Only this dedicated test simulator is reset.
+        if found.get("state") == "Booted":
+            raise RuntimeError("the dedicated soak simulator is already booted; another soak may be using it")
+        r = run(["xcrun", "simctl", "erase", self.sim], timeout=120)
+        if r.returncode != 0:
+            raise RuntimeError("could not reset the soak simulator: " + r.stderr.strip())
         if found.get("state") != "Booted":
             run(["xcrun", "simctl", "boot", self.sim])
             self.sim_booted_by_us = True
@@ -300,8 +338,8 @@ class Soak:
 
     def install_and_pair(self, app: Path):
         run(["xcrun", "simctl", "terminate", self.sim, BUNDLE])
-        # Install over any earlier copy; its saved pairing and backup record are
-        # replaced below, and the fresh archive makes every phone item a candidate again.
+        if run(["xcrun", "simctl", "get_app_container", self.sim, BUNDLE, "data"]).returncode == 0:
+            raise RuntimeError("Albumen is already installed on the reset soak simulator")
         r = run(["xcrun", "simctl", "install", self.sim, str(app)])
         if r.returncode != 0:
             raise RuntimeError("install failed: " + r.stderr)
@@ -326,7 +364,7 @@ class Soak:
         d = self.app_data_dir()
         d.mkdir(parents=True, exist_ok=True)
         (d / "paired-mac.json").write_text(json.dumps({
-            "base_url": f"http://127.0.0.1:{self.proxy_port}",
+            "base_url": f"http://{self.phone_host}:{self.proxy_port}",
             "library_name": paired.get("library_name", "Library"),
             "token": paired["token"],
             "device_id": paired["device_id"],
@@ -464,19 +502,30 @@ class Soak:
         self.check_pairing()
         return problem
 
-    def apply_phone_log_starts(self):
-        for row in self.phone_log_events():
-            sha = str(row.get("sha256", "")).lower()
-            if not sha or sha not in self.items:
-                continue
+    def upload_starts(self) -> dict[str, float]:
+        out: dict[str, float] = {}
+        try:
+            lines = (self.work / "uploads.jsonl").read_text().splitlines()
+        except OSError:
+            return out
+        for line in lines:
             try:
-                at = dt.datetime.fromisoformat(row["at"].replace("Z", "+00:00")).timestamp()
-            except (KeyError, ValueError):
-                continue
-            rec = self.items[sha]
-            ev = row.get("event")
-            if ev in ("item-backed-up", "item-retry-deferred", "item-failed", "item-detached-background"):
-                if rec["started"] is None or rec["started"] > at:
+                row = json.loads(line)
+                out.setdefault(str(row["sha256"]).lower(), float(row["t"]))
+            except (ValueError, KeyError, TypeError):
+                pass
+        return out
+
+    def apply_phone_log_starts(self):
+        # The proxy records when each original upload actually begins.
+        for sha, at in self.upload_starts().items():
+            for records in (self.items, self.fixtures):
+                rec = records.get(sha)
+                if rec is not None:
+                    if not rec.get("start_logged"):
+                        self.log("item-started", sha=sha[:12], name=rec["name"],
+                                 started=dt.datetime.fromtimestamp(at).astimezone().isoformat(timespec="seconds"))
+                        rec["start_logged"] = True
                     rec["started"] = at
 
     def check_pairing(self):
@@ -487,7 +536,7 @@ class Soak:
             return
         base = paired.get("base_url", "")
         host = paired.get("host_id", "")
-        if (host and host != HOST_ID) or (base and not base.endswith(f":{self.proxy_port}")):
+        if (host and host != HOST_ID) or (base and base != f"http://{self.phone_host}:{self.proxy_port}"):
             msg = f"the app moved its pairing to {base} (host {host}); soak stopped to protect other libraries"
             if msg not in self.failures:
                 self.failures.append(msg)
@@ -530,14 +579,19 @@ class Soak:
         except (OSError, ValueError):
             return False
 
-    def wait_for_upload(self, timeout: float) -> bool:
+    def wait_for_upload(self, timeout: float, tag: str) -> None:
+        video = next(q for q in self.batches[tag] if q.suffix == ".mov")
+        sha = sha256_file(video)
         end = time.time() + timeout
         while time.time() < end:
             self.observe()
-            if self.backing_up_now() and self.pending():
-                return True
+            rec = self.fixtures[sha]
+            if sha in self.upload_starts():
+                if rec["verified"] is not None:
+                    raise RuntimeError(f"{self.scenario}: {video.name} finished before the fault could be injected")
+                return
             time.sleep(0.3)
-        return False
+        raise RuntimeError(f"{self.scenario}: no upload of {video.name} began within {timeout}s; fault not injected")
 
     # ---------- scenarios ----------
     def judge(self, name: str, ok: bool, started: float):
@@ -545,7 +599,12 @@ class Soak:
         left = self.pending()
         states, _ = self.phone_states()
         elapsed = time.time() - started
-        if ok and not left:
+        late = [r for r in list(self.items.values()) + list(self.fixtures.values())
+                if r["verified"] is not None and r["verified"] > started + self.limit
+                and r["scenario"] == name]
+        for r in late:
+            self.failures.append(f"{name}: {r['name']} verified after the {self.limit}s limit")
+        if ok and not left and not late:
             self.log("scenario-end", result="PASS", seconds=round(elapsed, 1), items=len(self.items))
             return True
         silent = []
@@ -562,58 +621,75 @@ class Soak:
 
     def scenario_steady(self):
         self.scenario = "steady"
+        video = next(q for q in self.initial_media if q.name == "soak_video_large.mov")
+        self.set_control(up_bps=0, hold_sha=sha256_file(video))
+        # Importing the first media into a freshly reset simulator can take a
+        # while; the backup clock starts when the app is launched.
+        self.add_media(self.initial_media, "initial")
         self.log("scenario-start", limit_s=self.limit)
         start = time.time()
-        self.add_media(self.initial_media, "initial")
         self.launch_app()
-        # Items added while a backup is already running.
         added_late = False
         deadline = start + self.limit
 
         def maybe_add():
             nonlocal added_late
-            if not added_late and (self.backing_up_now() or time.time() - start > 20):
-                self.add_media(self.later_media("during", 2, True), "added-during-backup")
+            if added_late:
+                return
+            if sha256 in self.upload_starts():
+                self.add_media(self.batches["during"], "added-during-backup")
                 added_late = True
+                self.observe()
+                if self.fixtures[sha256]["verified"] is not None:
+                    raise RuntimeError("steady: the large video finished before the second batch was added")
+                self.log("note", text="second batch added while the large video upload was in progress")
+                self.set_control(hold_sha="")
+
+        sha256 = sha256_file(video)
         ok = self.wait_until_done(deadline, maybe_add)
+        self.set_control(up_bps=0, hold_sha="")
         if not added_late:
-            self.add_media(self.later_media("during", 2, True), "added-during-backup")
-            ok = self.wait_until_done(deadline)
+            self.failures.append("steady: no second batch was added while the first backup was running")
         return self.judge("steady", ok, start)
 
     def scenario_server_restart(self):
         self.scenario = "server-restart"
         self.log("scenario-start", limit_s=self.limit)
         start = time.time()
-        self.set_control(up_bps=3_000_000)
-        self.add_media(self.later_media("restart", 2, True), "restart-batch")
-        seen = self.wait_for_upload(90)
-        self.log("fault", text="library server killed mid-upload" if seen else "library server killed (no upload seen in time)")
+        self.set_control(up_bps=3_000_000, hold_sha=sha256_file(next(q for q in self.batches["restart"] if q.suffix == ".mov")))
+        self.add_media(self.batches["restart"], "restart-batch")
+        self.wait_for_upload(90, "restart")
+        self.log("fault", text="library server killed mid-upload")
         self.stop_server(hard=True)
+        self.set_control(drop=True, hold_sha="")
+        time.sleep(0.3)
+        self.set_control(drop=False)
         time.sleep(8)
         self.start_server()
         self.log("fault", text="library server restarted")
         self.set_control(up_bps=0)
-        ok = self.wait_until_done(start + self.limit + 90)
+        ok = self.wait_until_done(start + self.limit)
         return self.judge("server-restart", ok, start)
 
     def scenario_relaunch(self):
         self.scenario = "background-relaunch"
         self.log("scenario-start", limit_s=self.limit)
         start = time.time()
-        self.set_control(up_bps=3_000_000)
-        self.add_media(self.later_media("relaunch", 2, True), "relaunch-batch")
-        seen = self.wait_for_upload(90)
+        self.set_control(up_bps=3_000_000, hold_sha=sha256_file(next(q for q in self.batches["relaunch"] if q.suffix == ".mov")))
+        self.add_media(self.batches["relaunch"], "relaunch-batch")
+        self.wait_for_upload(90, "relaunch")
         # Send the app to the background by opening another app, then relaunch it.
-        run(["xcrun", "simctl", "launch", self.sim, "com.apple.Preferences"])
-        self.log("fault", text="app sent to background mid-queue" if seen else "app sent to background (no upload seen in time)")
+        r = run(["xcrun", "simctl", "launch", self.sim, "com.apple.Preferences"])
+        if r.returncode != 0:
+            raise RuntimeError("could not send the app to the background: " + r.stderr.strip())
+        self.log("fault", text="app sent to background mid-queue")
         time.sleep(10)
         run(["xcrun", "simctl", "terminate", self.sim, BUNDLE])
         self.log("fault", text="app terminated")
         time.sleep(3)
         self.launch_app()
-        self.set_control(up_bps=0)
-        ok = self.wait_until_done(start + self.limit + 90)
+        self.set_control(up_bps=0, hold_sha="")
+        ok = self.wait_until_done(start + self.limit)
         run(["xcrun", "simctl", "terminate", self.sim, "com.apple.Preferences"])
         return self.judge("background-relaunch", ok, start)
 
@@ -621,15 +697,15 @@ class Soak:
         self.scenario = "network-drop"
         self.log("scenario-start", limit_s=self.limit)
         start = time.time()
-        self.set_control(up_bps=3_000_000)
-        self.add_media(self.later_media("drop", 2, True), "drop-batch")
-        seen = self.wait_for_upload(90)
-        self.set_control(drop=True)
-        self.log("fault", text="network dropped mid-upload" if seen else "network dropped (no upload seen in time)")
+        self.set_control(up_bps=3_000_000, hold_sha=sha256_file(next(q for q in self.batches["drop"] if q.suffix == ".mov")))
+        self.add_media(self.batches["drop"], "drop-batch")
+        self.wait_for_upload(90, "drop")
+        self.set_control(drop=True, hold_sha="")
+        self.log("fault", text="network dropped mid-upload")
         time.sleep(self.args.drop_seconds)
         self.set_control(drop=False, up_bps=0)
         self.log("fault", text="network restored")
-        ok = self.wait_until_done(start + self.limit + self.args.drop_seconds)
+        ok = self.wait_until_done(start + self.limit)
         return self.judge("network-drop", ok, start)
 
     # ---------- report ----------
@@ -651,11 +727,11 @@ class Soak:
                          f"{self.fmt(rec['queued']):>8} {self.fmt(rec['started']):>8} {self.fmt(rec['verified']):>8} {qv:>7}  {res}")
         lines.append("")
         lines.append("synthetic files added by the soak (queued = added to the simulator Photos library)")
-        for rec in sorted((r for r in self.fixtures.values() if r["added"] is not None), key=lambda r: r["added"]):
+        for rec in sorted((r for r in getattr(self, "fixtures", {}).values() if r["added"] is not None), key=lambda r: r["added"]):
             qv = "-" if rec["verified"] is None else f"{rec['verified'] - rec['added']:.1f}"
             res = "verified" if rec["verified"] is not None else "NOT VERIFIED"
             lines.append(f"{rec['scenario']:<20} {rec['name'][:28]:<28} {rec['bytes'] / 1e6:>7.2f} "
-                         f"{self.fmt(rec['added']):>8} {'-':>8} {self.fmt(rec['verified']):>8} {qv:>7}  {res}")
+                         f"{self.fmt(rec['added']):>8} {self.fmt(rec.get('started')):>8} {self.fmt(rec['verified']):>8} {qv:>7}  {res}")
         lines.append("")
         for ev in self.events:
             if ev["event"] == "scenario-end":
@@ -674,10 +750,16 @@ class Soak:
         self.home = self.work / "home"
         self.archive = self.work / "archive"
         self.control = self.work / "proxy-control.json"
+        global HOST_ID
+        HOST_ID = "soak-" + uuid.uuid4().hex
         # A host id of its own, so the app never follows another library server on this Mac.
         (self.home / "device-id").write_text(HOST_ID + "\n")
         self.server_port = free_port()
         self.proxy_port = free_port()
+        while self.proxy_port == self.server_port:
+            self.proxy_port = free_port()
+        self.phone_host = lan_address()
+        self.log("note", text="phone uses the LAN address" if self.phone_host != "127.0.0.1" else "no LAN address; phone uses loopback")
         self.log("note", text="ports", server=self.server_port, proxy=self.proxy_port, work=str(self.work))
         rc = 1
         try:
@@ -687,11 +769,14 @@ class Soak:
             self.start_server()
             self.start_proxy()
             self.install_and_pair(app)
-            results = [self.scenario_steady()]
+            scenarios = [self.scenario_steady]
             if self.args.mode == "full":
-                results.append(self.scenario_server_restart())
-                results.append(self.scenario_relaunch())
-                results.append(self.scenario_network_drop())
+                scenarios += [self.scenario_server_restart, self.scenario_relaunch, self.scenario_network_drop]
+            results = []
+            for scenario in scenarios:
+                results.append(scenario())
+                if not results[-1]:
+                    break
             # Final library-side check: every phone original is on the archive and hashes match.
             self.observe()
             prints = self.phone_fingerprints()
@@ -719,6 +804,13 @@ class Soak:
         return rc
 
     def cleanup(self):
+        if self.sim and getattr(self, "data_dir", None):
+            src = self.data_dir / "phone-backup-log.jsonl"
+            if src.exists():
+                try:
+                    shutil.copyfile(src, self.work / "phone-backup-log.jsonl")
+                except OSError:
+                    pass
         if self.sim:
             run(["xcrun", "simctl", "terminate", self.sim, BUNDLE])
             run(["xcrun", "simctl", "terminate", self.sim, "com.apple.Preferences"])
@@ -749,5 +841,10 @@ def main() -> int:
     return Soak(ap.parse_args()).main()
 
 
+def _terminated(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminated)
     sys.exit(main())

@@ -11,6 +11,7 @@ Control file (JSON), re-read about every 50 ms:
   {"drop": false, "up_bps": 0}
   drop=true closes every open connection and refuses new ones.
   up_bps>0 limits bytes per second from the phone to the server.
+  hold_sha holds that original's upload after its first 256 KiB.
 """
 from __future__ import annotations
 
@@ -39,6 +40,10 @@ class Conn:
         self.to_client = bytearray()
         self.client_eof = False
         self.upstream_eof = False
+        self.header = bytearray()
+        self.header_done = False
+        self.upload_sha = ""
+        self.forwarded = 0
 
 
 def main() -> int:
@@ -46,7 +51,31 @@ def main() -> int:
     parser.add_argument("--listen", type=int, required=True)
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--control", required=True)
+    parser.add_argument("--uploads", help="JSON-lines file recording when each original upload begins")
     args = parser.parse_args()
+
+    def record_upload(conn: "Conn", data: bytes) -> None:
+        # The library server closes each connection after one response.
+        if not args.uploads or conn.header_done:
+            return
+        conn.header.extend(data[: max(0, 65536 - len(conn.header))])
+        end = conn.header.find(b"\r\n\r\n")
+        if end < 0:
+            if len(conn.header) >= 65536:
+                conn.header_done = True
+                conn.header.clear()
+            return
+        conn.header_done = True
+        lines = bytes(conn.header[:end]).decode("latin-1").split("\r\n")
+        conn.header.clear()
+        if not lines[0].startswith("POST /v1/originals "):
+            return
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            if name.strip().lower() == "x-albumen-sha256":
+                conn.upload_sha = value.strip().lower()
+                with open(args.uploads, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"t": time.time(), "sha256": value.strip().lower()}) + "\n")
 
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -125,6 +154,7 @@ def main() -> int:
                     except OSError:
                         pass
                 else:
+                    record_upload(conn, data)
                     conn.to_upstream.extend(data)
             else:
                 if not data:
@@ -141,10 +171,16 @@ def main() -> int:
                 limit = len(conn.to_upstream)
                 if up_bps > 0:
                     limit = min(limit, int(allowance))
+                # Hold one selected large upload after its first bytes, so the
+                # soak can act while that upload is certainly in progress.
+                hold = str(control.get("hold_sha", "") or "")
+                if hold and conn.upload_sha == hold:
+                    limit = min(limit, max(0, 256 * 1024 - conn.forwarded))
                 if limit > 0:
                     try:
                         sent = conn.upstream.send(conn.to_upstream[:limit])
                         del conn.to_upstream[:sent]
+                        conn.forwarded += sent
                         if up_bps > 0:
                             allowance -= sent
                     except (BlockingIOError, InterruptedError):
