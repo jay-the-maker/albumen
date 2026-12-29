@@ -99,21 +99,6 @@ fn now_iso() -> String {
     )
 }
 
-fn stamp_of(path: &Path) -> String {
-    match std::fs::metadata(path) {
-        Ok(meta) => {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{}:{mtime}", meta.len())
-        }
-        Err(_) => "absent".to_string(),
-    }
-}
-
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         dest::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -358,6 +343,19 @@ fn for_catalog_rows(catalog: &Path, skip: u64, mut each: impl FnMut(&str, i64) -
     true
 }
 
+/// Identifies the library being scrubbed. The library server rewrites its
+/// catalog after every walk, so the cursor keeps its position across those
+/// rewrites and starts a phase again only when the library itself changes.
+fn keep_position_for(cursor: &mut Cursor, library: &Path) {
+    let key = library_key(library);
+    if cursor.stamp != key {
+        if !cursor.stamp.is_empty() {
+            cursor.position = 0;
+        }
+        cursor.stamp = key;
+    }
+}
+
 fn advance(cursor: &mut Cursor) {
     cursor.phase = next_phase(&cursor.phase).to_string();
     cursor.position = 0;
@@ -486,11 +484,6 @@ fn receipts_batch(
     budget: &mut u64,
 ) {
     let receipts = home.join("receipts").join("originals.jsonl");
-    let stamp = stamp_of(&receipts);
-    if cursor.stamp != stamp {
-        cursor.position = 0;
-        cursor.stamp = stamp;
-    }
     let Some(archive) = archive else {
         advance(cursor);
         return;
@@ -543,11 +536,6 @@ fn imports_batch(
     budget: &mut u64,
 ) {
     let receipts = home.join("import-receipts.jsonl");
-    let stamp = stamp_of(&receipts);
-    if cursor.stamp != stamp {
-        cursor.position = 0;
-        cursor.stamp = stamp;
-    }
     let Ok(file) = File::open(&receipts) else {
         advance(cursor);
         return;
@@ -608,24 +596,21 @@ fn library_batch(
         advance(cursor);
         return;
     };
+    keep_position_for(cursor, library);
     let catalog = catalog_path(home, library);
     let db = crate::fingerprint::db_path(home, library);
-    let stamp = format!("{}|{}", stamp_of(&catalog), stamp_of(&db));
-    if cursor.stamp != stamp {
-        cursor.position = 0;
-        cursor.stamp = stamp;
-    }
     if !db.is_file() || !catalog.is_file() {
         advance(cursor);
         return;
     }
+    let reader = crate::fingerprint::RecordedFingerprints::open(&db);
     let finished = for_catalog_rows(&catalog, cursor.position, |relative, _| {
         if *budget == 0 {
             return false;
         }
         *budget -= 1;
         cursor.position += 1;
-        let Some(expected) = crate::fingerprint::recorded_sha(&db, relative) else {
+        let Some(expected) = reader.as_ref().and_then(|reader| reader.get(relative)) else {
             return true;
         };
         let state = check_copy(&library.join(relative), &expected);
@@ -659,12 +644,8 @@ fn thumbnails_batch(
         advance(cursor);
         return;
     };
+    keep_position_for(cursor, library);
     let catalog = catalog_path(home, library);
-    let stamp = stamp_of(&catalog);
-    if cursor.stamp != stamp {
-        cursor.position = 0;
-        cursor.stamp = stamp;
-    }
     if !catalog.is_file() {
         advance(cursor);
         return;
@@ -761,15 +742,11 @@ fn sidecars_batch(
         advance(cursor);
         return;
     };
-    let Ok(index_path) = transcripts::library_index_path(home, library) else {
+    keep_position_for(cursor, library);
+    let Ok(_) = transcripts::library_index_path(home, library) else {
         advance(cursor);
         return;
     };
-    let stamp = stamp_of(&index_path);
-    if cursor.stamp != stamp {
-        cursor.position = 0;
-        cursor.stamp = stamp;
-    }
     let Ok(index) = transcripts::load_library_index(home, library) else {
         advance(cursor);
         return;

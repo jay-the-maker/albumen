@@ -50,8 +50,10 @@ them.
 - `--limit N` is the most items one run examines (default 1,000,000). It is a
   soft default, not a ceiling.
 - The cursor lives in `<data folder>/scrub/cursor.json`: the phase, the line
-  or row reached, and a stamp of the list being walked. The next run continues
-  from there. When the last phase finishes, the cursor starts a new cycle.
+  or row reached, and the key of the library being walked. The next run
+  continues from there, including when the library server has rewritten its
+  catalog or new receipts have arrived. When the last phase finishes, the
+  cursor starts a new cycle.
 - Findings from every batch of a cycle collect in
   `<data folder>/scrub/cycle.json`, so the report at the end of a cycle covers
   the whole library.
@@ -109,3 +111,9 @@ six hours, at idle IO priority and nice 19, as the `albumen` user, with
 | R8 Self-healing with a scheduled scrub | This document. |
 | R9 General case | Paths come from `ALBUMEN_HOME`, `ALBUMEN_LIBRARY`, the remembered library, and the recorded archive and destination folders. Nothing names a machine or disk. |
 | R10 Latency | Scrub runs at low priority, so browsing keeps the disk. |
+
+## Checks
+
+`bash scripts/check-scrub.sh` runs `cargo test -p albumen-mcp --locked --test scrub`
+and `cargo test -p albumen --locked --test scrub`. It is part of
+`scripts/requirements-gate.sh` and the `ubuntu package` CI job.

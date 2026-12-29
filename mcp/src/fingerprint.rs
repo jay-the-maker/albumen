@@ -224,22 +224,31 @@ pub fn row_count(db: &Path) -> Option<u64> {
     Some(rows.max(0) as u64)
 }
 
-/// The SHA-256 recorded for `relative`, as lowercase hex, or `None` when the
-/// index has no row for that path. The index is opened read-only.
-pub fn recorded_sha(db: &Path, relative: &str) -> Option<String> {
-    let conn = open_read_only(db).ok()?;
-    let sha: Vec<u8> = conn
-        .query_row(
-            "SELECT sha FROM files WHERE k = ?1",
-            params![path_key(relative)],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()??;
-    if sha.len() != 32 {
-        return None;
+/// Read-only access to the recorded SHA-256 of each library file. One
+/// connection serves a whole scrub batch.
+pub struct RecordedFingerprints {
+    conn: Connection,
+}
+
+impl RecordedFingerprints {
+    pub fn open(db: &Path) -> Option<Self> {
+        open_read_only(db).ok().map(|conn| Self { conn })
     }
-    Some(sha.iter().map(|byte| format!("{byte:02x}")).collect())
+
+    /// The SHA-256 recorded for a library-relative path, as lowercase hex.
+    pub fn get(&self, relative: &str) -> Option<String> {
+        let sha: Vec<u8> = self
+            .conn
+            .prepare_cached("SELECT sha FROM files WHERE k = ?1")
+            .ok()?
+            .query_row(params![path_key(relative)], |row| row.get(0))
+            .optional()
+            .ok()??;
+        if sha.len() != 32 {
+            return None;
+        }
+        Some(sha.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
 }
 
 pub struct Index {

@@ -335,6 +335,20 @@ fn scrub_resumes_from_its_cursor_across_bounded_runs() {
     loop {
         let outcome = rig.scrub(2);
         runs += 1;
+        // The library server rewrites its catalog after every walk. Scrub
+        // still continues from its cursor instead of starting again.
+        let catalog = rig
+            .home
+            .join("catalog")
+            .join(library_key(&rig.library))
+            .join("photos.jsonl");
+        let mut text = fs::read_to_string(&catalog).unwrap();
+        if text.ends_with("\n\n") {
+            text.pop();
+        } else {
+            text.push('\n');
+        }
+        fs::write(&catalog, text).unwrap();
         let cursor: serde_json::Value =
             serde_json::from_slice(&fs::read(rig.home.join("scrub/cursor.json")).unwrap()).unwrap();
         if cursor["cycle"].as_u64() == Some(2) {
