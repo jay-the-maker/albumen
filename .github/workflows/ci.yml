@@ -66,6 +66,9 @@ jobs:
           - os: windows-latest
             label: windows-latest
             timeout: 75
+        # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
+        # every pull request. The macos-15 leg runs on push to main.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
     defaults:
       run:
         shell: bash
@@ -284,31 +287,17 @@ jobs:
             scripts/android-emulator-connected.sh
 
   ios:
-    name: ios camera-roll skeleton
+    name: ios camera-roll
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v5
 
       - name: Build and test the PhotoKit package
         run: swift test --package-path mobile/ios
 
-  ios-xcode:
-    name: ios background upload
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-
       - name: Build the host and the background upload extension
         run: scripts/ios-xcode.sh
-
-  ios-simulator:
-    name: ios simulator backup
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@1.99.1
 
@@ -405,6 +394,9 @@ jobs:
             label: macos-15
           - os: windows-2025
             label: windows-2025
+        # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
+        # every pull request. The macos-15 leg runs on push to main.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
     defaults:
       run:
         shell: bash
@@ -730,6 +722,9 @@ jobs:
             label: macos-15
           - os: windows-2025
             label: windows-2025
+        # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
+        # every pull request. The macos-15 leg runs on push to main.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
     defaults:
       run:
         shell: bash
@@ -786,6 +781,9 @@ jobs:
             label: windows-2025
             target: x86_64-pc-windows-msvc
             artifact: albumen-windows-x86_64
+        # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
+        # every pull request. The macos-15 leg runs on push to main.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
     defaults:
       run:
         shell: bash
@@ -850,6 +848,9 @@ jobs:
           - os: windows-2025
             label: windows-2025
             artifact: albumen-windows-x86_64
+        # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
+        # every pull request. The macos-15 leg runs on push to main.
+        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
     defaults:
       run:
         shell: bash
