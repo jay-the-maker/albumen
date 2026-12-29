@@ -68,7 +68,8 @@ jobs:
             timeout: 75
         # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
         # every pull request. The macos-15 leg runs on push to main.
-        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'skip' }}
     defaults:
       run:
         shell: bash
@@ -396,7 +397,8 @@ jobs:
             label: windows-2025
         # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
         # every pull request. The macos-15 leg runs on push to main.
-        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'skip' }}
     defaults:
       run:
         shell: bash
@@ -724,7 +726,8 @@ jobs:
             label: windows-2025
         # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
         # every pull request. The macos-15 leg runs on push to main.
-        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'skip' }}
     defaults:
       run:
         shell: bash
@@ -783,7 +786,8 @@ jobs:
             artifact: albumen-windows-x86_64
         # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
         # every pull request. The macos-15 leg runs on push to main.
-        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'skip' }}
     defaults:
       run:
         shell: bash
@@ -850,7 +854,8 @@ jobs:
             artifact: albumen-windows-x86_64
         # Hosted macOS arm64 capacity is scarce. Ubuntu and Windows stay on
         # every pull request. The macos-15 leg runs on push to main.
-        exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"macos-15"}]') || fromJSON('[]') }}
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'skip' }}
     defaults:
       run:
         shell: bash
