@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 @main
 struct AlbumenIOSApp: App {
     @UIApplicationDelegateAdaptor(AlbumenPhoneAppDelegate.self) private var appDelegate
+    init() { SpeedProbe.startIfRequested() }
     var body: some Scene {
         WindowGroup {
             IOSRoot()

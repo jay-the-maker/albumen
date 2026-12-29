@@ -79,6 +79,7 @@
 		B300000000000000000000E4 /* RemoteSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E4 /* RemoteSync.swift */; };
 		B300000000000000000000E3 /* RemoteSyncViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F100000000000000000000E3 /* RemoteSyncViews.swift */; };
 		B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000000B /* AlbumenIOSApp.swift */; };
+		B3000000000000000000F101 /* SpeedProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000F101 /* SpeedProbe.swift */; };
 		B3000000000000000000000A /* PhoneBackup.swift in Sources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000019 /* PhoneBackup.swift */; };
 		B30000000000000000000009 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000008 /* PrivacyInfo.xcprivacy */; };
 		B3000000000000000000A101 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F1000000000000000000A101 /* Assets.xcassets */; };
@@ -126,6 +127,7 @@
 		F10000000000000000000009 /* AlbumenMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenMacApp.swift; sourceTree = "<group>"; };
 		F1000000000000000000000A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F1000000000000000000000B /* AlbumenIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenIOSApp.swift; sourceTree = "<group>"; };
+		F1000000000000000000F101 /* SpeedProbe.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedProbe.swift; sourceTree = "<group>"; };
 		F10000000000000000000019 /* PhoneBackup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneBackup.swift; sourceTree = "<group>"; };
 		F1000000000000000000000C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		F1000000000000000000A101 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -214,6 +216,7 @@
 			isa = PBXGroup;
 			children = (
 				F1000000000000000000000B /* AlbumenIOSApp.swift */,
+				F1000000000000000000F101 /* SpeedProbe.swift */,
 				F10000000000000000000019 /* PhoneBackup.swift */,
 				F1000000000000000000009B /* PhoneLibrary.swift */,
 				F1000000000000000000000C /* Info.plist */,
@@ -426,6 +429,7 @@
 				B30000000000000000000006 /* LibraryModel.swift in Sources */,
 				B30000000000000000000007 /* LibraryViews.swift in Sources */,
 				B30000000000000000000008 /* AlbumenIOSApp.swift in Sources */,
+				B3000000000000000000F101 /* SpeedProbe.swift in Sources */,
 				B3000000000000000000000A /* PhoneBackup.swift in Sources */,
 				B3000000000000000000009B /* PhoneLibrary.swift in Sources */,
 			);
