@@ -1,0 +1,18 @@
+#!/bin/sh
+# Remove Albumen state and the service account only on purge. Photo folders stay as they are.
+set -e
+
+if [ "$1" = "purge" ]; then
+  rm -rf /var/lib/albumen
+  if getent passwd albumen >/dev/null; then
+    deluser --system albumen >/dev/null 2>&1 || true
+  fi
+  if getent group albumen >/dev/null; then
+    delgroup --system albumen >/dev/null 2>&1 || true
+  fi
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0

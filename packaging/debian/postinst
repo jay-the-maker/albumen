@@ -1,0 +1,101 @@
+#!/bin/sh
+# Create the albumen service account and start the library server.
+# Photo folders stay as they are.
+set -e
+
+DATA_DIR=/var/lib/albumen
+SERVICE_USER=albumen
+SERVICE_GROUP=albumen
+DEFAULT_LIBRARY=/srv/albumen/library
+
+if [ "$1" = "configure" ]; then
+  if ! getent group "$SERVICE_GROUP" >/dev/null; then
+    addgroup --system "$SERVICE_GROUP"
+  fi
+  if ! getent passwd "$SERVICE_USER" >/dev/null; then
+    adduser --system --ingroup "$SERVICE_GROUP" --home "$DATA_DIR" \
+      --no-create-home --shell /usr/sbin/nologin \
+      --gecos "Albumen library server" "$SERVICE_USER"
+  fi
+
+  mkdir -p "$DATA_DIR"
+  chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR"
+  chmod 0750 "$DATA_DIR"
+
+  # Give a fresh install a library folder to serve, only when the default is configured.
+  library=$(sed -n 's/^ALBUMEN_LIBRARY=//p' /etc/albumen/albumen.env 2>/dev/null | tail -n 1)
+  if [ -z "$library" ] || [ "$library" = "$DEFAULT_LIBRARY" ]; then
+    if [ ! -e "$DEFAULT_LIBRARY" ]; then
+      mkdir -p "$DEFAULT_LIBRARY"
+      chown "$SERVICE_USER:$SERVICE_GROUP" "$DEFAULT_LIBRARY"
+    fi
+  fi
+
+  # A first install, or an install after removal, enables and starts the service.
+  fresh=no
+  if [ -z "${2:-}" ] || [ -e "$DATA_DIR/.removed" ]; then
+    fresh=yes
+  fi
+
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$fresh" = yes ]; then
+      # First install, or install after removal: enable and start the library server.
+      systemctl enable albumen.service >/dev/null 2>&1 || true
+      systemctl start albumen.service >/dev/null 2>&1 || true
+      # Clear the removal marker only after the service is enabled and started,
+      # so a configure that stops early still counts as a reinstall when retried.
+      rm -f "$DATA_DIR/.removed"
+    else
+      # Upgrade: keep the administrator's enabled or disabled choice, and
+      # restart the server only when it is running.
+      systemctl try-restart albumen.service >/dev/null 2>&1 || true
+    fi
+    # Enable the weekly scrub timer on a fresh install, on the first upgrade
+    # that brings the timer, and after a deconfigure that found it enabled.
+    # Later upgrades keep the administrator's choice.
+    if [ "$fresh" = yes ] || [ ! -e "$DATA_DIR/.scrub-timer-initialized" ] || [ -e "$DATA_DIR/.scrub-timer-resume" ]; then
+      timer_enabled=no
+      timer_state=$(systemctl is-enabled albumen-scrub.timer 2>/dev/null || true)
+      case "$timer_state" in
+        masked)
+          # A permanent mask is an administrator choice; preserve it.
+          timer_enabled=masked
+          ;;
+        masked-runtime)
+          # Preserve the runtime mask for this boot, and record persistent
+          # enablement so the timer starts normally after the next reboot.
+          mkdir -p /etc/systemd/system/timers.target.wants
+          timer_link=/etc/systemd/system/timers.target.wants/albumen-scrub.timer
+          if [ ! -e "$timer_link" ] && [ ! -L "$timer_link" ]; then
+            ln -s /usr/lib/systemd/system/albumen-scrub.timer "$timer_link"
+          fi
+          timer_enabled=masked
+          ;;
+        *)
+          for attempt in 1 2 3; do
+            if systemctl enable albumen-scrub.timer >/dev/null 2>&1; then
+              timer_enabled=yes
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 1; fi
+          done
+          ;;
+      esac
+      if [ "$timer_enabled" = no ]; then
+        echo "albumen: could not enable albumen-scrub.timer. Run dpkg --configure albumen to retry." >&2
+        # Keep the deconfigure resume marker, or create one, so retrying this
+        # unfinished configuration attempts to enable the timer again.
+        touch "$DATA_DIR/.scrub-timer-resume"
+        exit 1
+      fi
+      if [ "$timer_enabled" = yes ]; then
+        systemctl start albumen-scrub.timer >/dev/null 2>&1 || true
+      fi
+    fi
+    touch "$DATA_DIR/.scrub-timer-initialized"
+    rm -f "$DATA_DIR/.scrub-timer-resume"
+  fi
+fi
+
+exit 0

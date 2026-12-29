@@ -213,6 +213,20 @@ impl Store {
         known
     }
 
+    /// Whether `path` is recorded as skipped.
+    pub fn is_skipped(&self, path: &str) -> bool {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT 1 FROM skipped WHERE path = ?1",
+            params![path],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     /// A few skipped photos with the reason, for diagnosing a library.
     pub fn skipped_sample(&self, limit: usize) -> Vec<(String, String)> {
         let conn = self.conn();
@@ -744,6 +758,128 @@ fn build_one(
     };
     store.put(&job.path, job.mtime, &made.0, made.1, made.2)?;
     Ok(())
+}
+
+/// What a scrub found for one photo's grid preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewHealth {
+    /// The preview file is present and matches its recorded content hash.
+    Healthy,
+    /// The photo is recorded as one that cannot be previewed here.
+    Skipped,
+    /// No preview has been recorded for this photo yet.
+    Absent,
+    /// The preview file is missing.
+    Missing,
+    /// The preview file is present but its bytes do not match the record.
+    Corrupt,
+}
+
+/// Checks one photo's grid preview without writing anything.
+pub fn preview_health(store: &Store, relative: &str) -> PreviewHealth {
+    if let Some(entry) = store.entry_for(relative) {
+        let Ok(bytes) = std::fs::read(store.blob_path(&entry.hash)) else {
+            return PreviewHealth::Missing;
+        };
+        if content_hash(&bytes) == entry.hash {
+            PreviewHealth::Healthy
+        } else {
+            PreviewHealth::Corrupt
+        }
+    } else if store.is_skipped(relative) {
+        PreviewHealth::Skipped
+    } else {
+        PreviewHealth::Absent
+    }
+}
+
+/// Builds one photo's grid preview again from the original, which is only
+/// read, and stores it in the data folder. A preview file whose bytes no
+/// longer match its name is replaced.
+pub fn rebuild_preview(
+    library: &Path,
+    home: &Path,
+    store: &Store,
+    relative: &str,
+    mtime: i64,
+) -> Result<(), String> {
+    let root = SourceRoot::open(library).map_err(|err| err.to_string())?;
+    root.refuse_inside(home)
+        .map_err(|_| "the data folder is inside the library".to_string())?;
+    let scratch = home.join("previews").join("tmp");
+    dest::create_dir_all(&scratch).map_err(|err| err.to_string())?;
+    let job = Job {
+        path: relative.to_string(),
+        mtime,
+    };
+    let id = PREVIEW_REBUILD_ID.fetch_add(1, Ordering::Relaxed);
+    build_one(&root, store, &scratch, id, &job)?;
+    if let Some(entry) = store.entry_for(relative) {
+        let blob = store.blob_path(&entry.hash);
+        let intact = std::fs::read(&blob)
+            .map(|bytes| content_hash(&bytes) == entry.hash)
+            .unwrap_or(false);
+        if !intact {
+            // Build the bytes again and replace the damaged preview file.
+            let made = render_preview(&root, &scratch, id, relative)?;
+            if content_hash(&made.0) == entry.hash {
+                replace_blob(&blob, &made.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+static PREVIEW_REBUILD_ID: AtomicU64 = AtomicU64::new(1 << 40);
+
+fn render_preview(
+    root: &SourceRoot,
+    scratch: &Path,
+    id: u64,
+    relative: &str,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut path = root.canonical().to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    let meta = root
+        .metadata_nofollow(&path)
+        .map_err(|err| err.to_string())?;
+    let ext = extension(relative);
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe") {
+        if meta.len() > MAX_DECODE_BYTES {
+            return Err("too large to preview here".to_string());
+        }
+        let mut original = Vec::with_capacity(meta.len() as usize);
+        root.open_read(&path)
+            .map_err(|err| err.to_string())?
+            .read_to_end(&mut original)
+            .map_err(|err| err.to_string())?;
+        encode_grid(&original)
+    } else {
+        match render_external(&path, relative, scratch, id) {
+            Some(result) => result,
+            None => Err("no way to preview this kind of file here".to_string()),
+        }
+    }
+}
+
+fn replace_blob(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = file.parent() {
+        dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let partial = file.with_extension(format!("jpg.scrub-{}", std::process::id()));
+    let mut handle = dest::create_file(&partial).map_err(|err| err.to_string())?;
+    handle
+        .write_all(bytes)
+        .map_err(|err| format!("write preview: {err}"))?;
+    drop(handle);
+    dest::rename(&partial, file).map_err(|err| err.to_string())
+}
+
+/// The screen preview file for `relative` in the data folder.
+pub fn screen_preview_file(home: &Path, relative: &str) -> PathBuf {
+    screen_file(home, relative)
 }
 
 /// Counters the builder shares with the server.

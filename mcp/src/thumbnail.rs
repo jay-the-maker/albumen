@@ -42,6 +42,54 @@ pub fn default_thumbnail_dir() -> Option<PathBuf> {
         .map(|(_, data)| data.join("thumbnails"))
 }
 
+/// The cache file of the thumbnail of `relative` at `edge`, when the photo
+/// exists. Reads only.
+pub fn cached_thumbnail_file(
+    library: &Path,
+    cache_dir: &Path,
+    relative: &str,
+    edge: u32,
+) -> Option<PathBuf> {
+    if relative.is_empty()
+        || relative.starts_with('/')
+        || relative
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.is_empty())
+    {
+        return None;
+    }
+    let root = SourceRoot::open(library).ok()?;
+    let mut path = root.canonical().to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    let meta = root.metadata_nofollow(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let key = hex_key(&format!(
+        "{}\0{relative}\0{}\0{mtime_ns}\0{edge}",
+        root.canonical().display(),
+        meta.len()
+    ));
+    Some(cache_dir.join(&key[..2]).join(format!("{key}.jpg")))
+}
+
+/// Whether `bytes` decode as a JPEG.
+pub fn is_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() > 3
+        && image::ImageReader::with_format(std::io::Cursor::new(bytes), ImageFormat::Jpeg)
+            .into_dimensions()
+            .is_ok()
+        && image::load_from_memory_with_format(bytes, ImageFormat::Jpeg).is_ok()
+}
+
 fn max_edge() -> u32 {
     std::env::var("ALBUMEN_THUMBNAIL_MAX_EDGE")
         .ok()
@@ -56,6 +104,27 @@ pub fn thumbnail(
     cache_dir: Option<&Path>,
     relative: &str,
     edge: Option<u64>,
+) -> Result<Value, String> {
+    thumbnail_inner(library, cache_dir, relative, edge, false)
+}
+
+/// Builds a thumbnail again from the original, which is only read, and
+/// replaces the cached file in the data folder.
+pub fn rebuild_thumbnail(
+    library: &Path,
+    cache_dir: Option<&Path>,
+    relative: &str,
+    edge: Option<u64>,
+) -> Result<Value, String> {
+    thumbnail_inner(library, cache_dir, relative, edge, true)
+}
+
+fn thumbnail_inner(
+    library: &Path,
+    cache_dir: Option<&Path>,
+    relative: &str,
+    edge: Option<u64>,
+    rebuild: bool,
 ) -> Result<Value, String> {
     let edge = match edge {
         None => DEFAULT_EDGE,
@@ -107,7 +176,7 @@ pub fn thumbnail(
         }
         None => None,
     };
-    if let Some(file) = cache_file.as_ref() {
+    if let Some(file) = cache_file.as_ref().filter(|_| !rebuild) {
         if let Ok(bytes) = std::fs::read(file) {
             if let Ok((width, height)) =
                 image::ImageReader::with_format(std::io::Cursor::new(&bytes), ImageFormat::Jpeg)

@@ -36,6 +36,9 @@ if python3 scripts/device-roles-model.py "$RUNS/wt-cargo/debug/albumen-mcp" "${A
 echo "== R8: archive Mac restarts its library server"
 if bash scripts/check-archive-server.sh; then pass "R8 archive server restart"; else fail "R8 archive server restart"; fi
 
+echo "== R8: scrub heals thumbnails and sidecars and reports damaged copies"
+if CARGO_TARGET_DIR="$RUNS/wt-cargo" bash scripts/check-scrub.sh; then pass "R8 scheduled scrub"; else fail "R8 scheduled scrub"; fi
+
 echo "== R5/R10: grid thumbnails fill from cache, including with the server down"
 if bash scripts/check-grid-thumbnails.sh; then pass "grid thumbnails"; else fail "grid thumbnails"; fi
 
