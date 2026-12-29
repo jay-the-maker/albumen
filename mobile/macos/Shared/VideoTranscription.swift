@@ -157,26 +157,6 @@ struct LibraryTranscriptEntry: Codable, Equatable, Sendable {
 }
 
 extension LibraryTranscriptEntry {
-    init(
-        fingerprint: String,
-        size: UInt64,
-        mtimeMs: Int64,
-        status: TranscriptStatus,
-        text: String,
-        segments: [TranscriptSegment],
-        language: String,
-        updatedAtMs: Int64
-    ) {
-        self.fingerprint = fingerprint
-        self.size = size
-        self.mtimeMs = mtimeMs
-        self.status = status
-        self.text = text
-        self.segments = segments
-        self.language = language
-        self.updatedAtMs = updatedAtMs
-    }
-
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         fingerprint = try c.decode(String.self, forKey: .fingerprint)
