@@ -8,7 +8,8 @@
     ["panoramas", "Panoramas"],
     ["slomo", "Slo-mo"],
     ["live_photos", "Live Photos"],
-    ["spatial_3d", "Spatial"],
+    ["spatial", "Spatial"],
+    ["spatial_3d", "3D & Spatial"],
     ["raw", "RAW"],
     ["screenshots", "Screenshots"],
     ["animated", "Animated"]

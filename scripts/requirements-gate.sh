@@ -45,6 +45,9 @@ if cargo test -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib a_grid
 echo "== R5/R10: day and viewer stay open after refresh, phone-local tiles are sharp"
 if bash scripts/check-day-refresh.sh; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
 
+echo "== R5/R9: custom phone preview storage limit, persistence and eviction"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PreviewCapTests); then pass "custom preview storage limit"; else fail "custom preview storage limit"; fi
+
 echo "== R5: pairing follows a port change only for the same device id"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testPairingFollowsAPortChangeOnlyForTheSameDeviceId && swift test --scratch-path "$RUNS/swifttest-roles" --filter testSavedThumbnailsAreReadableWithNoServer); then pass "pairing id and offline thumbnail cache"; else fail "pairing id and offline thumbnail cache"; fi
 
@@ -54,6 +57,13 @@ if bash scripts/check-roles-uitest.sh; then pass "roles UITest"; else fail "role
 echo "== R1/R3: phone-only items with automatic backup on drain, or show why not"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhonePolishTests); then pass "phone backup drains or shows an error"; else fail "phone backup drains or shows an error"; fi
 
+echo "== R1/R3/R8: same-network backup soak, every queued photo and video is verified in the archive within the limit"
+if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1; then
+  if bash scripts/ios-same-network-backup-soak.sh --mode "${ALBUMEN_BACKUP_SOAK_MODE:-full}"; then pass "same-network backup soak"; else fail "same-network backup soak"; fi
+else
+  echo "skipped: the same-network backup soak needs macOS with the iOS Simulator"
+fi
+
 echo "== R9: phone copy names the library computer, never your Mac"
 if python3 scripts/check-host-copy.py; then pass "R9 host copy"; else fail "R9 host copy"; fi
 
@@ -62,6 +72,15 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 
 echo "== R1: a phone backup is filed by capture day: override, EXIF/QuickTime, device capture time, folder hint"
 if cargo test -p albumen-ingest --locked --target-dir "$RUNS/wt-cargo" --lib archive_receive && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhoneCaptureTimeTests); then pass "capture-date filing"; else fail "capture-date filing"; fi
+
+echo "== R1/R3/R9: remote sync endpoint book, identity pinning, cellular policy, and non-LAN auth"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter RemoteSyncTests) && cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib lan::tests::authenticated_non_lan_peer_accepted_and_unauthenticated_rejected; then pass "remote sync policy and auth"; else fail "remote sync policy and auth"; fi
+
+echo "== R2/R3/R5: local video transcription stays in data folder and finds spoken phrases"
+if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test transcripts_lan && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter VideoTranscriptionTests); then pass "R2/R3/R5 local video transcription"; else fail "R2/R3/R5 local video transcription"; fi
+
+echo "== R10: iPhone speed measurement analysis (the full measurement is a separate nightly check)"
+if python3 -B scripts/measure-ios-speed.py --self-test; then pass "R10 speed measurement analysis"; else fail "R10 speed measurement analysis"; fi
 
 echo "== leftover processes started by this run"
 AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"

@@ -447,6 +447,7 @@ object LanCodec {
         "panoramas",
         "slomo",
         "live_photos",
+        "spatial",
         "spatial_3d",
         "raw",
         "screenshots",
@@ -458,6 +459,7 @@ object LanCodec {
         "panoramas" -> "Panoramas"
         "slomo" -> "Slo-mo"
         "live_photos" -> "Live Photos"
+        "spatial" -> "Spatial"
         "spatial_3d" -> "3D & Spatial"
         "raw" -> "RAW"
         "screenshots" -> "Screenshots"

@@ -2,7 +2,10 @@ import XCTest
 
 final class AlbumenUITests: XCTestCase {
     let app = XCUIApplication(bundleIdentifier: "photos.albumen.browse.ios")
-    var shots: String { (ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? "/tmp") + "/albumen/runs/ux-shots/" }
+    var shots: String {
+        if let custom = ProcessInfo.processInfo.environment["ALBUMEN_UI_SHOTS"], !custom.isEmpty { return custom.hasSuffix("/") ? custom : custom + "/" }
+        return (ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? "/tmp") + "/albumen/runs/ux-shots/"
+    }
     var stallLog: String { shots + "stalls-\(name.split(separator: " ").last?.dropLast() ?? "x").log" }
 
     override func setUp() {
@@ -165,7 +168,9 @@ final class AlbumenUITests: XCTestCase {
         snap("50-settings-previews")
         let usage = app.staticTexts["preview-usage"]
         XCTAssertTrue(usage.exists, "Settings shows no preview usage")
-        XCTAssertTrue(app.buttons["preview-cap"].exists || app.otherElements["preview-cap"].exists || app.menuButtons["preview-cap"].exists, "no size limit control")
+        XCTAssertTrue(app.textFields["preview-cap-input"].exists, "no size limit field")
+        XCTAssertTrue(app.sliders["preview-cap-slider"].exists, "no size limit slider")
+        XCTAssertTrue(app.staticTexts["preview-free-space"].exists, "Settings shows no free space")
         let deadline = Date().addingTimeInterval(300)
         var status = ""
         while Date() < deadline {
@@ -260,8 +265,18 @@ final class AlbumenUITests: XCTestCase {
             // Each switch is reported twice by accessibility (two widths, same place).
             // Count each place once.
             var places: [CGFloat: String] = [:]
-            for i in 0..<app.switches.count {
-                let sw = app.switches.element(boundBy: i)
+            let switches = (0..<app.switches.count).map { app.switches.element(boundBy: $0) }
+            // Backup settings are separate from device roles and remain available offline.
+            let backupSettings = switches.filter {
+                $0.identifier == "cellular-backup" || $0.identifier == "automatic-backup"
+                    || $0.label == "Back up over cellular" || $0.label == "Automatic backup on Wi-Fi"
+            }
+            let backupRows = backupSettings.map { $0.frame.minY }
+            XCTAssertTrue(backupSettings.contains {
+                $0.identifier == "cellular-backup" || $0.label == "Back up over cellular"
+            }, "cellular backup setting missing")
+            for sw in switches {
+                if backupRows.contains(where: { abs($0 - sw.frame.minY) < 1 }) { continue }
                 let y = (sw.frame.minY * 2).rounded() / 2
                 if places[y] == nil { places[y] = "\(sw.value ?? "")" }
             }
@@ -391,5 +406,116 @@ final class AlbumenUITests: XCTestCase {
             XCTAssertTrue(app.buttons["Close"].exists, "the Mac viewer closed after the library refresh")
             snap("mac-viewer-after-refresh")
         }
+    }
+
+    // MARK: Short backup notices open the Upload Queue
+
+    /// The installed app's data folder in this simulator. Synthetic simulators only.
+    private func backupNoticeAppData() throws -> URL {
+        #if targetEnvironment(simulator)
+        guard let id = ProcessInfo.processInfo.environment["SIMULATOR_UDID"] else {
+            throw XCTSkip("Simulator only")
+        }
+        let home = ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? NSHomeDirectory()
+        let root = URL(fileURLWithPath: home)
+            .appendingPathComponent("Library/Developer/CoreSimulator/Devices/\(id)/data/Containers/Data/Application")
+        let dirs = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        for dir in dirs {
+            let meta = dir.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+            if let data = try? Data(contentsOf: meta),
+               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+               plist["MCMMetadataIdentifier"] as? String == "photos.albumen.browse.ios" {
+                return dir.appendingPathComponent("Library/Application Support/albumen")
+            }
+        }
+        throw NSError(domain: "BackupNoticeTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "App data folder not found"])
+        #else
+        throw XCTSkip("Synthetic simulator fixture only")
+        #endif
+    }
+
+    func testBackupNoticesOpenUploadQueueFromEveryScreen() throws {
+        let data = try backupNoticeAppData()
+        app.terminate()
+        let backupFile = data.appendingPathComponent("phone-backup-state.json")
+        let ledgerFile = data.appendingPathComponent("backup-ledger.json")
+        let oldBackup = try? Data(contentsOf: backupFile)
+        let oldLedger = try? Data(contentsOf: ledgerFile)
+        defer {
+            app.terminate()
+            if let oldBackup { try? oldBackup.write(to: backupFile) } else { try? FileManager.default.removeItem(at: backupFile) }
+            if let oldLedger { try? oldLedger.write(to: ledgerFile) } else { try? FileManager.default.removeItem(at: ledgerFile) }
+            app.launchEnvironment = [:]
+            app.launch()
+        }
+
+        var backup = (oldBackup.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? ["v": 1, "allow_cellular": false]
+        let fingerprints = (try? Data(contentsOf: data.appendingPathComponent("phone-fingerprints.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let known = (fingerprints?["items"] as? [String: Any]) ?? [:]
+        XCTAssertFalse(known.isEmpty, "the simulator needs synthetic phone photos")
+        var items: [String: String] = [:]
+        var hashes = Set<String>()
+        for (id, value) in known {
+            items[id] = "queued: Waiting for Wi-Fi — cellular backup is off."
+            if let fields = value as? [Any], let hash = fields.first as? String { hashes.insert(hash) }
+        }
+        let problem = "This iPhone is not a Source in Devices & Roles, so it does not send photos."
+        backup["automatic"] = false
+        backup["problem"] = problem
+        backup["items"] = items
+        try JSONSerialization.data(withJSONObject: backup).write(to: backupFile)
+
+        var ledger = (oldLedger.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? ["v": 1]
+        ledger["absent"] = Array(hashes).sorted()
+        ledger["present"] = [String]()
+        ledger["in_library_index"] = [String]()
+        ledger["index_present"] = [String]()
+        ledger["index_complete"] = true
+        try JSONSerialization.data(withJSONObject: ledger).write(to: ledgerFile)
+
+        func start(_ environment: [String: String] = [:]) {
+            app.terminate()
+            app.launchEnvironment = environment
+            app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
+            app.launch()
+            XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        }
+        func verify(_ identifier: String, _ name: String) {
+            let notice = app.buttons[identifier].firstMatch
+            var found = notice.waitForExistence(timeout: 8)
+            for _ in 0..<8 where !found || !notice.isHittable {
+                // The Devices & Roles backup row is below several device cards.
+                let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+                let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+                start.press(forDuration: 0.05, thenDragTo: end)
+                found = notice.exists
+            }
+            XCTAssertTrue(found, "\(identifier) is not a button\n\(app.debugDescription)")
+            guard found else { return }
+            // Label may include the symbol description; the visible text itself is short.
+            XCTAssertTrue(notice.label.contains(identifier == "viewer-backup-notice" ? "Backup paused: no Wi-Fi" : "Backup off: not a Source"),
+                          "unexpected notice: \(notice.label)")
+            XCTAssertGreaterThan(notice.frame.width, app.windows.firstMatch.frame.width * 0.7, "the whole row is the target")
+            snap("notice-\(name)")
+            // Tap near the edge, away from the words, to prove the whole row responds.
+            notice.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+            let queue = app.navigationBars["Upload Queue"]
+            XCTAssertTrue(queue.waitForExistence(timeout: 8), "\(identifier) did not open Upload Queue")
+            let detail = app.descendants(matching: .any)["upload-queue-problem"].firstMatch
+            XCTAssertTrue(detail.waitForExistence(timeout: 5), "full reason belongs in Upload Queue")
+            snap("notice-\(name)-queue")
+            app.buttons["upload-queue-done"].tap()
+            XCTAssertTrue(notice.waitForExistence(timeout: 8), "closing the queue returns to the previous screen")
+        }
+
+        start()
+        verify("library-backup-notice", "library")
+
+        start(["ALBUMEN_OPEN_SHEET": "devices"])
+        verify("backup-progress", "devices")
+
+        start(["ALBUMEN_OPEN_VIEWER": "1"])
+        verify("viewer-backup-notice", "viewer")
     }
 }

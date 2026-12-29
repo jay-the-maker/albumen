@@ -5,11 +5,15 @@
 	};
 	objectVersion = 56;
 	objects = {
+		A00000000000000000000021 /* AlbumenSpeedUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000022 /* AlbumenSpeedUITests.swift */; };
+		A00000000000000000000022 /* AlbumenSpeedUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenSpeedUITests.swift; sourceTree = "<group>"; };
+		A00000000000000000000031 /* AlbumenTranscriptSeekUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000032 /* AlbumenTranscriptSeekUITests.swift */; };
+		A00000000000000000000032 /* AlbumenTranscriptSeekUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenTranscriptSeekUITests.swift; sourceTree = "<group>"; };
 		A00000000000000000000001 /* AlbumenUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000002 /* AlbumenUITests.swift */; };
 		A00000000000000000000002 /* AlbumenUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumenUITests.swift; sourceTree = "<group>"; };
 		A00000000000000000000003 /* AlbumenUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = AlbumenUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A00000000000000000000004 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
-		A00000000000000000000005 = {isa = PBXGroup; children = (A00000000000000000000002, A00000000000000000000006); sourceTree = "<group>"; };
+		A00000000000000000000005 = {isa = PBXGroup; children = (A00000000000000000000002, A00000000000000000000022, A00000000000000000000032, A00000000000000000000006); sourceTree = "<group>"; };
 		A00000000000000000000006 /* Products */ = {isa = PBXGroup; children = (A00000000000000000000003); name = Products; sourceTree = "<group>"; };
 		A00000000000000000000007 /* AlbumenUITests */ = {
 			isa = PBXNativeTarget;
@@ -22,7 +26,7 @@
 			productReference = A00000000000000000000003;
 			productType = "com.apple.product-type.bundle.ui-testing";
 		};
-		A00000000000000000000008 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001); runOnlyForDeploymentPostprocessing = 0; };
+		A00000000000000000000008 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A00000000000000000000001, A00000000000000000000021, A00000000000000000000031); runOnlyForDeploymentPostprocessing = 0; };
 		A00000000000000000000009 /* Project object */ = {
 			isa = PBXProject;
 			attributes = {LastUpgradeCheck = 1600; TargetAttributes = {A00000000000000000000007 = {CreatedOnToolsVersion = 16.0;};};};

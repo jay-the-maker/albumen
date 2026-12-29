@@ -114,7 +114,9 @@ class LanCodecTest {
         assertEquals(1, counts["raw"])
         assertEquals(1, counts["videos"])
         assertEquals(0, counts["panoramas"])
-        assertEquals(8, counts.size)
+        assertEquals(0, counts["spatial"])
+        assertEquals(9, counts.size)
+        assertEquals("Spatial", LanCodec.mediaTitle("spatial"))
 
         assertEquals(
             setOf("2020/a.jpg"),

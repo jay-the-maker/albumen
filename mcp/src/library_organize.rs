@@ -75,7 +75,7 @@ pub fn read_defs() -> Vec<Value> {
         ),
         tool(
             "library_media_types",
-            "Read media type counts from the saved catalog. Pass media_type to list one collection: videos, panoramas, slomo, live_photos, spatial_3d, raw, screenshots, or animated. One page. Writes nothing.",
+            "Read media type counts from the saved catalog. Pass media_type to list one collection: videos, panoramas, slomo, live_photos, spatial, spatial_3d, raw, screenshots, or animated. One page. Writes nothing.",
             with_page(json!({
                 "media_type": {"type": "string"}
             })),

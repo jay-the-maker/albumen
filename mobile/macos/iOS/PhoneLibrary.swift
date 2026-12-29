@@ -268,7 +268,8 @@ final class PhoneLibrary: NSObject, @unchecked Sendable, PHPhotoLibraryChangeObs
                 panorama: asset.mediaSubtypes.contains(.photoPanorama),
                 screenshot: asset.mediaSubtypes.contains(.photoScreenshot),
                 livePhoto: asset.mediaSubtypes.contains(.photoLive),
-                slowMotion: asset.mediaSubtypes.contains(.videoHighFrameRate)
+                slowMotion: asset.mediaSubtypes.contains(.videoHighFrameRate),
+                spatial: asset.mediaSubtypes.contains(.spatialMedia)
             )
             let photo = info.libraryPhoto(day: date.map(CaptureDate.isoDay) ?? "")
             photos.append(photo)
