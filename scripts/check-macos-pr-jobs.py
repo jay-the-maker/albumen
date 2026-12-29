@@ -174,23 +174,56 @@ def job_if(chunk: str) -> str:
     return ""
 
 
-def macos_skipped_on_pull_request(chunk: str) -> bool:
+def job_skipped_on_pull_request(chunk: str) -> bool:
     text = " ".join(job_if(chunk).split())
-    if text:
-        push_only = (
-            "github.event_name == 'push'" in text
-            or 'github.event_name == "push"' in text
-            or "github.event_name != 'pull_request'" in text
-            or 'github.event_name != "pull_request"' in text
-        )
-        if push_only:
-            return True
-    if "exclude:" not in chunk:
+    if not text:
         return False
-    exclude = chunk.split("exclude:", 1)[1]
-    return "macos" in exclude and (
-        "pull_request" in exclude or re.search(r"macos-\S+", exclude) is not None
+    return (
+        "github.event_name == 'push'" in text
+        or 'github.event_name == "push"' in text
+        or "github.event_name != 'pull_request'" in text
+        or 'github.event_name != "pull_request"' in text
     )
+
+
+def exclude_block(chunk: str) -> str:
+    lines = chunk.splitlines()
+    start = None
+    indent = 0
+    for index, line in enumerate(lines):
+        stripped = strip_comment(line)
+        if stripped.strip() == "exclude:" or stripped.strip().startswith("exclude:"):
+            start = index
+            indent = indent_of(line)
+            rest = stripped.split(":", 1)[1].strip()
+            if rest:
+                return rest
+            break
+    if start is None:
+        return ""
+    block = []
+    for line in lines[start + 1 :]:
+        if line.strip() and indent_of(line) <= indent:
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def runner_excluded_on_pull_request(chunk: str, runner: str) -> bool:
+    block = exclude_block(chunk)
+    if not block:
+        return False
+    for line in block.splitlines():
+        stripped = strip_comment(line).strip()
+        match = re.search(r"(?:^|- )(?:os|runner):\s*(.+)$", stripped)
+        if not match:
+            continue
+        value = unquote(match.group(1))
+        if value == runner:
+            return True
+        if runner in value and "pull_request" in value:
+            return True
+    return False
 
 
 def job_label(job_id: str, chunk: str, runner: str) -> str:
@@ -209,11 +242,12 @@ def macos_pr_jobs(workflows: Path) -> list[str]:
         if not triggers_pull_request(text):
             continue
         for job_id, chunk in job_chunks(text):
-            skip_macos = macos_skipped_on_pull_request(chunk)
+            if job_skipped_on_pull_request(chunk):
+                continue
             for runner in matrix_runners(chunk):
                 if not is_macos(runner):
                     continue
-                if skip_macos:
+                if runner_excluded_on_pull_request(chunk, runner):
                     continue
                 found.append(f"{path.name}: {job_label(job_id, chunk, runner)}")
     return found
@@ -283,6 +317,50 @@ jobs:
   extra:
     runs-on: macos-15  # apple silicon
 """,
+        "exclude-ubuntu-only.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+          - os: macos-15
+        exclude:
+          - os: ubuntu-24.04
+""",
+        "exclude-before-include.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        exclude:
+          - os: windows-2025
+        include:
+          - os: macos-15
+          - os: windows-2025
+""",
+    }
+    hidden = {
+        "exclude-macos.yml": """
+on:
+  pull_request:
+jobs:
+  extra:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+          - os: macos-15
+        exclude:
+          - os: macos-15
+""",
     }
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
@@ -291,6 +369,12 @@ jobs:
             jobs = macos_pr_jobs(directory)
             if not any("macos-15" in job for job in jobs):
                 raise SystemExit(f"self-test: {name} hid a macOS runner: {jobs}")
+            (directory / name).unlink()
+        for name, body in hidden.items():
+            write_fixture(directory, name, body)
+            jobs = macos_pr_jobs(directory)
+            if jobs:
+                raise SystemExit(f"self-test: {name} counted an excluded macOS runner: {jobs}")
             (directory / name).unlink()
     print("check-macos-pr-jobs self-test ok")
 
