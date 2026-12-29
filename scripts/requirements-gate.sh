@@ -57,6 +57,13 @@ if bash scripts/check-roles-uitest.sh; then pass "roles UITest"; else fail "role
 echo "== R1/R3: phone-only items with automatic backup on drain, or show why not"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhonePolishTests); then pass "phone backup drains or shows an error"; else fail "phone backup drains or shows an error"; fi
 
+echo "== R1/R3/R8: same-network backup soak, every queued photo and video is verified in the archive within the limit"
+if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1; then
+  if bash scripts/ios-same-network-backup-soak.sh --mode "${ALBUMEN_BACKUP_SOAK_MODE:-full}"; then pass "same-network backup soak"; else fail "same-network backup soak"; fi
+else
+  echo "skipped: the same-network backup soak needs macOS with the iOS Simulator"
+fi
+
 echo "== R9: phone copy names the library computer, never your Mac"
 if python3 scripts/check-host-copy.py; then pass "R9 host copy"; else fail "R9 host copy"; fi
 
@@ -65,6 +72,9 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 
 echo "== R1: a phone backup is filed by capture day: override, EXIF/QuickTime, device capture time, folder hint"
 if cargo test -p albumen-ingest --locked --target-dir "$RUNS/wt-cargo" --lib archive_receive && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PhoneCaptureTimeTests); then pass "capture-date filing"; else fail "capture-date filing"; fi
+
+echo "== R1/R3/R9: remote sync endpoint book, identity pinning, cellular policy, and non-LAN auth"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter RemoteSyncTests) && cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib lan::tests::authenticated_non_lan_peer_accepted_and_unauthenticated_rejected; then pass "remote sync policy and auth"; else fail "remote sync policy and auth"; fi
 
 echo "== leftover processes started by this run"
 AFTER_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"

@@ -29,9 +29,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -252,14 +252,11 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     let state = build_state(library, home, &options)?;
     let listener = bind_listener(options.port, options.loopback)?;
     let port = listener.local_addr().map_err(|err| err.to_string())?.port();
+    state.port.store(port, Ordering::Relaxed);
     listener
         .set_nonblocking(true)
         .map_err(|err| err.to_string())?;
-    let urls = if options.loopback {
-        vec![format!("http://127.0.0.1:{port}")]
-    } else {
-        lan_urls(port, &options.advertise)
-    };
+    let urls = advertised_urls(&state);
     let admin_token = state.admin_token.clone();
     let bind = if options.loopback {
         "127.0.0.1"
@@ -474,6 +471,9 @@ fn build_state(library: &Path, home: &Path, options: &LanOptions) -> Result<Arc<
         )),
         browse_cache: Mutex::new(BrowseCache::empty()),
         semantic_cache: Mutex::new(None),
+        port: AtomicU16::new(options.port.unwrap_or(0)),
+        advertise: options.advertise.clone(),
+        loopback: options.loopback,
     }))
 }
 
@@ -525,6 +525,9 @@ struct State {
     fingerprint: Arc<crate::fingerprint::Progress>,
     browse_cache: Mutex<BrowseCache>,
     semantic_cache: Mutex<Option<(SemanticQueryKey, Arc<Vec<u8>>)>>,
+    port: AtomicU16,
+    advertise: Advertise,
+    loopback: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1098,21 +1101,25 @@ fn pair(body: &[u8], state: &State) -> Out {
         device_id
     };
     let host = crate::roles::load_profile(&state.home);
-    json_out(
-        200,
-        json!({
-            "device_id": device_id,
-            "token": device_token,
-            "library_name": state.library_name,
-            "roles": device_roles.to_json(),
-            "host_roles": host.roles.to_json(),
-            "device_name": name,
-            "device_type": device_type_of(&records.devices, &device_id),
-            "host_name": host.device_name,
-            "host_type": host.device_type,
-            "host_id": crate::roles::local_device_id(&state.home),
-        }),
-    )
+    let mut payload = json!({
+        "device_id": device_id,
+        "token": device_token,
+        "library_name": state.library_name,
+        "roles": device_roles.to_json(),
+        "host_roles": host.roles.to_json(),
+        "device_name": name,
+        "device_type": device_type_of(&records.devices, &device_id),
+        "host_name": host.device_name,
+        "host_type": host.device_type,
+        "host_id": crate::roles::local_device_id(&state.home),
+    });
+    let endpoints = advertised_urls(state);
+    if !endpoints.is_empty() {
+        if let Some(map) = payload.as_object_mut() {
+            map.insert("endpoints".to_string(), json!(endpoints));
+        }
+    }
+    json_out(200, payload)
 }
 
 fn device_type_of(devices: &[Device], id: &str) -> String {
@@ -1147,6 +1154,7 @@ fn library_info(state: &State) -> Out {
             "fingerprints": state.fingerprint.snapshot(&state.fingerprint_db, &path),
             "host_id": crate::roles::local_device_id(&state.home),
             "legacy_host_ids": crate::roles::legacy_device_ids(&state.home),
+            "endpoints": advertised_urls(state),
             "previews": previews_store(state)
                 .map(|store| store.status().to_json())
                 .unwrap_or(Value::Null),
@@ -3424,7 +3432,24 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn advertised_urls(state: &State) -> Vec<String> {
+    let port = state.port.load(Ordering::Relaxed);
+    if port == 0 {
+        return Vec::new();
+    }
+    if state.loopback {
+        vec![format!("http://127.0.0.1:{port}")]
+    } else {
+        lan_urls(port, &state.advertise)
+    }
+}
+
 fn bind_listener(port: Option<u16>, loopback: bool) -> Result<TcpListener, String> {
+    if !loopback {
+        if let Some(listener) = bind_dual_stack_with_retry(port) {
+            return Ok(listener);
+        }
+    }
     let ip = if loopback {
         Ipv4Addr::LOCALHOST
     } else {
@@ -3449,6 +3474,88 @@ fn bind_listener(port: Option<u16>, loopback: bool) -> Result<TcpListener, Strin
     TcpListener::bind(SocketAddr::from((ip, 0))).map_err(|err| err.to_string())
 }
 
+#[cfg(unix)]
+fn bind_dual_stack_with_retry(port: Option<u16>) -> Option<TcpListener> {
+    if let Some(port) = port {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match bind_dual_stack(port) {
+                Ok(listener) => return Some(listener),
+                Err(err) if addr_in_use(&err) && std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    bind_dual_stack(0).ok()
+}
+
+#[cfg(unix)]
+fn bind_dual_stack(port: u16) -> io::Result<TcpListener> {
+    use std::os::unix::io::FromRawFd;
+    // On macOS, binding [::]:port with SO_REUSEADDR can succeed alongside an
+    // active IPv4 0.0.0.0:port listener. Probe IPv4 availability first so a
+    // busy saved port reliably falls back to a fresh port.
+    if port != 0 {
+        let probe = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))?;
+        drop(probe);
+    }
+    // SAFETY: socket/setsockopt/bind/listen are called with valid structs and
+    // lengths, and fd is closed on any error before returning.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let reuse: libc::c_int = 1;
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&reuse as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        let v6only: libc::c_int = 0;
+        if libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&v6only as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        addr.sin6_port = port.to_be();
+        if libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_in6).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        ) != 0
+        {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        if libc::listen(fd, 128) != 0 {
+            let err = io::Error::last_os_error();
+            libc::close(fd);
+            return Err(err);
+        }
+        Ok(TcpListener::from_raw_fd(fd))
+    }
+}
+
+#[cfg(not(unix))]
+fn bind_dual_stack_with_retry(_port: Option<u16>) -> Option<TcpListener> {
+    None
+}
+
 fn addr_in_use(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::AddrInUse
         || matches!(err.raw_os_error(), Some(48 | 98 | 10048))
@@ -3465,17 +3572,72 @@ fn saved_port(home: &Path) -> Option<u16> {
 }
 
 fn lan_urls(port: u16, advertise: &Advertise) -> Vec<String> {
-    let ips = match advertise {
-        Advertise::Interfaces => interface_ipv4(),
-        Advertise::Only(ips) => ips.clone(),
-    };
-    let mut urls: Vec<String> = ips
-        .into_iter()
-        .filter(usable_lan)
-        .map(|ip| format!("http://{ip}:{port}"))
+    match advertise {
+        Advertise::Only(ips) => {
+            let mut urls: Vec<String> = ips
+                .iter()
+                .filter(|ip| usable_lan(ip))
+                .map(|ip| format!("http://{ip}:{port}"))
+                .collect();
+            urls.sort();
+            urls.dedup();
+            urls
+        }
+        Advertise::Interfaces => {
+            let (v4, v6) = interface_ips();
+            let hosts = discoverable_hostnames();
+            format_reachable_urls(port, &v4, &v6, &hosts)
+        }
+    }
+}
+
+fn format_reachable_urls(
+    port: u16,
+    v4: &[Ipv4Addr],
+    v6: &[Ipv6Addr],
+    hostnames: &[String],
+) -> Vec<String> {
+    let mut lan_v4: Vec<Ipv4Addr> = Vec::new();
+    let mut cgnat_v4: Vec<Ipv4Addr> = Vec::new();
+    let mut other_v4: Vec<Ipv4Addr> = Vec::new();
+    for ip in v4.iter().copied().filter(usable_lan) {
+        if ip.is_private() {
+            lan_v4.push(ip);
+        } else if is_cgnat_v4(&ip) {
+            cgnat_v4.push(ip);
+        } else {
+            other_v4.push(ip);
+        }
+    }
+    lan_v4.sort();
+    lan_v4.dedup();
+    cgnat_v4.sort();
+    cgnat_v4.dedup();
+    other_v4.sort();
+    other_v4.dedup();
+
+    let mut usable_v6: Vec<Ipv6Addr> = v6.iter().copied().filter(usable_ipv6).collect();
+    usable_v6.sort();
+    usable_v6.dedup();
+
+    let mut usable_hosts: Vec<String> = hostnames
+        .iter()
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| is_usable_hostname(h))
         .collect();
-    urls.sort();
-    urls.dedup();
+    usable_hosts.sort();
+    usable_hosts.dedup();
+
+    let mut urls = Vec::new();
+    for ip in lan_v4.into_iter().chain(cgnat_v4).chain(other_v4) {
+        urls.push(format!("http://{ip}:{port}"));
+    }
+    for ip in usable_v6 {
+        urls.push(format!("http://[{ip}]:{port}"));
+    }
+    for host in usable_hosts {
+        urls.push(format!("http://{host}:{port}"));
+    }
     urls
 }
 
@@ -3487,29 +3649,130 @@ fn usable_lan(ip: &Ipv4Addr) -> bool {
         && !ip.is_broadcast()
 }
 
+/// RFC 6598 shared address space (100.64.0.0/10), commonly used by mesh VPNs such as Tailscale.
+fn is_cgnat_v4(ip: &Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+fn usable_ipv6(ip: &Ipv6Addr) -> bool {
+    let seg = ip.segments();
+    let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let is_ipv4_mapped = ip.to_ipv4_mapped().is_some();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_link_local
+        && !is_ipv4_mapped
+}
+
+fn is_usable_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || !host.contains('.') {
+        return false;
+    }
+    if host.ends_with(".local") || host.ends_with(".localdomain") {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+#[cfg(any(unix, test))]
+fn combine_host_with_resolv_conf(short_host: &str, resolv_conf: &str) -> Vec<String> {
+    let short = short_host
+        .trim()
+        .trim_end_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if short.is_empty()
+        || !short
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in resolv_conf.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        let mut parts = trimmed.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
+        if keyword != "search" && keyword != "domain" {
+            continue;
+        }
+        for domain in parts {
+            let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+            let candidate = format!("{short}.{clean}");
+            if is_usable_hostname(&candidate) {
+                out.push(candidate);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[cfg(unix)]
-fn interface_ipv4() -> Vec<Ipv4Addr> {
+fn discoverable_hostnames() -> Vec<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes into buf up to buf.len() bytes.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let host = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let resolv = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    combine_host_with_resolv_conf(&host, &resolv)
+}
+
+#[cfg(not(unix))]
+fn discoverable_hostnames() -> Vec<String> {
+    Vec::new()
+}
+
+#[cfg(unix)]
+fn interface_ips() -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     // SAFETY: getifaddrs returns a list this function frees on every path.
     // Each node is read only while the list is alive, and ifa_addr is checked
     // before it is dereferenced.
     unsafe {
         let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let _free = IfaddrList(head);
-        let mut ips = Vec::new();
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
         let mut cursor = head;
         while !cursor.is_null() {
             let node = &*cursor;
-            if !node.ifa_addr.is_null() && i32::from((*node.ifa_addr).sa_family) == libc::AF_INET {
-                let addr = &*(node.ifa_addr.cast::<libc::sockaddr_in>());
-                let raw = addr.sin_addr.s_addr.to_ne_bytes();
-                ips.push(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]));
+            let is_up = (node.ifa_flags & (libc::IFF_UP as u32)) != 0;
+            if is_up && !node.ifa_addr.is_null() {
+                let family = i32::from((*node.ifa_addr).sa_family);
+                if family == libc::AF_INET {
+                    let addr = &*(node.ifa_addr.cast::<libc::sockaddr_in>());
+                    let raw = addr.sin_addr.s_addr.to_ne_bytes();
+                    v4.push(Ipv4Addr::new(raw[0], raw[1], raw[2], raw[3]));
+                } else if family == libc::AF_INET6 {
+                    let addr = &*(node.ifa_addr.cast::<libc::sockaddr_in6>());
+                    v6.push(Ipv6Addr::from(addr.sin6_addr.s6_addr));
+                }
             }
             cursor = node.ifa_next;
         }
-        ips
+        (v4, v6)
     }
 }
 
@@ -3525,8 +3788,8 @@ impl Drop for IfaddrList {
 }
 
 #[cfg(not(unix))]
-fn interface_ipv4() -> Vec<Ipv4Addr> {
-    Vec::new()
+fn interface_ips() -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    (Vec::new(), Vec::new())
 }
 
 fn is_loopback(peer: SocketAddr) -> bool {
@@ -4070,5 +4333,118 @@ mod tests {
             &state,
         );
         assert_eq!(listed.status, 200);
+    }
+
+    #[test]
+    fn reachable_urls_include_cgnat_ipv6_and_search_hostnames_in_order() {
+        let v4 = vec![
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(100, 64, 12, 34),
+            Ipv4Addr::new(192, 168, 1, 20),
+            Ipv4Addr::new(169, 254, 4, 5),
+        ];
+        let v6 = vec![
+            Ipv6Addr::LOCALHOST,
+            "fe80::1".parse().unwrap(),
+            "fd7a:115c:a1e0::42".parse().unwrap(),
+        ];
+        let hosts = combine_host_with_resolv_conf(
+            "studio-box.local",
+            "# vpn dns
+search example-mesh.ts.net local
+",
+        );
+        assert_eq!(hosts, vec!["studio-box.example-mesh.ts.net".to_string()]);
+        let urls = format_reachable_urls(47821, &v4, &v6, &hosts);
+        assert_eq!(
+            urls,
+            vec![
+                "http://192.168.1.20:47821".to_string(),
+                "http://100.64.12.34:47821".to_string(),
+                "http://[fd7a:115c:a1e0::42]:47821".to_string(),
+                "http://studio-box.example-mesh.ts.net:47821".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn authenticated_non_lan_peer_accepted_and_unauthenticated_rejected() {
+        let home = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let mut opts = LanOptions::testing(vec![
+            Ipv4Addr::new(192, 168, 1, 20),
+            Ipv4Addr::new(100, 64, 12, 34),
+        ]);
+        opts.port = Some(47821);
+        let state = build_state(library.path(), home.path(), &opts).unwrap();
+
+        // Mint a pairing code from loopback admin.
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let minted = dispatch(
+            local,
+            "POST",
+            "/v1/admin/pairing",
+            &[(
+                "authorization".to_string(),
+                format!("Bearer {}", state.admin_token),
+            )],
+            b"{}",
+            &state,
+        );
+        assert_eq!(minted.status, 200);
+        let OutBody::Bytes(mint_bytes) = minted.body else {
+            panic!("expected bytes");
+        };
+        let mint_json: Value = serde_json::from_slice(&mint_bytes).unwrap();
+        let code = mint_json["token"].as_str().unwrap().to_string();
+
+        // Pair from a non-LAN VPN/CGNAT peer.
+        let vpn_peer = SocketAddr::from((Ipv4Addr::new(100, 64, 99, 10), 54321));
+        let pair_body = serde_json::to_vec(&json!({
+            "token": code,
+            "device_name": "Test Phone",
+            "device_type": "iphone",
+        }))
+        .unwrap();
+        let paired = dispatch(vpn_peer, "POST", "/v1/pair", &[], &pair_body, &state);
+        assert_eq!(paired.status, 200);
+        let OutBody::Bytes(pair_bytes) = paired.body else {
+            panic!("expected bytes");
+        };
+        let pair_json: Value = serde_json::from_slice(&pair_bytes).unwrap();
+        let device_token = pair_json["token"].as_str().unwrap().to_string();
+        let pair_endpoints: Vec<String> = pair_json["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        assert!(pair_endpoints.contains(&"http://100.64.12.34:47821".to_string()));
+        assert!(pair_endpoints.contains(&"http://192.168.1.20:47821".to_string()));
+
+        // Unauthenticated non-LAN peer is rejected with 401.
+        let unauth = dispatch(vpn_peer, "GET", "/v1/library", &[], b"", &state);
+        assert_eq!(unauth.status, 401);
+
+        // Authenticated non-LAN IPv4 and IPv6 peers are accepted with 200 and get endpoints.
+        let auth_hdr = vec![(
+            "authorization".to_string(),
+            format!("Bearer {device_token}"),
+        )];
+        let ok_v4 = dispatch(vpn_peer, "GET", "/v1/library", &auth_hdr, b"", &state);
+        assert_eq!(ok_v4.status, 200);
+        let OutBody::Bytes(info_bytes) = ok_v4.body else {
+            panic!("expected bytes");
+        };
+        let info_json: Value = serde_json::from_slice(&info_bytes).unwrap();
+        assert!(info_json["endpoints"].as_array().unwrap().len() == 2);
+
+        let vpn_v6 = SocketAddr::from(("fd7a:115c:a1e0::99".parse::<Ipv6Addr>().unwrap(), 54322));
+        let ok_v6 = dispatch(vpn_v6, "GET", "/v1/library", &auth_hdr, b"", &state);
+        assert_eq!(ok_v6.status, 200);
+
+        // Admin routes remain loopback-only even from VPN peers.
+        let admin_denied = dispatch(vpn_peer, "GET", "/v1/admin/devices", &auth_hdr, b"", &state);
+        assert_eq!(admin_denied.status, 404);
     }
 }

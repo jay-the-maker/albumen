@@ -72,6 +72,8 @@ enum PhoneBackupLabel {
 /// The backup's own record, kept in Albumen's data folder on the phone.
 struct PhoneBackupRecord: Equatable, Sendable {
     var automatic = true
+    /// Opt-in cellular backup (including VPNs such as Tailscale over cellular). Off by default.
+    var allowCellular = false
     /// A problem that stops the whole backup, shown on every waiting photo and in Devices & Roles.
     var problem: String?
     var lastRunMs: Int64 = 0
@@ -235,6 +237,7 @@ enum PhoneBackupRecordStore {
         else { return PhoneBackupRecord() }
         var record = PhoneBackupRecord()
         record.automatic = object["automatic"] as? Bool ?? true
+        record.allowCellular = object["allow_cellular"] as? Bool ?? false
         record.problem = object["problem"] as? String
         record.lastRunMs = (object["last_run_ms"] as? NSNumber)?.int64Value ?? 0
         record.lastSuccessMs = (object["last_success_ms"] as? NSNumber)?.int64Value ?? 0
@@ -261,6 +264,7 @@ enum PhoneBackupRecordStore {
         var object: [String: Any] = [
             "v": 1,
             "automatic": record.automatic,
+            "allow_cellular": record.allowCellular,
             "last_run_ms": record.lastRunMs,
             "last_success_ms": record.lastSuccessMs,
             "items": rows,

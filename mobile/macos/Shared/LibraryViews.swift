@@ -4579,6 +4579,10 @@ struct DevicesRolesSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     PhoneBackupSummary(board: model.backup, model: model)
                 }
+                if model.pairedDevice != nil {
+                    // Keep remote connection settings available while the library computer is unreachable.
+                    RemoteSyncSettingsSection(model: model)
+                }
                 #endif
             }
             .padding(showsChrome ? 20 : 0)
