@@ -1,0 +1,171 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build the Ubuntu .deb, install it in a throwaway Ubuntu container (docker or
+# podman), start the packaged library server as the albumen service user
+# against synthetic fixtures, and run scripts/check-remote-library.sh against
+# the installed albumen-mcp.
+#
+# Usage: bash scripts/check-deb-package.sh [--deb PATH]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEB=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --deb) DEB=$2; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/albumen-deb-check.XXXXXX")"
+CONTAINER="albumen-deb-check-$$"
+ENGINE=""
+cleanup() {
+  if [[ -n "$ENGINE" ]]; then
+    "$ENGINE" rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+if [[ -z "$DEB" ]]; then
+  bash "$ROOT/scripts/build-deb.sh" --out-dir "$WORK/dist"
+  DEB="$(ls "$WORK"/dist/albumen_*_*.deb | head -n 1)"
+fi
+DEB="$(cd "$(dirname "$DEB")" && pwd)/$(basename "$DEB")"
+
+contents="$(dpkg-deb --contents "$DEB")"
+for path in ./usr/bin/albumen ./usr/bin/albumen-mcp ./usr/bin/albumen-receive \
+  ./usr/lib/albumen/albumen-library-server ./usr/lib/systemd/system/albumen.service \
+  ./etc/albumen/albumen.env; do
+  grep -q " ${path}\$" <<<"$contents" || { echo "FAIL: $path is not in the package" >&2; exit 1; }
+done
+depends="$(dpkg-deb --field "$DEB" Depends)"
+recommends="$(dpkg-deb --field "$DEB" Recommends)"
+if grep -Eq '(^|[ ,])(ffmpeg|avahi-daemon|avahi-utils)([ ,]|$)' <<<"$depends"; then
+  echo "FAIL: ffmpeg and avahi must be Recommends, not Depends: $depends" >&2; exit 1
+fi
+for pkg in ffmpeg avahi-daemon avahi-utils; do
+  grep -Eq "(^|[ ,])${pkg}([ ,]|\$)" <<<"$recommends" || { echo "FAIL: $pkg is not in Recommends: $recommends" >&2; exit 1; }
+done
+if grep -q 'scrub' <<<"$contents"; then
+  echo "FAIL: the package ships scrub wiring, but main has no scrub command" >&2; exit 1
+fi
+echo "package metadata ok: Depends: $depends | Recommends: $recommends"
+
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  ENGINE=docker
+elif command -v podman >/dev/null 2>&1 && podman info >/dev/null 2>&1; then
+  ENGINE=podman
+else
+  echo "SKIP: docker or podman is required for the container install check" >&2
+  exit 77
+fi
+echo "container engine: $ENGINE"
+
+mkdir -p "$WORK/pkg"
+cp "$DEB" "$WORK/pkg/albumen.deb"
+
+cat >"$WORK/inside.sh" <<'INSIDE'
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq
+# Install with Recommends, the way apt install does by default.
+apt-get install -y -qq /pkg/albumen.deb python3 >/tmp/install.log 2>&1 || { cat /tmp/install.log; exit 1; }
+tail -n 4 /tmp/install.log
+
+for b in albumen albumen-mcp albumen-receive; do
+  test -x "/usr/bin/$b" || { echo "FAIL: /usr/bin/$b missing" >&2; exit 1; }
+done
+/usr/bin/albumen --version
+/usr/bin/albumen-receive --help >/dev/null
+getent passwd albumen >/dev/null || { echo "FAIL: albumen user missing" >&2; exit 1; }
+test -d /srv/albumen/library || { echo "FAIL: default library folder missing" >&2; exit 1; }
+test "$(stat -c %U /var/lib/albumen)" = albumen || { echo "FAIL: /var/lib/albumen owner" >&2; exit 1; }
+grep -q '^ExecStart=/usr/lib/albumen/albumen-library-server$' /usr/lib/systemd/system/albumen.service
+grep -q -- '--serve-lan --stay-open' /usr/lib/albumen/albumen-library-server
+command -v ffmpeg >/dev/null || { echo "FAIL: Recommends did not install ffmpeg" >&2; exit 1; }
+echo "install ok: binaries, albumen user, default library, service unit"
+
+# Point the one config file at a synthetic library outside the default.
+mkdir -p /srv/photos/2026/05
+cp /src/fixtures/jpeg-gps/IMG_0001.jpg /srv/photos/2026/05/IMG_0001.jpg
+chmod -R a+rX /srv/photos
+sed -i 's|^ALBUMEN_LIBRARY=.*|ALBUMEN_LIBRARY=/srv/photos|' /etc/albumen/albumen.env
+grep -q '^ALBUMEN_LIBRARY=/srv/photos$' /etc/albumen/albumen.env
+before="$(cd /srv/photos && find . -type f -exec sha256sum {} + | sort)"
+
+# Start the server the way the systemd unit does: as albumen, with the unit's
+# environment and the config file, through the unit's ExecStart wrapper.
+set -a; . /etc/albumen/albumen.env; set +a
+runuser -u albumen -- env ALBUMEN_HOME=/var/lib/albumen ALBUMEN_LIBRARY="$ALBUMEN_LIBRARY" \
+  /usr/lib/albumen/albumen-library-server </dev/null >/tmp/server.log 2>&1 &
+server=$!
+for _ in $(seq 1 100); do
+  [[ -s /var/lib/albumen/lan-server.json ]] && break
+  sleep 0.1
+done
+if [[ ! -s /var/lib/albumen/lan-server.json ]]; then
+  echo "FAIL: packaged server did not start" >&2; cat /tmp/server.log >&2; exit 1
+fi
+sleep 1
+kill -0 "$server"
+echo "packaged server running as $(ps -o user= -p "$server" | tr -d ' ') on port $(python3 -c 'import json;print(json.load(open("/var/lib/albumen/lan-server.json"))["port"])')"
+link="$(runuser -u albumen -- env ALBUMEN_HOME=/var/lib/albumen /usr/bin/albumen-mcp --pair-link)"
+[[ "$link" == albumen://pair?v=1* ]] || { echo "FAIL: pairing link from packaged server" >&2; exit 1; }
+echo "pairing link minted from the packaged server"
+
+python3 - "$link" <<'PY'
+import json, sys, time, urllib.parse, urllib.request
+link = sys.argv[1]
+port = json.load(open("/var/lib/albumen/lan-server.json"))["port"]
+code = urllib.parse.parse_qs(urllib.parse.urlparse(link).query)["t"][0]
+base = f"http://127.0.0.1:{port}"
+req = urllib.request.Request(base + "/v1/pair", data=json.dumps({
+    "token": code, "device_name": "Test iPhone", "device_type": "iphone",
+    "roles": {"archive": False, "source": False, "viewer": True}}).encode(),
+    headers={"Content-Type": "application/json"}, method="POST")
+token = json.loads(urllib.request.urlopen(req, timeout=10).read())["token"]
+def get(path):
+    r = urllib.request.Request(base + path, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(r, timeout=30) as resp:
+        assert resp.status == 200, (path, resp.status)
+        return resp.read()
+assert json.loads(get("/v1/library")).get("host_id")
+for _ in range(120):
+    if "IMG_0001.jpg" in get("/v1/catalog").decode():
+        break
+    time.sleep(1)
+else:
+    raise SystemExit("FAIL: packaged server catalog never listed the fixture")
+thumb = get("/v1/thumb?" + urllib.parse.urlencode({"path": "2026/05/IMG_0001.jpg"}))
+assert thumb[:2] == b"\xff\xd8", "thumbnail is not JPEG"
+print("packaged server paired and served the catalog and a thumbnail")
+PY
+
+# The installed albumen-mcp passes the remote-library check.
+(cd /src && ALBUMEN_MCP_BIN=/usr/bin/albumen-mcp bash scripts/check-remote-library.sh)
+
+kill -TERM "$server" 2>/dev/null || true
+for _ in $(seq 1 50); do kill -0 "$server" 2>/dev/null || break; sleep 0.1; done
+if [[ -e /var/lib/albumen/lan-server.json ]]; then
+  echo "FAIL: lan-server.json left behind after SIGTERM" >&2; exit 1
+fi
+after="$(cd /srv/photos && find . -type f -exec sha256sum {} + | sort)"
+[[ "$before" == "$after" ]] || { echo "FAIL: the library folder changed" >&2; exit 1; }
+extra="$(find /srv/photos -mindepth 1 ! -path './2026' ! -path './2026/05' ! -path './2026/05/IMG_0001.jpg')"
+[[ -z "$extra" ]] || { echo "FAIL: unexpected files in the library folder: $extra" >&2; exit 1; }
+echo "library folder unchanged; packaged server stopped cleanly"
+
+apt-get remove -y -qq albumen >/dev/null
+apt-get purge -y -qq albumen >/dev/null
+[[ "$before" == "$(cd /srv/photos && find . -type f -exec sha256sum {} + | sort)" ]] || { echo "FAIL: purge changed the library" >&2; exit 1; }
+echo "remove and purge left the library folder unchanged"
+echo "DEB_PACKAGE_OK"
+INSIDE
+chmod +x "$WORK/inside.sh"
+
+"$ENGINE" run --name "$CONTAINER" \
+  -v "$WORK/pkg:/pkg:ro" -v "$ROOT:/src:ro" -v "$WORK/inside.sh:/inside.sh:ro" \
+  ubuntu:24.04 /bin/bash /inside.sh

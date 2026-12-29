@@ -1,0 +1,16 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Start the Albumen library server for the systemd service albumen.service.
+# ALBUMEN_LIBRARY comes from /etc/albumen/albumen.env. The photo folder is
+# only read; catalogs, thumbnails, and pairing records go to ALBUMEN_HOME.
+set -eu
+
+library=${ALBUMEN_LIBRARY:-/srv/albumen/library}
+
+if [ ! -d "$library" ]; then
+  echo "albumen: the library folder $library does not exist or is not mounted." >&2
+  echo "albumen: set ALBUMEN_LIBRARY in /etc/albumen/albumen.env, then run: systemctl restart albumen" >&2
+  exit 1
+fi
+
+exec /usr/bin/albumen-mcp --library "$library" --serve-lan --stay-open

@@ -1,0 +1,41 @@
+#!/bin/sh
+# Create the albumen service account and start the library server.
+# Photo folders stay as they are.
+set -e
+
+DATA_DIR=/var/lib/albumen
+SERVICE_USER=albumen
+SERVICE_GROUP=albumen
+DEFAULT_LIBRARY=/srv/albumen/library
+
+if [ "$1" = "configure" ]; then
+  if ! getent group "$SERVICE_GROUP" >/dev/null; then
+    addgroup --system "$SERVICE_GROUP"
+  fi
+  if ! getent passwd "$SERVICE_USER" >/dev/null; then
+    adduser --system --ingroup "$SERVICE_GROUP" --home "$DATA_DIR" \
+      --no-create-home --shell /usr/sbin/nologin \
+      --gecos "Albumen library server" "$SERVICE_USER"
+  fi
+
+  mkdir -p "$DATA_DIR"
+  chown "$SERVICE_USER:$SERVICE_GROUP" "$DATA_DIR"
+  chmod 0750 "$DATA_DIR"
+
+  # Give a fresh install a library folder to serve, only when the default is configured.
+  library=$(sed -n 's/^ALBUMEN_LIBRARY=//p' /etc/albumen/albumen.env 2>/dev/null | tail -n 1)
+  if [ -z "$library" ] || [ "$library" = "$DEFAULT_LIBRARY" ]; then
+    if [ ! -e "$DEFAULT_LIBRARY" ]; then
+      mkdir -p "$DEFAULT_LIBRARY"
+      chown "$SERVICE_USER:$SERVICE_GROUP" "$DEFAULT_LIBRARY"
+    fi
+  fi
+
+  if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable albumen.service >/dev/null 2>&1 || true
+    systemctl restart albumen.service >/dev/null 2>&1 || true
+  fi
+fi
+
+exit 0
