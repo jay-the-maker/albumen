@@ -3643,7 +3643,11 @@ fn usable_ipv6(ip: &Ipv6Addr) -> bool {
     let seg = ip.segments();
     let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
     let is_ipv4_mapped = ip.to_ipv4_mapped().is_some();
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !is_link_local && !is_ipv4_mapped
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !is_link_local
+        && !is_ipv4_mapped
 }
 
 fn is_usable_hostname(host: &str) -> bool {
@@ -3683,7 +3687,9 @@ fn combine_host_with_resolv_conf(short_host: &str, resolv_conf: &str) -> Vec<Str
     for line in resolv_conf.lines() {
         let trimmed = line.split('#').next().unwrap_or("").trim();
         let mut parts = trimmed.split_whitespace();
-        let Some(keyword) = parts.next() else { continue };
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
         if keyword != "search" && keyword != "domain" {
             continue;
         }
@@ -4416,10 +4422,7 @@ search example-mesh.ts.net local
         let info_json: Value = serde_json::from_slice(&info_bytes).unwrap();
         assert!(info_json["endpoints"].as_array().unwrap().len() == 2);
 
-        let vpn_v6 = SocketAddr::from((
-            "fd7a:115c:a1e0::99".parse::<Ipv6Addr>().unwrap(),
-            54322,
-        ));
+        let vpn_v6 = SocketAddr::from(("fd7a:115c:a1e0::99".parse::<Ipv6Addr>().unwrap(), 54322));
         let ok_v6 = dispatch(vpn_v6, "GET", "/v1/library", &auth_hdr, b"", &state);
         assert_eq!(ok_v6.status, 200);
 

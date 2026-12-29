@@ -7,7 +7,7 @@ import XCTest
 final class RemoteSyncTests: XCTestCase {
     private func tempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("albumen-remote-sync-test-(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("albumen-remote-sync-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir
@@ -152,13 +152,47 @@ final class RemoteSyncTests: XCTestCase {
         XCTAssertEqual(unpinned, .unreachable)
     }
 
-    func testResolverStopsOnUnauthorized() async {
+    func testResolverDoesNotLetForeign401AbortVerifiedMatch() async {
         let outcome = await EndpointResolver.resolve(
+            candidates: ["http://192.168.1.99:47821", "http://100.64.12.34:47821"],
+            savedHostID: "host-alpha",
+            staggerNanoseconds: 10_000_000
+        ) { candidate in
+            if candidate == "http://192.168.1.99:47821" {
+                return .unauthorized
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            return .matched(hostID: "host-alpha", endpoints: ["http://100.64.12.34:47821"])
+        }
+        XCTAssertEqual(
+            outcome,
+            .resolved(EndpointResolution(
+                baseURL: "http://100.64.12.34:47821",
+                endpoints: ["http://100.64.12.34:47821"]
+            ))
+        )
+
+        // When every candidate rejects with 401 and none match, report .unauthorized.
+        let allUnauth = await EndpointResolver.resolve(
             candidates: ["http://100.64.12.34:47821"],
             savedHostID: "host-alpha",
             staggerNanoseconds: 0
         ) { _ in .unauthorized }
-        XCTAssertEqual(outcome, .unauthorized)
+        XCTAssertEqual(allUnauth, .unauthorized)
+    }
+
+    func testHttpProbeRequestInterpolatesBearerTokenAndFlags() throws {
+        let req = try XCTUnwrap(EndpointResolver.makeProbeRequest(
+            baseURL: "http://100.64.12.34:47821",
+            token: "device-secret-token-123",
+            allowCellular: false,
+            allowConstrained: false
+        ))
+        XCTAssertEqual(req.url?.absoluteString, "http://100.64.12.34:47821/v1/library")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Authorization"), "Bearer device-secret-token-123")
+        XCTAssertFalse(req.allowsCellularAccess)
+        XCTAssertFalse(req.allowsExpensiveNetworkAccess)
+        XCTAssertFalse(req.allowsConstrainedNetworkAccess)
     }
 
     func testCellularAndConstrainedPolicyMatrix() {

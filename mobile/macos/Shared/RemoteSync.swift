@@ -322,6 +322,7 @@ enum EndpointResolver {
         return await withTaskGroup(of: (String, EndpointProbeResult).self) { group in
             var nextIndex = 0
             var inFlight = 0
+            var sawUnauthorized = false
 
             func launch(candidate: String, delay: UInt64) {
                 inFlight += 1
@@ -356,8 +357,9 @@ enum EndpointResolver {
                 case .identityMismatch:
                     break
                 case .unauthorized:
-                    group.cancelAll()
-                    return .unauthorized
+                    // A stale or reassigned IP can return 401 from a different host.
+                    // Keep racing remaining candidates so the real paired host can still win.
+                    sawUnauthorized = true
                 case .unreachable:
                     break
                 }
@@ -368,8 +370,28 @@ enum EndpointResolver {
                 }
             }
 
-            return .unreachable
+            return sawUnauthorized ? .unauthorized : .unreachable
         }
+    }
+
+    static func makeProbeRequest(
+        baseURL: String,
+        token: String,
+        allowCellular: Bool = true,
+        allowConstrained: Bool = true,
+        timeout: TimeInterval = 3
+    ) -> URLRequest? {
+        guard let url = RemoteLibraryRequest.endpoint(base: baseURL, path: "/v1/library") else {
+            return nil
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = timeout
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.allowsCellularAccess = allowCellular
+        request.allowsExpensiveNetworkAccess = allowCellular
+        request.allowsConstrainedNetworkAccess = allowConstrained
+        return request
     }
 
     static func httpProbe(
@@ -381,15 +403,14 @@ enum EndpointResolver {
         timeout: TimeInterval = 3
     ) async -> EndpointProbeResult {
         guard !savedHostID.isEmpty,
-              let url = RemoteLibraryRequest.endpoint(base: baseURL, path: "/v1/library")
+              let request = makeProbeRequest(
+                  baseURL: baseURL,
+                  token: token,
+                  allowCellular: allowCellular,
+                  allowConstrained: allowConstrained,
+                  timeout: timeout
+              )
         else { return .unreachable }
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = timeout
-        request.setValue("Bearer (token)", forHTTPHeaderField: "Authorization")
-        request.allowsCellularAccess = allowCellular
-        request.allowsExpensiveNetworkAccess = allowCellular
-        request.allowsConstrainedNetworkAccess = allowConstrained
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .unreachable }

@@ -1302,10 +1302,8 @@ final class LibraryModel: ObservableObject {
             let info = await Self.fetchLibrary(activePaired)
             guard generation == remoteGeneration else { return }
             switch info {
-            case .unauthorized:
-                noteNeedsPairing()
-                return
-            case .unreachable:
+            case .unauthorized, .unreachable:
+                let wasUnauthorized: Bool = if case .unauthorized = info { true } else { false }
                 if !triedFailover, !activePaired.hostID.isEmpty {
                     triedFailover = true
                     switch await resolveReachableEndpoint(allowCellular: true, allowConstrained: true) {
@@ -1326,7 +1324,11 @@ final class LibraryModel: ObservableObject {
                         break
                     }
                 }
-                noteUnreachable()
+                if wasUnauthorized {
+                    noteNeedsPairing()
+                } else {
+                    noteUnreachable()
+                }
                 return
             case let .ready(library):
                 triedFailover = false
