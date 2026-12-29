@@ -54,16 +54,41 @@ if [ "$1" = "configure" ]; then
     # Enable the weekly scrub timer on a fresh install, on the first upgrade
     # that brings the timer, and after a deconfigure that found it enabled.
     # Later upgrades keep the administrator's choice.
+    timer_enabling=no
     if [ "$fresh" = yes ] || [ ! -e "$DATA_DIR/.scrub-timer-initialized" ] || [ -e "$DATA_DIR/.scrub-timer-resume" ]; then
-      if systemctl enable albumen-scrub.timer >/dev/null 2>&1; then
+      timer_enabling=yes
+    fi
+    if [ "$timer_enabling" = yes ]; then
+      timer_enabled=no
+      timer_state=$(systemctl is-enabled albumen-scrub.timer 2>/dev/null || true)
+      case "$timer_state" in
+        masked|masked-runtime)
+          # Masking is an administrator choice; preserve it.
+          timer_enabled=masked
+          ;;
+        *)
+          for attempt in 1 2 3; do
+            if systemctl enable albumen-scrub.timer >/dev/null 2>&1; then
+              timer_enabled=yes
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then sleep 1; fi
+          done
+          ;;
+      esac
+      if [ "$timer_enabled" = no ]; then
+        echo "albumen: could not enable albumen-scrub.timer. Run dpkg --configure albumen to retry." >&2
+        # Keep the deconfigure resume marker, or create one, so retrying this
+        # unfinished configuration attempts to enable the timer again.
+        touch "$DATA_DIR/.scrub-timer-resume"
+        exit 1
+      fi
+      if [ "$timer_enabled" = yes ]; then
         systemctl start albumen-scrub.timer >/dev/null 2>&1 || true
-        touch "$DATA_DIR/.scrub-timer-initialized"
-        rm -f "$DATA_DIR/.scrub-timer-resume"
-      elif [ -e "$DATA_DIR/.scrub-timer-initialized" ]; then
-        # Retry enabling on the next configure.
-        touch "$DATA_DIR/.scrub-timer-resume" || true
       fi
     fi
+    touch "$DATA_DIR/.scrub-timer-initialized"
+    rm -f "$DATA_DIR/.scrub-timer-resume"
   fi
 fi
 
