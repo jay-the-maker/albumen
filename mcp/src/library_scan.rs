@@ -728,6 +728,7 @@ fn push_dir_files(
                 height: None,
                 fps: None,
                 animated: None,
+                spatial: None,
             });
         crate::media_kind::attach(&mut line, &file.name, &names, &facts);
         text.push_str(&serde_json::to_string(&line).map_err(|err| err.to_string())?);
