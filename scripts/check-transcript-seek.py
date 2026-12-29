@@ -84,12 +84,17 @@ def make_fixtures(lib: Path) -> None:
     if r.returncode != 0:
         raise RuntimeError("say failed: " + r.stderr)
     # Speech begins LEAD_SILENCE seconds into a 16 second clip.
+    silence = WORK / "silence.wav"
+    r = run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=22050:cl=mono",
+             "-t", str(LEAD_SILENCE), silence])
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg silence failed: " + r.stderr[-800:])
     r = run([
         "ffmpeg", "-loglevel", "error", "-y",
+        "-i", silence, "-i", speech,
         "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30:duration=16",
-        "-i", speech,
-        "-filter_complex", f"[1:a]adelay={LEAD_SILENCE * 1000}:all=1,apad[a]",
-        "-map", "0:v", "-map", "[a]", "-t", "16",
+        "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1,apad[a]",
+        "-map", "2:v", "-map", "[a]", "-t", "16",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
         lib / "garden-talk.mp4",
     ])
