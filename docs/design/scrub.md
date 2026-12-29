@@ -59,6 +59,13 @@ them.
   the whole library.
 - The cursor and the cycle file are written through `ingest/src/dest.rs`.
 
+## Read errors
+
+If a fingerprint lookup or a receipt read fails, the run exits with status 1
+and keeps the cursor at that item, so the next run retries it. A receipt line
+that is not valid JSON is reported as damage, and later lines are still checked.
+Before rebuilding a preview, scrub checks the original's fingerprint again.
+
 ## Report and exit status
 
 - The report is written to `<data folder>/scrub/report.txt`, with the
@@ -97,6 +104,11 @@ six hours, at idle IO priority and nice 19, as the `albumen` user, with
 `/usr/lib/albumen/albumen-scrub` reads `ALBUMEN_LIBRARY` from
 `/etc/albumen/albumen.env` and runs `albumen scrub`.
 
+The timer is enabled on a fresh install and on the first upgrade to a package
+that includes it. Later upgrades keep an administrator's choice to disable it.
+When the package is temporarily deconfigured, configuring it again restores
+the timer if it had been enabled.
+
 ## Requirements check
 
 | Requirement | How scrub meets it |
@@ -115,5 +127,5 @@ six hours, at idle IO priority and nice 19, as the `albumen` user, with
 ## Checks
 
 `bash scripts/check-scrub.sh` runs `cargo test -p albumen-mcp --locked --test scrub`
-and `cargo test -p albumen --locked --test scrub`. It is part of
+and `cargo test -p albumen --locked --test scrub`, and `python3 scripts/check-scrub-timer.py` for upgrades and reconfiguration. It is part of
 `scripts/requirements-gate.sh` and the `ubuntu package` CI job.

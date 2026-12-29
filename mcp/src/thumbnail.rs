@@ -105,6 +105,27 @@ pub fn thumbnail(
     relative: &str,
     edge: Option<u64>,
 ) -> Result<Value, String> {
+    thumbnail_inner(library, cache_dir, relative, edge, false)
+}
+
+/// Builds a thumbnail again from the original, which is only read, and
+/// replaces the cached file in the data folder.
+pub fn rebuild_thumbnail(
+    library: &Path,
+    cache_dir: Option<&Path>,
+    relative: &str,
+    edge: Option<u64>,
+) -> Result<Value, String> {
+    thumbnail_inner(library, cache_dir, relative, edge, true)
+}
+
+fn thumbnail_inner(
+    library: &Path,
+    cache_dir: Option<&Path>,
+    relative: &str,
+    edge: Option<u64>,
+    rebuild: bool,
+) -> Result<Value, String> {
     let edge = match edge {
         None => DEFAULT_EDGE,
         Some(edge) if edge >= 1 && edge <= u64::from(max_edge()) => edge as u32,
@@ -155,7 +176,7 @@ pub fn thumbnail(
         }
         None => None,
     };
-    if let Some(file) = cache_file.as_ref() {
+    if let Some(file) = cache_file.as_ref().filter(|_| !rebuild) {
         if let Ok(bytes) = std::fs::read(file) {
             if let Ok((width, height)) =
                 image::ImageReader::with_format(std::io::Cursor::new(&bytes), ImageFormat::Jpeg)

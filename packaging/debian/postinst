@@ -51,12 +51,15 @@ if [ "$1" = "configure" ]; then
       # restart the server only when it is running.
       systemctl try-restart albumen.service >/dev/null 2>&1 || true
     fi
-    # The weekly scrub timer is enabled on a fresh install and on upgrade,
-    # unless the administrator disabled it.
-    if [ "$fresh" = yes ] || ! systemctl is-enabled albumen-scrub.timer 2>/dev/null | grep -q '^disabled$'; then
+    # Enable the weekly scrub timer on a fresh install, on the first upgrade
+    # that brings the timer, and after a deconfigure that found it enabled.
+    # Later upgrades keep the administrator's choice.
+    if [ "$fresh" = yes ] || [ ! -e "$DATA_DIR/.scrub-timer-initialized" ] || [ -e "$DATA_DIR/.scrub-timer-resume" ]; then
       systemctl enable albumen-scrub.timer >/dev/null 2>&1 || true
       systemctl start albumen-scrub.timer >/dev/null 2>&1 || true
     fi
+    touch "$DATA_DIR/.scrub-timer-initialized"
+    rm -f "$DATA_DIR/.scrub-timer-resume"
   fi
 fi
 

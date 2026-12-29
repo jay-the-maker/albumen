@@ -236,18 +236,22 @@ impl RecordedFingerprints {
     }
 
     /// The SHA-256 recorded for a library-relative path, as lowercase hex.
-    pub fn get(&self, relative: &str) -> Option<String> {
-        let sha: Vec<u8> = self
+    /// `Ok(None)` means the index has no row for that path.
+    pub fn get(&self, relative: &str) -> Result<Option<String>, String> {
+        let sha: Option<Vec<u8>> = self
             .conn
             .prepare_cached("SELECT sha FROM files WHERE k = ?1")
-            .ok()?
+            .map_err(|err| err.to_string())?
             .query_row(params![path_key(relative)], |row| row.get(0))
             .optional()
-            .ok()??;
+            .map_err(|err| err.to_string())?;
+        let Some(sha) = sha else { return Ok(None) };
         if sha.len() != 32 {
-            return None;
+            return Err(format!(
+                "the recorded fingerprint for {relative} is not a SHA-256"
+            ));
         }
-        Some(sha.iter().map(|byte| format!("{byte:02x}")).collect())
+        Ok(Some(sha.iter().map(|byte| format!("{byte:02x}")).collect()))
     }
 }
 

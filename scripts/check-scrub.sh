@@ -22,4 +22,6 @@ done
 grep -q '^OnCalendar=weekly$' packaging/debian/albumen-scrub.timer
 grep -q '^IOSchedulingClass=idle$' packaging/debian/albumen-scrub.service
 grep -q 'albumen-scrub.timer' scripts/build-deb.sh
+echo "== python3 scripts/check-scrub-timer.py"
+python3 scripts/check-scrub-timer.py
 echo "SCRUB CHECK PASSED"

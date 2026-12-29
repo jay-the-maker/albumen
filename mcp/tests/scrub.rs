@@ -392,3 +392,195 @@ fn scrub_refuses_a_data_folder_inside_the_library() {
     assert!(err.contains("outside the photo folder"), "{err}");
     assert!(!inside.exists());
 }
+
+fn cursor_of(rig: &Rig) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(rig.home.join("scrub/cursor.json")).unwrap()).unwrap()
+}
+
+#[test]
+fn scrub_replaces_a_truncated_cached_thumbnail() {
+    let rig = Rig::new();
+    let thumbs = rig.home.join("thumbs");
+    let relative = "2026/05/a.jpg";
+    albumen_mcp::thumbnail::thumbnail(&rig.library, Some(&thumbs), relative, Some(480)).unwrap();
+    let cached =
+        albumen_mcp::thumbnail::cached_thumbnail_file(&rig.library, &thumbs, relative, 480)
+            .unwrap();
+    let good = fs::read(&cached).unwrap();
+
+    // Keep the JPEG header so the dimensions can still be read.
+    let sos = good
+        .windows(2)
+        .position(|pair| pair == [0xff, 0xda])
+        .unwrap();
+    let truncated = good[..sos + 2].to_vec();
+    fs::write(&cached, &truncated).unwrap();
+    assert!(!albumen_mcp::thumbnail::is_jpeg(&truncated));
+
+    let before = snapshot(&rig.library);
+    let outcome = rig.scrub(scrub::DEFAULT_LIMIT);
+    assert_eq!(fs::read(&cached).unwrap(), good, "{}", outcome.report);
+    assert!(
+        outcome.report.contains("Thumbnails checked: 5, rebuilt: 1"),
+        "{}",
+        outcome.report
+    );
+    assert_eq!(snapshot(&rig.library), before);
+}
+
+#[test]
+fn scrub_rechecks_the_original_before_rebuilding_a_preview() {
+    let rig = Rig::new();
+    let relative = "2026/05/a.jpg";
+    let blob = rig.preview_blob(relative);
+    fs::write(&blob, b"broken").unwrap();
+
+    let stopped = rig.scrub(5);
+    assert_eq!(stopped.damaged, 0, "{}", stopped.report);
+    assert_eq!(cursor_of(&rig)["phase"], "thumbnails");
+
+    let original = rig.library.join(relative);
+    let mut bytes = fs::read(&original).unwrap();
+    bytes[4000] ^= 0xff;
+    fs::write(&original, bytes).unwrap();
+    let before = snapshot(&rig.library);
+
+    let outcome = rig.scrub(scrub::DEFAULT_LIMIT);
+    assert_eq!(outcome.damaged, 1, "{}", outcome.report);
+    assert!(
+        outcome
+            .report
+            .contains("library copy 2026/05/a.jpg: bytes no longer match"),
+        "{}",
+        outcome.report
+    );
+    assert_eq!(rig.health(relative), PreviewHealth::Corrupt);
+    assert_eq!(snapshot(&rig.library), before);
+}
+
+#[test]
+fn scrub_stops_at_a_fingerprint_lookup_error_and_resumes() {
+    let rig = Rig::new();
+    let db = fingerprint::db_path(&rig.home, &rig.library);
+    let saved = fs::read(&db).unwrap();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute("UPDATE files SET sha = X'00'", []).unwrap();
+    drop(conn);
+
+    let options = ScrubOptions {
+        home: rig.home.clone(),
+        library: Some(rig.library.clone()),
+        limit: scrub::DEFAULT_LIMIT,
+    };
+    let err = scrub::run(&options).unwrap_err();
+    assert!(err.contains("reading the fingerprint"), "{err}");
+    assert_eq!(cursor_of(&rig)["phase"], "library");
+    assert_eq!(cursor_of(&rig)["position"], 0);
+
+    // Put back the original index.
+    for suffix in ["-wal", "-shm"] {
+        let mut name = db.as_os_str().to_os_string();
+        name.push(suffix);
+        let path = PathBuf::from(name);
+        if path.exists() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    fs::write(&db, saved).unwrap();
+    let outcome = scrub::run(&options).unwrap();
+    assert!(outcome.cycle_complete);
+    assert_eq!(outcome.damaged, 0, "{}", outcome.report);
+    assert!(
+        outcome
+            .report
+            .contains("Archive copies checked: 5, matching: 5"),
+        "{}",
+        outcome.report
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scrub_refuses_new_data_folders_reached_through_aliases() {
+    let rig = Rig::new();
+    let root = rig._root.path();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&rig.library, &alias).unwrap();
+    let before = snapshot(&rig.library);
+    for home in [
+        alias.join("new-data"),
+        root.join("home")
+            .join("..")
+            .join("library")
+            .join("new-data"),
+    ] {
+        let err = scrub::run(&ScrubOptions {
+            home: home.clone(),
+            library: Some(rig.library.clone()),
+            limit: 10,
+        })
+        .unwrap_err();
+        assert!(err.contains("outside the photo folder"), "{err}");
+        assert!(!rig.library.join("new-data").exists());
+    }
+    assert_eq!(snapshot(&rig.library), before);
+}
+
+#[test]
+fn scrub_reports_a_bad_receipt_line_and_checks_later_imports() {
+    use std::io::Write;
+    let rig = Rig::new();
+    fs::write(
+        rig.home.join("destinations.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "destinations": [{"id": "store", "root": rig.library}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let path = rig.home.join("import-receipts.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+    let relative = "2026/05/b.jpg";
+    let record = serde_json::json!({
+        "result": "stored",
+        "sha256": sha_hex(&fs::read(rig.library.join(relative)).unwrap()),
+        "relative_path": relative,
+        "destination_id": "store",
+    });
+    writeln!(file, "{record}").unwrap();
+    drop(file);
+
+    let outcome = rig.scrub(scrub::DEFAULT_LIMIT);
+    assert!(outcome.cycle_complete);
+    assert_eq!(outcome.damaged, 1, "{}", outcome.report);
+    assert!(
+        outcome.report.contains("import-receipts.jsonl line 1"),
+        "{}",
+        outcome.report
+    );
+    assert!(
+        outcome
+            .report
+            .contains("Archive copies checked: 6, matching: 6"),
+        "{}",
+        outcome.report
+    );
+
+    // A receipt path that cannot be read stops the run at that phase.
+    fs::create_dir_all(rig.home.join("receipts")).unwrap();
+    fs::write(
+        rig.home.join("device-roles.json"),
+        serde_json::to_vec(&serde_json::json!({"archive_directory": rig.library})).unwrap(),
+    )
+    .unwrap();
+    fs::create_dir_all(rig.home.join("receipts/originals.jsonl")).unwrap();
+    let err = scrub::run(&ScrubOptions {
+        home: rig.home.clone(),
+        library: None,
+        limit: 100,
+    })
+    .unwrap_err();
+    assert!(err.contains("originals.jsonl"), "{err}");
+    assert_eq!(cursor_of(&rig)["phase"], "receipts");
+}

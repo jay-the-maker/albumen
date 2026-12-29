@@ -57,6 +57,8 @@ struct Cursor {
     position: u64,
     stamp: String,
     cycle: u64,
+    /// A read error in this run. The cursor stays before the unread item.
+    failure: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -122,8 +124,59 @@ fn pretty(value: &Value) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// Resolves a path even when its last components do not exist yet, following
+/// symlinks in the existing parents and applying `..` components.
 fn resolved(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return path;
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(name) => {
+                out.push(name);
+                if let Ok(path) = std::fs::canonicalize(&out) {
+                    out = path;
+                } else if let Ok(target) = std::fs::read_link(&out) {
+                    let next = if target.is_absolute() {
+                        target
+                    } else {
+                        out.parent().unwrap_or(Path::new("")).join(target)
+                    };
+                    if next != out {
+                        out = resolved_link(&next);
+                    }
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Resolves the target of a dangling symlink one level deep.
+fn resolved_link(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => {
+                out.push(other.as_os_str());
+                if let Ok(path) = std::fs::canonicalize(&out) {
+                    out = path;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn inside(inner: &Path, outer: &Path) -> bool {
@@ -162,6 +215,7 @@ fn load_cursor(dir: &Path) -> Cursor {
         position: value["position"].as_u64().unwrap_or(0),
         stamp: value["stamp"].as_str().unwrap_or("").to_string(),
         cycle: value["cycle"].as_u64().unwrap_or(1),
+        failure: None,
     }
 }
 
@@ -394,6 +448,18 @@ pub fn run(options: &ScrubOptions) -> Result<ScrubOutcome, String> {
         }
     }
     let scrub_dir = home.join("scrub");
+    for protected in library
+        .iter()
+        .chain(archive.iter())
+        .chain(destinations.values())
+    {
+        if inside(&scrub_dir, protected) {
+            return Err(
+                "Albumen keeps scrub state in its data folder, outside photo and archive folders"
+                    .to_string(),
+            );
+        }
+    }
     dest::create_dir_all(&scrub_dir).map_err(|err| err.to_string())?;
     let mut cursor = load_cursor(&scrub_dir);
     let mut cycle = load_cycle(&scrub_dir);
@@ -432,6 +498,11 @@ pub fn run(options: &ScrubOptions) -> Result<ScrubOutcome, String> {
                 &mut budget,
             ),
         }
+        if let Some(error) = cursor.failure.take() {
+            save_cursor(&scrub_dir, &cursor)?;
+            save_cycle(&scrub_dir, &cycle)?;
+            return Err(error);
+        }
     }
 
     let cycle_complete = cursor.phase == "done";
@@ -461,6 +532,7 @@ pub fn run(options: &ScrubOptions) -> Result<ScrubOutcome, String> {
             position: 0,
             stamp: String::new(),
             cycle: cursor.cycle + 1,
+            failure: None,
         };
         save_cursor(&scrub_dir, &next)?;
         save_cycle(&scrub_dir, &Cycle::default())?;
@@ -488,15 +560,28 @@ fn receipts_batch(
         advance(cursor);
         return;
     };
-    let Ok(file) = File::open(&receipts) else {
-        advance(cursor);
-        return;
+    let file = match File::open(&receipts) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            advance(cursor);
+            return;
+        }
+        Err(err) => {
+            cursor.failure = Some(format!("opening {}: {err}", receipts.display()));
+            return;
+        }
     };
     let library_is_archive = library.is_some_and(|library| resolved(library) == resolved(archive));
     let mut line_no = 0u64;
     let mut finished = true;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
+    for line in BufReader::new(file).split(b'\n') {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                cursor.failure = Some(format!("reading {}: {err}", receipts.display()));
+                return;
+            }
+        };
         line_no += 1;
         if line_no <= cursor.position {
             continue;
@@ -507,8 +592,21 @@ fn receipts_batch(
         }
         *budget -= 1;
         cursor.position = line_no;
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let value = match serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) {
+            Ok(value) => value,
+            Err(_) => {
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    cycle.damaged_count += 1;
+                    push_listed(
+                        &mut cycle.damaged,
+                        format!(
+                            "{} line {line_no}: archive record could not be read",
+                            receipts.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    );
+                }
+                continue;
+            }
         };
         let (Some(sha), Some(relative)) = (
             value.get("sha256").and_then(Value::as_str),
@@ -536,14 +634,27 @@ fn imports_batch(
     budget: &mut u64,
 ) {
     let receipts = home.join("import-receipts.jsonl");
-    let Ok(file) = File::open(&receipts) else {
-        advance(cursor);
-        return;
+    let file = match File::open(&receipts) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            advance(cursor);
+            return;
+        }
+        Err(err) => {
+            cursor.failure = Some(format!("opening {}: {err}", receipts.display()));
+            return;
+        }
     };
     let mut line_no = 0u64;
     let mut finished = true;
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { break };
+    for line in BufReader::new(file).split(b'\n') {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                cursor.failure = Some(format!("reading {}: {err}", receipts.display()));
+                return;
+            }
+        };
         line_no += 1;
         if line_no <= cursor.position {
             continue;
@@ -554,8 +665,21 @@ fn imports_batch(
         }
         *budget -= 1;
         cursor.position = line_no;
-        let Ok(value) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let value = match serde_json::from_str::<Value>(&String::from_utf8_lossy(&line)) {
+            Ok(value) => value,
+            Err(_) => {
+                if !line.iter().all(u8::is_ascii_whitespace) {
+                    cycle.damaged_count += 1;
+                    push_listed(
+                        &mut cycle.damaged,
+                        format!(
+                            "{} line {line_no}: archive record could not be read",
+                            receipts.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                    );
+                }
+                continue;
+            }
         };
         let result = value.get("result").and_then(Value::as_str).unwrap_or("");
         if !matches!(
@@ -603,14 +727,27 @@ fn library_batch(
         advance(cursor);
         return;
     }
-    let reader = crate::fingerprint::RecordedFingerprints::open(&db);
+    let Some(reader) = crate::fingerprint::RecordedFingerprints::open(&db) else {
+        cursor.failure = Some(format!(
+            "could not open the fingerprint index {}",
+            db.display()
+        ));
+        return;
+    };
     let finished = for_catalog_rows(&catalog, cursor.position, |relative, _| {
         if *budget == 0 {
             return false;
         }
+        let expected = match reader.get(relative) {
+            Ok(expected) => expected,
+            Err(err) => {
+                cursor.failure = Some(format!("reading the fingerprint for {relative}: {err}"));
+                return false;
+            }
+        };
         *budget -= 1;
         cursor.position += 1;
-        let Some(expected) = reader.as_ref().and_then(|reader| reader.get(relative)) else {
+        let Some(expected) = expected else {
             return true;
         };
         let state = check_copy(&library.join(relative), &expected);
@@ -658,6 +795,21 @@ fn thumbnails_batch(
         }
     };
     let thumbs = home.join("thumbs");
+    let db = crate::fingerprint::db_path(home, library);
+    let reader = if db.is_file() {
+        match crate::fingerprint::RecordedFingerprints::open(&db) {
+            Some(reader) => Some(reader),
+            None => {
+                cursor.failure = Some(format!(
+                    "could not open the fingerprint index {}",
+                    db.display()
+                ));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let finished = for_catalog_rows(&catalog, cursor.position, |relative, mtime| {
         if *budget == 0 {
             return false;
@@ -666,11 +818,51 @@ fn thumbnails_batch(
         cursor.position += 1;
         cycle.checked_thumbnails += 1;
         let relative: &str = relative;
-        let original_damaged = cycle.damaged_paths.contains(relative);
         let original_present = library.join(relative).is_file();
+        let health = grid_previews::preview_health(&store, relative);
+        let screen = grid_previews::screen_preview_file(home, relative);
+        let cached =
+            crate::thumbnail::cached_thumbnail_file(library, &thumbs, relative, LAN_THUMB_EDGE);
+        let screen_bad = screen.is_file() && !jpeg_ok(&screen);
+        let cached_bad = cached
+            .as_ref()
+            .is_some_and(|path| path.is_file() && !jpeg_ok(path));
+        let needs_rebuild = matches!(
+            health,
+            PreviewHealth::Missing | PreviewHealth::Corrupt | PreviewHealth::Absent
+        ) || screen_bad
+            || cached_bad;
+        // Check the original again right before rebuilding, because it may
+        // have changed since the earlier fingerprint phase.
+        let mut original_damaged = cycle.damaged_paths.contains(relative);
+        if needs_rebuild && original_present && !original_damaged {
+            if let Some(reader) = reader.as_ref() {
+                match reader.get(relative) {
+                    Ok(Some(expected)) => match check_copy(&library.join(relative), &expected) {
+                        CopyState::Match => {}
+                        state @ (CopyState::Damaged(_) | CopyState::Missing) => {
+                            original_damaged = true;
+                            record_copy(
+                                cycle,
+                                &format!("library copy {relative}"),
+                                Some(relative),
+                                state,
+                            );
+                        }
+                    },
+                    Ok(None) => {}
+                    Err(err) => {
+                        cursor.position -= 1;
+                        cycle.checked_thumbnails -= 1;
+                        cursor.failure =
+                            Some(format!("reading the fingerprint for {relative}: {err}"));
+                        return false;
+                    }
+                }
+            }
+        }
 
         // Grid preview.
-        let health = grid_previews::preview_health(&store, relative);
         if matches!(
             health,
             PreviewHealth::Missing | PreviewHealth::Corrupt | PreviewHealth::Absent
@@ -699,8 +891,7 @@ fn thumbnails_batch(
         }
 
         // Screen preview, only when one was built before.
-        let screen = grid_previews::screen_preview_file(home, relative);
-        if screen.is_file() && !jpeg_ok(&screen) && original_present && !original_damaged {
+        if screen_bad && original_present && !original_damaged {
             dest::remove_file_best_effort(&screen);
             match grid_previews::screen_preview(library, home, relative) {
                 Ok(_) if jpeg_ok(&screen) => cycle.healed_thumbnails += 1,
@@ -709,11 +900,9 @@ fn thumbnails_batch(
         }
 
         // Cached thumbnail served at /v1/thumb, only when one was cached before.
-        if let Some(cached) =
-            crate::thumbnail::cached_thumbnail_file(library, &thumbs, relative, LAN_THUMB_EDGE)
-        {
-            if cached.is_file() && !jpeg_ok(&cached) && !original_damaged {
-                match crate::thumbnail::thumbnail(
+        if let Some(cached) = cached {
+            if cached_bad && !original_damaged {
+                match crate::thumbnail::rebuild_thumbnail(
                     library,
                     Some(&thumbs),
                     relative,
