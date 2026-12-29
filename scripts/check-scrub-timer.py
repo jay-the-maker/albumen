@@ -112,5 +112,14 @@ def main():
         expect("masked", "masked timer stays masked")
 
 
+        (data / ".scrub-timer-initialized").unlink()
+        state.write_text("masked-runtime")
+        run("postinst", "configure", "0.1.0")
+        expect("masked-runtime", "runtime mask is preserved")
+        state.write_text("disabled")
+        run("postinst", "configure", "0.1.0")
+        expect("enabled", "later configure after runtime mask")
+
+
 if __name__ == "__main__":
     main()
