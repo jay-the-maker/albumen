@@ -228,7 +228,14 @@ enum PairingStore {
 
     /// Where the durable copy lives. The iPhone uses the Keychain. Tests swap in their own.
     nonisolated(unsafe) static var backup: PairingBackup? = {
-        #if os(iOS)
+        #if os(iOS) && targetEnvironment(simulator)
+        // Speed measurements use a separate data folder and leave the
+        // simulator's existing pairing as it was.
+        if !(ProcessInfo.processInfo.environment["ALBUMEN_SPEED_LOG"] ?? "").isEmpty {
+            return nil
+        }
+        return KeychainPairingBackup()
+        #elseif os(iOS)
         return KeychainPairingBackup()
         #else
         return nil

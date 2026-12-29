@@ -1324,6 +1324,9 @@ struct LibraryScreen: View {
                     }
                     #endif
                     selectedPhotos = [photo.id]
+                    #if os(iOS)
+                    if SpeedProbe.enabled { SpeedProbe.shared.openStarted(photo.id) }
+                    #endif
                     model.viewer = photo
                 }
             }
@@ -1808,6 +1811,9 @@ struct EventTile: View {
     var body: some View {
         eventBody
             .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+            #if os(iOS)
+            .speedGridProbe(filled: fillValue == "filled")
+            #endif
     }
 
     @ViewBuilder
@@ -1990,6 +1996,9 @@ struct PhotoTile: View {
     var body: some View {
         photoBody
             .accessibilityIdentifier(fillValue == "filled" ? "thumb-filled" : "thumb-empty")
+            #if os(iOS)
+            .speedGridProbe(filled: fillValue == "filled")
+            #endif
     }
 
     private var photoBody: some View {
@@ -2626,7 +2635,8 @@ struct PhotoViewer: View {
             liveMovieBody(source, poster: displayImage ?? model.thumbs.image(for: current.id))
         } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
             #if os(iOS)
-            ZoomableImage(image: image, zoomScale: $zoom.scale)
+            ZoomableImage(image: image, zoomScale: $zoom.scale,
+                          fullPhotoID: SpeedProbe.enabled && full != nil ? current.id : nil)
                 .id(current.id)
                 .accessibilityIdentifier(full == nil ? "viewer-thumb" : "viewer-preview")
                 .accessibilityValue("\(image.width)x\(image.height)")
@@ -2774,6 +2784,7 @@ struct PhotoViewer: View {
 struct ZoomableImage: UIViewRepresentable {
     let image: CGImage
     @Binding var zoomScale: CGFloat
+    var fullPhotoID: String? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -2784,12 +2795,14 @@ struct ZoomableImage: UIViewRepresentable {
         tap.numberOfTapsRequired = 2
         view.addGestureRecognizer(tap)
         view.show(image)
+        if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
         return view
     }
 
     func updateUIView(_ view: ZoomScrollView, context: Context) {
         context.coordinator.parent = self
         view.show(image)
+        if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate {
