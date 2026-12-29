@@ -135,7 +135,8 @@ fn fetch_pinned(fixture: &Fixture) -> PathBuf {
 }
 
 fn fetch_public_fixtures(dir: &Path) {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/fetch-commons-corpus.py");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/fetch-commons-corpus.py");
     let python = ["python3", "python"]
         .into_iter()
         .find(|name| {
