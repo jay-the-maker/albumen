@@ -318,6 +318,14 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
             crate::grid_previews::run_loop(&library, &home, &catalog, &preview_flag);
         });
     }
+    // Linux/NAS: transcribe videos with a local speech engine the user already
+    // has. Quietly does nothing when none is available, and never on macOS,
+    // where the app transcribes with the system's built-in engine.
+    {
+        let library = library.to_path_buf();
+        let home = home.to_path_buf();
+        crate::transcription_engine::start_background(library, home, Arc::clone(&shutdown));
+    }
     let fingerprint_thread = if options.fingerprint {
         let library = library.to_path_buf();
         let home = home.to_path_buf();
@@ -1449,7 +1457,17 @@ fn transcripts_get(query: &str, state: &State) -> Out {
     };
     let q = query_param(&pairs, "q");
     match crate::transcripts::list(&state.home, &state.library, q.as_deref()) {
-        Ok(value) => json_out(200, value),
+        Ok(mut value) => {
+            // Settings on paired devices show this line, for example
+            // "Transcription: needs a speech engine".
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "transcription".to_string(),
+                    crate::transcription_engine::status(&state.home).to_json(),
+                );
+            }
+            json_out(200, value)
+        }
         Err(crate::transcripts::TranscriptError::InsideLibrary) => {
             fail(500, "transcripts folder cannot live inside the library")
         }

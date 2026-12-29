@@ -492,6 +492,8 @@ pub fn list(home: &Path, library: &Path, query: Option<&str>) -> Result<Value, T
         if status != "ready" || text.trim().is_empty() {
             continue;
         }
+        let mut segments = segments;
+        fill_missing_segments(&status, &text, &mut segments);
         if !terms.is_empty() {
             let lower = text.to_lowercase();
             if !terms.iter().all(|term| lower.contains(term)) {
@@ -545,6 +547,83 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<(), TranscriptError> 
         return Err(TranscriptError::Store);
     }
     Ok(())
+}
+
+
+/// Gives a ready transcript that has text but no timed segments one segment
+/// covering the whole text from the start. Returns true when it changed.
+/// Transcripts written by earlier versions always carried segments, so this
+/// only repairs records that stored plain text. Running it again changes nothing.
+fn fill_missing_segments(status: &str, text: &str, segments: &mut Vec<TranscriptSegment>) -> bool {
+    if status != "ready" || !segments.is_empty() || text.trim().is_empty() {
+        return false;
+    }
+    segments.push(TranscriptSegment {
+        start: 0.0,
+        end: 0.0,
+        text: text.trim().to_string(),
+    });
+    true
+}
+
+/// Adds segment times to stored transcripts that have none, in the sidecars
+/// and the per-library index under `<home>/transcripts/`. Idempotent: a second
+/// run rewrites nothing. Returns how many records were updated.
+pub fn migrate_segments(home: &Path, library: &Path) -> Result<usize, TranscriptError> {
+    let root = transcripts_root(home, library)?;
+    let mut changed = 0;
+    let by_sha = root.join("by-sha");
+    if let Ok(shards) = fs::read_dir(&by_sha) {
+        for shard in shards.flatten() {
+            let Ok(files) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                if path.extension().is_none_or(|ext| ext != "json") {
+                    continue;
+                }
+                let Some(fingerprint) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !valid_fingerprint(fingerprint) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let Some(mut record) = TranscriptRecord::from_json(&value) else {
+                    continue;
+                };
+                if !is_record_valid(&record, fingerprint) {
+                    continue;
+                }
+                if fill_missing_segments(&record.status, &record.text, &mut record.segments) {
+                    record.content_sha256 = compute_content_sha256(&record);
+                    write_json_atomic(&path, &record.to_json())?;
+                    changed += 1;
+                }
+            }
+        }
+    }
+    let index_path = library_index_path(home, library)?;
+    if index_path.is_file() {
+        let mut index = load_library_index(home, library)?;
+        let mut index_changed = false;
+        for entry in index.items.values_mut() {
+            if fill_missing_segments(&entry.status, &entry.text, &mut entry.segments) {
+                index_changed = true;
+                changed += 1;
+            }
+        }
+        if index_changed {
+            write_json_atomic(&index_path, &index.to_json())?;
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
@@ -697,5 +776,106 @@ mod tests {
         save_library_index(&home, &library, &LibraryTranscriptIndex { v: 1, items }).unwrap();
         let listed = list(&home, &library, None).unwrap();
         assert_eq!(listed["items"].as_array().unwrap().len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn plain_text_transcript_gains_a_segment_once() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("data");
+        let library = dir.path().join("library");
+        fs::create_dir_all(&library).unwrap();
+        let fp = "c".repeat(64);
+        let mut rec = TranscriptRecord {
+            v: 1,
+            fingerprint: fp.clone(),
+            status: "ready".to_string(),
+            text: "The orange kayak crossed the quiet river.".to_string(),
+            segments: vec![],
+            language: "en_US".to_string(),
+            engine: "legacy".to_string(),
+            engine_version: "0".to_string(),
+            updated_at_ms: 1,
+            attempts: 1,
+            next_retry_at_ms: 0,
+            last_error: None,
+            content_sha256: String::new(),
+        };
+        rec.content_sha256 = compute_content_sha256(&rec);
+        let path = sidecar_path(&home, &library, &fp).unwrap();
+        write_json_atomic(&path, &rec.to_json()).unwrap();
+        let mut items = BTreeMap::new();
+        items.insert(
+            "kayak.mp4".to_string(),
+            LibraryTranscriptEntry {
+                fingerprint: fp.clone(),
+                size: 1,
+                mtime_ms: 1,
+                status: "ready".to_string(),
+                text: rec.text.clone(),
+                segments: vec![],
+                language: "en_US".to_string(),
+                updated_at_ms: 1,
+            },
+        );
+        save_library_index(&home, &library, &LibraryTranscriptIndex { v: 1, items }).unwrap();
+
+        // The API returns segment times even before the stored file is migrated.
+        let listed = list(&home, &library, None).unwrap();
+        assert_eq!(listed["items"][0]["segments"][0]["start"], 0.0);
+        assert_eq!(
+            listed["items"][0]["segments"][0]["text"],
+            "The orange kayak crossed the quiet river."
+        );
+
+        assert_eq!(migrate_segments(&home, &library).unwrap(), 2);
+        let loaded = load_sidecar(&home, &library, &fp).unwrap().unwrap();
+        assert_eq!(loaded.segments.len(), 1);
+        assert!(is_record_valid(&loaded, &fp));
+        let index = load_library_index(&home, &library).unwrap();
+        assert_eq!(index.items["kayak.mp4"].segments.len(), 1);
+
+        // Idempotent: a second run rewrites nothing.
+        let before = fs::read(&path).unwrap();
+        assert_eq!(migrate_segments(&home, &library).unwrap(), 0);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn timed_segments_are_left_alone() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join("data");
+        let library = dir.path().join("library");
+        fs::create_dir_all(&library).unwrap();
+        let fp = "d".repeat(64);
+        let mut rec = TranscriptRecord {
+            v: 1,
+            fingerprint: fp.clone(),
+            status: "ready".to_string(),
+            text: "hello".to_string(),
+            segments: vec![TranscriptSegment {
+                start: 4.0,
+                end: 6.0,
+                text: "hello".to_string(),
+            }],
+            language: "en".to_string(),
+            engine: "e".to_string(),
+            engine_version: "1".to_string(),
+            updated_at_ms: 1,
+            attempts: 1,
+            next_retry_at_ms: 0,
+            last_error: None,
+            content_sha256: String::new(),
+        };
+        rec.content_sha256 = compute_content_sha256(&rec);
+        save_sidecar(&home, &library, &rec).unwrap();
+        assert_eq!(migrate_segments(&home, &library).unwrap(), 0);
+        let loaded = load_sidecar(&home, &library, &fp).unwrap().unwrap();
+        assert_eq!(loaded.segments[0].start, 4.0);
     }
 }

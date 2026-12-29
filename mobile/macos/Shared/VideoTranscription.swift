@@ -74,6 +74,55 @@ struct VideoTranscriptRecord: Codable, Equatable, Sendable {
         return Sha256Hasher.hex(Data(canonical.utf8))
     }
 
+    init(
+        v: Int,
+        fingerprint: String,
+        status: TranscriptStatus,
+        text: String,
+        segments: [TranscriptSegment],
+        language: String,
+        engine: String,
+        engineVersion: String,
+        updatedAtMs: Int64,
+        attempts: Int,
+        nextRetryAtMs: Int64,
+        lastError: String?,
+        contentSha256: String
+    ) {
+        self.v = v
+        self.fingerprint = fingerprint
+        self.status = status
+        self.text = text
+        self.segments = segments
+        self.language = language
+        self.engine = engine
+        self.engineVersion = engineVersion
+        self.updatedAtMs = updatedAtMs
+        self.attempts = attempts
+        self.nextRetryAtMs = nextRetryAtMs
+        self.lastError = lastError
+        self.contentSha256 = contentSha256
+    }
+
+    /// A transcript that stored only plain text still loads: missing segment
+    /// times decode as an empty list and are filled in by `migrateSegments`.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decode(Int.self, forKey: .v)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        status = try c.decode(TranscriptStatus.self, forKey: .status)
+        text = try c.decode(String.self, forKey: .text)
+        segments = try c.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
+        language = try c.decode(String.self, forKey: .language)
+        engine = try c.decode(String.self, forKey: .engine)
+        engineVersion = try c.decode(String.self, forKey: .engineVersion)
+        updatedAtMs = try c.decode(Int64.self, forKey: .updatedAtMs)
+        attempts = try c.decodeIfPresent(Int.self, forKey: .attempts) ?? 0
+        nextRetryAtMs = try c.decodeIfPresent(Int64.self, forKey: .nextRetryAtMs) ?? 0
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        contentSha256 = try c.decodeIfPresent(String.self, forKey: .contentSha256) ?? ""
+    }
+
     func isValid(expectedFingerprint: String) -> Bool {
         guard v == 1,
               VideoTranscriptStore.isValidFingerprint(expectedFingerprint),
@@ -104,6 +153,40 @@ struct LibraryTranscriptEntry: Codable, Equatable, Sendable {
         case segments
         case language
         case updatedAtMs = "updated_at_ms"
+    }
+}
+
+extension LibraryTranscriptEntry {
+    init(
+        fingerprint: String,
+        size: UInt64,
+        mtimeMs: Int64,
+        status: TranscriptStatus,
+        text: String,
+        segments: [TranscriptSegment],
+        language: String,
+        updatedAtMs: Int64
+    ) {
+        self.fingerprint = fingerprint
+        self.size = size
+        self.mtimeMs = mtimeMs
+        self.status = status
+        self.text = text
+        self.segments = segments
+        self.language = language
+        self.updatedAtMs = updatedAtMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        fingerprint = try c.decode(String.self, forKey: .fingerprint)
+        size = try c.decodeIfPresent(UInt64.self, forKey: .size) ?? 0
+        mtimeMs = try c.decodeIfPresent(Int64.self, forKey: .mtimeMs) ?? 0
+        status = try c.decode(TranscriptStatus.self, forKey: .status)
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        segments = try c.decodeIfPresent([TranscriptSegment].self, forKey: .segments) ?? []
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? ""
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs) ?? 0
     }
 }
 
@@ -286,6 +369,67 @@ enum VideoTranscriptStore {
         #endif
     }
 
+    /// One segment covering the whole text from the start, for a ready
+    /// transcript that stored plain text without segment times.
+    static func filledSegments(
+        status: TranscriptStatus,
+        text: String,
+        segments: [TranscriptSegment]
+    ) -> [TranscriptSegment] {
+        guard status == .ready, segments.isEmpty else { return segments }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return segments }
+        return [TranscriptSegment(start: 0, end: 0, text: trimmed)]
+    }
+
+    /// Adds segment times to stored transcripts that have none, in the
+    /// sidecars and the library index under the data folder. Idempotent: a
+    /// second run rewrites nothing. Returns how many records changed.
+    @discardableResult
+    static func migrateSegments(dataRoot: URL, libraryRoot: URL) throws -> Int {
+        let root = try transcriptsRoot(dataRoot: dataRoot, libraryRoot: libraryRoot)
+        var changed = 0
+        let bySha = root.appendingPathComponent("by-sha", isDirectory: true)
+        let fm = FileManager.default
+        if let shards = try? fm.contentsOfDirectory(at: bySha, includingPropertiesForKeys: nil) {
+            for shard in shards {
+                guard let files = try? fm.contentsOfDirectory(at: shard, includingPropertiesForKeys: nil) else {
+                    continue
+                }
+                for file in files where file.pathExtension == "json" {
+                    let fingerprint = file.deletingPathExtension().lastPathComponent
+                    guard isValidFingerprint(fingerprint),
+                          let data = try? Data(contentsOf: file),
+                          var record = try? JSONDecoder().decode(VideoTranscriptRecord.self, from: data),
+                          record.isValid(expectedFingerprint: fingerprint)
+                    else { continue }
+                    let filled = filledSegments(status: record.status, text: record.text, segments: record.segments)
+                    if filled != record.segments {
+                        record.segments = filled
+                        try saveSidecar(record, dataRoot: dataRoot, libraryRoot: libraryRoot)
+                        changed += 1
+                    }
+                }
+            }
+        }
+        var index = try loadLibraryIndex(dataRoot: dataRoot, libraryRoot: libraryRoot)
+        var indexChanged = false
+        for (path, entry) in index.items {
+            let filled = filledSegments(status: entry.status, text: entry.text, segments: entry.segments)
+            if filled != entry.segments {
+                var updated = entry
+                updated.segments = filled
+                index.items[path] = updated
+                indexChanged = true
+                changed += 1
+            }
+        }
+        if indexChanged {
+            try saveLibraryIndex(index, dataRoot: dataRoot, libraryRoot: libraryRoot)
+        }
+        return changed
+    }
+
     /// Parses the JSON returned by `GET /v1/transcripts`.
     static func parseRemoteResponse(_ data: Data) -> [String: VideoTranscriptSummary] {
         guard !data.isEmpty,
@@ -314,11 +458,22 @@ enum VideoTranscriptStore {
             out[path] = VideoTranscriptSummary(
                 fingerprint: fingerprint,
                 text: text,
-                segments: segments,
+                segments: filledSegments(status: .ready, text: text, segments: segments),
                 language: language
             )
         }
         return out
+    }
+
+    /// The transcription status line the library computer reports in
+    /// `GET /v1/transcripts`, for example "Transcription: needs a speech engine".
+    static func parseRemoteStatus(_ data: Data) -> String {
+        guard !data.isEmpty,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let status = root["transcription"] as? [String: Any],
+              let label = status["label"] as? String
+        else { return "" }
+        return label
     }
 
     static func summaries(from index: LibraryTranscriptIndex) -> [String: VideoTranscriptSummary] {
@@ -330,7 +485,7 @@ enum VideoTranscriptStore {
             out[path] = VideoTranscriptSummary(
                 fingerprint: entry.fingerprint,
                 text: entry.text,
-                segments: entry.segments,
+                segments: filledSegments(status: entry.status, text: entry.text, segments: entry.segments),
                 language: entry.language
             )
         }

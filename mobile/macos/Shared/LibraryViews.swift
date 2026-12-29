@@ -1327,6 +1327,17 @@ struct LibraryScreen: View {
                     #if os(iOS)
                     if SpeedProbe.enabled { SpeedProbe.shared.openStarted(photo.id) }
                     #endif
+                    if filterQuery.isActive, let snippet = transcriptSnippets[photo.id],
+                       MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name)
+                    {
+                        model.transcriptJump = TranscriptJump(
+                            photoID: photo.id,
+                            segmentStart: snippet.startSeconds,
+                            phrase: snippet.text
+                        )
+                    } else {
+                        model.transcriptJump = nil
+                    }
                     model.viewer = photo
                 }
             }
@@ -2716,7 +2727,8 @@ struct PhotoViewer: View {
                 onToggleChrome: { chrome.toggle() },
                 onSwipe: { delta in
                     step(delta)
-                }
+                },
+                jump: model.transcriptJump?.photoID == current.id ? model.transcriptJump : nil
             ) {
                 immersiveCaption
             }
@@ -2770,6 +2782,7 @@ struct PhotoViewer: View {
     private func step(_ delta: Int) {
         guard !list.isEmpty else { return }
         let next = (index + delta + list.count) % list.count
+        model.transcriptJump = nil
         model.viewer = list[next]
         full = nil
         report = nil
@@ -4077,6 +4090,7 @@ struct ConnectionDetailSheet: View {
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
                 PreviewSettingsSection(sync: model.previewSync)
+                TranscriptionStatusLine(model: model)
                 if let connectMac {
                     Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
                         .buttonStyle(.borderedProminent)
@@ -4118,6 +4132,24 @@ struct AppVersionLabel: View {
             .frame(maxWidth: .infinity, alignment: .center)
             .accessibilityLabel(AppVersionText.accessibilityLabel(info: info))
             .accessibilityIdentifier("app-version")
+    }
+}
+
+/// One quiet line in Settings saying whether videos can be transcribed on the
+/// library computer, for example "Transcription: needs a speech engine".
+struct TranscriptionStatusLine: View {
+    @ObservedObject var model: LibraryModel
+
+    var body: some View {
+        Group {
+            if !model.transcriptionStatusLabel.isEmpty {
+                Text(model.transcriptionStatusLabel)
+                    .font(.callout)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .accessibilityIdentifier("transcription-status")
+            }
+        }
+        .task { await model.reloadTranscripts() }
     }
 }
 
@@ -4431,6 +4463,7 @@ struct LibrarySettingsSheet: View {
                         .foregroundStyle(AlbumenTheme.ink)
                     Text("Albumen keeps its own files in its data folder.")
                         .foregroundStyle(AlbumenTheme.mute)
+                    TranscriptionStatusLine(model: model)
                     LanStayAvailableToggle()
                     HStack {
                         Button("Choose folder…", action: chooseFolder)
@@ -5577,6 +5610,34 @@ final class VideoController: ObservableObject {
         }
     }
 
+    /// Starts playback at `seconds`, used when a transcript search hit opens
+    /// the video at the moment the words were spoken.
+    func play(from seconds: Double) {
+        guard let player else { return }
+        let target = max(0, seconds)
+        position = target
+        Self.activateSound()
+        player.seek(
+            to: CMTime(seconds: target, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let player = self.player else { return }
+                player.play()
+                let now = player.currentTime().seconds
+                if now.isFinite { self.position = now }
+            }
+        }
+    }
+
+    /// The player's current time in seconds, read directly from the player.
+    var currentSeconds: Double {
+        guard let player else { return position }
+        let now = player.currentTime().seconds
+        return now.isFinite ? now : position
+    }
+
     func togglePlay() {
         guard let player else { return }
         if player.timeControlStatus == .paused {
@@ -5653,7 +5714,11 @@ struct PhoneVideoView<BottomAccessory: View>: View {
     /// stack as the play bar or the failure message, directly above it, so the
     /// two never overlap however tall either one is.
     let bottomAccessory: BottomAccessory
+    /// When set, playback starts just before this matched segment.
+    var jump: TranscriptJump? = nil
     @StateObject private var controller = VideoController()
+    @State private var jumpApplied = false
+    @State private var shownPhrase: String? = nil
 
     init(
         source: MediaSource,
@@ -5661,6 +5726,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         chromeVisible: Bool = true,
         onToggleChrome: @escaping () -> Void = {},
         onSwipe: @escaping (Int) -> Void,
+        jump: TranscriptJump? = nil,
         @ViewBuilder bottomAccessory: () -> BottomAccessory
     ) {
         self.source = source
@@ -5668,7 +5734,19 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         self.chromeVisible = chromeVisible
         self.onToggleChrome = onToggleChrome
         self.onSwipe = onSwipe
+        self.jump = jump
         self.bottomAccessory = bottomAccessory()
+    }
+
+    private func applyJumpIfReady() {
+        guard let jump, !jumpApplied, controller.ready, controller.failure == nil else { return }
+        jumpApplied = true
+        controller.play(from: jump.playbackStart)
+        withAnimation(.easeInOut(duration: 0.2)) { shownPhrase = jump.phrase }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            withAnimation(.easeInOut(duration: 0.4)) { shownPhrase = nil }
+        }
     }
 
     var body: some View {
@@ -5754,7 +5832,28 @@ struct PhoneVideoView<BottomAccessory: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .animation(.easeInOut(duration: 0.2), value: chromeVisible)
-        .task(id: source) { await controller.load(source) }
+        .overlay(alignment: .top) {
+            if let phrase = shownPhrase {
+                Text("\u{201C}\(phrase)\u{201D}")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(Color.black.opacity(0.62), in: Capsule())
+                    .padding(.horizontal, 24)
+                    .padding(.top, 72)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("transcript-match-phrase")
+            }
+        }
+        .task(id: source) {
+            await controller.load(source)
+            applyJumpIfReady()
+        }
+        .onChange(of: controller.ready) { _, _ in applyJumpIfReady() }
         .onDisappear { controller.stop() }
     }
 
@@ -5774,6 +5873,8 @@ struct PhoneVideoView<BottomAccessory: View>: View {
             Text(MediaPlayback.clock(controller.position))
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityIdentifier("video-position")
+                .accessibilityValue(String(format: "%.2f", controller.currentSeconds))
             Slider(
                 value: Binding(
                     get: { MediaPlayback.fraction(position: controller.position, duration: controller.duration) },

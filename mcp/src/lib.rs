@@ -44,6 +44,7 @@ mod smart;
 pub mod thumbnail;
 pub mod tools;
 pub mod transcripts;
+pub mod transcription_engine;
 mod vision_album;
 
 pub use tools::Library;

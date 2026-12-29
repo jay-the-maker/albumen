@@ -10,6 +10,20 @@ struct TranscriptMatchSnippet: Equatable, Sendable {
     let startSeconds: Double
 }
 
+/// A pending jump to the moment a transcript search hit matched.
+struct TranscriptJump: Equatable, Sendable {
+    let photoID: String
+    /// Start of the matched segment, in seconds.
+    let segmentStart: Double
+    /// The matched phrase, shown briefly in the viewer.
+    let phrase: String
+
+    /// Where playback begins: about a second before the matched words.
+    var playbackStart: Double {
+        LibrarySearch.transcriptPlaybackStart(segmentStart: segmentStart)
+    }
+}
+
 enum LibrarySearch {
     struct Query: Equatable, Sendable {
         var text: String
@@ -61,10 +75,7 @@ enum LibrarySearch {
         else { return nil }
         let fullLower = summary.text.lowercased()
         guard parsed.terms.allSatisfy({ fullLower.contains($0) }) else { return nil }
-        if let segment = summary.segments.first(where: { seg in
-            let lower = seg.text.lowercased()
-            return parsed.terms.contains(where: { lower.contains($0) })
-        }) {
+        if let segment = matchedSegment(terms: parsed.terms, segments: summary.segments) {
             return TranscriptMatchSnippet(
                 text: trimSnippet(segment.text, around: parsed.terms.first),
                 startSeconds: max(0, segment.start)
@@ -74,6 +85,40 @@ enum LibrarySearch {
             text: trimSnippet(summary.text, around: parsed.terms.first),
             startSeconds: max(0, summary.segments.first?.start ?? 0)
         )
+    }
+
+    /// Seconds of lead-in before the matched words, so playback starts just
+    /// before the phrase instead of on its first syllable.
+    static let transcriptLeadInSeconds: Double = 1.0
+
+    /// Where playback starts when a transcript search hit is opened: the
+    /// matched segment's start, moved `leadIn` seconds earlier, never below 0.
+    static func transcriptPlaybackStart(
+        segmentStart: Double,
+        leadIn: Double = transcriptLeadInSeconds
+    ) -> Double {
+        guard segmentStart.isFinite else { return 0 }
+        return max(0, segmentStart - max(0, leadIn))
+    }
+
+    /// The segment a query matches: the first segment that contains every
+    /// term, else the first segment that contains any term, else nil.
+    static func matchedSegment(
+        terms: [String],
+        segments: [TranscriptSegment]
+    ) -> TranscriptSegment? {
+        let terms = terms.map { $0.lowercased() }.filter { !$0.isEmpty }
+        guard !terms.isEmpty else { return nil }
+        if let all = segments.first(where: { seg in
+            let lower = seg.text.lowercased()
+            return terms.allSatisfy { lower.contains($0) }
+        }) {
+            return all
+        }
+        return segments.first(where: { seg in
+            let lower = seg.text.lowercased()
+            return terms.contains(where: { lower.contains($0) })
+        })
     }
 
     private static func trimSnippet(_ text: String, around term: String?, maxChars: Int = 56) -> String {
