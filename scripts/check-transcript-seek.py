@@ -95,7 +95,7 @@ def make_fixtures(lib: Path) -> None:
         "-f", "lavfi", "-i", "testsrc=size=640x480:rate=30:duration=16",
         "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1,apad[a]",
         "-map", "2:v", "-map", "[a]", "-t", "16",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
         lib / "garden-talk.mp4",
     ])
     if r.returncode != 0:

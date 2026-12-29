@@ -52,8 +52,20 @@ final class AlbumenTranscriptSeekUITests: XCTestCase {
         sleep(3)
         snap("01-search-hit")
 
-        let snippet = app.staticTexts["transcript-snippet"].firstMatch
-        XCTAssertTrue(snippet.waitForExistence(timeout: 10), "no transcript snippet on the search hit")
+        // The snippet sits inside the tile button, which merges its children
+        // into one accessibility element, so look for the identifier on any
+        // element and fall back to the tile's combined label.
+        let snippet = app.descendants(matching: .any).matching(identifier: "transcript-snippet").firstMatch
+        var snippetShown = snippet.waitForExistence(timeout: 10)
+        if !snippetShown {
+            let tile = app.buttons.matching(identifier: "tile").firstMatch
+            snippetShown = tile.exists && tile.label.localizedCaseInsensitiveContains(query)
+            print("SEEK snippet element missing; tile label=\(tile.exists ? tile.label : "<none>")")
+        }
+        if !snippetShown {
+            print("SEEK hierarchy:\n\(app.debugDescription)")
+        }
+        XCTAssertTrue(snippetShown, "no transcript snippet on the search hit")
         let tiles = app.buttons.matching(identifier: "tile")
         XCTAssertEqual(tiles.count, 1, "the spoken phrase should match exactly the spoken video")
         tiles.firstMatch.tap()
@@ -77,7 +89,10 @@ final class AlbumenTranscriptSeekUITests: XCTestCase {
         XCTAssertLessThanOrEqual(current, segmentStart + 6.0, "player is past the matched segment: \(current)")
         XCTAssertTrue(app.buttons["Pause"].exists, "video is not playing")
 
-        if app.buttons["Close"].exists { app.buttons["Close"].tap() }
+        // The search field's clear button is also labelled "Close", so close
+        // the viewer through its own button, the first match on screen.
+        let close = app.buttons.matching(identifier: "Close").firstMatch
+        if close.exists && close.isHittable { close.tap() }
         app.terminate()
     }
 }
