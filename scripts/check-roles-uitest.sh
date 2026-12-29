@@ -5,7 +5,7 @@
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 RUNS="${ALBUMEN_RUNS:-$HOME/albumen/runs}"
-SIM=9EDE168C-3383-43AE-B015-0E1FD350F30E
+SIM="${ALBUMEN_GATE_SIM:-9EDE168C-3383-43AE-B015-0E1FD350F30E}"
 MACOS="$ROOT/mobile/macos"
 LOG="$RUNS/roles-gate-uitest.log"
 xcrun simctl boot "$SIM" >/dev/null 2>&1 || true
