@@ -732,9 +732,8 @@ impl LocalEngine {
             return Ok(output_from_segments(parsed, String::new()));
         }
         if let Some((segments, lang)) = parse_engine_output(&stdout) {
-            if !stdout.trim().is_empty() || first_ok {
-                return Ok(output_from_segments(segments, lang));
-            }
+            // A successful fallback with no output means the audio had no speech.
+            return Ok(output_from_segments(segments, lang));
         }
         let detail = if stderr.trim().is_empty() {
             &first_stderr
@@ -1348,9 +1347,9 @@ mod tests {
     }
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod pass_tests {
-    #![cfg(unix)]
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;

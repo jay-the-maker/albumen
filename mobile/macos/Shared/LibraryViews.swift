@@ -5801,6 +5801,9 @@ final class VideoController: ObservableObject {
     }
 
     private func attach(_ item: AVPlayerItem) {
+        // A new player replaces any transcript seek still pending on the old one.
+        jumpGeneration += 1
+        jumpAutoplay = nil
         let player = AVPlayer(playerItem: item)
         player.automaticallyWaitsToMinimizeStalling = true
         self.player = player
@@ -5984,6 +5987,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
     var jump: TranscriptJump? = nil
     @StateObject private var controller = VideoController()
     @State private var jumpApplied = false
+    @State private var jumpSource: MediaSource? = nil
     @State private var shownPhrase: String? = nil
 
     init(
@@ -6116,6 +6120,10 @@ struct PhoneVideoView<BottomAccessory: View>: View {
             }
         }
         .task(id: source) {
+            if let previous = jumpSource, previous != source {
+                jumpApplied = false
+            }
+            jumpSource = source
             await controller.load(source)
             applyJumpIfReady()
         }
