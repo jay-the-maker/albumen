@@ -4148,8 +4148,9 @@ struct PreviewSettingsSection: View {
                     get: { PreviewCap.sliderPosition(shown, maximum: sliderMaximum) },
                     set: { position in
                         let upper = sliderMaximum
-                        var value = PreviewCap.sliderValue(position, maximum: upper)
-                        value = PreviewCap.clamp(value, maximum: maximum)
+                        // The slider ends at the device maximum or at a preserved saved limit.
+                        // Moving within that range never raises the limit above either.
+                        let value = PreviewCap.sliderValue(position, maximum: upper)
                         sliderDraft = value
                         text = PreviewCap.inputText(value)
                         if !dragging {
@@ -4173,7 +4174,7 @@ struct PreviewSettingsSection: View {
                 }
             )
             .tint(AlbumenTheme.select)
-            .disabled(!loaded || maximum <= PreviewCap.minimum)
+            .disabled(!loaded || sliderMaximum <= PreviewCap.minimum)
             .accessibilityLabel("Size limit")
             .accessibilityValue(PreviewCap.label(shown))
             .accessibilityIdentifier("preview-cap-slider")
@@ -4214,11 +4215,8 @@ struct PreviewSettingsSection: View {
             if !editing && sliderDraft == nil { text = PreviewCap.inputText(value) }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                refreshStorage()
-            } else {
-                finishEditing()
-            }
+            // Brief interruptions keep an unfinished entry as it is.
+            if phase == .active { refreshStorage() }
         }
         .onDisappear { finishEditing() }
     }

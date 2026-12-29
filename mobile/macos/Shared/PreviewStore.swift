@@ -87,12 +87,36 @@ enum PreviewCap {
             cleaned = String(cleaned.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let separator = locale.decimalSeparator ?? "."
+        let grouping = locale.groupingSeparator ?? ","
+        // Accept grouped numbers such as 1,000 in English and 1.000 in German.
+        if !grouping.isEmpty && grouping != separator && cleaned.contains(grouping) {
+            let g = NSRegularExpression.escapedPattern(for: grouping)
+            let d = NSRegularExpression.escapedPattern(for: separator)
+            let pattern = "^([+-]?)([1-9][0-9]{0,2}(?:" + g + "[0-9]{3})+)(" + d + "[0-9]*)?$"
+            if cleaned.range(of: pattern, options: .regularExpression) != nil {
+                let parts = cleaned.components(separatedBy: separator)
+                cleaned = parts[0].replacingOccurrences(of: grouping, with: "")
+                if parts.count > 1 { cleaned += separator + parts.dropFirst().joined(separator: separator) }
+            } else if grouping == "," && cleaned.filter({ $0 == "," }).count == 1
+                        && !cleaned.contains(separator) {
+                // A single comma that is not a thousands separator can still mark a decimal.
+                let parts = cleaned.components(separatedBy: ",")
+                if parts[1].count != 3 {
+                    cleaned = parts[0] + separator + parts[1]
+                } else {
+                    return current
+                }
+            } else if grouping == "." && cleaned.filter({ $0 == "." }).count == 1
+                        && !cleaned.contains(separator)
+                        && cleaned.components(separatedBy: ".").last?.count != 3 {
+                // A dot that is not a thousands separator marks a decimal here as well.
+                cleaned = cleaned.replacingOccurrences(of: ".", with: separator)
+            } else {
+                return current
+            }
+        }
         if separator != "." {
             cleaned = cleaned.replacingOccurrences(of: separator, with: ".")
-        }
-        // Decimal keyboards in some regions produce a comma.
-        if cleaned.contains(",") && !cleaned.contains(".") && cleaned.filter({ $0 == "," }).count == 1 {
-            cleaned = cleaned.replacingOccurrences(of: ",", with: ".")
         }
         var normalized = ""
         var dots = 0

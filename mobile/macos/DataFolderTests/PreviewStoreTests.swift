@@ -417,6 +417,15 @@ final class PreviewCapTests: XCTestCase {
         for invalid in ["", "  ", "abc", "nan", "inf", ".", "-", "1.2.3", "12abc", "0x10", "1e3", "--4"] {
             XCTAssertEqual(value(invalid), 4 * gb, invalid)
         }
+        XCTAssertEqual(value("1,000"), maximum)
+        XCTAssertEqual(PreviewCap.resolve("150,000", current: 4 * gb, maximum: 200_000 * gb, locale: english), 150_000 * gb)
+        XCTAssertEqual(value("100,5"), 100 * gb + 500_000_000)
+        XCTAssertEqual(value("12,34,5"), 4 * gb)
+        let de = Locale(identifier: "de_DE")
+        XCTAssertEqual(PreviewCap.resolve("1.000", current: 4 * gb, maximum: maximum, locale: de), maximum)
+        XCTAssertEqual(PreviewCap.resolve("120.5", current: 4 * gb, maximum: maximum, locale: de), 120 * gb + 500_000_000)
+        XCTAssertEqual(PreviewCap.resolve("1.000,5", current: 4 * gb, maximum: 2_000 * gb, locale: de), 1_000 * gb + 500_000_000)
+
         let german = Locale(identifier: "de_DE")
         XCTAssertEqual(PreviewCap.resolve("37,25", current: 4 * gb, maximum: maximum, locale: german),
                        37 * gb + 250_000_000)
