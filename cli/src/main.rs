@@ -185,6 +185,29 @@ enum Command {
         #[arg(long)]
         against: String,
     },
+    /// Check archive copies against their recorded fingerprints and heal
+    /// thumbnails and transcript sidecars in the data folder.
+    ///
+    /// Photo folders and archive folders are only read. Each run examines at
+    /// most `--limit` items and continues from the cursor in the data folder
+    /// on the next run. Nothing is printed unless `--verbose` is given or an
+    /// archive copy is damaged. The report is written to `scrub/report.txt`
+    /// in the data folder. Exit status 2 means an archive copy is damaged or
+    /// missing.
+    Scrub {
+        /// Library folder. Default: ALBUMEN_LIBRARY, then the remembered library.
+        #[arg(long)]
+        library: Option<PathBuf>,
+        /// Albumen data folder. Default: ALBUMEN_HOME, then the platform data folder.
+        #[arg(long)]
+        data: Option<PathBuf>,
+        /// Most items to examine in this run.
+        #[arg(long, default_value_t = albumen_mcp::scrub::DEFAULT_LIMIT)]
+        limit: u64,
+        /// Print the report.
+        #[arg(long)]
+        verbose: bool,
+    },
     /// Print a shell completion script to stdout.
     ///
     /// Writes nothing except the script. Redirect it into your shell's
@@ -508,6 +531,51 @@ fn run() -> Result<(), IngestError> {
                 print!("{}", ledger.to_text());
             }
             Ok(())
+        }
+        Command::Scrub {
+            library,
+            data,
+            limit,
+            verbose,
+        } => {
+            let home = match data {
+                Some(dir) => dir,
+                None => albumen_mcp::paths::default_data_dir().0,
+            };
+            let library = library
+                .or_else(|| {
+                    std::env::var_os("ALBUMEN_LIBRARY")
+                        .filter(|value| !value.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| {
+                    std::fs::read_to_string(home.join("library-path.txt"))
+                        .ok()
+                        .map(|text| text.trim().to_string())
+                        .filter(|text| !text.is_empty())
+                        .map(PathBuf::from)
+                });
+            match albumen_mcp::scrub::run(&albumen_mcp::scrub::ScrubOptions {
+                home,
+                library,
+                limit,
+            }) {
+                Ok(outcome) => {
+                    if outcome.damaged > 0 {
+                        eprint!("{}", outcome.report);
+                        std::process::exit(2);
+                    }
+                    if verbose {
+                        print!("{}", outcome.report);
+                    }
+                    Ok(())
+                }
+                Err(message) => Err(IngestError::Store {
+                    operation: "scrub",
+                    filename: String::new(),
+                    message,
+                }),
+            }
         }
         Command::PlatformDirs => {
             let (config, data) = platform_dirs()?;

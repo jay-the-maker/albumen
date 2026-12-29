@@ -224,6 +224,24 @@ pub fn row_count(db: &Path) -> Option<u64> {
     Some(rows.max(0) as u64)
 }
 
+/// The SHA-256 recorded for `relative`, as lowercase hex, or `None` when the
+/// index has no row for that path. The index is opened read-only.
+pub fn recorded_sha(db: &Path, relative: &str) -> Option<String> {
+    let conn = open_read_only(db).ok()?;
+    let sha: Vec<u8> = conn
+        .query_row(
+            "SELECT sha FROM files WHERE k = ?1",
+            params![path_key(relative)],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()??;
+    if sha.len() != 32 {
+        return None;
+    }
+    Some(sha.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
 pub struct Index {
     conn: Connection,
     rows: u64,

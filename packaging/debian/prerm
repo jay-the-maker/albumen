@@ -13,6 +13,8 @@ if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
   if [ -d /run/systemd/system ]; then
     systemctl stop albumen.service >/dev/null 2>&1 || true
     systemctl disable albumen.service >/dev/null 2>&1 || true
+    systemctl stop albumen-scrub.timer >/dev/null 2>&1 || true
+    systemctl disable albumen-scrub.timer >/dev/null 2>&1 || true
   fi
 fi
 

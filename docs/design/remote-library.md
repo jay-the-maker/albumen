@@ -44,7 +44,7 @@ systemd does not expand variables in `ExecStart`, so the unit starts `/usr/lib/a
 - **Data folder (R2):** `ALBUMEN_HOME=/var/lib/albumen`, the service's own state directory (`StateDirectory=albumen`, mode 0750, owned by `albumen`). Catalogs, thumbnails, screen previews, and pairing records stay there. The server refuses to start if the data folder is inside the library. The photo folder is only read.
 - **Library path (R9):** one config file, `/etc/albumen/albumen.env`, sets `ALBUMEN_LIBRARY`. The default is `/srv/albumen/library`, which the install creates empty when the default is configured. Nothing names a particular machine, host, or disk.
 - **No accounts and no nags (R7):** install, start, and pairing need no account and show no prompts. Pairing uses a one-time link.
-- **Scheduled scrub (R8):** main has no scrub command, so the package ships no scrub timer or scrub helper. A timer will be added once a scrub command exists on main.
+- **Scheduled scrub (R8):** the package installs `albumen-scrub.timer`, which runs `albumen scrub` weekly at idle IO priority as the `albumen` user. See [scrub.md](scrub.md).
 - **Optional tools:** `ffmpeg` (previews of non-JPEG photos), `avahi-daemon`, and `avahi-utils` (local discovery) are Recommends, not Depends. `Depends` is `libc6, adduser`.
 
 ### Install and configure
