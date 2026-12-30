@@ -68,6 +68,11 @@ enum PlatformImage {
 
 struct LibraryScreen: View {
     @ObservedObject var model: LibraryModel
+    #if os(macOS)
+    private func noteOpenLibrary() {
+        MacThumbnailSize.shared.noteLibrary(model.sourceLabel)
+    }
+    #endif
     @Environment(\.horizontalSizeClass) private var sizeClass
     let chooseFolder: () -> Void
     var chooseLibrary: (() -> Void)?
@@ -155,6 +160,8 @@ struct LibraryScreen: View {
         backupNoticeHostContent.backupQueueHost(model: model)
         #else
         backupNoticeHostContent
+        .onAppear { noteOpenLibrary() }
+        .onChange(of: model.sourceLabel) { _, _ in noteOpenLibrary() }
         #endif
     }
 
@@ -6483,6 +6490,12 @@ final class MacThumbnailSize: ObservableObject {
     static let shared = MacThumbnailSize()
     @Published private(set) var size: Double = ThumbnailSize.standard
     private var loaded = false
+    /// The library folder on screen, so the size is never written inside it.
+    private var libraryPath: String?
+
+    func noteLibrary(_ path: String) {
+        libraryPath = path.isEmpty ? nil : path
+    }
 
     func loadIfNeeded() {
         guard !loaded else { return }
@@ -6505,7 +6518,7 @@ final class MacThumbnailSize: ObservableObject {
 
     private func persist() {
         guard let root = try? AlbumenDataFolder.root() else { return }
-        ThumbnailSize.save(size, dataRoot: root, libraryPath: LibraryBookmark.restore()?.path)
+        ThumbnailSize.save(size, dataRoot: root, libraryPath: libraryPath)
     }
 }
 
