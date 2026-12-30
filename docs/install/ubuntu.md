@@ -76,17 +76,19 @@ without it, the command uses the current user's default data folder.
 `archive set` checks the folder against `ALBUMEN_LIBRARY`, `--library`, the
 library recorded by the server, and, for the Ubuntu service, `/etc/albumen/albumen.env`.
 
-The Ubuntu service can write only to its data folder unless you allow the
-archive folder. To allow one archive folder, run `sudo systemctl edit albumen`
-and add:
+The `albumen` user needs Unix write and execute permission on the archive
+folder, and execute permission on each of its parent folders. For example, to
+create a new archive folder owned by that user, run:
 
 ```
-[Service]
-ReadWritePaths=/srv/albumen/archive
+sudo install -d -o albumen -g albumen -m 0750 /srv/albumen/archive
 ```
 
-Then run `sudo systemctl restart albumen`. The photo library itself stays
-read-only for Albumen.
+After that, the `archive set` command above is enough; the service needs no
+systemd drop-in and no restart. System directories remain read-only to the
+service, and Albumen only reads the photo library. To give
+the photo library an additional operating-system guarantee, keep its Unix
+permissions read-only for the `albumen` user, or mount it read-only.
 
 ## Updates
 
