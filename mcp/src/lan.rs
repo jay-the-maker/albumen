@@ -2954,7 +2954,15 @@ fn receive_original(
         device_supplied,
         folder_hint: None,
     };
-    match albumen_ingest::place_staged_by_capture(&staged, &archive, &filename, &hints) {
+    let check_folder =
+        |folder: &Path| crate::archive_cli::check_archive_separate(&state.library, folder);
+    match albumen_ingest::place_staged_by_capture_checked(
+        &staged,
+        &archive,
+        &filename,
+        &hints,
+        &check_folder,
+    ) {
         Ok(placed) => {
             remember_receipt(&state.home, &placed);
             let status = if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
