@@ -25,6 +25,17 @@ on:
   schedule:
     - cron: "17 8 * * *"
   pull_request:
+    paths:
+      - ".github/workflows/backup-scale-soak.yml"
+      - "scripts/backup-scale-soak-plan.sh"
+      - "scripts/backup-scale-soak-summary.py"
+      - "scripts/android-scale-soak.sh"
+      - "scripts/ios-simulator.sh"
+      - "scripts/install-android-sdk.sh"
+      - "scripts/install-gradle.sh"
+      - "mobile/android/**"
+      - "mobile/ios/**"
+      - "receive/**"
 
 permissions:
   contents: read

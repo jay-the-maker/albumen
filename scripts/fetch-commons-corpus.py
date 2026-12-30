@@ -12,12 +12,20 @@ manifest PR, not a re-run.
   fetch-commons-corpus.py [--corpus NAME] attribution --check   fail if either is stale
 
 NAME is one of: commons (default, Wikimedia Commons), media (CC0 HEIC, MOV and
-MP4 from the Internet Archive), raw (CC0 camera RAW from raw.pixls.us).
+MP4 from the Internet Archive), raw (CC0 camera RAW from raw.pixls.us), public
+(the two CC0 files in ingest/tests/public_fixtures.rs).
+
+Download order for a missing file: a file already in DIR that matches the pin,
+then the fixtures-v1 GitHub release mirror, then the upstream URL. Every
+accepted file is checked against the manifest size, SHA-1, and SHA-256.
+ALBUMEN_FIXTURE_SKIP_UPSTREAM=1 refuses the upstream URL, so a test can prove
+the mirror is enough. ALBUMEN_FIXTURE_MIRROR overrides the mirror base URL.
 
 Only the CI corpus job calls this. Default scan, index and search never touch
 the network.
 """
 import hashlib
+import http.client
 import json
 import os
 import sys
@@ -34,7 +42,13 @@ CORPORA = {
               ("https://archive.org/download/",)),
     "raw": ("raw.manifest.json", "RAW_ATTRIBUTION.md", "raw-corpus.md",
             ("https://raw.pixls.us/getfile.php/",)),
+    "public": ("public.manifest.json", None, None,
+               ("https://heic.fyi/", "https://raw.pixls.us/getfile.php/")),
 }
+MIRROR_BASE = os.environ.get(
+    "ALBUMEN_FIXTURE_MIRROR",
+    "https://github.com/jay-the-maker/albumen/releases/download/fixtures-v1",
+).rstrip("/")
 MANIFEST = ATTRIBUTION = DOC = None
 URL_PREFIXES = ()
 START = "<!-- attribution:start -->"
@@ -88,35 +102,74 @@ def check(entry, path):
     return bad
 
 
-def download(entry, dest):
-    tmp = dest.with_name(dest.name + ".part")
+def source_urls(entry):
+    urls = [f"{MIRROR_BASE}/{entry['local_name']}"]
+    if os.environ.get("ALBUMEN_FIXTURE_SKIP_UPSTREAM") != "1":
+        urls.append(entry["url"])
+    return urls
+
+
+def remove_file(path):
+    # chmod 0o444 marks the file read-only on Windows, and unlink then fails
+    # until that attribute is cleared.
+    if path.exists():
+        os.chmod(path, 0o644)
+        path.unlink()
+
+
+def download_url(entry, url, tmp):
+    last_error = None
     for attempt in range(1, HTTP_ATTEMPTS + 1):
         try:
-            req = urllib.request.Request(entry["url"], headers={"User-Agent": USER_AGENT})
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
                 while True:
                     chunk = resp.read(1 << 20)
                     if not chunk:
                         break
                     out.write(chunk)
-            break
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
-            tmp.unlink(missing_ok=True)
+            return None
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            http.client.HTTPException,
+        ) as err:
+            remove_file(tmp)
+            last_error = err
             code = getattr(err, "code", None)
             transient = code is None or code == 429 or code >= 500
             if attempt == HTTP_ATTEMPTS or not transient:
-                sys.exit(
-                    f"commons-corpus fetch-failed name={entry['local_name']} "
-                    f"url={entry['url']} error={err}"
-                )
-            print(f"commons-corpus http-retry name={entry['local_name']} attempt={attempt} error={err}")
+                return err
+            print(
+                f"commons-corpus http-retry name={entry['local_name']} "
+                f"attempt={attempt} url={url} error={err}"
+            )
             time.sleep(5 * attempt)
-    bad = check(entry, tmp)
-    if bad:
-        tmp.unlink(missing_ok=True)
-        sys.exit(f"commons-corpus mismatch name={entry['local_name']} {' '.join(bad)}")
-    os.chmod(tmp, 0o444)
-    os.replace(tmp, dest)
+    return last_error
+
+
+def download(entry, dest):
+    tmp = dest.with_name(dest.name + ".part")
+    errors = []
+    for url in source_urls(entry):
+        err = download_url(entry, url, tmp)
+        if err is not None:
+            errors.append(f"{url}: {err}")
+            continue
+        bad = check(entry, tmp)
+        if bad:
+            remove_file(tmp)
+            sys.exit(f"commons-corpus mismatch name={entry['local_name']} {' '.join(bad)}")
+        os.chmod(tmp, 0o444)
+        os.replace(tmp, dest)
+        print(f"commons-corpus fetched name={entry['local_name']} url={url}")
+        return
+    sys.exit(
+        f"commons-corpus fetch-failed name={entry['local_name']} "
+        f"url={entry['url']} error={'; '.join(errors)}"
+    )
 
 
 def verify_all(data, root):
@@ -190,9 +243,11 @@ def main(argv):
         sys.exit(f"unknown corpus {name!r}; expected one of {sorted(CORPORA)}")
     manifest, attribution, doc, URL_PREFIXES = CORPORA[name]
     MANIFEST = ROOT / "corpus" / manifest
-    ATTRIBUTION = ROOT / "corpus" / attribution
-    DOC = ROOT / "docs" / doc
+    ATTRIBUTION = None if attribution is None else ROOT / "corpus" / attribution
+    DOC = None if doc is None else ROOT / "docs" / doc
     if len(argv) >= 2 and argv[1] == "attribution":
+        if ATTRIBUTION is None:
+            sys.exit(f"corpus {name!r} has no attribution file")
         text = attribution_text(load())
         doc = DOC.read_text(encoding="utf-8")
         head, rest = doc.split(START, 1)
@@ -216,8 +271,10 @@ def main(argv):
     if argv[1] == "fetch":
         for entry in data["files"]:
             dest = root / entry["local_name"]
-            if dest.is_file():
+            if dest.is_file() and not check(entry, dest):
                 continue
+            if dest.exists():
+                remove_file(dest)
             print(f"commons-corpus fetch name={entry['local_name']} bytes={entry['size']}")
             download(entry, dest)
             time.sleep(1)

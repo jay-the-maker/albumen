@@ -28,7 +28,7 @@ jobs:
   agent-gates:
     name: agent gates
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
 
@@ -36,6 +36,8 @@ jobs:
         run: |
           python3 scripts/check-agent-gates.py --self-test
           python3 scripts/check-agent-gates.py
+          bash scripts/test-install-exiftool.sh
+          python3 scripts/test-fetch-fixtures.py
 
   ingest:
     name: ingest round-trip (${{ matrix.label }})
@@ -46,7 +48,7 @@ jobs:
       matrix:
         # ubuntu-latest moves to Ubuntu 26.04 starting 2026-10-19.
         # 24.04 is the pinned image. 26.04 stays in the matrix only while
-        # that leg is green. macos-15 is the arm64 leg. windows-2025 is the
+        # that leg is green. windows-2025 is the
         # pinned Windows image. windows-latest stays beside it. Each runs the
         # same suite, including MinIO and rclone round-trips, from pinned
         # binaries.
@@ -57,9 +59,6 @@ jobs:
           - os: ubuntu-26.04
             label: ubuntu-26.04
             timeout: 45
-          - os: macos-15
-            label: macos-15 (arm64)
-            timeout: 60
           - os: windows-2025
             label: windows-2025
             timeout: 90
@@ -123,8 +122,96 @@ jobs:
         shell: bash
         run: bash scripts/ensure-ffmpeg.sh
 
+      - name: Public fixture directory
+        shell: bash
+        run: echo "ALBUMEN_PUBLIC_FIXTURES=$RUNNER_TEMP/public-fixtures" >> "$GITHUB_ENV"
+
+      - name: Restore the public fixtures
+        id: public-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/public-fixtures
+          key: public-fixtures-v1-${{ hashFiles('corpus/public.manifest.json') }}
+
+      - name: Download the public fixtures (cache miss)
+        if: steps.public-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public fetch "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Verify the public fixtures
+        shell: bash
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public verify "$ALBUMEN_PUBLIC_FIXTURES"
+
       - name: Round-trip originals through the local filesystem and MinIO
         shell: bash
+        env:
+          ALBUMEN_REQUIRE_EXIFTOOL: "1"
+        run: bash scripts/with-minio.sh cargo test --locked --all-targets
+
+  ingest-macos:
+    name: ingest round-trip (macos-15 (arm64))
+    # Hosted macOS arm64 capacity is scarce. This leg runs on push to main.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install pinned ExifTool
+        run: bash scripts/install-exiftool.sh
+
+      - name: Install pinned rclone
+        run: bash scripts/install-rclone.sh
+
+      - name: Ban writes outside the destination module
+        run: |
+          python3 scripts/check-dest-writes.py --self-test
+          python3 scripts/check-dest-writes.py
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: ffmpeg for the synthetic Live Photo
+        run: bash scripts/ensure-ffmpeg.sh
+
+      - name: Public fixture directory
+        run: echo "ALBUMEN_PUBLIC_FIXTURES=$RUNNER_TEMP/public-fixtures" >> "$GITHUB_ENV"
+
+      - name: Restore the public fixtures
+        id: public-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/public-fixtures
+          key: public-fixtures-v1-${{ hashFiles('corpus/public.manifest.json') }}
+
+      - name: Download the public fixtures (cache miss)
+        if: steps.public-cache.outputs.cache-hit != 'true'
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public fetch "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Verify the public fixtures
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public verify "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Round-trip originals through the local filesystem and MinIO
         env:
           ALBUMEN_REQUIRE_EXIFTOOL: "1"
         run: bash scripts/with-minio.sh cargo test --locked --all-targets
@@ -166,6 +253,27 @@ jobs:
 
       - name: ffmpeg for the synthetic Live Photo
         run: bash scripts/ensure-ffmpeg.sh
+
+      - name: Public fixture directory
+        run: echo "ALBUMEN_PUBLIC_FIXTURES=$RUNNER_TEMP/public-fixtures" >> "$GITHUB_ENV"
+
+      - name: Restore the public fixtures
+        id: public-cache-windows
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/public-fixtures
+          key: public-fixtures-v1-${{ hashFiles('corpus/public.manifest.json') }}
+
+      - name: Download the public fixtures (cache miss)
+        if: steps.public-cache-windows.outputs.cache-hit != 'true'
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public fetch "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Verify the public fixtures
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public verify "$ALBUMEN_PUBLIC_FIXTURES"
 
       - name: Test the workspace
         env:
@@ -284,31 +392,17 @@ jobs:
             scripts/android-emulator-connected.sh
 
   ios:
-    name: ios camera-roll skeleton
+    name: ios camera-roll
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@v5
 
       - name: Build and test the PhotoKit package
         run: swift test --package-path mobile/ios
 
-  ios-xcode:
-    name: ios background upload
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-
       - name: Build the host and the background upload extension
         run: scripts/ios-xcode.sh
-
-  ios-simulator:
-    name: ios simulator backup
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@1.99.1
 
@@ -425,8 +519,6 @@ jobs:
             label: ubuntu-24.04
           - os: ubuntu-26.04
             label: ubuntu-26.04
-          - os: macos-15
-            label: macos-15
           - os: windows-2025
             label: windows-2025
     defaults:
@@ -572,6 +664,96 @@ jobs:
           df -h "$src" "${GITHUB_WORKSPACE}" || true
           mkdir -p "${ALBUMEN_THROUGHPUT_DIR}"
           # The baseline is a same-volume run; do not compare this mode with it.
+          unset ALBUMEN_THROUGHPUT_COMPARE_JSON
+          ALBUMEN_THROUGHPUT_SOURCE_DIR="$src" cargo run --release --locked -p albumen-bench -- --throughput > "${RUNNER_TEMP}/throughput-separate.json"
+          echo "---- same-volume run for comparison: import-source-volume mode=same is in the step above"
+
+  throughput-macos:
+    name: import throughput (macos-15)
+    # Hosted macOS arm64 capacity is scarce. This leg runs on push to main.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install vmtouch for page-cache residency
+        run: |
+          brew install vmtouch || true
+          command -v vmtouch || echo "vmtouch unavailable; residency will be none"
+
+      - name: Fetch the main baseline for the disk-class compare (report only)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh run list -R "${GITHUB_REPOSITORY}" --workflow ci.yml --branch main --status success --event push --limit 1 --json databaseId --jq '.[0].databaseId' || true)"
+          if [ -z "${run_id}" ] || [ "${run_id}" = "null" ]; then
+            echo "no main baseline run; import-cpu-compare will not print"
+            exit 0
+          fi
+          dir="${RUNNER_TEMP}/throughput-baseline"
+          if gh run download "${run_id}" -R "${GITHUB_REPOSITORY}" -n "throughput-json-macos-15" -D "${dir}" && [ -s "${dir}/throughput.json" ]; then
+            echo "baseline: main run ${run_id}"
+            echo "ALBUMEN_THROUGHPUT_COMPARE_JSON=${dir}/throughput.json" >> "$GITHUB_ENV"
+          else
+            echo "main run ${run_id} has no throughput-json-macos-15 artifact yet"
+          fi
+
+      - name: Import 1000 synthetic files and compare with a raw write
+        env:
+          ALBUMEN_THROUGHPUT_LEG: macos-15
+          ALBUMEN_THROUGHPUT_DIR: ${{ github.workspace }}/throughput-data
+        run: |
+          df -h "${GITHUB_WORKSPACE}" /tmp || true
+          mkdir -p "${ALBUMEN_THROUGHPUT_DIR}"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            export ALBUMEN_THROUGHPUT_SCORECARD="${GITHUB_STEP_SUMMARY}"
+          fi
+          cargo run --release --locked -p albumen-bench -- --throughput | tee "${RUNNER_TEMP}/throughput.json"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### import throughput (macos-15)"
+              echo
+              echo '```json'
+              cat "${RUNNER_TEMP}/throughput.json"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Keep this run's throughput JSON for the next compare
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: throughput-json-macos-15
+          path: ${{ runner.temp }}/throughput.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Import with the sources on a separate volume (report only)
+        continue-on-error: true
+        env:
+          ALBUMEN_THROUGHPUT_LEG: macos-15
+          ALBUMEN_THROUGHPUT_DIR: ${{ github.workspace }}/throughput-data
+          ALBUMEN_THROUGHPUT_FILES: "400"
+          ALBUMEN_THROUGHPUT_ALLOW_SMALL: "1"
+        run: |
+          dev="$(hdiutil attach -nomount ram://5000000 | awk '{print $1}')"
+          diskutil erasevolume APFS AlbumenSrc "$dev"
+          src=/Volumes/AlbumenSrc
+          df -h "$src" "${GITHUB_WORKSPACE}" || true
+          mkdir -p "${ALBUMEN_THROUGHPUT_DIR}"
           unset ALBUMEN_THROUGHPUT_COMPARE_JSON
           ALBUMEN_THROUGHPUT_SOURCE_DIR="$src" cargo run --release --locked -p albumen-bench -- --throughput > "${RUNNER_TEMP}/throughput-separate.json"
           echo "---- same-volume run for comparison: import-source-volume mode=same is in the step above"
@@ -750,8 +932,6 @@ jobs:
         include:
           - os: ubuntu-24.04
             label: ubuntu-24.04
-          - os: macos-15
-            label: macos-15
           - os: windows-2025
             label: windows-2025
     defaults:
@@ -790,6 +970,28 @@ jobs:
         shell: powershell
         run: powershell -NoProfile -File scripts/zero-network.ps1
 
+  zero-network-macos:
+    name: zero network (macos-15)
+    # Hosted macOS arm64 capacity is scarce. This leg runs on push to main.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Install pinned ExifTool
+        run: bash scripts/install-exiftool.sh
+
+      - name: Prove scan, index, and search make no connections
+        run: bash scripts/zero-network.sh
+
   package-release:
     name: package release archive (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
@@ -802,10 +1004,6 @@ jobs:
             label: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: albumen-linux-x86_64
-          - os: macos-15
-            label: macos-15
-            target: aarch64-apple-darwin
-            artifact: albumen-macos-arm64
           - os: windows-2025
             label: windows-2025
             target: x86_64-pc-windows-msvc
@@ -879,6 +1077,47 @@ jobs:
             ${{ matrix.artifact }}.msix.sha256
           if-no-files-found: error
 
+  package-release-macos:
+    name: package release archive (macos-15)
+    # Hosted macOS arm64 capacity is scarce. This leg runs on push to main.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2.9.2
+        with:
+          key: release-aarch64-apple-darwin
+
+      - name: Build release binaries
+        run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/albumen"
+          export CARGO_INCREMENTAL=0
+          export CARGO_PROFILE_RELEASE_INCREMENTAL=false
+          export CARGO_PROFILE_RELEASE_DEBUG=false
+          export CARGO_PROFILE_RELEASE_STRIP=symbols
+          cargo build --release --locked --target aarch64-apple-darwin -p albumen -p albumen-mcp -p albumen-receive
+
+      - name: Package the archive
+        run: bash scripts/package-release.sh aarch64-apple-darwin albumen-macos-arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-albumen-macos-arm64
+          path: |
+            albumen-macos-arm64.tar.gz
+            albumen-macos-arm64.tar.gz.sha256
+          if-no-files-found: error
+
   install-quickstart:
     name: install without Rust (${{ matrix.label }})
     needs: package-release
@@ -891,9 +1130,6 @@ jobs:
           - os: ubuntu-24.04
             label: ubuntu-24.04
             artifact: albumen-linux-x86_64
-          - os: macos-15
-            label: macos-15
-            artifact: albumen-macos-arm64
           - os: windows-2025
             label: windows-2025
             artifact: albumen-windows-x86_64
@@ -958,6 +1194,46 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'scripts\quickstart.ps1') | Tee-Object -FilePath $out
           if (-not (Select-String -Path $out -Pattern '^verified: ' -Quiet)) { throw 'SHA-256 verification did not print' }
           if (-not (Select-String -Path $out -Pattern '^source unchanged$' -Quiet)) { throw 'source was not reported unchanged' }
+
+  install-quickstart-macos:
+    name: install without Rust (macos-15)
+    needs: package-release-macos
+    # Hosted macOS arm64 capacity is scarce. This leg runs on push to main.
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-albumen-macos-arm64
+          path: release-archive
+
+      - name: This job does not install a Rust toolchain
+        run: |
+          if [ -n "${RUSTUP_TOOLCHAIN:-}" ]; then
+            echo "RUSTUP_TOOLCHAIN is set" >&2
+            exit 1
+          fi
+          python3 scripts/check-quickstart.py --self-test
+          python3 scripts/check-quickstart.py
+
+      - name: Check the installer without a release binary
+        run: bash scripts/check-install.sh
+
+      - name: Quickstart to a verified backup
+        env:
+          ALBUMEN_ARCHIVE: ${{ github.workspace }}/release-archive/albumen-macos-arm64.tar.gz
+        run: |
+          home="$(mktemp -d)"
+          export HOME="$home"
+          bash scripts/quickstart.sh | tee "$home/quickstart.out"
+          grep -q '^verified: ' "$home/quickstart.out"
+          grep -q '^source unchanged$' "$home/quickstart.out"
 
   desktop-browser:
     name: desktop library browser
