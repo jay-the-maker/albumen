@@ -49,4 +49,20 @@ const acc = out.labels.find((l) => l.unit === "2031-c001");
 check("accepted suggestion is exported as confirmed", acc && acc.status === "confirmed" && acc.roster_id === "12" && acc.confirmed_by === "Reviewer A");
 check("labels carry the source hash and unit rows", out.source_sha256 === api.DATA.source_sha256 && out.units.every((u) => Array.isArray(u.faces)));
 check("progress saved in localStorage", Object.keys(store).length === 1);
+// A linked group that the reviewer excludes is not suggested the linked group's name.
+const linked = api.DATA.entries.find((e) => e.length > 1 && e.some((i) => api.DATA.units[i].id === "2031-c001"));
+check("similar group is linked", !!linked);
+api.state.labels = {};
+api.confirmChoice("2030-c001", { roster_id: "12" }, "picked");
+api.state.excluded["2031-c001"] = true;
+check("excluded linked group gets no suggestion from its link", !api.suggestions()["2031-c001"], JSON.stringify(api.suggestions()));
+api.state.excluded["2031-c001"] = false;
+// A person already present in the candidate's photo is never suggested, even if another confirmed unit of that person is similar.
+const cand = api.DATA.units.findIndex((u) => u.id === "2031-c001");
+const other = api.DATA.units.findIndex((u) => u.id === "2030-c002");
+const savedPhotos = api.DATA.units[other].photos;
+api.DATA.units[other].photos = api.DATA.units[cand].photos;
+api.state.labels["2030-c002"] = { unit: "2030-c002", status: "confirmed", roster_id: "12", name: "" };
+check("no suggestion for a person already in the same photo", !api.suggestions()["2031-c001"], JSON.stringify(api.suggestions()));
+api.DATA.units[other].photos = savedPhotos;
 process.exit(failures ? 1 : 0);

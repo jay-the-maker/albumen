@@ -81,6 +81,7 @@ def attach_embeddings(rows, path):
         raise Fail("embeddings file has no faces list")
     if len(faces) == len(rows) and all(
         str(f.get("sha256")) == r["sha256"] and str(f.get("cluster_id")) == r["cluster_id"]
+        and bbox_key(f.get("bbox") or []) == bbox_key([r.get("bbox_x"), r.get("bbox_y"), r.get("bbox_w"), r.get("bbox_h")])
         for r, f in zip(rows, faces)
     ):
         for i, (r, f) in enumerate(zip(rows, faces)):
@@ -203,6 +204,14 @@ def build_units(rows, mixed, split_threshold, link_threshold):
     return units, entries
 
 
+def unit_signature(rows, members):
+    h = hashlib.sha256()
+    for i in sorted(members):
+        r = rows[i]
+        h.update(("%d|%s|%s\n" % (i, r["sha256"], r["cluster_id"])).encode())
+    return h.hexdigest()[:16]
+
+
 def read_roster(path):
     if not path:
         return []
@@ -257,17 +266,15 @@ def find_crops(crops_dir, rows, unit):
                 break
         if len(found) >= 6:
             break
-    if not found:
-        for d in (os.path.join(crops_dir, cid), crops_dir):
+    if not found and not unit["split"]:
+        # Fall back to the cluster's own crop folder, never to the crops root.
+        dirs = [os.path.join(crops_dir, cid)]
+        for year in sorted(os.listdir(crops_dir)) if os.path.isdir(crops_dir) else []:
+            dirs.append(os.path.join(crops_dir, year, cid))
+        for d in dirs:
             if os.path.isdir(d):
                 found = [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith(".jpg") and not f.startswith("._")][:6]
                 if found:
-                    break
-        if not found:
-            for year in sorted(os.listdir(crops_dir)):
-                d = os.path.join(crops_dir, year, cid)
-                if os.path.isdir(d):
-                    found = [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith(".jpg") and not f.startswith("._")][:6]
                     break
     return found
 
@@ -282,11 +289,15 @@ def guard_output(target, faces_path, rows, photo_roots, library_roots):
         raise Fail("refusing to overwrite existing path: %s" % target)
     if inside(target, os.path.dirname(os.path.abspath(faces_path))):
         raise Fail("refusing to write inside the input folder")
-    roots = list(photo_roots) + list(library_roots)
+    roots = [os.path.expanduser(x) for x in photo_roots] + list(library_roots)
     for r in rows:
         p = r.get("path") or ""
-        if p and os.path.isabs(p):
-            roots.append(os.path.dirname(p))
+        if not p:
+            continue
+        p = os.path.expanduser(p)
+        if not os.path.isabs(p):
+            p = os.path.join(os.path.dirname(os.path.abspath(faces_path)), p)
+        roots.append(os.path.dirname(p))
     for root in roots:
         if root and inside(target, root):
             raise Fail("refusing to write inside a photo source folder: %s" % root)
@@ -312,6 +323,7 @@ def cmd_review(args):
             "centroid": [round(v, 5) for v in u["centroid"]] if u["centroid"] else None,
             "photos": u["photos"],
             "faces": list(u["members"]),
+            "sig": unit_signature(rows, u["members"]),
         })
     data = {
         "format": LABELS_FORMAT,
@@ -325,7 +337,7 @@ def cmd_review(args):
         "has_embeddings": have_emb,
     }
     os.makedirs(args.out)
-    page = HTML.replace("/*DATA*/null", json.dumps(data, ensure_ascii=True).replace("</", "<\\/"))
+    page = HTML.replace("/*DATA*/null", json.dumps(data, ensure_ascii=True).replace("<", "\\u003c"))
     with open(os.path.join(args.out, "review.html"), "w", encoding="utf-8") as fh:
         fh.write(page)
     with open(os.path.join(args.out, "review-data.json"), "w", encoding="utf-8") as fh:
@@ -356,11 +368,15 @@ def cmd_export(args):
     attach_embeddings(rows, args.embeddings)
     labels = load_labels(args.labels)
     roster = {p["id"]: p for p in read_roster(args.roster)}
-    if labels.get("source_sha256") and labels["source_sha256"] != sha256_file(args.faces):
+    if not labels.get("source_sha256") or labels["source_sha256"] != sha256_file(args.faces):
         raise Fail("labels were made from a different faces.csv")
     units = {u["id"]: u for u in labels.get("units", [])}
     # Each unit lists the row numbers (0-based data rows) of faces.csv it holds.
     row_unit = {}
+    for uid, u in units.items():
+        faces = u.get("faces", [])
+        if all(isinstance(n, int) and 0 <= n < len(rows) for n in faces) and u.get("sig") != unit_signature(rows, faces):
+            raise Fail("labels unit %s does not match this faces.csv; make the labels again from the current review page" % uid)
     for uid, u in units.items():
         for n in u.get("faces", []):
             if not isinstance(n, int) or n < 0 or n >= len(rows):
@@ -461,7 +477,7 @@ button{padding:5px 10px;margin:2px;cursor:pointer}
 <main id="main"></main>
 <script>
 const DATA = /*DATA*/null;
-const KEY = "albumen-face-labels:" + DATA.source_sha256;
+const KEY = "albumen-face-labels:" + DATA.source_sha256 + ":" + DATA.units.map(u => u.sig).join(",");
 let state = {labels:{}, excluded:{}, reviewer:""};
 try { const s = localStorage.getItem(KEY); if (s) state = Object.assign(state, JSON.parse(s)); } catch (e) {}
 const units = DATA.units;
@@ -471,7 +487,12 @@ function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&
 function labelName(l){ if (!l) return ""; if (l.roster_id && rosterById[l.roster_id]) return rosterById[l.roster_id].name; return l.name || ""; }
 function personKey(l){ return l.roster_id ? "r:" + l.roster_id : "n:" + (l.name || "").trim().toLowerCase(); }
 function dot(a,b){ let s=0; for (let i=0;i<a.length;i++) s+=a[i]*b[i]; return s; }
-function confirmedUnits(){ return Object.keys(state.labels).filter(u => state.labels[u].status === "confirmed"); }
+function confirmedUnits(){ return Object.keys(state.labels).filter(u => state.labels[u].status === "confirmed" && units.some(x => x.id === u)); }
+const entryOf = {}; DATA.entries.forEach((e, n) => e.forEach(i => entryOf[i] = n));
+function excludedFromLink(i, j){
+  if (entryOf[i] !== entryOf[j]) return false;
+  return !!(state.excluded[units[i].id] || state.excluded[units[j].id]);
+}
 function sharesPhoto(a,b){ const s = new Set(units[a].photos); return units[b].photos.some(p => s.has(p)); }
 // Suggestions: compare an unnamed unit with confirmed units. Strict threshold plus a margin over the best other person.
 function suggestions(){
@@ -481,12 +502,15 @@ function suggestions(){
     const l = state.labels[u.id];
     if ((l && l.status) || !u.centroid) return;
     const best = {};
+    const blocked = new Set();
     conf.forEach(j => {
-      if (j === i || sharesPhoto(i, j)) return;
       const k = personKey(state.labels[units[j].id]);
+      if (sharesPhoto(i, j)) { blocked.add(k); return; }
+      if (excludedFromLink(i, j)) return;
       const s = dot(u.centroid, units[j].centroid);
       if (!(k in best) || s > best[k]) best[k] = s;
     });
+    blocked.forEach(k => delete best[k]);
     const ranked = Object.entries(best).sort((a,b) => b[1]-a[1]);
     if (!ranked.length) return;
     const [k, s] = ranked[0];
@@ -511,7 +535,13 @@ function render(){
   const sug = suggestions();
   const hide = document.getElementById("hideDone").checked;
   let done = 0;
-  DATA.entries.forEach((entry, n) => {
+  const shown = [];
+  DATA.entries.forEach(entry => {
+    const kept = entry.filter(i => !(entry.length > 1 && state.excluded[units[i].id]));
+    if (kept.length) shown.push(kept);
+    entry.forEach(i => { if (entry.length > 1 && state.excluded[units[i].id]) shown.push([i]); });
+  });
+  shown.forEach((entry, n) => {
     const ids = entry.map(i => units[i].id);
     const finished = ids.every(id => state.labels[id] && state.labels[id].status);
     if (finished) done++;
@@ -526,7 +556,7 @@ function render(){
       const ex = !!state.excluded[u.id];
       html += '<div class="unit' + (ex ? ' excluded' : '') + '" data-unit="' + esc(u.id) + '"><div><strong>' + esc(u.id) + '</strong> <span class="meta">' + u.count + ' faces, ' + esc(u.years.join(", ")) + '</span>' + (u.mixed ? ' <span class="tag warn">possibly mixed</span>' : '') + (u.split ? ' <span class="tag">subgroup</span>' : '') + '</div>';
       html += '<div class="crops">' + u.crops.map(c => '<img src="' + c + '" alt="">').join("") + '</div>';
-      if (entry.length > 1) html += '<label class="meta"><input type="checkbox" class="exclude" data-unit="' + esc(u.id) + '"' + (ex ? ' checked' : '') + '> exclude from link</label>';
+      if (entry.length > 1 || ex) html += '<label class="meta"><input type="checkbox" class="exclude" data-unit="' + esc(u.id) + '"' + (ex ? ' checked' : '') + '> exclude from link</label>';
       if (l && l.status === "confirmed") html += '<div>Confirmed: <strong>' + esc(labelName(l)) + '</strong>' + (l.roster_id ? ' <span class="meta">#' + esc(l.roster_id) + '</span>' : '') + ' <button class="clear" data-unit="' + esc(u.id) + '">Change</button></div>';
       else if (l && l.status === "skipped") html += '<div class="meta">Skipped <button class="clear" data-unit="' + esc(u.id) + '">Undo</button></div>';
       else {
@@ -540,7 +570,7 @@ function render(){
     box.innerHTML = html;
     main.appendChild(box);
   });
-  document.getElementById("progress").textContent = done + " of " + DATA.entries.length + " entries finished";
+  document.getElementById("progress").textContent = done + " of " + shown.length + " entries finished";
   wire();
 }
 function targets(uid){
@@ -576,7 +606,7 @@ function wire(){
 function exportLabels(){
   const labels = units.map(u => state.labels[u.id]).filter(Boolean).map(l => ({unit:l.unit, status:l.status, roster_id:l.roster_id || "", name:l.name || "", confirmed_by:l.confirmed_by || "", via:l.via || ""}));
   return {format: DATA.format, source: DATA.source, source_sha256: DATA.source_sha256, confirmed_by: state.reviewer || "",
-          units: units.map(u => ({id:u.id, cluster_id:u.cluster_id, faces:u.faces})), labels: labels};
+          units: units.map(u => ({id:u.id, cluster_id:u.cluster_id, faces:u.faces, sig:u.sig})), labels: labels};
 }
 document.getElementById("reviewer").value = state.reviewer || "";
 document.getElementById("reviewer").oninput = e => { state.reviewer = e.target.value; save(); };
@@ -588,7 +618,13 @@ document.getElementById("download").onclick = () => {
 document.getElementById("load").onchange = e => {
   const f = e.target.files[0]; if (!f) return;
   f.text().then(t => { const d = JSON.parse(t); if (d.source_sha256 !== DATA.source_sha256) { alert("These labels are for a different faces.csv"); return; }
-    state.labels = {}; (d.labels || []).forEach(l => state.labels[l.unit] = l); if (d.confirmed_by) state.reviewer = d.confirmed_by; save(); render(); });
+    const sig = {}; (d.units || []).forEach(u => sig[u.id] = u.sig);
+    const next = {}; let dropped = 0;
+    (d.labels || []).forEach(l => { const u = units.find(x => x.id === l.unit); if (u && sig[l.unit] === u.sig) next[l.unit] = l; else dropped++; });
+    state.labels = next; if (d.confirmed_by) state.reviewer = d.confirmed_by;
+    document.getElementById("reviewer").value = state.reviewer || "";
+    if (dropped) alert(dropped + " labels were for groups that changed and were not loaded");
+    save(); render(); });
 };
 render();
 </script></body></html>

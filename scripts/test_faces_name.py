@@ -145,7 +145,7 @@ def main():
         "format": "albumen-face-labels/1",
         "source": "faces.csv",
         "source_sha256": csv_before,
-        "units": [{"id": u["id"], "cluster_id": u["cluster_id"], "faces": u["faces"]} for u in data["units"]],
+        "units": [{"id": u["id"], "cluster_id": u["cluster_id"], "faces": u["faces"], "sig": u["sig"]} for u in data["units"]],
         "labels": [
             {"unit": "2030-c001", "status": "confirmed", "roster_id": "12", "name": "", "confirmed_by": "Reviewer A"},
             {"unit": "2031-c001", "status": "suggested", "roster_id": "12", "name": "", "confirmed_by": ""},
@@ -210,6 +210,28 @@ def main():
     json.dump(bad, open(bad_path, "w"))
     r = run("export", "--faces", faces_csv, "--roster", roster, "--labels", bad_path, "--out", os.path.join(tmp, "x"))
     check("refuses labels from a different faces.csv", r.returncode == 2, r.stderr.strip())
+    nohash = dict(labels)
+    nohash.pop("source_sha256")
+    nohash_path = os.path.join(tmp, "labels-nohash.json")
+    json.dump(nohash, open(nohash_path, "w"))
+    r = run("export", "--faces", faces_csv, "--roster", roster, "--labels", nohash_path, "--out", os.path.join(tmp, "y"))
+    check("refuses labels without the source hash", r.returncode == 2, r.stderr.strip())
+    changed = json.loads(json.dumps(labels))
+    changed["units"][0]["sig"] = "0000"
+    changed_path = os.path.join(tmp, "labels-changed.json")
+    json.dump(changed, open(changed_path, "w"))
+    r = run("export", "--faces", faces_csv, "--roster", roster, "--labels", changed_path, "--out", os.path.join(tmp, "z"))
+    check("refuses labels whose group contents changed", r.returncode == 2, r.stderr.strip())
+    rel_src = os.path.join(tmp, "rel")
+    os.makedirs(os.path.join(rel_src, "pics"))
+    rel_rows = list(csv.reader(open(faces_csv)))
+    for row in rel_rows[1:]:
+        row[1] = os.path.join("..", "photos", os.path.basename(row[1]))
+    with open(os.path.join(rel_src, "faces.csv"), "w", newline="") as fh:
+        csv.writer(fh, lineterminator="\n").writerows(rel_rows)
+    r = run("review", "--faces", os.path.join(rel_src, "faces.csv"), "--roster", roster,
+            "--out", os.path.join(photos, "named-rel"))
+    check("refuses to write into a photo folder named by relative paths", r.returncode == 2 and "photo source" in r.stderr, r.stderr.strip())
 
     node = shutil.which("node")
     if node:
