@@ -641,6 +641,16 @@ def library_scale():
     return module
 
 
+def macos_pr_jobs():
+    path = ROOT / "scripts" / "check-macos-pr-jobs.py"
+    spec = importlib.util.spec_from_file_location("albumen_macos_pr_jobs", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"Fix: keep {path} so the macOS pull-request job check can load it.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def collect(root: Path) -> list[str]:
     workflows = workflow_texts(root)
     channel = None
@@ -659,6 +669,7 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_media(tracked_files(root), sums_text))
     errors.extend(check_script_executables(root))
     errors.extend(library_scale().scale_tree_errors(root))
+    errors.extend(macos_pr_jobs().errors(root / ".github" / "workflows"))
     errors.extend(check_rule_paths(root))
     errors.extend(check_repeated_cargo_tests(workflows))
     deny = root / "deny.toml"
@@ -1014,6 +1025,7 @@ def self_test() -> None:
             + (host_self.stderr.strip() or host_self.stdout.strip())
         )
 
+    macos_pr_jobs().self_test()
     print("check-agent-gates self-test ok")
 
 

@@ -1,0 +1,23 @@
+[Unit]
+Description=Albumen scrub of archive copies, thumbnails, and transcript sidecars
+Documentation=https://github.com/jay-the-maker/albumen/blob/main/docs/design/scrub.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=albumen
+Group=albumen
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=idle
+Environment=ALBUMEN_HOME=/var/lib/albumen
+EnvironmentFile=-/etc/albumen/albumen.env
+ExecStart=/usr/lib/albumen/albumen-scrub
+StateDirectory=albumen
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/albumen

@@ -318,6 +318,8 @@ struct PhoneAssetInfo: Equatable, Sendable {
     var screenshot = false
     var livePhoto = false
     var slowMotion = false
+    /// Photos marks spatial photos and spatial videos with this subtype.
+    var spatial = false
 
     static let idPrefix = "phone:"
 
@@ -334,6 +336,7 @@ struct PhoneAssetInfo: Equatable, Sendable {
         if panorama { types.append("panoramas") }
         if screenshot { types.append("screenshots") }
         if livePhoto { types.append("live_photos") }
+        if spatial { types.append("spatial") }
         return LibraryPhoto(
             id: Self.photoID(localID: localID),
             name: isVideo ? "Video" : "Photo",

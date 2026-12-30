@@ -34,6 +34,7 @@ final class PhoneBackupUploadSession: NSObject, URLSessionDelegate, URLSessionTa
         config.sessionSendsLaunchEvents = true
         config.allowsCellularAccess = true
         config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         config.timeoutIntervalForRequest = 600
         // Leave timeoutIntervalForResource at the background-session default
         // (7 days). A one-hour cap aborted multi-GB videos and restarted them.
@@ -218,7 +219,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     private var rerun = false
     private var manualRequested = false
     private var started = false
-    private var wifiUp = false
+    private var currentPath: BackupNetworkPath?
     private var pathKnown = false
     private let monitor = NWPathMonitor()
     private var debounce: Task<Void, Never>?
@@ -288,17 +289,33 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         guard !started else { publish(); return }
         started = true
         monitor.pathUpdateHandler = { [weak self] path in
-            let up = path.status == .satisfied && path.usesInterfaceType(.wifi)
+            let snapshot = BackupNetworkPath(
+                isSatisfied: path.status == .satisfied,
+                usesWiFi: path.usesInterfaceType(.wifi),
+                usesCellular: path.usesInterfaceType(.cellular),
+                usesWired: path.usesInterfaceType(.wiredEthernet),
+                isExpensive: path.isExpensive,
+                isConstrained: path.isConstrained
+            )
             Task { @MainActor in
                 guard let self else { return }
-                let changed = !self.pathKnown || up != self.wifiUp
+                let previous = self.currentPath
+                let changed = !self.pathKnown || snapshot != previous
                 self.pathKnown = true
-                self.wifiUp = up
-                if changed, up { self.schedule(reason: "wifi", delay: 1) }
-                if changed, !up {
+                self.currentPath = snapshot
+                guard changed else { return }
+                let decision = BackupNetworkPolicy.evaluate(
+                    path: snapshot,
+                    allowCellular: self.record.allowCellular,
+                    manual: false
+                )
+                switch decision {
+                case .allowed:
+                    self.schedule(reason: "network", delay: 1)
+                case let .waiting(reason):
                     self.retryTimer?.cancel()
                     self.retryTimer = nil
-                    self.markWaiting("Waiting for Wi-Fi.")
+                    self.markWaiting(reason)
                 }
             }
         }
@@ -607,6 +624,24 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         if on { schedule(reason: "automatic turned on", delay: 0) }
     }
 
+    func setAllowCellular(_ on: Bool) {
+        record.allowCellular = on
+        if let directory {
+            PhoneBackupRecordStore.log("allow-cellular", directory: directory, fields: ["on": on])
+        }
+        save()
+        publish()
+        let decision = BackupNetworkPolicy.evaluate(path: currentPath, allowCellular: on, manual: false)
+        switch decision {
+        case .allowed:
+            if on && record.automatic { schedule(reason: "cellular turned on", delay: 0) }
+        case let .waiting(reason):
+            retryTimer?.cancel()
+            retryTimer = nil
+            markWaiting(reason)
+        }
+    }
+
     /// "Back up now": one pass even when automatic backup is off.
     func backUpNow() {
         manualRequested = true
@@ -639,7 +674,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         retryTimer?.cancel()
         retryTimer = nil
         guard record.automatic else { return }
-        if pathKnown && !wifiUp { return }
+        if pathKnown, !BackupNetworkPolicy.evaluate(path: currentPath, allowCellular: record.allowCellular, manual: false).isAllowed { return }
         let now = nowMs()
         let hasPending = record.items.values.contains { state in
             PhoneBackupRules.isQueued(state)
@@ -669,7 +704,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         retryTimer = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            guard self.record.automatic, !self.pathKnown || self.wifiUp else { return }
+            guard self.record.automatic, !self.pathKnown || BackupNetworkPolicy.evaluate(path: self.currentPath, allowCellular: self.record.allowCellular, manual: false).isAllowed else { return }
             self.schedule(reason: "wifi-retry", delay: 0)
         }
     }
@@ -753,10 +788,17 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             stopAll(problem: "This iPhone is not a Source in Devices & Roles, so it does not send photos.")
             return
         }
-        if !manual && pathKnown && !wifiUp {
-            markWaiting("Waiting for Wi-Fi.")
-            PhoneBackupRecordStore.log("waiting-wifi", directory: directory)
-            return
+        if pathKnown {
+            let decision = BackupNetworkPolicy.evaluate(
+                path: currentPath,
+                allowCellular: record.allowCellular,
+                manual: manual
+            )
+            if case let .waiting(reason) = decision {
+                markWaiting(reason)
+                PhoneBackupRecordStore.log("waiting-network", directory: directory, fields: ["reason": reason])
+                return
+            }
         }
 
         let activeInflightPhotoIDs = Set(PhoneBackupInflightStore.load(directory: directory).map { $0.photoID })
@@ -795,8 +837,24 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             return
         }
 
-        // Ask the archive which of these it already holds.
-        let asked = await check(base: paired.baseURL, token: paired.token, hashes: candidates.map { $0.sha })
+        // Ask the archive which of these it already holds. If the current address is unreachable
+        // (e.g. after leaving home Wi-Fi for Tailscale), race remembered endpoints and verify host_id.
+        var activeBase = paired.baseURL
+        var asked = await check(base: activeBase, token: paired.token, hashes: candidates.map { $0.sha }, manual: manual)
+        if case let .failed(_, stopsAll) = asked, !stopsAll, !paired.hostID.isEmpty {
+            let resolved = await model.resolveReachableEndpoint(
+                allowCellular: record.allowCellular || manual,
+                allowConstrained: manual
+            )
+            if case let .resolved(hit) = resolved {
+                model.rememberEndpoints(hit.endpoints, hostID: paired.hostID, workingURL: hit.baseURL)
+                if hit.baseURL != activeBase {
+                    activeBase = hit.baseURL
+                    model.retarget(baseURL: hit.baseURL)
+                    asked = await check(base: activeBase, token: paired.token, hashes: candidates.map { $0.sha }, manual: manual)
+                }
+            }
+        }
         switch asked {
         case let .failed(reason, stopsAll):
             if stopsAll {
@@ -889,7 +947,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 )
                 liveUploadTaskIDs.insert(taskID)
                 let outcome = await upload(
-                    base: paired.baseURL,
+                    base: activeBase,
                     token: paired.token,
                     filename: file.filename,
                     sha: file.sha,
@@ -1110,14 +1168,15 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         }
     }
 
-    private func check(base: String, token: String, hashes: [String]) async -> CheckOutcome {
-        guard let url = Self.endpoint(base, "/v1/originals/check") else { return .failed(reason: "The paired Mac's address is not valid.", stopsAll: true) }
+    private func check(base: String, token: String, hashes: [String], manual: Bool) async -> CheckOutcome {
+        guard let url = Self.endpoint(base, "/v1/originals/check") else { return .failed(reason: "The paired library's address is not valid.", stopsAll: true) }
         var held = Set<String>()
         for start in stride(from: 0, to: hashes.count, by: 500) {
             let slice = Array(hashes[start..<min(start + 500, hashes.count)])
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.timeoutInterval = 20
+            BackupNetworkPolicy.apply(to: &request, allowCellular: record.allowCellular, manual: manual)
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try? JSONSerialization.data(withJSONObject: ["sha256": slice])
@@ -1155,8 +1214,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 600
-        request.allowsCellularAccess = manual
-        request.allowsExpensiveNetworkAccess = manual
+        BackupNetworkPolicy.apply(to: &request, allowCellular: record.allowCellular, manual: manual)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue(sha, forHTTPHeaderField: "X-Albumen-Sha256")
         request.setValue(filename, forHTTPHeaderField: "X-Albumen-Filename")

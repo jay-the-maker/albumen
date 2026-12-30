@@ -192,3 +192,357 @@ enum UploadQueue {
         "Backing up \(snapshot.backingUpCount) · Queued \(snapshot.queuedCount) · Failed \(snapshot.failedCount)"
     }
 }
+
+/// A compact, single-line backup status notice (at most 40 characters) for headers and captions.
+struct BackupNotice: Equatable, Sendable {
+    let text: String
+    let isWarning: Bool
+    let symbol: String
+}
+
+extension BackupNotice {
+    static let maxLength = 40
+
+    private enum WaitingReason: Int, CaseIterable {
+        case noWiFi = 0
+        case offline = 1
+        case lowDataMode = 2
+        case retrying = 3
+
+        var notice: BackupNotice {
+            switch self {
+            case .noWiFi:
+                return BackupNotice(text: "Backup paused: no Wi-Fi", isWarning: true, symbol: "wifi.slash")
+            case .offline:
+                return BackupNotice(text: "Backup paused: offline", isWarning: true, symbol: "wifi.exclamationmark")
+            case .lowDataMode:
+                return BackupNotice(text: "Backup paused: Low Data Mode", isWarning: true, symbol: "pause.circle")
+            case .retrying:
+                return BackupNotice(text: "Retrying backup soon", isWarning: false, symbol: "arrow.clockwise")
+            }
+        }
+
+        static func parse(_ note: String) -> WaitingReason? {
+            if note.localizedCaseInsensitiveContains("Wi-Fi") {
+                return .noWiFi
+            }
+            if note.localizedCaseInsensitiveContains("network connection")
+                || note.localizedCaseInsensitiveContains("no network")
+                || note.localizedCaseInsensitiveContains("reconnect")
+                || note.localizedCaseInsensitiveContains("offline")
+            {
+                return .offline
+            }
+            if note.localizedCaseInsensitiveContains("Low Data Mode") {
+                return .lowDataMode
+            }
+            if note.localizedCaseInsensitiveContains("Retrying") {
+                return .retrying
+            }
+            return nil
+        }
+    }
+
+    static func make(record: PhoneBackupRecord) -> BackupNotice {
+        var sending = 0
+        var failed = 0
+        var queued = 0
+        var backedUp = 0
+        var queuedNotes: [String] = []
+
+        for state in record.items.values {
+            switch state {
+            case .backingUp:
+                sending += 1
+            case .failed:
+                failed += 1
+            case let .queued(note):
+                queued += 1
+                if let note {
+                    let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { queuedNotes.append(trimmed) }
+                }
+            case .backedUp:
+                backedUp += 1
+            }
+        }
+
+        return aggregate(
+            problem: record.problem,
+            automatic: record.automatic,
+            sending: sending,
+            failed: failed,
+            queued: queued,
+            queuedNotes: queuedNotes,
+            backedUp: backedUp
+        )
+    }
+
+    static func library(record: PhoneBackupRecord, counts: BackupCounts) -> BackupNotice? {
+        let hasProblem = !(record.problem?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasActiveItems = record.items.values.contains { state in
+            switch state {
+            case .queued, .backingUp, .failed: return true
+            case .backedUp: return false
+            }
+        }
+        if hasProblem || hasActiveItems {
+            return make(record: record)
+        }
+        if counts.onlyOnPhone > 0 {
+            if !record.automatic {
+                return BackupNotice(
+                    text: countPhrase(counts.onlyOnPhone) { "\($0) not backed up" },
+                    isWarning: false,
+                    symbol: BackupStatus.onlyOnPhone.symbol
+                )
+            }
+            return BackupNotice(
+                text: countPhrase(counts.onlyOnPhone) { "\($0) waiting to back up" },
+                isWarning: false,
+                symbol: "clock"
+            )
+        }
+        return nil
+    }
+
+    static func viewer(
+        status: BackupStatus,
+        item: PhoneBackupItemState?,
+        record: PhoneBackupRecord
+    ) -> BackupNotice {
+        switch status {
+        case .backedUp:
+            return BackupNotice(
+                text: "Backed up and verified",
+                isWarning: false,
+                symbol: BackupStatus.backedUp.symbol
+            )
+        case .onMacOnly:
+            return BackupNotice(
+                text: "Saved in archive",
+                isWarning: false,
+                symbol: BackupStatus.onMacOnly.symbol
+            )
+        case .checking:
+            return BackupNotice(
+                text: "Checking backup",
+                isWarning: false,
+                symbol: BackupStatus.checking.symbol
+            )
+        case .iCloudOnly:
+            return BackupNotice(
+                text: "In iCloud",
+                isWarning: false,
+                symbol: BackupStatus.iCloudOnly.symbol
+            )
+        case .onlyOnPhone:
+            if let item {
+                switch item {
+                case .backedUp:
+                    return BackupNotice(
+                        text: "Backed up and verified",
+                        isWarning: false,
+                        symbol: BackupStatus.backedUp.symbol
+                    )
+                case .backingUp:
+                    return BackupNotice(
+                        text: "Backing up",
+                        isWarning: false,
+                        symbol: "arrow.up.circle"
+                    )
+                case .failed:
+                    return BackupNotice(
+                        text: "Backup failed",
+                        isWarning: true,
+                        symbol: "exclamationmark.triangle"
+                    )
+                case let .queued(note):
+                    if let note {
+                        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty, let waiting = WaitingReason.parse(trimmed) {
+                            return waiting.notice
+                        }
+                    }
+                    return BackupNotice(
+                        text: "Queued for backup",
+                        isWarning: false,
+                        symbol: "clock"
+                    )
+                }
+            }
+            if let problem = record.problem {
+                let trimmed = problem.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return shortProblem(trimmed)
+                }
+            }
+            if !record.automatic {
+                return BackupNotice(
+                    text: "Only on this iPhone",
+                    isWarning: false,
+                    symbol: BackupStatus.onlyOnPhone.symbol
+                )
+            }
+            return BackupNotice(
+                text: "Queued for backup",
+                isWarning: false,
+                symbol: "clock"
+            )
+        }
+    }
+
+    static func aggregate(
+        problem: String?,
+        automatic: Bool,
+        sending: Int,
+        failed: Int,
+        queued: Int,
+        queuedNotes: [String],
+        backedUp: Int
+    ) -> BackupNotice {
+        if let problem {
+            let trimmed = problem.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return shortProblem(trimmed)
+            }
+        }
+        if sending > 0 {
+            let text = sending == 1
+                ? "Backing up 1 item"
+                : countPhrase(sending) { "Backing up \($0) items" }
+            return BackupNotice(text: text, isWarning: false, symbol: "arrow.up.circle")
+        }
+        if failed > 0 {
+            return BackupNotice(
+                text: countPhrase(failed) { "\($0) failed to back up" },
+                isWarning: true,
+                symbol: "exclamationmark.triangle"
+            )
+        }
+        if queued > 0 {
+            if let reason = dominantWaitingReason(in: queuedNotes) {
+                return reason.notice
+            }
+            if !automatic {
+                return BackupNotice(
+                    text: countPhrase(queued) { "\($0) not backed up" },
+                    isWarning: false,
+                    symbol: BackupStatus.onlyOnPhone.symbol
+                )
+            }
+            return BackupNotice(
+                text: countPhrase(queued) { "\($0) waiting to back up" },
+                isWarning: false,
+                symbol: "clock"
+            )
+        }
+        if !automatic {
+            return BackupNotice(
+                text: "Automatic backup is off",
+                isWarning: false,
+                symbol: "pause.circle"
+            )
+        }
+        if backedUp > 0 {
+            return BackupNotice(
+                text: "All backed up",
+                isWarning: false,
+                symbol: BackupStatus.backedUp.symbol
+            )
+        }
+        return BackupNotice(
+            text: "Upload queue",
+            isWarning: false,
+            symbol: "arrow.up.circle"
+        )
+    }
+
+    private static func shortProblem(_ raw: String) -> BackupNotice {
+        if raw.localizedCaseInsensitiveContains("not a Source") {
+            return BackupNotice(
+                text: "Backup off: not a Source",
+                isWarning: true,
+                symbol: "pause.circle"
+            )
+        }
+        if raw.localizedCaseInsensitiveContains("Wi-Fi") {
+            return BackupNotice(
+                text: "Backup paused: no Wi-Fi",
+                isWarning: true,
+                symbol: "wifi.slash"
+            )
+        }
+        if raw.localizedCaseInsensitiveContains("network connection")
+            || raw.localizedCaseInsensitiveContains("no network")
+            || raw.localizedCaseInsensitiveContains("reconnect")
+            || raw.localizedCaseInsensitiveContains("offline")
+        {
+            return BackupNotice(
+                text: "Backup paused: offline",
+                isWarning: true,
+                symbol: "wifi.exclamationmark"
+            )
+        }
+        if raw.localizedCaseInsensitiveContains("Low Data Mode") {
+            return BackupNotice(
+                text: "Backup paused: Low Data Mode",
+                isWarning: true,
+                symbol: "pause.circle"
+            )
+        }
+        if raw.localizedCaseInsensitiveContains("Pair again") {
+            return BackupNotice(
+                text: "Backup paused: pair again",
+                isWarning: true,
+                symbol: "exclamationmark.triangle"
+            )
+        }
+        if raw.localizedCaseInsensitiveContains("Choose an archive") {
+            return BackupNotice(
+                text: "Backup paused: choose archive",
+                isWarning: true,
+                symbol: "exclamationmark.triangle"
+            )
+        }
+        if raw.localizedCaseInsensitiveContains("fingerprint") {
+            return BackupNotice(
+                text: "Backup failed: verification",
+                isWarning: true,
+                symbol: "exclamationmark.triangle"
+            )
+        }
+        return BackupNotice(
+            text: "Backup paused",
+            isWarning: true,
+            symbol: "exclamationmark.triangle"
+        )
+    }
+
+    private static func dominantWaitingReason(in notes: [String]) -> WaitingReason? {
+        var counts: [WaitingReason: Int] = [:]
+        for note in notes {
+            if let reason = WaitingReason.parse(note) {
+                counts[reason, default: 0] += 1
+            }
+        }
+        var bestReason: WaitingReason?
+        var bestCount = 0
+        for reason in WaitingReason.allCases {
+            let count = counts[reason] ?? 0
+            if count > bestCount {
+                bestCount = count
+                bestReason = reason
+            }
+        }
+        return bestReason
+    }
+
+    private static func countPhrase(_ count: Int, format: (String) -> String) -> String {
+        let grouped = format(PhotoCountText.grouped(count))
+        if grouped.count <= maxLength { return grouped }
+        let plain = format(String(count))
+        if plain.count <= maxLength { return plain }
+        return String(plain.prefix(maxLength))
+    }
+}

@@ -7,12 +7,19 @@ import SQLite3
 import CryptoKit
 #endif
 
+struct PreviewStorage: Equatable {
+    var available: Int64?
+    var total: Int64?
+}
+
 /// How much room the previews may take on this device. Previews are small
 /// pictures the Mac already made, so dropping one never loses a photo.
 enum PreviewCap {
+    // The same key and byte units as earlier versions, so a saved choice carries over unchanged.
     static let defaultsKey = "albumen.previews.capBytes"
+    static let gigabyte: Int64 = 1_000_000_000
     static let standard: Int64 = 4_000_000_000
-    static let choices: [Int64] = [1, 2, 4, 8, 16].map { $0 * 1_000_000_000 }
+    static let minimum: Int64 = 1_000_000_000
 
     static func current(_ defaults: UserDefaults = .standard) -> Int64 {
         let saved = defaults.object(forKey: defaultsKey) as? NSNumber
@@ -24,12 +31,179 @@ enum PreviewCap {
         defaults.set(NSNumber(value: max(bytes, 100_000_000)), forKey: defaultsKey)
     }
 
+    /// Reads the volume that holds the previews. A fresh URL avoids cached capacity values.
+    static func storage(at directory: URL? = nil) -> PreviewStorage {
+        var path = directory ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        while !FileManager.default.fileExists(atPath: path.path), path.path != "/" {
+            path = path.deletingLastPathComponent()
+        }
+        let url = URL(fileURLWithPath: path.path)
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        var available = (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+        var total = (attrs?[.systemSize] as? NSNumber)?.int64Value
+        #if canImport(Darwin)
+        let values = try? url.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey,
+            .volumeTotalCapacityKey,
+        ])
+        if let capacity = values?.volumeAvailableCapacity, capacity > 0 {
+            available = Int64(capacity)
+        }
+        // Includes space the system can make available for content the person wants to keep.
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            available = important
+        }
+        if let capacity = values?.volumeTotalCapacity, capacity > 0 {
+            total = Int64(capacity)
+        }
+        #endif
+        return PreviewStorage(available: available, total: total)
+    }
+
+    /// Free space plus the space the saved previews already use, rounded down to a tenth of a GB.
+    static func maximum(_ storage: PreviewStorage, used: Int64, current: Int64) -> Int64 {
+        guard let available = storage.available else {
+            // Without a capacity reading, the person's current choice is kept.
+            return max(minimum, current)
+        }
+        let sum = max(0, available).addingReportingOverflow(max(0, used))
+        var upper = sum.overflow ? Int64.max : sum.partialValue
+        if let total = storage.total, total > 0 { upper = min(upper, total) }
+        let tenth: Int64 = 100_000_000
+        return max(minimum, (upper / tenth) * tenth)
+    }
+
+    static func clamp(_ bytes: Int64, maximum: Int64) -> Int64 {
+        min(max(bytes, minimum), max(minimum, maximum))
+    }
+
+    /// A typed number of GB. Out-of-range numbers move to the nearest end;
+    /// text that is not a number keeps the current choice.
+    static func resolve(_ text: String, current: Int64, maximum: Int64, locale: Locale = .current) -> Int64 {
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned == inputText(current, locale: locale) { return current }
+        if cleaned.uppercased().hasSuffix("GB") {
+            cleaned = String(cleaned.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let separator = locale.decimalSeparator ?? "."
+        let grouping = locale.groupingSeparator ?? ","
+        // Accept grouped numbers such as 1,000 in English and 1.000 in German.
+        if !grouping.isEmpty && grouping != separator && cleaned.contains(grouping) {
+            let g = NSRegularExpression.escapedPattern(for: grouping)
+            let d = NSRegularExpression.escapedPattern(for: separator)
+            let pattern = "^([+-]?)([1-9][0-9]{0,2}(?:" + g + "[0-9]{3})+)(" + d + "[0-9]*)?$"
+            if cleaned.range(of: pattern, options: .regularExpression) != nil {
+                let parts = cleaned.components(separatedBy: separator)
+                cleaned = parts[0].replacingOccurrences(of: grouping, with: "")
+                if parts.count > 1 { cleaned += separator + parts.dropFirst().joined(separator: separator) }
+            } else if (grouping == "," || grouping == ".")
+                        && cleaned.components(separatedBy: grouping).count == 2
+                        && !cleaned.contains(separator) {
+                // A single alternate separator that is not a thousands separator can still mark a decimal.
+                let parts = cleaned.components(separatedBy: grouping)
+                var whole = parts[0]
+                if let first = whole.first, first == "+" || first == "-" || first == "−" {
+                    whole.removeFirst()
+                }
+                let digits = whole.compactMap { asciiDigit($0) }
+                let numeric = digits.count == whole.count
+                let unambiguous = numeric && (digits.isEmpty || digits[0] == "0" || digits.count > 3)
+                if parts[1].count != 3 || unambiguous {
+                    cleaned = parts[0] + separator + parts[1]
+                } else {
+                    return current
+                }
+            } else {
+                return current
+            }
+        }
+        if separator != "." {
+            cleaned = cleaned.replacingOccurrences(of: separator, with: ".")
+        }
+        var normalized = ""
+        var dots = 0
+        var digits = 0
+        for (index, character) in cleaned.enumerated() {
+            if index == 0 && (character == "-" || character == "+" || character == "−") {
+                normalized.append(character == "−" ? "-" : character)
+            } else if character == "." {
+                dots += 1
+                normalized.append(".")
+            } else if let digit = asciiDigit(character) {
+                digits += 1
+                normalized.append(digit)
+            } else {
+                return current
+            }
+        }
+        guard digits > 0, dots <= 1, let value = Double(normalized), !value.isNaN else { return current }
+        let upper = max(minimum, maximum)
+        if value <= 1 { return minimum }
+        if !value.isFinite || value >= Double(upper) / Double(gigabyte) { return upper }
+        let megabyte: Int64 = 1_000_000
+        let rounded = Int64((value * 1_000).rounded()) * megabyte
+        return clamp(rounded, maximum: upper)
+    }
+
+    private static func asciiDigit(_ character: Character) -> Character? {
+        let scalars = character.unicodeScalars
+        guard scalars.count == 1, let scalar = scalars.first,
+              scalar.properties.numericType == .decimal,
+              let number = Character(String(scalar)).wholeNumberValue,
+              (0...9).contains(number) else { return nil }
+        return Character(String(number))
+    }
+
+    /// The slider uses a logarithmic scale so both small and large limits are easy to reach.
+    static func sliderPosition(_ bytes: Int64, maximum: Int64) -> Double {
+        guard maximum > minimum else { return 0 }
+        let value = min(max(bytes, minimum), maximum)
+        return log(Double(value) / Double(minimum)) / log(Double(maximum) / Double(minimum))
+    }
+
+    static func sliderValue(_ position: Double, maximum: Int64) -> Int64 {
+        let upper = max(minimum, maximum)
+        guard position.isFinite, upper > minimum, position > 0 else { return minimum }
+        if position >= 1 { return upper }
+        let value = Double(minimum) * pow(Double(upper) / Double(minimum), position)
+        let whole = (value / Double(gigabyte)).rounded() * Double(gigabyte)
+        let bounded = min(max(whole, Double(minimum)), Double(upper))
+        return Int64(bounded)
+    }
+
+    /// The exact number of GB, without a unit or grouping marks.
+    static func inputText(_ bytes: Int64, locale: Locale = .current) -> String {
+        let whole = bytes / gigabyte
+        let fraction = abs(bytes % gigabyte)
+        if fraction == 0 { return String(whole) }
+        let raw = String(fraction)
+        var digits = String(repeating: "0", count: 9 - raw.count) + raw
+        while digits.last == "0" { digits.removeLast() }
+        return "\(whole)\(locale.decimalSeparator ?? ".")\(digits)"
+    }
+
     static func label(_ bytes: Int64) -> String {
-        let gigabytes = Double(bytes) / 1_000_000_000
-        if gigabytes >= 1 {
-            return gigabytes == gigabytes.rounded() ? "\(Int(gigabytes)) GB" : String(format: "%.1f GB", gigabytes)
+        if bytes >= gigabyte {
+            return "\(decimal(bytes, places: 3)) GB"
         }
         return "\(Int((Double(bytes) / 1_000_000).rounded())) MB"
+    }
+
+    /// A short description of device space, in the same decimal GB.
+    static func spaceText(_ bytes: Int64) -> String {
+        "\(decimal(max(0, bytes), places: 1)) GB"
+    }
+
+    private static func decimal(_ bytes: Int64, places: Int) -> String {
+        let formatter = NumberFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.numberStyle = .decimal
+        formatter.usesGroupingSeparator = false
+        formatter.minimumFractionDigits = 0
+        formatter.maximumFractionDigits = places
+        let value = Double(bytes) / Double(gigabyte)
+        return formatter.string(from: NSNumber(value: value)) ?? String(value)
     }
 }
 

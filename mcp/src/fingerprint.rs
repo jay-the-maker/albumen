@@ -224,6 +224,37 @@ pub fn row_count(db: &Path) -> Option<u64> {
     Some(rows.max(0) as u64)
 }
 
+/// Read-only access to the recorded SHA-256 of each library file. One
+/// connection serves a whole scrub batch.
+pub struct RecordedFingerprints {
+    conn: Connection,
+}
+
+impl RecordedFingerprints {
+    pub fn open(db: &Path) -> Option<Self> {
+        open_read_only(db).ok().map(|conn| Self { conn })
+    }
+
+    /// The SHA-256 recorded for a library-relative path, as lowercase hex.
+    /// `Ok(None)` means the index has no row for that path.
+    pub fn get(&self, relative: &str) -> Result<Option<String>, String> {
+        let sha: Option<Vec<u8>> = self
+            .conn
+            .prepare_cached("SELECT sha FROM files WHERE k = ?1")
+            .map_err(|err| err.to_string())?
+            .query_row(params![path_key(relative)], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        let Some(sha) = sha else { return Ok(None) };
+        if sha.len() != 32 {
+            return Err(format!(
+                "the recorded fingerprint for {relative} is not a SHA-256"
+            ));
+        }
+        Ok(Some(sha.iter().map(|byte| format!("{byte:02x}")).collect()))
+    }
+}
+
 pub struct Index {
     conn: Connection,
     rows: u64,

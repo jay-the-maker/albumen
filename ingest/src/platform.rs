@@ -170,7 +170,8 @@ fn same_folded(existing: &str, name: &str, folded: &str) -> bool {
 ///
 /// Linux uses XDG (`~/.config/albumen`, `~/.local/share/albumen`). macOS uses
 /// `~/Library/Application Support/albumen`. Windows uses the roaming Known
-/// Folder. Nothing is created.
+/// Folder, or the package `LocalState` folder when running from an MSIX
+/// package. Nothing is created.
 pub fn platform_dirs() -> Result<(PathBuf, PathBuf), IngestError> {
     let dirs = directories::ProjectDirs::from("org", "Albumen", "albumen").ok_or_else(|| {
         IngestError::store(
@@ -179,10 +180,36 @@ pub fn platform_dirs() -> Result<(PathBuf, PathBuf), IngestError> {
             "no home directory for platform paths",
         )
     })?;
+    #[cfg(windows)]
+    if let Some(local_state) = packaged_local_state() {
+        return Ok((local_state.clone(), local_state));
+    }
     Ok((
         dirs.config_dir().to_path_buf(),
         dirs.data_dir().to_path_buf(),
     ))
+}
+
+/// The `LocalState` folder of the MSIX package this process runs from, when it
+/// runs from one: `%LOCALAPPDATA%\Packages\<family>\LocalState`.
+///
+/// A packaged app keeps its own data there, and Windows removes that folder
+/// with the package only when the user chooses to delete app data. The plain
+/// binaries and the release archive have no package identity and keep the
+/// roaming Known Folder. Nothing is created.
+#[cfg(windows)]
+fn packaged_local_state() -> Option<PathBuf> {
+    let family = albumen_win::package_family_name()?;
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    if local.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(local)
+            .join("Packages")
+            .join(family)
+            .join("LocalState"),
+    )
 }
 
 pub fn mtime_matches(expected: SystemTime, actual: SystemTime) -> bool {

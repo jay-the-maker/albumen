@@ -213,6 +213,20 @@ impl Store {
         known
     }
 
+    /// Whether `path` is recorded as skipped.
+    pub fn is_skipped(&self, path: &str) -> bool {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT 1 FROM skipped WHERE path = ?1",
+            params![path],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     /// A few skipped photos with the reason, for diagnosing a library.
     pub fn skipped_sample(&self, limit: usize) -> Vec<(String, String)> {
         let conn = self.conn();
@@ -546,26 +560,40 @@ fn render_external(
     let edge = (GRID_SHORT_EDGE * 2).to_string();
     let quality = GRID_QUALITY.to_string();
     let made = if IMAGE_EXTENSIONS.contains(&ext.as_str()) {
-        let sips = find_tool("sips")?;
-        run_with_timeout(
-            Command::new(sips)
-                .args([
-                    "-Z",
-                    &edge,
-                    "-s",
-                    "format",
-                    "jpeg",
-                    "-s",
-                    "formatOptions",
-                    &quality,
-                ])
-                .arg(file)
-                .arg("--out")
-                .arg(&out),
-            TOOL_TIMEOUT,
-        )
-        .filter(|output| output.status.success())
-        .is_some()
+        if let Some(sips) = find_tool("sips") {
+            run_with_timeout(
+                Command::new(sips)
+                    .args([
+                        "-Z",
+                        &edge,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        &quality,
+                    ])
+                    .arg(file)
+                    .arg("--out")
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else {
+            let ffmpeg = find_tool("ffmpeg")?;
+            let filter = format!(
+                "scale='if(gt(iw,ih),-2,{GRID_SHORT_EDGE})':'if(gt(iw,ih),{GRID_SHORT_EDGE},-2)'"
+            );
+            run_with_timeout(
+                Command::new(&ffmpeg)
+                    .args(["-nostdin", "-v", "error", "-y", "-i"])
+                    .arg(file)
+                    .args(["-frames:v", "1", "-vf", &filter, "-q:v", "5"])
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        }
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         let ffmpeg = find_tool("ffmpeg");
         let ffmpeg_ok = ffmpeg.is_some_and(|ffmpeg| {
@@ -730,6 +758,128 @@ fn build_one(
     };
     store.put(&job.path, job.mtime, &made.0, made.1, made.2)?;
     Ok(())
+}
+
+/// What a scrub found for one photo's grid preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewHealth {
+    /// The preview file is present and matches its recorded content hash.
+    Healthy,
+    /// The photo is recorded as one that cannot be previewed here.
+    Skipped,
+    /// No preview has been recorded for this photo yet.
+    Absent,
+    /// The preview file is missing.
+    Missing,
+    /// The preview file is present but its bytes do not match the record.
+    Corrupt,
+}
+
+/// Checks one photo's grid preview without writing anything.
+pub fn preview_health(store: &Store, relative: &str) -> PreviewHealth {
+    if let Some(entry) = store.entry_for(relative) {
+        let Ok(bytes) = std::fs::read(store.blob_path(&entry.hash)) else {
+            return PreviewHealth::Missing;
+        };
+        if content_hash(&bytes) == entry.hash {
+            PreviewHealth::Healthy
+        } else {
+            PreviewHealth::Corrupt
+        }
+    } else if store.is_skipped(relative) {
+        PreviewHealth::Skipped
+    } else {
+        PreviewHealth::Absent
+    }
+}
+
+/// Builds one photo's grid preview again from the original, which is only
+/// read, and stores it in the data folder. A preview file whose bytes no
+/// longer match its name is replaced.
+pub fn rebuild_preview(
+    library: &Path,
+    home: &Path,
+    store: &Store,
+    relative: &str,
+    mtime: i64,
+) -> Result<(), String> {
+    let root = SourceRoot::open(library).map_err(|err| err.to_string())?;
+    root.refuse_inside(home)
+        .map_err(|_| "the data folder is inside the library".to_string())?;
+    let scratch = home.join("previews").join("tmp");
+    dest::create_dir_all(&scratch).map_err(|err| err.to_string())?;
+    let job = Job {
+        path: relative.to_string(),
+        mtime,
+    };
+    let id = PREVIEW_REBUILD_ID.fetch_add(1, Ordering::Relaxed);
+    build_one(&root, store, &scratch, id, &job)?;
+    if let Some(entry) = store.entry_for(relative) {
+        let blob = store.blob_path(&entry.hash);
+        let intact = std::fs::read(&blob)
+            .map(|bytes| content_hash(&bytes) == entry.hash)
+            .unwrap_or(false);
+        if !intact {
+            // Build the bytes again and replace the damaged preview file.
+            let made = render_preview(&root, &scratch, id, relative)?;
+            if content_hash(&made.0) == entry.hash {
+                replace_blob(&blob, &made.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+static PREVIEW_REBUILD_ID: AtomicU64 = AtomicU64::new(1 << 40);
+
+fn render_preview(
+    root: &SourceRoot,
+    scratch: &Path,
+    id: u64,
+    relative: &str,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut path = root.canonical().to_path_buf();
+    for part in relative.split('/') {
+        path.push(part);
+    }
+    let meta = root
+        .metadata_nofollow(&path)
+        .map_err(|err| err.to_string())?;
+    let ext = extension(relative);
+    if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe") {
+        if meta.len() > MAX_DECODE_BYTES {
+            return Err("too large to preview here".to_string());
+        }
+        let mut original = Vec::with_capacity(meta.len() as usize);
+        root.open_read(&path)
+            .map_err(|err| err.to_string())?
+            .read_to_end(&mut original)
+            .map_err(|err| err.to_string())?;
+        encode_grid(&original)
+    } else {
+        match render_external(&path, relative, scratch, id) {
+            Some(result) => result,
+            None => Err("no way to preview this kind of file here".to_string()),
+        }
+    }
+}
+
+fn replace_blob(file: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = file.parent() {
+        dest::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let partial = file.with_extension(format!("jpg.scrub-{}", std::process::id()));
+    let mut handle = dest::create_file(&partial).map_err(|err| err.to_string())?;
+    handle
+        .write_all(bytes)
+        .map_err(|err| format!("write preview: {err}"))?;
+    drop(handle);
+    dest::rename(&partial, file).map_err(|err| err.to_string())
+}
+
+/// The screen preview file for `relative` in the data folder.
+pub fn screen_preview_file(home: &Path, relative: &str) -> PathBuf {
+    screen_file(home, relative)
 }
 
 /// Counters the builder shares with the server.
@@ -943,27 +1093,43 @@ pub fn screen_preview(library: &Path, home: &Path, relative: &str) -> Result<Vec
     } else {
         let out = scratch.join(format!("screen-{}.jpg", std::process::id()));
         let edge = SCREEN_EDGE.to_string();
-        let sips = find_tool("sips")
-            .ok_or_else(|| "no way to preview this kind of file here".to_string())?;
-        let ok = run_with_timeout(
-            Command::new(&sips)
-                .args([
-                    "-Z",
-                    &edge,
-                    "-s",
-                    "format",
-                    "jpeg",
-                    "-s",
-                    "formatOptions",
-                    "82",
-                ])
-                .arg(&path)
-                .arg("--out")
-                .arg(&out),
-            TOOL_TIMEOUT,
-        )
-        .is_some_and(|output| output.status.success());
+        let ok = if let Some(sips) = find_tool("sips") {
+            run_with_timeout(
+                Command::new(&sips)
+                    .args([
+                        "-Z",
+                        &edge,
+                        "-s",
+                        "format",
+                        "jpeg",
+                        "-s",
+                        "formatOptions",
+                        "82",
+                    ])
+                    .arg(&path)
+                    .arg("--out")
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else if let Some(ffmpeg) = find_tool("ffmpeg") {
+            let filter = format!(
+                "scale='if(gt(iw,ih),min({SCREEN_EDGE},iw),-2)':'if(gt(iw,ih),-2,min({SCREEN_EDGE},ih))'"
+            );
+            run_with_timeout(
+                Command::new(&ffmpeg)
+                    .args(["-nostdin", "-v", "error", "-y", "-i"])
+                    .arg(&path)
+                    .args(["-frames:v", "1", "-vf", &filter, "-q:v", "4"])
+                    .arg(&out),
+                TOOL_TIMEOUT,
+            )
+            .is_some_and(|output| output.status.success() && out.is_file())
+        } else {
+            return Err("no way to preview this kind of file here".to_string());
+        };
         if !ok {
+            dest::remove_file_best_effort(&out);
             return Err("this computer could not make a screen preview".to_string());
         }
         let bytes = std::fs::read(&out).map_err(|err| err.to_string())?;
@@ -1224,5 +1390,37 @@ mod tests {
         let err = run_pass(&library, &home, &catalog, 1, &stop, &Progress::default());
         assert!(err.is_err());
         let _ = std::fs::remove_dir_all(&library);
+    }
+
+    #[test]
+    fn a_screen_preview_works_for_png_with_ffmpeg_or_sips() {
+        if find_tool("sips").is_none() && find_tool("ffmpeg").is_none() {
+            return;
+        }
+        let library = temp("screen-png-lib");
+        let home = temp("screen-png-home");
+        let rel = "2026/05/sample.png";
+        let file = library.join(rel);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // Valid 1x1 red PNG (no png feature needed in the image crate).
+        let png: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+            0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&file, png).unwrap();
+
+        let first = screen_preview(&library, &home, rel).unwrap();
+        assert_eq!(&first[..2], b"\xff\xd8");
+        assert!(screen_file(&home, rel).is_file());
+
+        let second = screen_preview(&library, &home, rel).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(std::fs::read(&file).unwrap(), png);
+
+        let _ = std::fs::remove_dir_all(&library);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -17,6 +17,7 @@ struct SavedLibrarySnapshot: Equatable {
     var places: String
     var people: String
     var annotations: String
+    var transcripts: String = ""
 
     static let empty = SavedLibrarySnapshot(
         savedAtMs: 0,
@@ -52,6 +53,7 @@ enum LibrarySnapshotStore {
             "places": snapshot.places,
             "people": snapshot.people,
             "annotations": snapshot.annotations,
+            "transcripts": snapshot.transcripts,
         ]
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         try data.write(to: directory.appendingPathComponent(fileName), options: .atomic)
@@ -78,7 +80,8 @@ enum LibrarySnapshotStore {
             smartAlbums: object["smart_albums"] as? String ?? "",
             places: object["places"] as? String ?? "",
             people: object["people"] as? String ?? "",
-            annotations: object["annotations"] as? String ?? ""
+            annotations: object["annotations"] as? String ?? "",
+            transcripts: object["transcripts"] as? String ?? ""
         )
     }
 
@@ -448,6 +451,8 @@ struct PreparedSavedLibrary: @unchecked Sendable {
     var places: [GeoPoint]
     var people: PeopleStore.File
     var marks: [String: PhotoMark]
+    var transcripts: [String: VideoTranscriptSummary] = [:]
+    var transcriptionStatus: String = ""
 
     /// An older snapshot kept every located photo and every album's photo list,
     /// tens of megabytes of text. Reading that again on launch is what a phone
@@ -476,7 +481,9 @@ struct PreparedSavedLibrary: @unchecked Sendable {
             people: snapshot.people.utf8.count > oversizedPeople
                 ? PeopleStore.File(processed: [], clusters: [])
                 : PeopleStore.decode(snapshot.people.data(using: .utf8) ?? Data()),
-            marks: AnnotationDecoder.items(from: snapshot.annotations.data(using: .utf8) ?? Data())
+            marks: AnnotationDecoder.items(from: snapshot.annotations.data(using: .utf8) ?? Data()),
+            transcripts: VideoTranscriptStore.parseRemoteResponse(snapshot.transcripts.data(using: .utf8) ?? Data()),
+            transcriptionStatus: VideoTranscriptStore.parseRemoteStatus(snapshot.transcripts.data(using: .utf8) ?? Data())
         )
     }
 }

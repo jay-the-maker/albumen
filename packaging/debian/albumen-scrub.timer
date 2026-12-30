@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly Albumen scrub
+Documentation=https://github.com/jay-the-maker/albumen/blob/main/docs/design/scrub.md
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

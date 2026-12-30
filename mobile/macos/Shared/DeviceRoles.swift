@@ -646,7 +646,7 @@ enum PairedMacCache {
 
     /// The Mac card to show while the Mac is away: the cached entry, or a
     /// card built from the pairing record when nothing is cached yet.
-    static func offlineCard(directory: URL?, hostID: String, libraryName: String) -> DeviceProfile {
+    static func offlineCard(directory: URL?, hostID: String, libraryName: String, deviceType: String = "mac") -> DeviceProfile {
         if let directory, var cached = load(directory: directory) {
             if cached.id.isEmpty { cached.id = hostID }
             return cached
@@ -655,7 +655,7 @@ enum PairedMacCache {
         return DeviceProfile(
             id: hostID,
             deviceName: name.isEmpty ? "Library computer" : name,
-            deviceType: "mac",
+            deviceType: DeviceIdentity.canonical(deviceType) ?? "mac",
             roles: .macLibrary,
             archiveDirectory: nil,
             sourceDirectory: nil,

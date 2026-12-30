@@ -13,7 +13,7 @@ enum MediaKind {
     ]
 
     static let order = [
-        "videos", "panoramas", "slomo", "live_photos", "spatial_3d", "raw", "screenshots", "animated",
+        "videos", "panoramas", "slomo", "live_photos", "spatial", "spatial_3d", "raw", "screenshots", "animated",
     ]
 
     static func ext(_ name: String) -> String {
@@ -67,6 +67,7 @@ enum MediaKind {
         case "panoramas": return "Panoramas"
         case "slomo": return "Slo-mo"
         case "live_photos": return "Live Photos"
+        case "spatial": return "Spatial"
         case "spatial_3d": return "3D & Spatial"
         case "raw": return "RAW"
         case "screenshots": return "Screenshots"
@@ -81,6 +82,7 @@ enum MediaKind {
         case "panoramas": return "pano"
         case "slomo": return "slowmo"
         case "live_photos": return "livephoto"
+        case "spatial": return "visionpro"
         case "spatial_3d": return "cube.transparent"
         case "raw": return "camera.aperture"
         case "screenshots": return "camera.viewfinder"
