@@ -55,6 +55,7 @@ const DEFAULT_CONNECTIONS: usize = 64;
 
 const STATUS_FILE: &str = "lan-server.json";
 const PORT_FILE: &str = "lan-port.txt";
+pub(crate) const SERVED_LIBRARY_FILE: &str = "lan-library.txt";
 /// The port a fresh data folder tries first. A saved port and `ALBUMEN_LAN_PORT` win.
 pub const PREFERRED_LAN_PORT: u16 = 47821;
 const DEVICES_FILE: &str = "paired-devices.json";
@@ -393,6 +394,16 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     };
     let library_name = state.library_name.clone();
     let device_id = crate::roles::local_device_id(home);
+    // Remember the served library, also after the server stops, so the local
+    // archive command never chooses a folder inside it.
+    let served = library
+        .canonicalize()
+        .unwrap_or_else(|_| library.to_path_buf());
+    let served = crate::browser::simplified_path(&served.to_string_lossy());
+    let served_file = home.join(SERVED_LIBRARY_FILE);
+    if fs::read_to_string(&served_file).ok().as_deref() != Some(served.as_str()) {
+        write_private(&served_file, served.as_bytes())?;
+    }
     write_status(
         home,
         port,
@@ -2830,6 +2841,9 @@ fn require_archive(state: &State, caller: &Device) -> Result<std::path::PathBuf,
             &format!("Choose an archive directory on {} first", host.device_name),
         ));
     }
+    if let Err(reason) = crate::archive_cli::check_archive_separate(&state.library, &path) {
+        return Err(fail(409, &reason));
+    }
     if albumen_ingest::dest::create_dir_all(&path).is_err() {
         return Err(fail(
             409,
@@ -2940,7 +2954,21 @@ fn receive_original(
         device_supplied,
         folder_hint: None,
     };
-    match albumen_ingest::place_staged_by_capture(&staged, &archive, &filename, &hints) {
+    let refused_folder = std::cell::RefCell::new(None::<String>);
+    let check_folder = |folder: &Path| {
+        let result = crate::archive_cli::check_archive_separate(&state.library, folder);
+        if let Err(reason) = &result {
+            *refused_folder.borrow_mut() = Some(reason.clone());
+        }
+        result
+    };
+    match albumen_ingest::place_staged_by_capture_checked(
+        &staged,
+        &archive,
+        &filename,
+        &hints,
+        &check_folder,
+    ) {
         Ok(placed) => {
             remember_receipt(&state.home, &placed);
             let status = if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
@@ -2967,7 +2995,10 @@ fn receive_original(
             fail(409, "A different original already uses that name.")
         }
         Err(albumen_ingest::PlaceError::BadName) => fail(400, "an original needs its filename"),
-        Err(albumen_ingest::PlaceError::Io(_)) => fail(500, "the original could not be saved"),
+        Err(albumen_ingest::PlaceError::Io(_)) => match refused_folder.borrow().as_deref() {
+            Some(reason) => fail(409, reason),
+            None => fail(500, "the original could not be saved"),
+        },
     }
 }
 
@@ -3178,25 +3209,42 @@ fn devices_roles_post(body: &[u8], state: &State, _caller: Option<&Device>) -> O
     if id.is_empty() || id == "this" {
         return fail(400, "a device's real id is required");
     }
+    if id == crate::roles::local_device_id(&state.home) {
+        let probe = crate::roles::apply_profile(&crate::roles::load_profile(&state.home), &value);
+        if value.get("archive_directory").is_some() {
+            if let Some(folder) = probe.archive_directory.as_deref() {
+                let path = Path::new(folder);
+                if path.is_absolute() {
+                    if let Err(reason) =
+                        crate::archive_cli::check_archive_separate(&state.library, path)
+                    {
+                        return fail(400, &reason);
+                    }
+                }
+            }
+        }
+    }
     let base = value.get("base_version").and_then(Value::as_u64);
+    // Every roles writer takes this lock first, including the local archive
+    // command, so a change made from the command line and one made in an app
+    // cannot overwrite each other.
+    let held = match crate::roles::lock_updates(&state.home) {
+        Ok(held) => held,
+        Err(err) => return fail(500, &err),
+    };
     let local_id = crate::roles::local_device_id(&state.home);
     if id == local_id {
         let current_version = role_version(&state.home, &id);
         if let Some(base) = base {
             if base != current_version {
-                let mut out = devices_get(state);
-                out = conflict_out(out);
-                return out;
+                drop(held);
+                return conflict_out(devices_get(state));
             }
         }
-        let host = crate::roles::load_profile(&state.home);
-        let profile = crate::roles::apply_profile(&host, &value);
-        if let Err(err) = crate::roles::save_profile(&state.home, &profile) {
+        if let Err(err) = save_host_change(&state.home, &id, &value, false) {
             return fail(500, &err);
         }
-        if let Err(err) = bump_role_version(&state.home, &id) {
-            return fail(500, &err);
-        }
+        drop(held);
         return devices_get(state);
     }
     let mut records = lock(&state.records);
@@ -3232,7 +3280,35 @@ fn devices_roles_post(body: &[u8], state: &State, _caller: Option<&Device>) -> O
         return fail(500, &err);
     }
     drop(records);
+    drop(held);
     devices_get(state)
+}
+
+/// Save one change to this server's roles and advance its version. The caller
+/// holds `crate::roles::lock_updates`.
+fn save_host_change(home: &Path, id: &str, value: &Value, strict: bool) -> Result<(), String> {
+    let host = if strict {
+        crate::roles::read_profile_strict(home)?
+    } else {
+        crate::roles::load_profile(home)
+    };
+    let profile = crate::roles::apply_profile(&host, value);
+    crate::roles::save_profile(home, &profile)?;
+    bump_role_version(home, id)?;
+    Ok(())
+}
+
+/// Apply a roles change to this server's own data folder, as the local
+/// `archive` command does. A running server reads the same record on its next
+/// request.
+pub(crate) fn update_local_host(
+    home: &Path,
+    value: &Value,
+) -> Result<crate::roles::DeviceProfile, String> {
+    let _held = crate::roles::lock_updates(home)?;
+    let id = crate::roles::local_device_id(home);
+    save_host_change(home, &id, value, true)?;
+    crate::roles::read_profile_strict(home)
 }
 
 fn conflict_out(mut out: Out) -> Out {

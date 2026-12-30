@@ -10,6 +10,7 @@
 
 mod albums;
 pub mod annotations;
+pub mod archive_cli;
 pub mod browser;
 mod dedup;
 mod diag;

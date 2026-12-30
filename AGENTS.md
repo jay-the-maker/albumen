@@ -21,6 +21,7 @@ Path-scoped notes are in `.cursor/rules/`. Build, test, and the round-trip compa
 | --- | --- |
 | Toolchain pin, local-only CI env, `VOLATILE_TAGS`, `server.json` publish, face HTTP, vendored library source, tracked media | `scripts/check-agent-gates.py` |
 | Library-scale targets copied outside `docs/performance-budgets.md`, or the runner list copied outside the workflow matrix | `scripts/library-scale.py`, run from the gate |
+| More than three macOS jobs starting from a pull request | `scripts/check-macos-pr-jobs.py`, run from the gate |
 | A backtick path in `.cursor/rules` | `scripts/check-agent-gates.py` |
 | A job that names `--test` and also runs `cargo test --all-targets` | `scripts/check-agent-gates.py` |
 | The Apple quit check using Application Support | `scripts/test-apple.sh --self-test`, run from the gate |
