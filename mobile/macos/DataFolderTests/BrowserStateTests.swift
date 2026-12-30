@@ -138,3 +138,60 @@ final class BrowserStateTests: XCTestCase {
         XCTAssertTrue(report.contains("\"entries\""), report)
     }
 }
+
+final class ThumbnailSizeTests: XCTestCase {
+    private func scratch() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("albumen-thumb-size-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func testSizeIsClampedAndStepped() {
+        XCTAssertEqual(ThumbnailSize.clamp(10), ThumbnailSize.minimum)
+        XCTAssertEqual(ThumbnailSize.clamp(900), ThumbnailSize.maximum)
+        XCTAssertEqual(ThumbnailSize.clamp(.nan), ThumbnailSize.standard)
+        XCTAssertEqual(ThumbnailSize.larger(ThumbnailSize.standard), ThumbnailSize.standard + ThumbnailSize.step)
+        XCTAssertEqual(ThumbnailSize.smaller(ThumbnailSize.minimum), ThumbnailSize.minimum)
+        XCTAssertEqual(ThumbnailSize.larger(ThumbnailSize.maximum), ThumbnailSize.maximum)
+    }
+
+    func testSavedSizeComesBackAndMissingSizeIsStandard() throws {
+        let root = try scratch()
+        XCTAssertEqual(ThumbnailSize.load(dataRoot: root), ThumbnailSize.standard)
+        XCTAssertTrue(ThumbnailSize.save(240, dataRoot: root, libraryPath: nil))
+        XCTAssertEqual(ThumbnailSize.load(dataRoot: root), 240)
+    }
+
+    func testSizeIsNotWrittenInsideTheLibrary() throws {
+        let library = try scratch()
+        let inside = library.appendingPathComponent("albumen-data", isDirectory: true)
+        XCTAssertFalse(ThumbnailSize.save(240, dataRoot: inside, libraryPath: library.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: ThumbnailSize.file(in: inside).path))
+    }
+}
+
+final class EventSkimPlanTests: XCTestCase {
+    func testShortEventKeepsEveryPhotoInOrder() {
+        let ids = (0..<5).map { "p\($0)" }
+        XCTAssertEqual(EventSkimPlan.frames(ids), ids)
+    }
+
+    func testLongEventIsCappedAndKeepsEndsAndOrder() {
+        let ids = (0..<5000).map { "p\($0)" }
+        let frames = EventSkimPlan.frames(ids)
+        XCTAssertEqual(frames.count, EventSkimPlan.cap)
+        XCTAssertEqual(frames.first, "p0")
+        XCTAssertEqual(frames.last, "p4999")
+        let numbers = frames.map { Int($0.dropFirst())! }
+        XCTAssertEqual(numbers, numbers.sorted())
+    }
+
+    func testPointerPositionPicksTheFrameUnderIt() {
+        XCTAssertEqual(EventSkimPlan.index(fraction: 0, count: 4), 0)
+        XCTAssertEqual(EventSkimPlan.index(fraction: 0.3, count: 4), 1)
+        XCTAssertEqual(EventSkimPlan.index(fraction: 0.99, count: 4), 3)
+        XCTAssertEqual(EventSkimPlan.index(fraction: 1, count: 4), 3)
+        XCTAssertEqual(EventSkimPlan.index(fraction: -2, count: 4), 0)
+        XCTAssertEqual(EventSkimPlan.index(fraction: 0.5, count: 0), 0)
+    }
+}

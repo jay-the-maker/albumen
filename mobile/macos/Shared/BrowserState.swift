@@ -418,3 +418,75 @@ enum PhoneStatusText {
     }
 }
 
+
+/// The thumbnail size the Mac grid draws, set by the bottom bar's slider or
+/// by Cmd+= and Cmd+-. It is remembered in Albumen's data folder.
+enum ThumbnailSize {
+    static let minimum: Double = 90
+    static let maximum: Double = 360
+    static let standard: Double = 170
+    static let step: Double = 30
+    static let fileName = "thumbnail-size.txt"
+
+    static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return standard }
+        return min(maximum, max(minimum, value))
+    }
+
+    static func larger(_ value: Double) -> Double { clamp(clamp(value) + step) }
+    static func smaller(_ value: Double) -> Double { clamp(clamp(value) - step) }
+
+    static func file(in dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent("browser", isDirectory: true).appendingPathComponent(fileName)
+    }
+
+    /// The saved size, or the standard size when nothing valid is saved.
+    static func load(dataRoot: URL) -> Double {
+        guard let text = try? String(contentsOf: file(in: dataRoot), encoding: .utf8),
+              let value = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value.isFinite
+        else { return standard }
+        return clamp(value)
+    }
+
+    /// Writes the size under the data folder. Nothing is written when the data
+    /// folder is the photo library or sits inside it.
+    @discardableResult
+    static func save(_ value: Double, dataRoot: URL, libraryPath: String?) -> Bool {
+        if let libraryPath, !libraryPath.isEmpty,
+           AlbumenDataFolder.isInside(library: URL(fileURLWithPath: libraryPath, isDirectory: true), data: dataRoot) {
+            return false
+        }
+        let url = file(in: dataRoot)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try String(format: "%.1f\n", clamp(value)).write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Which photos an event tile skims through, and which one a pointer
+/// position shows. At most a fixed number of photos are picked, spread
+/// evenly in the event's own order, so a long event costs the same as a short one.
+enum EventSkimPlan {
+    static let cap = 12
+
+    static func frames(_ ids: [String], cap: Int = cap) -> [String] {
+        let limit = max(cap, 1)
+        guard ids.count > limit else { return ids }
+        guard limit > 1 else { return [ids[0]] }
+        return (0..<limit).map { i in
+            ids[Int((Double(i) * Double(ids.count - 1) / Double(limit - 1)).rounded())]
+        }
+    }
+
+    /// The frame under a pointer at the given fraction (0 at the left edge, 1 at the right).
+    static func index(fraction: Double, count: Int) -> Int {
+        guard count > 0, fraction.isFinite else { return 0 }
+        let f = min(0.999999, max(0, fraction))
+        return min(count - 1, Int(f * Double(count)))
+    }
+}
