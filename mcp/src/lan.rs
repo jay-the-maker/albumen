@@ -2954,8 +2954,14 @@ fn receive_original(
         device_supplied,
         folder_hint: None,
     };
-    let check_folder =
-        |folder: &Path| crate::archive_cli::check_archive_separate(&state.library, folder);
+    let refused_folder = std::cell::RefCell::new(None::<String>);
+    let check_folder = |folder: &Path| {
+        let result = crate::archive_cli::check_archive_separate(&state.library, folder);
+        if let Err(reason) = &result {
+            *refused_folder.borrow_mut() = Some(reason.clone());
+        }
+        result
+    };
     match albumen_ingest::place_staged_by_capture_checked(
         &staged,
         &archive,
@@ -2989,7 +2995,10 @@ fn receive_original(
             fail(409, "A different original already uses that name.")
         }
         Err(albumen_ingest::PlaceError::BadName) => fail(400, "an original needs its filename"),
-        Err(albumen_ingest::PlaceError::Io(_)) => fail(500, "the original could not be saved"),
+        Err(albumen_ingest::PlaceError::Io(_)) => match refused_folder.borrow().as_deref() {
+            Some(reason) => fail(409, reason),
+            None => fail(500, "the original could not be saved"),
+        },
     }
 }
 
