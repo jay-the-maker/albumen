@@ -190,6 +190,27 @@ jobs:
       - name: ffmpeg for the synthetic Live Photo
         run: bash scripts/ensure-ffmpeg.sh
 
+      - name: Public fixture directory
+        run: echo "ALBUMEN_PUBLIC_FIXTURES=$RUNNER_TEMP/public-fixtures" >> "$GITHUB_ENV"
+
+      - name: Restore the public fixtures
+        id: public-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/public-fixtures
+          key: public-fixtures-v1-${{ hashFiles('corpus/public.manifest.json') }}
+
+      - name: Download the public fixtures (cache miss)
+        if: steps.public-cache.outputs.cache-hit != 'true'
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public fetch "$ALBUMEN_PUBLIC_FIXTURES"
+
+      - name: Verify the public fixtures
+        run: |
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/fetch-commons-corpus.py --corpus public verify "$ALBUMEN_PUBLIC_FIXTURES"
+
       - name: Round-trip originals through the local filesystem and MinIO
         env:
           ALBUMEN_REQUIRE_EXIFTOOL: "1"
