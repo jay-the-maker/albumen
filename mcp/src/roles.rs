@@ -174,7 +174,84 @@ pub fn load_profile(home: &Path) -> DeviceProfile {
     profile_from_value(&value, DeviceProfile::this_computer())
 }
 
+/// A lock shared by every process that changes device roles: the running
+/// server and the local `archive` command. The kernel releases it if the
+/// process exits.
+pub struct UpdateLock {
+    file: std::fs::File,
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+pub fn lock_updates(home: &Path) -> Result<UpdateLock, String> {
+    dest::create_dir_all(home).map_err(|err| err.to_string())?;
+    let path = home.join("device-roles.lock");
+    let mut opened = None;
+    // Another process may create the lock file between opening and creating.
+    for _ in 0..3 {
+        if let Ok(file) = dest::open_read_write(&path) {
+            opened = Some(file);
+            break;
+        }
+        if let Ok(file) = dest::open_new(&path) {
+            opened = Some(file);
+            break;
+        }
+    }
+    let file = match opened {
+        Some(file) => file,
+        None => dest::open_read_write(&path).map_err(|err| {
+            format!(
+                "cannot lock the device settings in {}: {err}",
+                home.display()
+            )
+        })?,
+    };
+    file.lock().map_err(|err| {
+        format!(
+            "cannot lock the device settings in {}: {err}",
+            home.display()
+        )
+    })?;
+    Ok(UpdateLock { file })
+}
+
+/// Read the saved profile without falling back to defaults when the saved
+/// record cannot be read, so a command never overwrites a damaged record.
+pub fn read_profile_strict(home: &Path) -> Result<DeviceProfile, String> {
+    let path = local_file(home);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text).map_err(|err| {
+                format!(
+                    "{} could not be read ({err}). Nothing was changed.",
+                    path.display()
+                )
+            })?;
+            if !value.is_object() {
+                return Err(format!(
+                    "{} does not contain device settings. Nothing was changed.",
+                    path.display()
+                ));
+            }
+            Ok(profile_from_value(&value, DeviceProfile::this_computer()))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok(DeviceProfile::this_computer())
+        }
+        Err(err) => Err(format!(
+            "{} could not be read ({err}). Nothing was changed.",
+            path.display()
+        )),
+    }
+}
+
 pub fn save_local(home: &Path, roles: DeviceRoles) -> Result<(), String> {
+    let _held = lock_updates(home)?;
     let mut profile = load_profile(home);
     profile.roles = roles;
     save_profile(home, &profile)

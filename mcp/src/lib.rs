@@ -10,6 +10,7 @@
 
 mod albums;
 pub mod annotations;
+pub mod archive_cli;
 pub mod browser;
 mod dedup;
 mod diag;
@@ -31,12 +32,13 @@ pub mod mount;
 mod notes;
 pub mod organize;
 pub mod page;
-mod paths;
+pub mod paths;
 mod people;
 mod places;
 pub mod places_view;
 pub mod roles;
 mod scan_lock;
+pub mod scrub;
 pub mod selection;
 pub mod semantic;
 pub mod sidecars;

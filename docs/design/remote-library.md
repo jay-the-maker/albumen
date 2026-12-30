@@ -28,3 +28,46 @@ Let the Albumen iPhone app browse any library served by `albumen-mcp --serve-lan
 - **R8 (Self-healing):** Clean `lan-server.json` and mDNS teardown on exit; `EndpointResolver` reconnects automatically across LAN/Tailscale/port changes pinned to `host_id`.
 - **R9 (General case):** Zero hardcoded hostnames, IPs, paths, or user-specific setup.
 - **R10 (Latency):** Screen and grid previews are built once on the server and cached on the phone's `PreviewStore`.
+
+## Ubuntu Service Package
+
+`scripts/build-deb.sh` builds `dist/albumen_<version>_<arch>.deb`. The package installs `/usr/bin/albumen`, `/usr/bin/albumen-mcp`, and `/usr/bin/albumen-receive`, plus the systemd unit `albumen.service`.
+
+### Why a system service with a dedicated user
+
+The library server is a system service (`albumen.service`) that runs as the dedicated system user `albumen`, created at install. A NAS or home server starts its services at boot, before anyone logs in, and a system service does that without enabling lingering for a login account. The dedicated user separates the server from other accounts on the machine; its file access follows Unix permissions. A per-user service would tie the library to one login account and would stop when that account is not set up to run services at boot. The unit runs as `albumen` with `ProtectSystem=full`, `ProtectHome=read-only`, `NoNewPrivileges=true`, and `PrivateTmp=true`. `ProtectSystem=full` keeps /usr, /boot and /etc read-only, while the archive folder chosen with `albumen-mcp archive set` or Devices & Roles is writable without a drop-in, as long as the `albumen` user has write permission on it. `ProtectHome=read-only` also keeps home folders read-only, so archives belong in places such as /srv, /mnt or /media. The server refuses every backup to an archive that overlaps the photo library (R2). Albumen only reads the photo library. The separate scrub service keeps `ProtectSystem=strict`.
+
+systemd does not expand variables in `ExecStart`, so the unit starts `/usr/lib/albumen/albumen-library-server`, which reads `ALBUMEN_LIBRARY` and runs `albumen-mcp --library "$ALBUMEN_LIBRARY" --serve-lan --stay-open`. If the folder is missing or not mounted, the wrapper exits with a message naming the config file, and systemd retries. `--serve-lan` serves the saved catalog and does not walk the library itself, so the wrapper also walks the library in the background with `albumen-mcp --library <folder> --scan-stream`, once at start and then every `ALBUMEN_SCAN_INTERVAL` seconds (default 900, minimum 60). The walk only reads the photo folder and writes the catalog in `/var/lib/albumen`. systemd stops the walk together with the server.
+
+### Defaults
+
+- **Data folder (R2):** `ALBUMEN_HOME=/var/lib/albumen`, the service's own state directory (`StateDirectory=albumen`, mode 0750, owned by `albumen`). Catalogs, thumbnails, screen previews, and pairing records stay there. The server refuses to start if the data folder is inside the library. The photo folder is only read.
+- **Library path (R9):** one config file, `/etc/albumen/albumen.env`, sets `ALBUMEN_LIBRARY`. The default is `/srv/albumen/library`, which the install creates empty when the default is configured. Nothing names a particular machine, host, or disk.
+- **No accounts and no nags (R7):** install, start, and pairing need no account and show no prompts. Pairing uses a one-time link.
+- **Scheduled scrub (R8):** the package installs `albumen-scrub.timer`, which runs `albumen scrub` weekly at idle IO priority as the `albumen` user. See [scrub.md](scrub.md).
+- **Optional tools:** `ffmpeg` (previews of non-JPEG photos), `avahi-daemon`, and `avahi-utils` (local discovery) are Recommends, not Depends. `Depends` is `libc6, adduser`.
+
+### Install and configure
+
+```
+sudo apt install ./albumen_<version>_<arch>.deb
+```
+
+Set the library in `/etc/albumen/albumen.env`, make sure the `albumen` user can read that folder (and every folder above it), then restart:
+
+```
+sudoedit /etc/albumen/albumen.env
+sudo systemctl restart albumen
+```
+
+Print a one-time pairing link for the iPhone:
+
+```
+sudo env ALBUMEN_HOME=/var/lib/albumen albumen-mcp --pair-link
+```
+
+To choose where the server saves backups, see [Choose where backups are saved](../install/ubuntu.md#choose-where-backups-are-saved).
+
+### Package check
+
+`scripts/check-deb-package.sh` builds the .deb, checks its contents and dependencies, installs it in a throwaway Ubuntu 24.04 container with docker or podman, points the config file at a synthetic library, starts the packaged server as `albumen` through the unit's wrapper, pairs and browses it, runs `scripts/check-remote-library.sh` against the installed `albumen-mcp`, checks that the library folder is unchanged, and checks that remove and purge leave it unchanged. CI runs it in the `ubuntu package` job.

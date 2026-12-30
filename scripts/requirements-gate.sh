@@ -23,6 +23,9 @@ if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test fi
 echo "== cargo test -p albumen-mcp --locked"
 if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo"; then pass "cargo test albumen-mcp"; else fail "cargo test albumen-mcp"; fi
 
+echo "== R2: archive location command"
+if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test archive_cli; then pass "R2 archive location command"; else fail "R2 archive location command"; fi
+
 echo "== combined library shows an archived phone photo once"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testCombinedLibraryShowsAnArchivedPhonePhotoOnce); then pass "combined library dedupe"; else fail "combined library dedupe"; fi
 
@@ -35,6 +38,9 @@ if python3 scripts/device-roles-model.py "$RUNS/wt-cargo/debug/albumen-mcp" "${A
 
 echo "== R8: archive Mac restarts its library server"
 if bash scripts/check-archive-server.sh; then pass "R8 archive server restart"; else fail "R8 archive server restart"; fi
+
+echo "== R8: scrub heals thumbnails and sidecars and reports damaged copies"
+if CARGO_TARGET_DIR="$RUNS/wt-cargo" bash scripts/check-scrub.sh; then pass "R8 scheduled scrub"; else fail "R8 scheduled scrub"; fi
 
 echo "== R5/R10: grid thumbnails fill from cache, including with the server down"
 if bash scripts/check-grid-thumbnails.sh; then pass "grid thumbnails"; else fail "grid thumbnails"; fi
