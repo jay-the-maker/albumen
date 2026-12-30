@@ -206,6 +206,44 @@ assert copy.name == "archive-check.jpg", copy
 assert hashlib.sha256(copy.read_bytes()).hexdigest() == digest == saved["sha256"], saved
 assert copy.stat().st_uid == pwd.getpwnam("albumen").pw_uid, copy
 os.kill(server, 0)
+import urllib.error
+host_id = Path("/var/lib/albumen/device-id").read_text().strip()
+library = Path("/srv/photos")
+auth = {"Authorization": f"Bearer {paired['token']}", "Content-Type": "application/json"}
+for overlapping in [library, library / "new-archive", library.parent]:
+    try:
+        post("/v1/devices/roles", json.dumps({
+            "device_id": host_id, "archive_directory": str(overlapping)
+        }).encode(), auth)
+    except urllib.error.HTTPError as err:
+        body_error = err.read().decode()
+        assert err.code == 400 and "overlaps the photo library" in body_error, (overlapping, err.code, body_error)
+    else:
+        raise SystemExit(f"FAIL: server accepted overlapping archive folder {overlapping}")
+
+# A saved overlapping setting, for example from an earlier version, is also refused.
+profile_path = Path("/var/lib/albumen/device-roles.json")
+profile_before = profile_path.read_bytes()
+try:
+    profile = json.loads(profile_before)
+    profile["archive_directory"] = str(library)
+    profile_path.write_text(json.dumps(profile))
+    try:
+        post("/v1/originals", data, {
+            "Authorization": f"Bearer {paired['token']}",
+            "Content-Type": "application/octet-stream",
+            "X-Albumen-Filename": "overlap-check.jpg",
+            "X-Albumen-Sha256": digest,
+        })
+    except urllib.error.HTTPError as err:
+        body_error = err.read().decode()
+        assert err.code == 409 and "overlaps the photo library" in body_error, (err.code, body_error)
+    else:
+        raise SystemExit("FAIL: server uploaded into the photo library")
+finally:
+    profile_path.write_bytes(profile_before)
+assert not (library / "new-archive").exists()
+print("server refused archive settings and uploads overlapping the photo library")
 print(f"archive set /srv/albumen/archive: running service stored a verified copy as albumen without a drop-in ({digest})")
 PY
 

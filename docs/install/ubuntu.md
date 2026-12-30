@@ -86,7 +86,14 @@ sudo install -d -o albumen -g albumen -m 0750 /srv/albumen/archive
 
 After that, the `archive set` command above is enough; the service needs no
 systemd drop-in and no restart. System directories remain read-only to the
-service, and Albumen only reads the photo library. To give
+service, and Albumen only reads the photo library. The server refuses an
+archive folder that overlaps the photo library, whether it was chosen from the
+command line or in Devices & Roles.
+
+Choose an archive folder outside `/home`, `/root` and `/run/user`, such as
+`/srv/albumen/archive` or a drive mounted under `/mnt` or `/media`. The
+service keeps home folders read-only (`ProtectHome=read-only`). It also keeps
+`/usr`, `/boot` and `/etc` read-only, and its `/tmp` is private. To give
 the photo library an additional operating-system guarantee, keep its Unix
 permissions read-only for the `albumen` user, or mount it read-only.
 

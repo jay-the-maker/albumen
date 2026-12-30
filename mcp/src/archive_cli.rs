@@ -335,6 +335,47 @@ fn check_dir_writable(path: &Path) -> Result<(), String> {
     ))
 }
 
+/// Refuse an archive that overlaps the library this server reads. Every backup
+/// request checks this, including archive folders saved by Devices & Roles or
+/// by an earlier version.
+pub(crate) fn check_archive_separate(library: &Path, archive: &Path) -> Result<(), String> {
+    let refuse = || {
+        format!(
+            "The archive folder {} overlaps the photo library {}. Choose a separate archive folder.",
+            archive.display(),
+            library.display()
+        )
+    };
+    let lib = resolve_path_lenient(library)?;
+    let arc = resolve_path_lenient(archive)?;
+    if is_inside(&lib, &arc) || is_inside(&arc, &lib) {
+        return Err(refuse());
+    }
+    // A dangling symbolic link or a parent component in a path that does not
+    // exist yet would make directory creation follow a different location.
+    if archive
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(format!(
+            "The archive folder {} contains '..'. Choose the archive folder by its direct path.",
+            archive.display()
+        ));
+    }
+    for ancestor in archive.ancestors() {
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() && std::fs::metadata(ancestor).is_err() {
+                return Err(format!(
+                    "The archive folder {} goes through a symbolic link that cannot be opened: {}.",
+                    archive.display(),
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `child` is `parent` or a folder below it. Both are resolved paths.
 /// On Unix, also compare directory identities so a bind mount or a filesystem
 /// that ignores letter case cannot hide an overlap.
@@ -571,5 +612,29 @@ mod tests {
             parse_env_file_library("export ALBUMEN_LIBRARY=/mnt/second\n"),
             PathBuf::from("/mnt/second")
         );
+    }
+
+    #[test]
+    fn backup_archive_must_be_separate_from_the_library() {
+        let td = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(td.path()).unwrap();
+        let library = root.join("library");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        assert!(check_archive_separate(&library, &archive).is_ok());
+        assert!(check_archive_separate(&library, &archive.join("new")).is_ok());
+        for overlapping in [library.clone(), library.join("new"), root.clone()] {
+            assert!(check_archive_separate(&library, &overlapping).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&library, &link).unwrap();
+            assert!(check_archive_separate(&library, &link.join("new")).is_err());
+            let dangling = root.join("dangling");
+            std::os::unix::fs::symlink(library.join("missing"), &dangling).unwrap();
+            assert!(check_archive_separate(&library, &dangling).is_err());
+        }
     }
 }
