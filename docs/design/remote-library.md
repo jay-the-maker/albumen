@@ -66,6 +66,8 @@ Print a one-time pairing link for the iPhone:
 sudo env ALBUMEN_HOME=/var/lib/albumen albumen-mcp --pair-link
 ```
 
+To choose where the server saves backups, see [Choose where backups are saved](../install/ubuntu.md#choose-where-backups-are-saved).
+
 ### Package check
 
 `scripts/check-deb-package.sh` builds the .deb, checks its contents and dependencies, installs it in a throwaway Ubuntu 24.04 container with docker or podman, points the config file at a synthetic library, starts the packaged server as `albumen` through the unit's wrapper, pairs and browses it, runs `scripts/check-remote-library.sh` against the installed `albumen-mcp`, checks that the library folder is unchanged, and checks that remove and purge leave it unchanged. CI runs it in the `ubuntu package` job.
