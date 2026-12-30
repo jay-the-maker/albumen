@@ -28,17 +28,41 @@ done
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/albumen-apt-check.XXXXXX")"
 CONTAINER="albumen-apt-check-$$"
 ENGINE=""
+runner=""
 cleanup() {
+  # Stop the container or chroot run before unmounting anything.
+  if [[ -n "$runner" ]] && kill -0 "$runner" 2>/dev/null; then
+    touch "$WORK/sync/upgraded" 2>/dev/null || true
+    for _ in $(seq 1 30); do kill -0 "$runner" 2>/dev/null || break; sleep 1; done
+    if [[ "$ENGINE" = chroot ]]; then
+      sudo pkill -TERM -f "chroot $WORK/rootfs" >/dev/null 2>&1 || true
+    elif [[ -n "$ENGINE" ]]; then
+      "$ENGINE" kill "$CONTAINER" >/dev/null 2>&1 || true
+    fi
+    wait "$runner" 2>/dev/null || true
+  fi
   if [[ "$ENGINE" = chroot && -d "$WORK/rootfs" ]]; then
     for m in repo repo-other sync proc dev; do
-      sudo umount -R "$WORK/rootfs/$m" >/dev/null 2>&1 || true
+      if mountpoint -q "$WORK/rootfs/$m"; then
+        sudo umount -R "$WORK/rootfs/$m" >/dev/null 2>&1 || true
+      fi
     done
-    sudo rm -rf "$WORK/rootfs"
+    # Never delete while a mount is still present: a remaining /dev bind
+    # mount would make rm descend into the host's device files.
+    if [[ -z "$(findmnt -rn -o TARGET | grep -F "$WORK/rootfs" || true)" ]]; then
+      sudo rm -rf --one-file-system "$WORK/rootfs"
+    else
+      echo "check-apt-repo.sh: mounts remain under $WORK/rootfs; leaving it in place" >&2
+    fi
   fi
   if [[ -n "$ENGINE" && "$ENGINE" != chroot ]]; then
     "$ENGINE" rm -f "$CONTAINER" >/dev/null 2>&1 || true
   fi
-  rm -rf "$WORK"
+  if [[ -d "$WORK/rootfs" ]] && findmnt -rn -o TARGET | grep -qF "$WORK/rootfs"; then
+    echo "check-apt-repo.sh: mounts remain under $WORK/rootfs; leaving $WORK in place" >&2
+  else
+    rm -rf --one-file-system "$WORK"
+  fi
 }
 trap cleanup EXIT
 
@@ -122,6 +146,9 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 FIRST="$1"; SECOND="$2"
 fail() { echo "FAIL: $*" >&2; exit 1; }
+snapshot_state() {
+  (cd /var/lib/albumen && find . -printf '%P %y %u %g %m\n' | sort && find . -type f -exec sha256sum {} + | sort)
+}
 
 apt-get update -qq >/dev/null
 
@@ -152,6 +179,20 @@ test -f /usr/lib/systemd/system/albumen-scrub.timer || fail "albumen-scrub.timer
 grep -q '^OnCalendar=weekly$' /usr/lib/systemd/system/albumen-scrub.timer || fail "scrub timer is not weekly"
 getent passwd albumen >/dev/null || fail "albumen user missing"
 /usr/bin/albumen --version
+dpkg-query -W -f='${Conffiles}\n' albumen | grep -q '^ /etc/albumen/albumen.env ' \
+  || { dpkg-query -W -f='${Conffiles}\n' albumen; fail "/etc/albumen/albumen.env is not a dpkg conffile"; }
+echo "conffile registered: /etc/albumen/albumen.env"
+
+# The administrator edits the config, and the service has written its state,
+# including the devices and roles records.
+sed -i 's|^ALBUMEN_LIBRARY=.*|ALBUMEN_LIBRARY=/srv/photos|' /etc/albumen/albumen.env
+grep -q '^ALBUMEN_LIBRARY=/srv/photos$' /etc/albumen/albumen.env || fail "could not edit ALBUMEN_LIBRARY"
+install -d -o albumen -g albumen -m 0750 /var/lib/albumen
+printf '%s\n' '{"devices":[{"name":"Test iPhone","roles":{"viewer":true}}]}' > /var/lib/albumen/device-roles.json
+printf '%s\n' '{"devices":[{"device_name":"Test iPhone"}]}' > /var/lib/albumen/paired-devices.json
+chown albumen:albumen /var/lib/albumen/device-roles.json /var/lib/albumen/paired-devices.json
+state_before=$(snapshot_state)
+echo "edited ALBUMEN_LIBRARY=/srv/photos and wrote devices/roles state in /var/lib/albumen"
 echo "apt install albumen: installed $installed, service unit and weekly scrub timer present"
 
 # apt must refuse a repository whose signature is not from the trusted key.
@@ -176,6 +217,15 @@ installed=$(dpkg-query -W -f='${Version}' albumen)
 [[ "$installed" = "$SECOND" ]] || fail "after apt upgrade version is $installed, expected $SECOND"
 test -f /usr/lib/systemd/system/albumen.service || fail "albumen.service missing after upgrade"
 test -f /usr/lib/systemd/system/albumen-scrub.timer || fail "albumen-scrub.timer missing after upgrade"
+grep -q '^ALBUMEN_LIBRARY=/srv/photos$' /etc/albumen/albumen.env \
+  || { cat /etc/albumen/albumen.env; fail "upgrade replaced the edited /etc/albumen/albumen.env"; }
+if ls /etc/albumen/ | grep -Eq 'albumen\.env\.(dpkg-dist|dpkg-new|dpkg-old)'; then
+  ls -l /etc/albumen; fail "upgrade left a dpkg conffile conflict for albumen.env"
+fi
+[[ "$(snapshot_state)" = "$state_before" ]] \
+  || { snapshot_state; fail "upgrade changed /var/lib/albumen"; }
+test -f /var/lib/albumen/device-roles.json && test -f /var/lib/albumen/paired-devices.json || fail "devices/roles state missing after upgrade"
+echo "upgrade kept the edited /etc/albumen/albumen.env (ALBUMEN_LIBRARY=/srv/photos) and left /var/lib/albumen, including device-roles.json and paired-devices.json, unchanged"
 echo "apt upgrade: upgraded to $installed, service unit and weekly scrub timer present"
 echo "APT_REPO_OK $FIRST -> $SECOND"
 INSIDE
@@ -187,7 +237,9 @@ if [[ "$ENGINE" = chroot ]]; then
   sudo mmdebstrap --variant=apt --skip=check/empty noble "$rootfs" http://archive.ubuntu.com/ubuntu >"$WORK/mmdebstrap.log" 2>&1 \
     || { cat "$WORK/mmdebstrap.log"; echo "FAIL: mmdebstrap" >&2; exit 1; }
   sudo mkdir -p "$rootfs/repo" "$rootfs/repo-other" "$rootfs/sync"
-  sudo mount --rbind /dev "$rootfs/dev"
+  # A private bind mount, so unmounting it never propagates to the host's /dev.
+  sudo mount --bind /dev "$rootfs/dev"
+  sudo mount --make-rprivate "$rootfs/dev"
   sudo mount -t proc proc "$rootfs/proc"
   sudo mount --bind "$repo" "$rootfs/repo"
   sudo mount --bind "$WORK/repo-other" "$rootfs/repo-other"

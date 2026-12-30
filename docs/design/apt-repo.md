@@ -119,3 +119,12 @@ directly because it expects the `dists/` and `pool/` layout at one address.
    `.github/workflows/apt-repo.yml`, which makes the repository public.
 4. **Install address:** replacing the placeholder address in
    `docs/install/ubuntu.md` with the live address.
+
+## Configuration and state across upgrades
+
+`/etc/albumen/albumen.env` is a dpkg conffile (`packaging/debian/conffiles`),
+so an administrator's edits, such as `ALBUMEN_LIBRARY`, are kept when
+`apt upgrade` installs a newer version. The upgrade check edits
+`ALBUMEN_LIBRARY`, writes devices and roles state
+(`device-roles.json` and `paired-devices.json`) in `/var/lib/albumen`,
+upgrades, and confirms the edit is kept and `/var/lib/albumen` is unchanged.

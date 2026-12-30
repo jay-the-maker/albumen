@@ -34,12 +34,22 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           version=$(bash scripts/deb-version.sh "$tag")
-          previous=$(git tag --list 'v[0-9]*' --sort=-v:refname | grep -vxF "$tag" | head -n 1 || true)
-          if [[ -n "$previous" ]]; then
-            bash scripts/deb-version.sh --check "$tag" "$previous"
+          # Compare in Debian version order, where 0.2.0~rc.1 comes before
+          # 0.2.0. The release must be newer than every earlier release tag.
+          newer_or_equal=""
+          while read -r other; do
+            [[ -n "$other" && "$other" != "$tag" ]] || continue
+            other_version=$(bash scripts/deb-version.sh "$other" 2>/dev/null) || continue
+            if ! dpkg --compare-versions "$version" gt "$other_version"; then
+              newer_or_equal="$newer_or_equal $other ($other_version)"
+            fi
+          done < <(git tag --list 'v[0-9]*')
+          if [[ -n "$newer_or_equal" ]]; then
+            echo "release $tag ($version) is not newer than:$newer_or_equal" >&2
+            exit 1
           fi
+          echo "release $tag -> Debian version $version, newer than every earlier release tag"
           echo "DEB_VERSION=$version" >> "$GITHUB_ENV"
-          echo "release $tag -> Debian version $version (previous release: ${previous:-none})"
 
       - name: Build the .deb
         run: bash scripts/build-deb.sh --release-tag "$GITHUB_REF_NAME" --out-dir dist
