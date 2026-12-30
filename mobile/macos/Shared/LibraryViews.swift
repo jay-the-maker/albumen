@@ -1169,6 +1169,7 @@ struct LibraryScreen: View {
                 VStack(alignment: .leading, spacing: 0) {
                     titleBar
                     grid
+                    MacBrowseBar()
                 }
             case .places:
                 placesScreen
@@ -1715,6 +1716,16 @@ struct MediaShown {
     let photos: [LibraryPhoto]
 }
 
+#if os(macOS)
+extension EventGrid {
+    fileprivate var macEventColumns: [GridItem] { macColumns }
+}
+#else
+extension EventGrid {
+    fileprivate var macEventColumns: [GridItem] { columns }
+}
+#endif
+
 struct EventGrid: View {
     let events: [LibraryEvent]
     /// On a phone the grid uses fixed, measured tiles (see PhoneGridLayout).
@@ -1735,6 +1746,13 @@ struct EventGrid: View {
     var dropEvent: ((LibraryEvent, String) -> Void)?
 
     private let columns = [GridItem(.adaptive(minimum: 180, maximum: 240), spacing: 16)]
+    #if os(macOS)
+    @ObservedObject private var sizes = MacThumbnailSize.shared
+    private var macColumns: [GridItem] {
+        let side = CGFloat(sizes.size) + 12
+        return [GridItem(.adaptive(minimum: side, maximum: side), spacing: 16)]
+    }
+    #endif
 
     var body: some View {
         eventScroll(compact ? PhoneGridLayout.events(width: measured) : nil)
@@ -1763,7 +1781,7 @@ struct EventGrid: View {
                 }
             } else {
                 LazyVGrid(
-                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? columns,
+                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? macEventColumns,
                     spacing: metrics?.rowSpacing ?? 22
                 ) {
                     ForEach(events) { event in
@@ -1777,6 +1795,9 @@ struct EventGrid: View {
                             open(event)
                         } label: {
                             EventTile(event: event, thumbs: thumbs, metrics: metrics)
+                            #if os(macOS)
+                                .modifier(EventSkimHover(event: event))
+                            #endif
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
                                         .stroke(selected.contains(event.id) ? AlbumenTheme.select : Color.clear, lineWidth: 3)
@@ -1826,6 +1847,18 @@ struct EventTile: View {
     }
     /// Set on a phone: one measured square card, no stacked edge, so cards never overlap.
     var metrics: PhoneGridLayout.Metrics? = nil
+    #if os(macOS)
+    @ObservedObject private var sizes = MacThumbnailSize.shared
+    @ObservedObject private var skim = EventSkim.shared
+    #endif
+    private var macTileWidth: CGFloat {
+        #if os(macOS)
+        return CGFloat(sizes.size)
+        #else
+        return 168
+        #endif
+    }
+    private var macTileHeight: CGFloat { (macTileWidth * 126 / 168).rounded() }
 
     var body: some View {
         eventBody
@@ -1864,15 +1897,15 @@ struct EventTile: View {
             VStack(spacing: 8) {
                 ZStack {
                     tileImage
-                        .frame(width: 168, height: 126)
+                        .frame(width: macTileWidth, height: macTileHeight)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                         .offset(x: 8, y: -8)
                         .opacity(0.55)
-                    tileImage
-                        .frame(width: 168, height: 126)
+                    macFront
+                        .frame(width: macTileWidth, height: macTileHeight)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
-                .frame(height: 140)
+                .frame(height: macTileHeight + 14)
                 Text(event.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(AlbumenTheme.ink)
@@ -1887,6 +1920,25 @@ struct EventTile: View {
                 }
             }
         }
+    }
+
+    /// The front of the stack: the skim frame while the pointer is on this tile, else the cover.
+    @ViewBuilder
+    private var macFront: some View {
+        #if os(macOS)
+        if skim.eventID == event.id, let shown = skim.shownID, shown != event.photos.first?.id, let image = skim.images[shown] {
+            Color(AlbumenTheme.line)
+                .overlay {
+                    PlatformImage.view(image)
+                        .resizable()
+                        .scaledToFill()
+                }
+        } else {
+            tileImage
+        }
+        #else
+        tileImage
+        #endif
     }
 
     /// Fills whatever frame the caller gives it. It never sets its own size.
@@ -1929,6 +1981,17 @@ struct PhotoGrid: View {
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
+    #if os(macOS)
+    @ObservedObject private var sizes = MacThumbnailSize.shared
+    #endif
+    private var macColumns: [GridItem] {
+        #if os(macOS)
+        let side = CGFloat(sizes.size)
+        return [GridItem(.adaptive(minimum: side, maximum: side), spacing: 14)]
+        #else
+        return columns
+        #endif
+    }
 
     var body: some View {
         photoScroll(compact ? PhoneGridLayout.photos(width: measured) : nil)
@@ -1947,7 +2010,7 @@ struct PhotoGrid: View {
                     .padding(24)
             } else {
                 LazyVGrid(
-                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? columns,
+                    columns: metrics.map { m in Array(repeating: GridItem(.fixed(m.tile), spacing: m.spacing), count: m.columns) } ?? macColumns,
                     spacing: metrics?.rowSpacing ?? 16
                 ) {
                     ForEach(photos) { photo in
@@ -2011,6 +2074,16 @@ struct PhotoTile: View {
     var transcriptSnippet: TranscriptMatchSnippet? = nil
     /// Set on a phone: the tile is a square of exactly this size with no caption.
     var side: CGFloat? = nil
+    #if os(macOS)
+    @ObservedObject private var sizes = MacThumbnailSize.shared
+    #endif
+    private var macTileHeight: CGFloat {
+        #if os(macOS)
+        return CGFloat(sizes.size)
+        #else
+        return 120
+        #endif
+    }
 
     var body: some View {
         photoBody
@@ -2054,7 +2127,7 @@ struct PhotoTile: View {
                         AlbumenTheme.line
                     }
                 }
-                .frame(width: side, height: side ?? 120)
+                .frame(width: side, height: side ?? macTileHeight)
                 .frame(maxWidth: side == nil ? .infinity : nil)
                 .clipped()
                 .clipShape(RoundedRectangle(cornerRadius: side == nil ? 4 : 0))
@@ -6402,3 +6475,151 @@ enum UploadQueueSample {
         model.backup.setPhoneBackup(record)
     }
 }
+
+#if os(macOS)
+/// The Mac thumbnail size, shared by the bottom bar, the shortcuts and both grids.
+@MainActor
+final class MacThumbnailSize: ObservableObject {
+    static let shared = MacThumbnailSize()
+    @Published private(set) var size: Double = ThumbnailSize.standard
+    private var loaded = false
+
+    func loadIfNeeded() {
+        guard !loaded else { return }
+        loaded = true
+        if let root = try? AlbumenDataFolder.root() {
+            size = ThumbnailSize.load(dataRoot: root)
+        }
+    }
+
+    func set(_ value: Double) {
+        loaded = true
+        let next = ThumbnailSize.clamp(value)
+        guard next != size else { return }
+        size = next
+        persist()
+    }
+
+    func larger() { loadIfNeeded(); set(ThumbnailSize.larger(size)) }
+    func smaller() { loadIfNeeded(); set(ThumbnailSize.smaller(size)) }
+
+    private func persist() {
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        ThumbnailSize.save(size, dataRoot: root, libraryPath: LibraryBookmark.restore()?.path)
+    }
+}
+
+/// The event tile under the pointer and the frame it shows. Only saved
+/// thumbnails are read, only for the hovered tile, and only the capped frames.
+@MainActor
+final class EventSkim: ObservableObject {
+    static let shared = EventSkim()
+    @Published private(set) var eventID: String?
+    @Published private(set) var shownID: String?
+    @Published private(set) var frames: [String] = []
+    @Published private(set) var images: [String: CGImage] = [:]
+    private var generation = 0
+
+    /// The same entry point hover uses. The fraction runs from 0 at the left edge to 1 at the right.
+    func skim(eventID: String, photoIDs: [String], fraction: Double) {
+        let picked = EventSkimPlan.frames(photoIDs)
+        guard !picked.isEmpty else { return }
+        if self.eventID != eventID || frames != picked {
+            generation += 1
+            self.eventID = eventID
+            frames = picked
+            images = [:]
+            loadSaved(picked, generation: generation)
+        }
+        let index = EventSkimPlan.index(fraction: fraction, count: picked.count)
+        if shownID != picked[index] { shownID = picked[index] }
+    }
+
+    func end(eventID: String) {
+        guard self.eventID == eventID else { return }
+        generation += 1
+        self.eventID = nil
+        shownID = nil
+        frames = []
+        images = [:]
+    }
+
+    /// Reads previews already saved in Albumen's data folder. It never opens an original.
+    private func loadSaved(_ ids: [String], generation token: Int) {
+        Task { [weak self] in
+            let found = await Task.detached(priority: .userInitiated) { () -> [(String, CGImage)] in
+                guard let root = try? AlbumenDataFolder.root() else { return [] }
+                return ids.compactMap { id in
+                    ThumbDiskCache.read(dataRoot: root, id: id).map { (id, $0) }
+                }
+            }.value
+            guard let self, self.generation == token else { return }
+            for (id, image) in found { self.images[id] = image }
+        }
+    }
+}
+
+/// Hover on one event tile. Leaving the tile restores its cover.
+private struct EventSkimHover: ViewModifier {
+    let event: LibraryEvent
+    @State private var width: CGFloat = 1
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { width = max(proxy.size.width, 1) }
+                        .onChange(of: proxy.size.width) { _, w in width = max(w, 1) }
+                }
+            )
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let point):
+                    EventSkim.shared.skim(
+                        eventID: event.id,
+                        photoIDs: event.photos.map(\.id),
+                        fraction: Double(point.x / width)
+                    )
+                case .ended:
+                    EventSkim.shared.end(eventID: event.id)
+                }
+            }
+            .onDisappear { EventSkim.shared.end(eventID: event.id) }
+    }
+}
+
+/// The calm bottom bar: a small and a large thumbnail glyph around one slider.
+struct MacBrowseBar: View {
+    @ObservedObject private var sizes = MacThumbnailSize.shared
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Spacer()
+            Image(systemName: "photo")
+                .font(.system(size: 9))
+                .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityHidden(true)
+            Slider(
+                value: Binding(get: { sizes.size }, set: { sizes.set($0) }),
+                in: ThumbnailSize.minimum...ThumbnailSize.maximum
+            )
+            .controlSize(.mini)
+            .frame(width: 140)
+            .accessibilityLabel("Thumbnail size")
+            .accessibilityIdentifier("thumbnail-size")
+            Image(systemName: "photo")
+                .font(.system(size: 15))
+                .foregroundStyle(AlbumenTheme.mute)
+                .accessibilityHidden(true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(AlbumenTheme.sidebar)
+        .overlay(alignment: .top) {
+            Rectangle().fill(AlbumenTheme.line).frame(height: 1)
+        }
+        .onAppear { sizes.loadIfNeeded() }
+    }
+}
+#endif

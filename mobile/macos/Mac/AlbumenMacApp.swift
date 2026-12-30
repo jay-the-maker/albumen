@@ -15,6 +15,7 @@ struct AlbumenMacApp: App {
             LibraryScreen(model: model, chooseFolder: chooseFolder, chooseLibrary: nil)
                 .frame(minWidth: 960, minHeight: 640)
                 .task {
+                    MacBrowseDrive.startIfRequested(model: model)
                     if let chosen = launchLibrary() {
                         await model.openFolder(chosen)
                     } else if let saved = LibraryBookmark.restore() {
@@ -31,6 +32,12 @@ struct AlbumenMacApp: App {
                 Button("Rescan") { Task { await model.rescan() } }
                     .keyboardShortcut("r", modifiers: [.command])
                     .disabled(model.sourceLabel.isEmpty || model.busy)
+            }
+            CommandGroup(after: .toolbar) {
+                Button("Larger Thumbnails") { MacThumbnailSize.shared.larger() }
+                    .keyboardShortcut("=", modifiers: .command)
+                Button("Smaller Thumbnails") { MacThumbnailSize.shared.smaller() }
+                    .keyboardShortcut("-", modifiers: .command)
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { SettingsRequest.shared.open() }
@@ -438,3 +445,134 @@ final class AgentConfig: ObservableObject {
         snippet = ""
     }
 }
+
+#if os(macOS)
+/// Opt-in self-drive for checks on a locked screen. Nothing runs unless
+/// ALBUMEN_MAC_DRIVE names a folder under the test's own run folder.
+/// It changes the thumbnail size through the same state the slider uses,
+/// skims an event through the same handler hover uses, opens a photo and
+/// returns, and writes PNGs of the real window's content.
+@MainActor
+enum MacBrowseDrive {
+    static func startIfRequested(model: LibraryModel) {
+        guard let dir = ProcessInfo.processInfo.environment["ALBUMEN_MAC_DRIVE"], !dir.isEmpty else { return }
+        let out = URL(fileURLWithPath: dir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        Task { @MainActor in
+            await run(model: model, out: out)
+        }
+    }
+
+    private static var log: [String] = []
+
+    private static func note(_ line: String) {
+        log.append(line)
+    }
+
+    private static func pause(_ seconds: Double) async {
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+    }
+
+    private static func run(model: LibraryModel, out: URL) async {
+        // Wait for the saved catalog to fill the grid.
+        for _ in 0..<120 where model.events.isEmpty {
+            await pause(0.5)
+        }
+        await pause(3)
+        MacThumbnailSize.shared.loadIfNeeded()
+        note("start size=\(MacThumbnailSize.shared.size) events=\(model.events.count) photos=\(model.photos.count)")
+        MacThumbnailSize.shared.set(ThumbnailSize.standard)
+        await pause(2)
+        capture("01-events-standard", out: out)
+
+        MacThumbnailSize.shared.larger()
+        MacThumbnailSize.shared.larger()
+        MacThumbnailSize.shared.larger()
+        await pause(2)
+        note("larger size=\(MacThumbnailSize.shared.size)")
+        capture("02-events-large", out: out)
+
+        MacThumbnailSize.shared.set(ThumbnailSize.minimum)
+        await pause(2)
+        note("small size=\(MacThumbnailSize.shared.size)")
+        capture("03-events-small", out: out)
+
+        MacThumbnailSize.shared.set(ThumbnailSize.standard)
+        await pause(1.5)
+
+        // Open the largest event once and go back, so its thumbnails are saved before skimming.
+        if let event = model.events.max(by: { $0.photos.count < $1.photos.count }) {
+            model.openDay = event.id
+            await pause(2.5)
+            capture("03b-event-opened", out: out)
+            model.openDay = nil
+            await pause(2)
+        }
+
+        // Skim the event with the most photos, at three pointer positions.
+        if let event = model.events.max(by: { $0.photos.count < $1.photos.count }) {
+            let ids = event.photos.map(\.id)
+            note("skim event=\(event.id) photos=\(ids.count) frames=\(EventSkimPlan.frames(ids).count)")
+            for (i, f) in [0.1, 0.5, 0.9].enumerated() {
+                EventSkim.shared.skim(eventID: event.id, photoIDs: ids, fraction: f)
+                await pause(1.2)
+                note("skim fraction=\(f) shown=\(EventSkim.shared.shownID ?? "none") saved=\(EventSkim.shared.images.count)")
+                capture("04-skim-\(i + 1)", out: out)
+            }
+            EventSkim.shared.end(eventID: event.id)
+            await pause(1)
+            note("skim ended event=\(EventSkim.shared.eventID ?? "none")")
+            capture("05-skim-left", out: out)
+            model.openDay = event.id
+            await pause(2.5)
+            MacThumbnailSize.shared.larger()
+            MacThumbnailSize.shared.larger()
+            await pause(1.5)
+            note("photos size=\(MacThumbnailSize.shared.size)")
+            capture("06-photos-large", out: out)
+            MacThumbnailSize.shared.smaller()
+            MacThumbnailSize.shared.smaller()
+            MacThumbnailSize.shared.smaller()
+            MacThumbnailSize.shared.smaller()
+            await pause(1.5)
+            note("photos size=\(MacThumbnailSize.shared.size)")
+            capture("07-photos-small", out: out)
+
+            if let photo = event.photos.first {
+                model.viewer = photo
+                await pause(2.5)
+                capture("08-viewer", out: out)
+                model.viewer = nil
+                await pause(1.5)
+                capture("09-returned", out: out)
+            }
+            model.openDay = nil
+
+        }
+        MacThumbnailSize.shared.set(240)
+        await pause(1)
+        note("saved size=\(MacThumbnailSize.shared.size)")
+        let text = log.joined(separator: "\n") + "\n"
+        try? text.write(to: out.appendingPathComponent("drive.log"), atomically: true, encoding: .utf8)
+        try? "done\n".write(to: out.appendingPathComponent("done"), atomically: true, encoding: .utf8)
+    }
+
+    private static func capture(_ name: String, out: URL) {
+        let windows = NSApp.windows.filter { $0.contentView != nil && $0.frame.width > 400 && !($0 is NSPanel) }
+        guard let window = windows.first(where: { $0.isVisible }) ?? windows.first,
+              let view = window.contentView,
+              let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+        else {
+            note("capture \(name) failed: no window")
+            return
+        }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            note("capture \(name) failed: no png")
+            return
+        }
+        try? png.write(to: out.appendingPathComponent(name + ".png"))
+        note("capture \(name) \(rep.pixelsWide)x\(rep.pixelsHigh) visible=\(window.isVisible)")
+    }
+}
+#endif
