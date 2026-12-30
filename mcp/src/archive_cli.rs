@@ -32,8 +32,14 @@ fn run_with_home(home: &Path, action: Action, library: Option<&Path>) -> Result<
         }
         Action::Off => {
             check_not_root_on_other_owner(home)?;
+            // Without a data folder no archive has been chosen. Create nothing.
+            if !home.exists() {
+                return Ok(
+                    "Archive location is off. This server is not receiving backups.".to_string(),
+                );
+            }
             let home_resolved = resolve_path_lenient(home)?;
-            for known_library in discover_libraries(home, library)? {
+            for known_library in discover_libraries(home, library, false)? {
                 let library_resolved = resolve_path_lenient(&known_library)?;
                 if is_inside(&library_resolved, &home_resolved) {
                     return Err(format!(
@@ -44,11 +50,7 @@ fn run_with_home(home: &Path, action: Action, library: Option<&Path>) -> Result<
                 }
             }
             let _ = read_profile_strict(home)?;
-            let change = json!({
-                "roles": {
-                    "archive": false,
-                },
-            });
+            let change = json!({"roles": {"archive": false}});
             let profile = apply_host_update(home, &change)?;
             Ok(format_state(&profile))
         }
@@ -65,7 +67,15 @@ fn run_with_home(home: &Path, action: Action, library: Option<&Path>) -> Result<
                 ));
             }
 
-            let libraries = discover_libraries(home, library)?;
+            if is_inside(&archive_canonical, &home_resolved) {
+                return Err(format!(
+                    "archive folder {} contains Albumen's data folder {}. Choose a separate folder.",
+                    archive_canonical.display(),
+                    home_resolved.display()
+                ));
+            }
+
+            let libraries = discover_libraries(home, library, true)?;
             if libraries.is_empty() {
                 return Err(
                     "no library location is known yet; set ALBUMEN_LIBRARY or pass --library so the archive location can be checked against it"
@@ -78,6 +88,15 @@ fn run_with_home(home: &Path, action: Action, library: Option<&Path>) -> Result<
                     return Err(format!(
                         "data folder {} is inside the library {}. Albumen keeps its data outside the library. Nothing was changed.",
                         home_resolved.display(),
+                        library_resolved.display()
+                    ));
+                }
+                if is_inside(&archive_canonical, &library_resolved)
+                    && !is_inside(&library_resolved, &archive_canonical)
+                {
+                    return Err(format!(
+                        "archive folder {} contains the library {}. Choose a separate folder.",
+                        archive_canonical.display(),
                         library_resolved.display()
                     ));
                 }
@@ -164,10 +183,12 @@ fn check_not_root_on_other_owner(home: &Path) -> Result<(), String> {
     if unsafe { libc::geteuid() } != 0 {
         return Ok(());
     }
-    let Ok(meta) = std::fs::metadata(home) else {
-        return Ok(());
-    };
-    let owner_uid = meta.uid();
+    let resolved = resolve_path_lenient(home)?;
+    let owner_uid = resolved
+        .ancestors()
+        .find_map(|candidate| std::fs::metadata(candidate).ok())
+        .map(|meta| meta.uid())
+        .unwrap_or(0);
     if owner_uid != 0 {
         return Err(format!(
             "data folder {} belongs to another user (uid {owner_uid}). \
@@ -285,18 +306,36 @@ fn check_dir_writable(path: &Path) -> Result<(), String> {
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn check_dir_writable(path: &Path) -> Result<(), String> {
-    std::fs::read_dir(path).map_err(|err| {
-        format!(
-            "archive folder {} is not accessible by the current user: {err}",
-            path.display()
-        )
-    })?;
-    Ok(())
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // Request permission to add files and folders without creating anything.
+    const FILE_ADD_FILE: u32 = 0x0002;
+    const FILE_ADD_SUBDIRECTORY: u32 = 0x0004;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .map(|_| ())
+        .map_err(|err| {
+            format!(
+                "archive folder {} is not writable by the current user: {err}",
+                path.display()
+            )
+        })
 }
 
-/// Whether \`child\` is \`parent\` or a folder below it. Both are resolved paths.
+#[cfg(not(any(unix, windows)))]
+fn check_dir_writable(path: &Path) -> Result<(), String> {
+    Err(format!(
+        "cannot check whether archive folder {} is writable on this platform",
+        path.display()
+    ))
+}
+
+/// Whether `child` is `parent` or a folder below it. Both are resolved paths.
 /// On Unix, also compare directory identities so a bind mount or a filesystem
 /// that ignores letter case cannot hide an overlap.
 fn is_inside(parent: &Path, child: &Path) -> bool {
@@ -322,7 +361,11 @@ fn is_inside(parent: &Path, child: &Path) -> bool {
     false
 }
 
-fn discover_libraries(home: &Path, explicit: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+fn discover_libraries(
+    home: &Path,
+    explicit: Option<&Path>,
+    strict: bool,
+) -> Result<Vec<PathBuf>, String> {
     let mut libraries = Vec::new();
     if let Some(path) = explicit {
         if !path.as_os_str().is_empty() {
@@ -338,6 +381,7 @@ fn discover_libraries(home: &Path, explicit: Option<&Path>) -> Result<Vec<PathBu
         match std::fs::read_to_string(file) {
             Ok(text) => Ok(Some(text)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(_) if !strict => Ok(None),
             Err(err) => Err(format!(
                 "could not read {} to find the library ({err}). Nothing was changed.",
                 file.display()
@@ -359,12 +403,16 @@ fn discover_libraries(home: &Path, explicit: Option<&Path>) -> Result<Vec<PathBu
     }
     for file in [home.join("paths.json"), home.join("lan-server.json")] {
         if let Some(text) = read(&file)? {
-            let value: Value = serde_json::from_str(&text).map_err(|err| {
-                format!(
-                    "could not read {} to find the library ({err}). Nothing was changed.",
-                    file.display()
-                )
-            })?;
+            let value: Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(_) if !strict => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "could not read {} to find the library ({err}). Nothing was changed.",
+                        file.display()
+                    ));
+                }
+            };
             if let Some(library) = value.get("library").and_then(Value::as_str) {
                 if !library.is_empty() {
                     libraries.push(PathBuf::from(library));
@@ -372,7 +420,10 @@ fn discover_libraries(home: &Path, explicit: Option<&Path>) -> Result<Vec<PathBu
             }
         }
     }
-    discover_linux_service_library(home, &mut libraries)?;
+    match discover_linux_service_library(home, &mut libraries) {
+        Err(_) if !strict => {}
+        result => result?,
+    }
     Ok(libraries)
 }
 

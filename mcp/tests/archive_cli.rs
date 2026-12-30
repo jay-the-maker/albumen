@@ -430,6 +430,7 @@ fn concurrent_cli_processes_serialize_updates_and_versions() {
     fs::create_dir_all(&archive_a).unwrap();
     fs::create_dir_all(&archive_b).unwrap();
 
+    fs::create_dir_all(&home).unwrap();
     let total_updates: u64 = 8;
     let mut children = Vec::new();
     for i in 0..total_updates {
@@ -708,4 +709,65 @@ fn running_server_shows_cli_changes_and_serializes_app_changes() {
     assert!(!refused.status.success());
     assert!(fs::read_dir(&archive).unwrap().next().is_none());
     assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
+}
+
+#[test]
+fn rejects_parent_folders_and_off_does_not_create_or_depend_on_library_hints() {
+    let td = TempDir::new().unwrap();
+    let parent = td.path().join("parent");
+    let lib = parent.join("2026");
+    let archive = td.path().join("archive");
+    let home = td.path().join("data");
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(&archive).unwrap();
+
+    let off = cmd(&home).args(["archive", "off"]).output().unwrap();
+    assert!(off.status.success(), "{}", stderr(&off));
+    assert!(!home.exists(), "off must not create a data folder");
+
+    let out = cmd(&home)
+        .env("ALBUMEN_LIBRARY", &lib)
+        .args(["archive", "set"])
+        .arg(&parent)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("contains the library"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = cmd(&home)
+        .env("ALBUMEN_LIBRARY", &lib)
+        .args(["archive", "set"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let out = cmd(&home)
+        .env("ALBUMEN_LIBRARY", &lib)
+        .args(["archive", "set"])
+        .arg(td.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("data folder"), "{}", stderr(&out));
+
+    fs::write(home.join("paths.json"), "{damaged").unwrap();
+    let refused = cmd(&home)
+        .env("ALBUMEN_LIBRARY", &lib)
+        .args(["archive", "set"])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+
+    let off = cmd(&home).args(["archive", "off"]).output().unwrap();
+    assert!(off.status.success(), "{}", stderr(&off));
+    assert_eq!(
+        read_json(&home.join("device-roles.json"))["archive"],
+        json!(false)
+    );
 }
