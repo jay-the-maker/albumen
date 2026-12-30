@@ -99,9 +99,9 @@ directly because it expects the `dists/` and `pool/` layout at one address.
   the run's scratch folder.
 - The dedicated signing key is Ed25519, created 2026-12-30 UTC, and expires
   on 2028-12-29. Its fingerprint is
-  `DF35CE88AF899BF0820A80960F1971C7A6E2E399`. The public key is committed as
-  `packaging/apt/albumen-archive-keyring.asc` and
-  `packaging/apt/albumen-archive-keyring.gpg`.
+  `DF35CE88AF899BF0820A80960F1971C7A6E2E399`. The armored public key is committed as
+  `packaging/apt/albumen-archive-keyring.asc`. The published repository
+  also serves the binary keyring `albumen-archive-keyring.gpg`.
 - The key has no passphrase, so CI can sign without one.
 - Rotate the key before it expires, following the steps below.
 
