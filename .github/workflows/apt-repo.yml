@@ -95,16 +95,27 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/existing/pool/main/a/albumen
-          if curl -fsSL --retry 3 -o /tmp/published-packages https://jay-the-maker.github.io/albumen/apt/dists/stable/main/binary-amd64/Packages; then
+          base=https://jay-the-maker.github.io/albumen/apt
+          # Only a 404 means the repository has not been published yet.
+          # Any other failure stops the run, so a timeout or server error
+          # cannot replace the published repository with only the new package.
+          set +e
+          code=$(curl -sSL --retry 3 -o /tmp/published-packages -w '%{http_code}' "$base/dists/stable/main/binary-amd64/Packages")
+          curl_status=$?
+          set -e
+          if [[ "$curl_status" -eq 0 && "$code" = 200 ]]; then
             awk '/^Filename: / { print $2 }' /tmp/published-packages | while read -r file; do
               dest="dist/existing/$file"
               mkdir -p "$(dirname "$dest")"
-              curl -fsSL --retry 3 -o "$dest" "https://jay-the-maker.github.io/albumen/apt/$file"
+              curl -fsSL --retry 3 -o "$dest" "$base/$file"
             done
             echo "kept previously published packages:"
             find dist/existing/pool -type f -name '*.deb' -printf '%P\n' | sort
-          else
+          elif [[ "$code" = 404 ]]; then
             echo "no published apt repository yet; starting a new one"
+          else
+            echo "could not read the published apt repository (curl exit $curl_status, HTTP $code); refusing to publish" >&2
+            exit 1
           fi
 
       - name: Build the signed apt repository
@@ -113,10 +124,23 @@ jobs:
         run: |
           set -euo pipefail
           key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
-          if find dist/existing/pool -type f -name '*.deb' | grep -q .; then
-            bash scripts/build-apt-repo.sh --out dist/apt-repo --existing dist/existing --key "$key" dist/albumen_*_amd64.deb
+          built=$(echo dist/albumen_*_amd64.deb)
+          version=$(dpkg-deb --field "$built" Version)
+          arch=$(dpkg-deb --field "$built" Architecture)
+          published="dist/existing/pool/main/a/albumen/albumen_${version}_${arch}.deb"
+          # A published version is immutable. If this version is already in
+          # the pool, keep those bytes instead of a rebuild, which differs
+          # because the package records current file times.
+          if [[ -f "$published" ]]; then
+            echo "version $version is already published; keeping the published package"
+            deb="$published"
           else
-            bash scripts/build-apt-repo.sh --out dist/apt-repo --key "$key" dist/albumen_*_amd64.deb
+            deb="$built"
+          fi
+          if find dist/existing/pool -type f -name '*.deb' | grep -q .; then
+            bash scripts/build-apt-repo.sh --out dist/apt-repo --existing dist/existing --key "$key" "$deb"
+          else
+            bash scripts/build-apt-repo.sh --out dist/apt-repo --key "$key" "$deb"
           fi
           test -f dist/apt-repo/dists/stable/InRelease
           gpg --batch --verify dist/apt-repo/dists/stable/InRelease
