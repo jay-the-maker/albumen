@@ -163,43 +163,38 @@ def build_units(rows, mixed, split_threshold, link_threshold):
         u["centroid"] = mean(rows_emb[i] for i in u["members"])
         u["photos"] = sorted(set(rows[i]["sha256"] for i in u["members"]))
     # Link similar units from different clusters that never share a photo.
-    parent = list(range(len(units)))
+    # Complete linkage: every pair of units in an entry must meet the threshold,
+    # because one choice names every group in the entry. A possibly mixed group
+    # that could not be split is never linked.
+    def linkable(i):
+        u = units[i]
+        return u["centroid"] is not None and not (u["mixed"] and not u["split"])
 
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
+    def compatible(i, j):
+        a, b = units[i], units[j]
+        if a["cluster_id"] == b["cluster_id"]:
+            return False
+        if set(a["photos"]) & set(b["photos"]):
+            return False
+        return dot(a["centroid"], b["centroid"]) >= link_threshold
 
-    pairs = []
-    for i in range(len(units)):
-        for j in range(i + 1, len(units)):
-            a, b = units[i], units[j]
-            if a["cluster_id"] == b["cluster_id"] or a["centroid"] is None or b["centroid"] is None:
-                continue
-            if set(a["photos"]) & set(b["photos"]):
-                continue
-            s = dot(a["centroid"], b["centroid"])
-            if s >= link_threshold:
-                pairs.append((s, i, j))
-    pairs.sort(reverse=True)
-    members_of = {i: [i] for i in range(len(units))}
-    for s, i, j in pairs:
-        ri, rj = find(i), find(j)
-        if ri == rj:
-            continue
-        photos_i = set(p for m in members_of[ri] for p in units[m]["photos"])
-        photos_j = set(p for m in members_of[rj] for p in units[m]["photos"])
-        if photos_i & photos_j:
-            continue
-        parent[rj] = ri
-        members_of[ri] += members_of.pop(rj)
-    groups = defaultdict(list)
-    for i in range(len(units)):
-        groups[find(i)].append(i)
-    entries = []
-    for members in groups.values():
-        entries.append(members)
+    entries = [[i] for i in range(len(units))]
+    while True:
+        best, pair = None, None
+        for x in range(len(entries)):
+            for y in range(x + 1, len(entries)):
+                if not all(linkable(i) for i in entries[x] + entries[y]):
+                    continue
+                if not all(compatible(i, j) for i in entries[x] for j in entries[y]):
+                    continue
+                score = min(dot(units[i]["centroid"], units[j]["centroid"]) for i in entries[x] for j in entries[y])
+                if best is None or score > best:
+                    best, pair = score, (x, y)
+        if pair is None:
+            break
+        x, y = pair
+        entries[x] = entries[x] + entries[y]
+        del entries[y]
     entries.sort(key=lambda m: (-sum(len(units[i]["members"]) for i in m), units[m[0]]["id"]))
     return units, entries
 
@@ -249,11 +244,19 @@ def read_mixed(path):
     return out
 
 
-def find_crops(crops_dir, rows, unit):
+def spread(items, n):
+    """Up to n items spread evenly across the list."""
+    if len(items) <= n:
+        return list(items)
+    step = len(items) / float(n)
+    return [items[int(k * step + step / 2)] for k in range(n)]
+
+
+def find_crops(crops_dir, rows, unit, limit=4):
     if not crops_dir:
         return []
-    found = []
     cid = unit["cluster_id"]
+    found = []
     for i in unit["members"]:
         r = rows[i]
         names = ["%s-%s.jpg" % (r["sha256"][:12], r["_index"]), "%s-%s.jpg" % (r["sha256"], r["_index"])]
@@ -261,11 +264,9 @@ def find_crops(crops_dir, rows, unit):
         for n in names:
             cands += [os.path.join(crops_dir, r.get("year", ""), cid, n), os.path.join(crops_dir, cid, n), os.path.join(crops_dir, n)]
         for c in cands:
-            if os.path.isfile(c):
+            if os.path.isfile(c) and c not in found:
                 found.append(c)
                 break
-        if len(found) >= 6:
-            break
     if not found and not unit["split"]:
         # Fall back to the cluster's own crop folder, never to the crops root.
         dirs = [os.path.join(crops_dir, cid)]
@@ -273,10 +274,101 @@ def find_crops(crops_dir, rows, unit):
             dirs.append(os.path.join(crops_dir, year, cid))
         for d in dirs:
             if os.path.isdir(d):
-                found = [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith(".jpg") and not f.startswith("._")][:6]
+                found = [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.lower().endswith(".jpg") and not f.startswith("._")]
                 if found:
                     break
-    return found
+    return spread(found, limit)
+
+
+SHRINK_TOOLS = None
+
+
+def shrink_crop(path, size=200):
+    """Return JPEG bytes about size px on the long side, using a tool already installed."""
+    global SHRINK_TOOLS
+    import shutil
+    import subprocess
+    if SHRINK_TOOLS is None:
+        try:
+            import PIL  # noqa: F401
+            SHRINK_TOOLS = "pil"
+        except ImportError:
+            SHRINK_TOOLS = "ffmpeg" if shutil.which("ffmpeg") else ("sips" if shutil.which("sips") else "none")
+    if SHRINK_TOOLS == "pil":
+        try:
+            from PIL import Image
+            im = Image.open(path)
+            im.thumbnail((size, size))
+            buf = io.BytesIO()
+            im.convert("RGB").save(buf, "JPEG", quality=82)
+            return buf.getvalue()
+        except Exception:
+            pass
+    if SHRINK_TOOLS == "ffmpeg":
+        p = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "scale=%d:%d:force_original_aspect_ratio=decrease" % (size, size),
+                            "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "-"], capture_output=True)
+        if p.returncode == 0 and p.stdout:
+            return p.stdout
+    if SHRINK_TOOLS == "sips" or SHRINK_TOOLS == "ffmpeg":
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".jpg", prefix="albumen-crop-")
+        os.close(fd)
+        p = subprocess.run(["sips", "-Z", str(size), "-s", "format", "jpeg", path, "--out", tmp], capture_output=True)
+        data = open(tmp, "rb").read() if p.returncode == 0 else b""
+        if data:
+            return data
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+
+PHOTO_INDEX = None
+
+
+def locate_photo(row, photo_roots):
+    """Find a photo read-only: its recorded path, then by file name and SHA-256 under the photo roots."""
+    global PHOTO_INDEX
+    p = os.path.expanduser(row.get("path") or "")
+    cands = [p] if os.path.isabs(p) else [os.path.join(root, p) for root in photo_roots]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    if PHOTO_INDEX is None:
+        PHOTO_INDEX = {}
+        for root in photo_roots:
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if not d.endswith(".photoslibrary")]
+                for f in fn:
+                    if not f.startswith("._"):
+                        PHOTO_INDEX.setdefault(f.lower(), []).append(os.path.join(dp, f))
+    for c in PHOTO_INDEX.get(os.path.basename(p).lower(), []):
+        try:
+            if sha256_file(c) == row["sha256"]:
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def crop_from_photo(row, photo_roots, size=200):
+    """Cut the face box, with a margin, from the photo and return small JPEG bytes. Reads only."""
+    import shutil
+    import subprocess
+    src = locate_photo(row, photo_roots)
+    if not src or not shutil.which("ffmpeg"):
+        return None
+    try:
+        x, y, w, h = (float(row[k]) for k in ("bbox_x", "bbox_y", "bbox_w", "bbox_h"))
+    except (KeyError, ValueError):
+        return None
+    mx, my = w * 0.35, h * 0.35
+    x0, y0 = max(0, x - mx), max(0, y - my)
+    cw, ch = w + 2 * mx, h + 2 * my
+    vf = "crop=%d:%d:%d:%d,scale=%d:%d:force_original_aspect_ratio=decrease" % (cw, ch, x0, y0, size, size)
+    p = subprocess.run(["ffmpeg", "-v", "error", "-i", src, "-vf", vf, "-frames:v", "1", "-q:v", "4",
+                        "-f", "image2pipe", "-vcodec", "mjpeg", "-"], capture_output=True)
+    return p.stdout if p.returncode == 0 and p.stdout else None
+
 
 
 def inside(child, parent):
@@ -311,11 +403,23 @@ def cmd_review(args):
     units, entries = build_units(rows, mixed, args.split_threshold, args.link_threshold)
     guard_output(args.out, args.faces, rows, args.photo_root, [])
     data_units = []
+    made_from_photos = 0
     for n, u in enumerate(units):
         crops = []
-        for c in find_crops(args.crops, rows, u):
+        for c in find_crops(args.crops, rows, u, 3):
             with open(c, "rb") as fh:
-                crops.append("data:image/jpeg;base64," + base64.b64encode(fh.read()).decode("ascii"))
+                crops.append("data:image/jpeg;base64," + base64.b64encode(shrink_crop(c)).decode("ascii"))
+        if not crops and args.photo_root:
+            picked = spread(u["members"], 3)
+            order = picked + [i for i in u["members"] if i not in picked]
+            order.sort(key=lambda i: 0 if os.path.splitext(rows[i].get("path", ""))[1].lower() in (".jpg", ".jpeg", ".png", ".heic") else 1)
+            for i in order:
+                if len(crops) >= 3:
+                    break
+                data = crop_from_photo(rows[i], args.photo_root)
+                if data:
+                    crops.append("data:image/jpeg;base64," + base64.b64encode(data).decode("ascii"))
+                    made_from_photos += 1
         years = sorted(set(rows[i].get("year", "") for i in u["members"]))
         data_units.append({
             "id": u["id"], "cluster_id": u["cluster_id"], "count": len(u["members"]),
@@ -335,10 +439,11 @@ def cmd_review(args):
         "suggest_threshold": args.suggest_threshold,
         "suggest_margin": args.suggest_margin,
         "has_embeddings": have_emb,
+        "reviewer": args.reviewer or "",
     }
     os.makedirs(args.out)
     page = HTML.replace("/*DATA*/null", json.dumps(data, ensure_ascii=True).replace("<", "\\u003c"))
-    with open(os.path.join(args.out, "review.html"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(args.out, "Name faces.html"), "w", encoding="utf-8") as fh:
         fh.write(page)
     with open(os.path.join(args.out, "review-data.json"), "w", encoding="utf-8") as fh:
         json.dump({k: v for k, v in data.items() if k != "units"} | {"units": [{k: v for k, v in u.items() if k != "crops"} for u in data_units]}, fh)
@@ -349,6 +454,8 @@ def cmd_review(args):
         covered = sum(data_units[i]["count"] for e in entries[:top] for i in e)
         groups = sum(len(e) for e in entries[:top])
         print("TOP_%d entries cover %d units and %d of %d faces" % (top, groups, covered, faces_total))
+    print("CROPS_FROM_PHOTOS %d" % made_from_photos)
+    print("NO_CROPS groups=%d of %d" % (sum(1 for u in data_units if not u["crops"]), len(data_units)))
     split = [u for u in units if u["split"]]
     print("SPLIT mixed clusters=%d subgroups=%d linked entries=%d" % (
         len(set(u["cluster_id"] for u in split)), len(split), sum(1 for e in entries if len(e) > 1)))
@@ -416,6 +523,8 @@ def cmd_export(args):
                 name = (lab.get("name") or "").strip()
             if name:
                 extra["confirmed_by"] = (lab.get("confirmed_by") or labels.get("confirmed_by") or "").strip()
+                if not extra["confirmed_by"]:
+                    raise Fail("confirmed label for %s has no confirmed_by; add the reviewer's name and download again" % uid)
                 named += 1
             else:
                 extra = {c: "" for c in ADDED_COLUMNS}
@@ -443,70 +552,88 @@ def cmd_export(args):
 HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Name face groups</title>
+<title>Name faces</title>
 <style>
-body{font:15px -apple-system,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
-header{position:sticky;top:0;background:#fff;border-bottom:1px solid #ddd;padding:10px 16px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:2}
-main{padding:12px 16px;max-width:1200px;margin:auto}
+body{font:16px -apple-system,system-ui,sans-serif;margin:0;background:#f5f5f7;color:#1d1d1f}
+header{position:sticky;top:0;background:#fff;border-bottom:1px solid #ddd;padding:10px 16px;z-index:2}
+.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.help{margin:6px 0 0;color:#333}
+main{padding:8px 16px 40px;max-width:1100px;margin:auto}
 .entry{background:#fff;border:1px solid #ddd;border-radius:10px;margin:12px 0;padding:12px}
-.entry.done{border-color:#34c759}
-.units{display:flex;gap:12px;flex-wrap:wrap}
-.unit{border:1px solid #e5e5ea;border-radius:8px;padding:8px;min-width:180px}
-.unit.excluded{opacity:.45}
-.crops img{height:84px;margin:2px;border-radius:4px;background:#eee}
-.meta{color:#555;font-size:13px}
+.entry.done{border-color:#34c759;background:#f6fff8}
+.groups{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0}
+.group{border:1px solid #e5e5ea;border-radius:8px;padding:6px}
+.group img{height:120px;margin:2px;border-radius:4px;background:#eee}
+.meta{color:#555;font-size:14px}
+.decide{display:flex;gap:6px;align-items:flex-start;flex-wrap:wrap;margin-top:6px}
 .pick{position:relative;display:inline-block}
-.pick input[type=text]{width:260px;padding:5px}
-.list{position:absolute;background:#fff;border:1px solid #bbb;max-height:240px;overflow:auto;z-index:3;width:340px}
-.list div{padding:4px 6px;cursor:pointer}
-.list div:hover,.list div.active{background:#e8f0fe}
-button{padding:5px 10px;margin:2px;cursor:pointer}
-.sug{background:#fff8e1;border:1px solid #f0d58c;border-radius:6px;padding:6px;margin-top:6px}
+.pick input[type=text]{width:320px;padding:7px;font-size:16px}
+.list{position:absolute;background:#fff;border:1px solid #bbb;max-height:280px;overflow:auto;z-index:3;width:420px;box-shadow:0 4px 12px rgba(0,0,0,.12)}
+.list div{padding:6px 8px;cursor:pointer}
+.list div.active{background:#e8f0fe}
+.list div.sug{background:#fff8e1}
+.list div.sug.active{background:#f6e7b0}
+button{padding:6px 12px;font-size:15px;cursor:pointer}
+button.primary{background:#0a66d6;color:#fff;border:1px solid #0a66d6;border-radius:6px}
+.suggest{margin-top:6px}
 .tag{font-size:12px;background:#eee;border-radius:4px;padding:1px 5px}
-.warn{color:#b25000}
+.need{color:#b25000}
 </style></head><body>
 <header>
- <strong>Name face groups</strong>
- <span id="progress" class="meta"></span>
- <label>Your name <input id="reviewer" type="text" size="14"></label>
- <label><input id="hideDone" type="checkbox"> hide finished</label>
- <button id="download">Download labels</button>
- <label>Load labels <input id="load" type="file" accept=".json"></label>
- <span class="meta">Progress is saved in this browser. Suggestions are never exported unless you accept them.</span>
+ <div class="bar">
+  <strong>Name faces</strong>
+  <span id="progress" class="meta"></span>
+  <label>Your name <input id="reviewer" type="text" size="16"></label>
+  <label><input id="showDone" type="checkbox"> Show finished</label>
+  <button id="download" class="primary">Download names</button>
+  <label class="meta">Load saved names <input id="load" type="file" accept=".json"></label>
+  <span id="notice" class="need"></span>
+ </div>
+ <p class="help">Look at the faces in each group and choose the person from the list, or type a name. If a group shows someone else, click "Not this person" so it can be named on its own. When you are done, download the names.</p>
 </header>
 <main id="main"></main>
 <script>
 const DATA = /*DATA*/null;
-const KEY = "albumen-face-labels:" + DATA.source_sha256 + ":" + DATA.units.map(u => u.sig).join(",");
-let state = {labels:{}, excluded:{}, reviewer:""};
+const KEY = "albumen-face-names:" + DATA.source_sha256 + ":" + DATA.units.map(u => u.sig).join(",");
+let state = {labels:{}, separated:{}, reviewer: DATA.reviewer || ""};
 try { const s = localStorage.getItem(KEY); if (s) state = Object.assign(state, JSON.parse(s)); } catch (e) {}
 const units = DATA.units;
 const rosterById = {}; DATA.roster.forEach(p => rosterById[p.id] = p);
+const nodes = {};
+let order = [];
 function save(){ try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) {} }
 function esc(s){ return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function labelName(l){ if (!l) return ""; if (l.roster_id && rosterById[l.roster_id]) return rosterById[l.roster_id].name; return l.name || ""; }
 function personKey(l){ return l.roster_id ? "r:" + l.roster_id : "n:" + (l.name || "").trim().toLowerCase(); }
 function dot(a,b){ let s=0; for (let i=0;i<a.length;i++) s+=a[i]*b[i]; return s; }
-function confirmedUnits(){ return Object.keys(state.labels).filter(u => state.labels[u].status === "confirmed" && units.some(x => x.id === u)); }
-const entryOf = {}; DATA.entries.forEach((e, n) => e.forEach(i => entryOf[i] = n));
-function excludedFromLink(i, j){
-  if (entryOf[i] !== entryOf[j]) return false;
-  return !!(state.excluded[units[i].id] || state.excluded[units[j].id]);
+function decided(id){ const l = state.labels[id]; return !!(l && l.status); }
+
+// Entries as shown: a group marked "Not this person" becomes its own entry.
+function shownEntries(){
+  const out = [];
+  DATA.entries.forEach((entry, n) => {
+    const kept = entry.filter(i => !(entry.length > 1 && state.separated[units[i].id]));
+    if (kept.length) out.push({key: "e" + n, units: kept, linked: entry.length > 1});
+    entry.forEach(i => { if (entry.length > 1 && state.separated[units[i].id]) out.push({key: "s" + i, units: [i], linked: true, separated: true}); });
+  });
+  return out;
 }
+function entryOfUnit(){ const m = {}; shownEntries().forEach(e => e.units.forEach(i => m[i] = e.key)); return m; }
 function sharesPhoto(a,b){ const s = new Set(units[a].photos); return units[b].photos.some(p => s.has(p)); }
-// Suggestions: compare an unnamed unit with confirmed units. Strict threshold plus a margin over the best other person.
+
+// Suggestions compare an unnamed group with confirmed groups. Strict threshold plus a margin over the next person.
 function suggestions(){
   const out = {};
-  const conf = confirmedUnits().map(u => units.findIndex(x => x.id === u)).filter(i => units[i].centroid);
+  const where = entryOfUnit();
+  const conf = Object.keys(state.labels).map(u => units.findIndex(x => x.id === u)).filter(i => i >= 0 && state.labels[units[i].id].status === "confirmed" && units[i].centroid);
   units.forEach((u, i) => {
-    const l = state.labels[u.id];
-    if ((l && l.status) || !u.centroid) return;
-    const best = {};
-    const blocked = new Set();
+    if (decided(u.id) || !u.centroid) return;
+    const best = {}, blocked = new Set();
     conf.forEach(j => {
+      if (j === i) return;
       const k = personKey(state.labels[units[j].id]);
       if (sharesPhoto(i, j)) { blocked.add(k); return; }
-      if (excludedFromLink(i, j)) return;
+      if (where[i] !== where[j] && state.separated[u.id] && DATA.entries.some(e => e.includes(i) && e.includes(j))) return;
       const s = dot(u.centroid, units[j].centroid);
       if (!(k in best) || s > best[k]) best[k] = s;
     });
@@ -516,120 +643,171 @@ function suggestions(){
     const [k, s] = ranked[0];
     const second = ranked.length > 1 ? ranked[1][1] : -1;
     if (s >= DATA.suggest_threshold && s - second >= DATA.suggest_margin) {
-      const src = confirmedUnits().map(id => state.labels[id]).find(x => personKey(x) === k);
-      out[u.id] = {roster_id: src.roster_id || "", name: labelName(src), score: s};
+      const src = Object.keys(state.labels).map(id => state.labels[id]).find(x => x.status === "confirmed" && personKey(x) === k);
+      out[u.id] = {roster_id: src.roster_id || "", name: labelName(src)};
     }
   });
   return out;
 }
-function searchRoster(q){
-  q = q.trim().toLowerCase();
-  if (!q) return DATA.roster.slice(0, 30);
-  return DATA.roster.filter(p => (p.name + " " + p.aliases.join(" ") + " #" + p.id).toLowerCase().includes(q)).slice(0, 30);
+function entrySuggestion(entry, sug){
+  const hits = entry.units.map(i => sug[units[i].id]).filter(Boolean);
+  if (!hits.length) return null;
+  const k = personKey(hits[0]);
+  return hits.every(h => personKey(h) === k) ? hits[0] : null;
 }
-function rosterLabel(p){ const y = p.birth_year || (p.birth_date || "").slice(0,4); return "#" + p.id + " " + p.name + (y ? " (b. " + y + ")" : "") + (p.aliases.length ? " aka " + p.aliases.join(", ") : ""); }
-function setLabel(uid, lab){ if (lab) state.labels[uid] = lab; else delete state.labels[uid]; save(); render(); }
-function render(){
+function tokens(s){ return String(s).toLowerCase().split(/[^a-z0-9#]+/).filter(Boolean); }
+function searchRoster(q){
+  const qt = tokens(q);
+  if (!qt.length) return DATA.roster.slice(0, 30);
+  return DATA.roster.filter(p => {
+    const words = tokens(p.name + " " + p.aliases.join(" ") + " #" + p.id + " " + p.id);
+    return qt.every(t => words.some(w => w.startsWith(t) || w.includes(t)));
+  }).slice(0, 30);
+}
+function rosterLabel(p){ const y = p.birth_year || (p.birth_date || "").slice(0,4); return p.name + (y ? " (born " + y + ")" : "") + " #" + p.id + (p.aliases.length ? ", also " + p.aliases.join(", ") : ""); }
+
+function entryDone(e){ return e.units.every(i => decided(units[i].id)); }
+function setEntry(entry, lab){
+  entry.units.forEach(i => { const id = units[i].id; if (lab) state.labels[id] = Object.assign({unit: id}, lab); else delete state.labels[id]; });
+  save(); refresh();
+}
+function confirmEntry(entry, choice, via){
+  setEntry(entry, {status: "confirmed", roster_id: choice.roster_id || "", name: choice.roster_id ? "" : (choice.name || "").trim(), confirmed_by: state.reviewer || "", via: via});
+}
+
+function groupHtml(entry, i){
+  const u = units[i];
+  const pics = u.crops.slice(0, entry.units.length > 1 ? 2 : 4);
+  let h = '<div class="group" data-unit="' + esc(u.id) + '"><div class="meta">' + u.count + (u.count === 1 ? ' face' : ' faces') + (u.years.length ? ' · ' + esc(u.years.join(", ")) : '') + (u.mixed && !u.split ? ' · <span class="tag">may mix people</span>' : '') + '</div>';
+  h += '<div>' + pics.map(c => '<img src="' + c + '" alt="face">').join("") + (pics.length ? '' : '<span class="meta">No picture saved for this group</span>') + '</div>';
+  if (entry.units.length > 1) h += '<button class="separate" data-unit="' + esc(u.id) + '">Not this person</button>';
+  if (entry.separated) h += '<button class="rejoin" data-unit="' + esc(u.id) + '">Put back with its group</button>';
+  return h + '</div>';
+}
+function entryHtml(entry, n, sug){
+  const total = entry.units.reduce((s,i) => s + units[i].count, 0);
+  const ids = entry.units.map(i => units[i].id);
+  const done = entryDone(entry);
+  let h = '<div><strong>' + (n + 1) + '.</strong> ' + total + (total === 1 ? ' face' : ' faces');
+  if (entry.units.length > 1) h += ' <span class="meta">in ' + entry.units.length + ' groups that look like the same person</span>';
+  if (entry.separated) h += ' <span class="meta">moved out of a linked group</span>';
+  h += '</div><div class="groups">' + entry.units.map(i => groupHtml(entry, i)).join("") + '</div>';
+  const l = state.labels[ids[0]];
+  if (done && l && l.status === "confirmed") {
+    const names = ids.map(id => labelName(state.labels[id]));
+    h += '<div class="decide">Named: <strong>' + esc(names.every(x => x === names[0]) ? names[0] : names.join(", ")) + '</strong> <button class="change">Change</button></div>';
+  } else if (done) {
+    h += '<div class="decide"><span class="meta">Skipped</span> <button class="change">Change</button></div>';
+  } else {
+    const s = entrySuggestion(entry, sug);
+    if (s) h += '<div class="suggest">Is this <strong>' + esc(s.name) + '</strong>? <button class="accept primary" data-roster="' + esc(s.roster_id) + '" data-name="' + esc(s.name) + '">Yes, ' + esc(s.name) + '</button></div>';
+    h += '<div class="decide"><div class="pick"><input type="text" class="q" placeholder="Type a name" autocomplete="off"><div class="list" hidden></div></div><button class="skip">Skip</button></div>';
+  }
+  return h;
+}
+function renderAll(){
   const main = document.getElementById("main");
   main.innerHTML = "";
+  Object.keys(nodes).forEach(k => delete nodes[k]);
+  shownEntries().forEach(e => { const d = document.createElement("div"); d.className = "entry"; d.dataset.key = e.key; nodes[e.key] = d; main.appendChild(d); });
+  order = [];
+  refresh(true);
+}
+function refresh(all){
   const sug = suggestions();
-  const hide = document.getElementById("hideDone").checked;
-  let done = 0;
-  const shown = [];
-  DATA.entries.forEach(entry => {
-    const kept = entry.filter(i => !(entry.length > 1 && state.excluded[units[i].id]));
-    if (kept.length) shown.push(kept);
-    entry.forEach(i => { if (entry.length > 1 && state.excluded[units[i].id]) shown.push([i]); });
+  const showDone = document.getElementById("showDone").checked;
+  const entries = shownEntries();
+  const keys = entries.map(e => e.key).join("|");
+  if (!all && keys !== Object.keys(nodes).sort().join("|") && keys.split("|").length !== Object.keys(nodes).length) { renderAll(); return; }
+  if (entries.some(e => !nodes[e.key])) { renderAll(); return; }
+  // Entries with a suggestion come next, then the rest in size order.
+  const open = entries.filter(e => !entryDone(e));
+  const withSug = open.filter(e => entrySuggestion(e, sug));
+  const rest = open.filter(e => !entrySuggestion(e, sug));
+  const finished = entries.filter(entryDone);
+  const seq = withSug.concat(rest, showDone ? finished : []);
+  const main = document.getElementById("main");
+  entries.forEach(e => { nodes[e.key].hidden = !seq.includes(e); });
+  seq.forEach((e, n) => {
+    const d = nodes[e.key];
+    const sig = JSON.stringify([n, e.units, e.units.map(i => state.labels[units[i].id] || null), entrySuggestion(e, sug), e.separated || false]);
+    if (d.dataset.sig !== sig) { d.innerHTML = entryHtml(e, n, sug); d.dataset.sig = sig; wire(d, e); }
+    d.className = "entry" + (entryDone(e) ? " done" : "");
+    main.appendChild(d);
   });
-  shown.forEach((entry, n) => {
-    const ids = entry.map(i => units[i].id);
-    const finished = ids.every(id => state.labels[id] && state.labels[id].status);
-    if (finished) done++;
-    if (hide && finished) return;
-    const box = document.createElement("div");
-    box.className = "entry" + (finished ? " done" : "");
-    const total = entry.reduce((s,i) => s + units[i].count, 0);
-    let html = '<div><strong>' + (n+1) + '.</strong> ' + total + ' faces' + (entry.length > 1 ? ' <span class="tag">linked ' + entry.length + ' groups</span>' : '') + '</div><div class="units">';
-    entry.forEach(i => {
-      const u = units[i];
-      const l = state.labels[u.id];
-      const ex = !!state.excluded[u.id];
-      html += '<div class="unit' + (ex ? ' excluded' : '') + '" data-unit="' + esc(u.id) + '"><div><strong>' + esc(u.id) + '</strong> <span class="meta">' + u.count + ' faces, ' + esc(u.years.join(", ")) + '</span>' + (u.mixed ? ' <span class="tag warn">possibly mixed</span>' : '') + (u.split ? ' <span class="tag">subgroup</span>' : '') + '</div>';
-      html += '<div class="crops">' + u.crops.map(c => '<img src="' + c + '" alt="">').join("") + '</div>';
-      if (entry.length > 1 || ex) html += '<label class="meta"><input type="checkbox" class="exclude" data-unit="' + esc(u.id) + '"' + (ex ? ' checked' : '') + '> exclude from link</label>';
-      if (l && l.status === "confirmed") html += '<div>Confirmed: <strong>' + esc(labelName(l)) + '</strong>' + (l.roster_id ? ' <span class="meta">#' + esc(l.roster_id) + '</span>' : '') + ' <button class="clear" data-unit="' + esc(u.id) + '">Change</button></div>';
-      else if (l && l.status === "skipped") html += '<div class="meta">Skipped <button class="clear" data-unit="' + esc(u.id) + '">Undo</button></div>';
-      else {
-        html += '<div class="pick"><input type="text" class="q" data-unit="' + esc(u.id) + '" placeholder="Search roster or type a name"><div class="list" hidden></div></div>';
-        html += ' <button class="use" data-unit="' + esc(u.id) + '">Use typed name</button> <button class="skip" data-unit="' + esc(u.id) + '">Skip</button>';
-        if (sug[u.id]) html += '<div class="sug">Suggested: <strong>' + esc(sug[u.id].name) + '</strong> <span class="meta">' + sug[u.id].score.toFixed(3) + '</span> <button class="accept" data-unit="' + esc(u.id) + '">Accept</button></div>';
-      }
-      html += '</div>';
-    });
-    html += '</div>';
-    box.innerHTML = html;
-    main.appendChild(box);
-  });
-  document.getElementById("progress").textContent = done + " of " + shown.length + " entries finished";
-  wire();
+  document.getElementById("progress").textContent = finished.length + " of " + entries.length + " done";
 }
-function targets(uid){
-  // A choice applies to the chosen unit only. Linked units get a suggestion the reviewer accepts with one click.
-  return [uid];
-}
-function confirmChoice(uid, choice, via){
-  const by = state.reviewer || "";
-  targets(uid).forEach(id => { state.labels[id] = {unit:id, status:"confirmed", roster_id: choice.roster_id || "", name: choice.roster_id ? "" : (choice.name || ""), confirmed_by: by, via: via}; });
-  save(); render();
-}
-function wire(){
-  document.querySelectorAll(".q").forEach(inp => {
+function wire(d, entry){
+  const inp = d.querySelector(".q");
+  if (inp) {
     const list = inp.parentNode.querySelector(".list");
-    const show = () => {
-      const hits = searchRoster(inp.value);
-      list.innerHTML = hits.map(p => '<div data-id="' + esc(p.id) + '">' + esc(rosterLabel(p)) + '</div>').join("");
-      list.hidden = false;
-      list.querySelectorAll("div").forEach(d => d.onclick = () => confirmChoice(inp.dataset.unit, {roster_id: d.dataset.id}, "picked"));
+    let items = [], active = 0;
+    const draw = () => {
+      const sug = entrySuggestion(entry, suggestions());
+      items = [];
+      let h = "";
+      if (sug && (!inp.value.trim() || tokens(inp.value).every(t => tokens(sug.name).some(w => w.includes(t))))) {
+        items.push({kind: "sug", roster_id: sug.roster_id, name: sug.name});
+        h += '<div class="sug" data-k="' + (items.length - 1) + '">Suggested: ' + esc(sug.name) + '</div>';
+      }
+      searchRoster(inp.value).forEach(p => { items.push({kind: "roster", roster_id: p.id}); h += '<div data-k="' + (items.length - 1) + '">' + esc(rosterLabel(p)) + '</div>'; });
+      const typed = inp.value.trim();
+      if (typed) { items.push({kind: "new", name: typed}); h += '<div data-k="' + (items.length - 1) + '">Add "' + esc(typed) + '" as a new person</div>'; }
+      if (active >= items.length) active = 0;
+      list.innerHTML = h; list.hidden = items.length === 0;
+      list.querySelectorAll("div").forEach(x => {
+        if (+x.dataset.k === active) x.classList.add("active");
+        x.onmousedown = ev => { ev.preventDefault(); choose(+x.dataset.k); };
+      });
     };
-    inp.onfocus = show; inp.oninput = show;
-    inp.onblur = () => setTimeout(() => { list.hidden = true; }, 200);
-  });
-  document.querySelectorAll(".use").forEach(b => b.onclick = () => {
-    const inp = b.parentNode.querySelector(".q"); const v = inp.value.trim();
-    if (v) confirmChoice(b.dataset.unit, {name: v}, "typed");
-  });
-  document.querySelectorAll(".skip").forEach(b => b.onclick = () => { targets(b.dataset.unit).forEach(id => state.labels[id] = {unit:id, status:"skipped"}); save(); render(); });
-  document.querySelectorAll(".accept").forEach(b => b.onclick = () => { const s = suggestions()[b.dataset.unit]; if (s) confirmChoice(b.dataset.unit, s, "accepted-suggestion"); });
-  document.querySelectorAll(".clear").forEach(b => b.onclick = () => setLabel(b.dataset.unit, null));
-  document.querySelectorAll(".exclude").forEach(c => c.onchange = () => { state.excluded[c.dataset.unit] = c.checked; save(); render(); });
+    const choose = k => { const it = items[k]; if (!it) return; list.hidden = true;
+      if (it.kind === "new") confirmEntry(entry, {name: it.name}, "typed");
+      else confirmEntry(entry, {roster_id: it.roster_id, name: it.name}, it.kind === "sug" ? "accepted-suggestion" : "picked"); };
+    inp.onfocus = () => { active = 0; draw(); };
+    inp.oninput = () => { active = 0; draw(); };
+    inp.onblur = () => setTimeout(() => { list.hidden = true; }, 150);
+    inp.onkeydown = ev => {
+      if (ev.key === "ArrowDown") { ev.preventDefault(); active = Math.min(active + 1, items.length - 1); draw(); }
+      else if (ev.key === "ArrowUp") { ev.preventDefault(); active = Math.max(active - 1, 0); draw(); }
+      else if (ev.key === "Enter") { ev.preventDefault(); if (list.hidden) draw(); choose(active); }
+      else if (ev.key === "Escape") { list.hidden = true; }
+    };
+  }
+  d.querySelectorAll(".skip").forEach(b => b.onclick = () => setEntry(entry, {status: "skipped"}));
+  d.querySelectorAll(".accept").forEach(b => b.onclick = () => confirmEntry(entry, {roster_id: b.dataset.roster, name: b.dataset.name}, "accepted-suggestion"));
+  d.querySelectorAll(".change").forEach(b => b.onclick = () => setEntry(entry, null));
+  d.querySelectorAll(".separate").forEach(b => b.onclick = () => { state.separated[b.dataset.unit] = true; save(); renderAll(); });
+  d.querySelectorAll(".rejoin").forEach(b => b.onclick = () => { delete state.separated[b.dataset.unit]; save(); renderAll(); });
 }
 function exportLabels(){
-  const labels = units.map(u => state.labels[u.id]).filter(Boolean).map(l => ({unit:l.unit, status:l.status, roster_id:l.roster_id || "", name:l.name || "", confirmed_by:l.confirmed_by || "", via:l.via || ""}));
+  const labels = units.map(u => state.labels[u.id]).filter(Boolean).map(l => ({unit: l.unit, status: l.status, roster_id: l.roster_id || "", name: l.name || "", confirmed_by: l.status === "confirmed" ? (l.confirmed_by || state.reviewer || "") : "", via: l.via || ""}));
   return {format: DATA.format, source: DATA.source, source_sha256: DATA.source_sha256, confirmed_by: state.reviewer || "",
-          units: units.map(u => ({id:u.id, cluster_id:u.cluster_id, faces:u.faces, sig:u.sig})), labels: labels};
+          units: units.map(u => ({id: u.id, cluster_id: u.cluster_id, faces: u.faces, sig: u.sig})), labels: labels};
 }
-document.getElementById("reviewer").value = state.reviewer || "";
-document.getElementById("reviewer").oninput = e => { state.reviewer = e.target.value; save(); };
-document.getElementById("hideDone").onchange = render;
+const reviewerInput = document.getElementById("reviewer");
+reviewerInput.value = state.reviewer || "";
+reviewerInput.oninput = e => { state.reviewer = e.target.value; save(); document.getElementById("notice").textContent = ""; };
+document.getElementById("showDone").onchange = () => refresh();
 document.getElementById("download").onclick = () => {
-  const blob = new Blob([JSON.stringify(exportLabels(), null, 1)], {type:"application/json"});
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "face-labels.json"; a.click();
+  if (!state.reviewer.trim()) { document.getElementById("notice").textContent = "Please type your name at the top before downloading."; reviewerInput.focus(); return; }
+  Object.keys(state.labels).forEach(k => { if (state.labels[k].status === "confirmed") state.labels[k].confirmed_by = state.reviewer.trim(); });
+  save();
+  const blob = new Blob([JSON.stringify(exportLabels(), null, 1)], {type: "application/json"});
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "face-labels.json"; document.body.appendChild(a); a.click(); a.remove();
 };
 document.getElementById("load").onchange = e => {
   const f = e.target.files[0]; if (!f) return;
-  f.text().then(t => { const d = JSON.parse(t); if (d.source_sha256 !== DATA.source_sha256) { alert("These labels are for a different faces.csv"); return; }
+  f.text().then(t => { const d = JSON.parse(t); if (d.source_sha256 !== DATA.source_sha256) { alert("These names are for a different list of faces."); return; }
     const sig = {}; (d.units || []).forEach(u => sig[u.id] = u.sig);
     const next = {}; let dropped = 0;
     (d.labels || []).forEach(l => { const u = units.find(x => x.id === l.unit); if (u && sig[l.unit] === u.sig) next[l.unit] = l; else dropped++; });
-    state.labels = next; if (d.confirmed_by) state.reviewer = d.confirmed_by;
-    document.getElementById("reviewer").value = state.reviewer || "";
-    if (dropped) alert(dropped + " labels were for groups that changed and were not loaded");
-    save(); render(); });
+    state.labels = next; if (d.confirmed_by) { state.reviewer = d.confirmed_by; reviewerInput.value = d.confirmed_by; }
+    if (dropped) alert(dropped + " saved names were for groups that changed and were not loaded.");
+    save(); renderAll(); });
 };
-render();
+renderAll();
 </script></body></html>
 """
-
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -648,6 +826,7 @@ def main(argv=None):
     r.add_argument("--split-threshold", type=float, default=0.30)
     r.add_argument("--suggest-threshold", type=float, default=0.50)
     r.add_argument("--suggest-margin", type=float, default=0.08)
+    r.add_argument("--reviewer", default="", help="reviewer name filled in on the page")
     e.add_argument("--labels", required=True, help="labels JSON downloaded from the review page")
     args = p.parse_args(argv)
     try:

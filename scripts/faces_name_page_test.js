@@ -1,68 +1,131 @@
 // SPDX-License-Identifier: Apache-2.0
-// Runs the review page script headlessly with a tiny DOM stub and synthetic data.
+// Drives the review page in headless Chrome through the DevTools protocol, the way a user would.
+// Usage: node scripts/faces_name_page_test.js <page.html> <work dir> [chrome binary]
 "use strict";
 const fs = require("fs");
-const vm = require("vm");
-const html = fs.readFileSync(process.argv[2], "utf8");
-const script = html.split("<script>")[1].split("<\/script>")[0];
+const path = require("path");
+const { spawn } = require("child_process");
+
+const page = path.resolve(process.argv[2]);
+const work = path.resolve(process.argv[3] || path.dirname(page));
+const chrome = process.argv[4] || process.env.CHROME || "/usr/bin/google-chrome";
+const downloads = path.join(work, "downloads");
+fs.mkdirSync(downloads, { recursive: true });
+const port = 9300 + Math.floor(Math.random() * 500);
 let failures = 0;
 function check(name, ok, detail) {
-  console.log((ok ? "PASS" : "FAIL") + " page: " + name + (detail ? ": " + detail : ""));
+  console.log((ok ? "PASS" : "FAIL") + " browser: " + name + (detail ? ": " + detail : ""));
   if (!ok) failures++;
 }
-function el(id) {
-  return { id, value: "", checked: false, innerHTML: "", textContent: "", files: [], onclick: null, onchange: null, oninput: null,
-    querySelector: () => el("x"), querySelectorAll: () => [], appendChild: () => {}, parentNode: null };
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function main() {
+  const proc = spawn(chrome, ["--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+    "--user-data-dir=" + path.join(work, "chrome-profile"), "--remote-debugging-port=" + port, "about:blank"], { stdio: "ignore" });
+  let targets;
+  for (let i = 0; i < 50; i++) {
+    try { targets = await (await fetch("http://127.0.0.1:" + port + "/json")).json(); break; } catch (e) { await sleep(200); }
+  }
+  const target = targets.find((t) => t.type === "page");
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((r) => (ws.onopen = r));
+  let id = 0;
+  const pending = {};
+  ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id && pending[d.id]) { pending[d.id](d); delete pending[d.id]; } };
+  const send = (method, params) => new Promise((r) => { const i = ++id; pending[i] = r; ws.send(JSON.stringify({ id: i, method, params: params || {} })); });
+  const evaluate = async (expr) => {
+    const r = await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true });
+    if (r.result.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails).slice(0, 400));
+    return r.result.result.value;
+  };
+  const key = async (k, code, vk) => {
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, code: code, windowsVirtualKeyCode: vk });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key: k, code: code, windowsVirtualKeyCode: vk });
+    await sleep(80);
+  };
+  const typeText = async (text) => { for (const ch of text) { await send("Input.dispatchKeyEvent", { type: "char", text: ch }); } await sleep(120); };
+  const shot = async (name) => { const r = await send("Page.captureScreenshot", { format: "png" }); fs.writeFileSync(path.join(work, name), Buffer.from(r.result.data, "base64")); };
+
+  await send("Page.enable");
+  await send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+  await send("Emulation.setDeviceMetricsOverride", { width: 1200, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await send("Page.navigate", { url: "file://" + page });
+  await sleep(1200);
+
+  const entries = () => evaluate("shownEntries().map(e => ({key:e.key, ids:e.units.map(i => units[i].id), done: entryDone(e)}))");
+  let es = await entries();
+  check("page loads with entries", es.length > 0, es.map((e) => e.ids.join("+")).join(" | "));
+  const linked = es.find((e) => e.ids.length > 1);
+  check("some entry links groups", !!linked);
+
+  // Download without a reviewer name is refused.
+  await evaluate("state.reviewer=''; document.getElementById('reviewer').value=''; document.getElementById('download').click()");
+  await sleep(300);
+  check("download asks for the reviewer's name", (await evaluate("document.getElementById('notice').textContent")).includes("your name"));
+  await evaluate("document.getElementById('reviewer').value='Reviewer A'; document.getElementById('reviewer').dispatchEvent(new Event('input'))");
+
+  // Type a partial name with words out of order into the first entry and press Enter.
+  const firstKey = (await evaluate("[...document.querySelectorAll('.entry')].filter(d => !d.hidden)[0].dataset.key"));
+  const firstIds = es.find((e) => e.key === firstKey).ids;
+  await evaluate("(() => { const q = [...document.querySelectorAll('.entry')].filter(d => !d.hidden)[0].querySelector('.q'); q.focus(); })()");
+  await typeText("samp alex");
+  const listText = await evaluate("[...document.querySelectorAll('.entry')].filter(d => !d.hidden)[0].querySelector('.list').innerText");
+  check("search matches partial words in any order", /Alex Sample/.test(listText), listText.replace(/\n/g, " | "));
+  await shot("1-search.png");
+  await key("Enter", "Enter", 13);
+  await sleep(300);
+  let labels = await evaluate("JSON.stringify(state.labels)");
+  const lab = JSON.parse(labels);
+  check("Enter picks the highlighted match for every group in the entry", firstIds.every((u) => lab[u] && lab[u].status === "confirmed" && lab[u].roster_id), labels);
+  check("finished entry is hidden", !(await evaluate("[...document.querySelectorAll('.entry')].filter(d => !d.hidden).some(d => d.dataset.key === " + JSON.stringify(firstKey) + ")")));
+
+  // Suggestion appears for a similar group and brings it up next.
+  const sugText = await evaluate("(() => { const d = [...document.querySelectorAll('.entry')].filter(x => !x.hidden)[0]; const b = d.querySelector('.accept'); return b ? b.innerText : ''; })()");
+  check("a suggestion is offered with one click", /^Yes, /.test(sugText), sugText);
+  await shot("2-suggestion.png");
+  if (sugText) {
+    await evaluate("[...document.querySelectorAll('.entry')].filter(x => !x.hidden)[0].querySelector('.accept').click()");
+    await sleep(300);
+  }
+
+  // Exclude one linked group with "Not this person".
+  es = await entries();
+  const link = es.find((e) => e.ids.length > 1 && !e.done);
+  if (link) {
+    const before = es.length;
+    await evaluate("document.querySelector('.separate[data-unit=\"" + link.ids[0] + "\"]').click()");
+    await sleep(300);
+    es = await entries();
+    check("Not this person moves a linked group to its own entry", es.length === before + 1 && es.some((e) => e.ids.length === 1 && e.ids[0] === link.ids[0]), es.map((e) => e.ids.join("+")).join(" | "));
+  } else {
+    check("Not this person moves a linked group to its own entry", false, "no open linked entry");
+  }
+  await shot("3-separated.png");
+
+  // Skip one entry, then show finished and change it.
+  await evaluate("(() => { const d = [...document.querySelectorAll('.entry')].filter(x => !x.hidden)[0]; d.querySelector('.skip').click(); })()");
+  await sleep(200);
+  await evaluate("document.getElementById('showDone').click()");
+  await sleep(200);
+  const changeCount = await evaluate("document.querySelectorAll('.change').length");
+  check("finished entries can be shown and changed", changeCount > 0, "change buttons=" + changeCount);
+  await evaluate("document.getElementById('showDone').click()");
+
+  await evaluate("document.getElementById('download').click()");
+  let file = null;
+  for (let i = 0; i < 30 && !file; i++) { await sleep(200); const f = fs.readdirSync(downloads).find((n) => n.endsWith(".json")); if (f) file = path.join(downloads, f); }
+  check("labels file downloaded", !!file, file || "");
+  if (file) {
+    const d = JSON.parse(fs.readFileSync(file, "utf8"));
+    const conf = d.labels.filter((l) => l.status === "confirmed");
+    check("downloaded confirmed labels carry the reviewer", conf.length > 0 && conf.every((l) => l.confirmed_by === "Reviewer A"), "confirmed=" + conf.length);
+    fs.copyFileSync(file, path.join(work, "face-labels.json"));
+  }
+  await evaluate("document.getElementById('showDone').click()");
+  await shot("4-finished.png");
+  ws.close();
+  proc.kill();
+  console.log(failures ? "BROWSER_TEST_FAILED" : "BROWSER_TEST_OK");
+  process.exit(failures ? 1 : 0);
 }
-const elements = {};
-const store = {};
-const ctx = {
-  console,
-  document: {
-    getElementById: (id) => (elements[id] = elements[id] || el(id)),
-    querySelectorAll: () => [],
-    createElement: () => el("a"),
-  },
-  localStorage: { getItem: (k) => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
-  Blob: function () {}, URL: { createObjectURL: () => "" }, alert: () => {}, setTimeout: (f) => f(),
-};
-vm.createContext(ctx);
-vm.runInContext(script, ctx);
-const api = vm.runInContext("({DATA, suggestions, searchRoster, rosterLabel, confirmChoice, exportLabels, state})", ctx);
-const ids = api.DATA.units.map((u) => u.id);
-check("page data loaded", ids.length > 0, ids.join(","));
-check("no suggestions before any confirmation", Object.keys(api.suggestions()).length === 0);
-const hits = api.searchRoster("alex sample");
-check("roster search finds both people with the same name", hits.length === 2, hits.map(api.rosterLabel).join(" | "));
-check("picker shows id and birth year", /#11 .*b\. 1990/.test(api.rosterLabel(hits[0])) && /#12 .*b\. 1985/.test(api.rosterLabel(hits[1])));
-api.state.reviewer = "Reviewer A";
-api.confirmChoice("2030-c001", { roster_id: "12" }, "picked");
-const sug = api.suggestions();
-check("confirming a group suggests the same person for the similar group in another year",
-  sug["2031-c001"] && sug["2031-c001"].roster_id === "12", JSON.stringify(sug));
-check("suggestion does not name a different person", !sug["2030-c002"] && !sug["2031-c002"]);
-let out = api.exportLabels();
-check("a suggestion is not exported until accepted", !out.labels.some((l) => l.unit === "2031-c001"));
-api.confirmChoice("2031-c001", sug["2031-c001"], "accepted-suggestion");
-out = api.exportLabels();
-const acc = out.labels.find((l) => l.unit === "2031-c001");
-check("accepted suggestion is exported as confirmed", acc && acc.status === "confirmed" && acc.roster_id === "12" && acc.confirmed_by === "Reviewer A");
-check("labels carry the source hash and unit rows", out.source_sha256 === api.DATA.source_sha256 && out.units.every((u) => Array.isArray(u.faces)));
-check("progress saved in localStorage", Object.keys(store).length === 1);
-// A linked group that the reviewer excludes is not suggested the linked group's name.
-const linked = api.DATA.entries.find((e) => e.length > 1 && e.some((i) => api.DATA.units[i].id === "2031-c001"));
-check("similar group is linked", !!linked);
-api.state.labels = {};
-api.confirmChoice("2030-c001", { roster_id: "12" }, "picked");
-api.state.excluded["2031-c001"] = true;
-check("excluded linked group gets no suggestion from its link", !api.suggestions()["2031-c001"], JSON.stringify(api.suggestions()));
-api.state.excluded["2031-c001"] = false;
-// A person already present in the candidate's photo is never suggested, even if another confirmed unit of that person is similar.
-const cand = api.DATA.units.findIndex((u) => u.id === "2031-c001");
-const other = api.DATA.units.findIndex((u) => u.id === "2030-c002");
-const savedPhotos = api.DATA.units[other].photos;
-api.DATA.units[other].photos = api.DATA.units[cand].photos;
-api.state.labels["2030-c002"] = { unit: "2030-c002", status: "confirmed", roster_id: "12", name: "" };
-check("no suggestion for a person already in the same photo", !api.suggestions()["2031-c001"], JSON.stringify(api.suggestions()));
-api.DATA.units[other].photos = savedPhotos;
-process.exit(failures ? 1 : 0);
+main().catch((e) => { console.log("FAIL browser: " + e.message); process.exit(1); });

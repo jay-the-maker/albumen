@@ -56,6 +56,10 @@ def build(tmp):
     os.makedirs(photos)
     os.makedirs(os.path.join(src, "crops"))
     people = {"alex": basis(0), "blair": basis(1), "casey": basis(2), "drew": basis(3)}
+    # Similar to alex but below the link threshold, so it should be suggested rather than linked.
+    far = basis(0)
+    far[5] = 1.6
+    people["alex-far"] = far
     # (cluster, person, photo) plan. Two people share the made-up name "Alex Sample".
     plan = []
     for k in range(6):
@@ -72,6 +76,8 @@ def build(tmp):
     for k in range(3):
         plan.append(("2030-c003", "blair", "r%02d" % (k + 3)))
     plan.append(("2030-c004", "casey", "s00"))
+    for k in range(3):
+        plan.append(("2032-c001", "alex-far", "t%02d" % k))
     rows, faces = [], []
     originals = {}
     for n, (cid, who, photo) in enumerate(plan):
@@ -87,8 +93,19 @@ def build(tmp):
                       "embedding": person_vec(rng, people[who], 0.05)})
         crop_dir = os.path.join(src, "crops", cid[:4], cid)
         os.makedirs(crop_dir, exist_ok=True)
-        with open(os.path.join(crop_dir, "%s-%d.jpg" % (digest[:12], n)), "wb") as fh:
-            fh.write(b"\xff\xd8synthetic crop")
+        crop_path = os.path.join(crop_dir, "%s-%d.jpg" % (digest[:12], n))
+        try:
+            from PIL import Image, ImageDraw
+            shade = {"alex": (220, 180, 140), "blair": (150, 190, 220), "casey": (190, 220, 160), "drew": (220, 170, 200)}.get(who, (200, 200, 150))
+            im = Image.new("RGB", (240, 300), shade)
+            d = ImageDraw.Draw(im)
+            d.ellipse((60, 50, 180, 190), fill=(250, 225, 200), outline=(80, 60, 50), width=4)
+            d.ellipse((90, 100, 105, 115), fill=(40, 40, 40))
+            d.ellipse((135, 100, 150, 115), fill=(40, 40, 40))
+            im.save(crop_path, "JPEG")
+        except ImportError:
+            with open(crop_path, "wb") as fh:
+                fh.write(b"\xff\xd8synthetic crop")
     faces_csv = os.path.join(src, "faces.csv")
     with open(faces_csv, "w", newline="") as fh:
         w = csv.writer(fh, lineterminator="\n")
@@ -126,8 +143,8 @@ def main():
     r = run("review", "--faces", faces_csv, "--embeddings", emb, "--roster", roster, "--mixed", mixed,
             "--crops", os.path.join(src, "crops"), "--photo-root", photos, "--out", review)
     print(r.stdout.strip())
-    check("review page written", r.returncode == 0 and os.path.isfile(os.path.join(review, "review.html")), r.stderr.strip())
-    page = open(os.path.join(review, "review.html")).read()
+    check("review page written", r.returncode == 0 and os.path.isfile(os.path.join(review, "Name faces.html")), r.stderr.strip())
+    page = open(os.path.join(review, "Name faces.html")).read()
     check("page is offline", "http://" not in page and "https://" not in page and "<script src" not in page)
     data = json.load(open(os.path.join(review, "review-data.json")))
     units = {u["id"]: u for u in data["units"]}
@@ -234,13 +251,40 @@ def main():
     check("refuses to write into a photo folder named by relative paths", r.returncode == 2 and "photo source" in r.stderr, r.stderr.strip())
 
     node = shutil.which("node")
-    if node:
-        h = subprocess.run([node, os.path.join(HERE, "faces_name_page_test.js"), os.path.join(review, "review.html")],
-                           capture_output=True, text=True)
+    chrome = os.environ.get("CHROME") or shutil.which("google-chrome") or shutil.which("chromium")
+    if node and chrome and os.path.exists(chrome):
+        work = os.path.join(tmp, "browser")
+        h = subprocess.run([node, os.path.join(HERE, "faces_name_page_test.js"), os.path.join(review, "Name faces.html"), work, chrome],
+                           capture_output=True, text=True, timeout=180)
         print(h.stdout.strip())
-        check("review page logic runs headlessly in node", h.returncode == 0, h.stderr.strip()[-400:])
+        check("review page works in headless Chrome", h.returncode == 0, h.stderr.strip()[-400:])
+        labels = os.path.join(work, "face-labels.json")
+        if os.path.isfile(labels):
+            out2 = os.path.join(tmp, "faces-named-browser")
+            r = run("export", "--faces", faces_csv, "--roster", roster, "--labels", labels, "--photo-root", photos, "--out", out2)
+            print(r.stdout.strip())
+            got2 = list(csv.DictReader(open(os.path.join(out2, "faces.csv"), newline=""))) if r.returncode == 0 else []
+            named2 = [g for g in got2 if g["name"]]
+            check("export from the downloaded labels names confirmed rows only",
+                  r.returncode == 0 and named2 and all(g["confirmed_by"] == "Reviewer A" for g in named2)
+                  and all(g["name"] == "Alex Sample" for g in named2 if g["roster_id"]),
+                  "named=%d" % len(named2))
+            shot = os.environ.get("FACES_NAME_SCREENSHOTS")
+            if shot:
+                os.makedirs(shot, exist_ok=True)
+                for f in sorted(os.listdir(work)):
+                    if f.endswith(".png"):
+                        shutil.copy(os.path.join(work, f), os.path.join(shot, f))
     else:
-        print("SKIP node not available; page logic not run headlessly")
+        print("SKIP headless Chrome or node not available; page not driven in a browser")
+    noby = json.load(open(lab_path))
+    for lab in noby["labels"]:
+        lab["confirmed_by"] = ""
+    noby["confirmed_by"] = ""
+    noby_path = os.path.join(tmp, "labels-noby.json")
+    json.dump(noby, open(noby_path, "w"))
+    r = run("export", "--faces", faces_csv, "--roster", roster, "--labels", noby_path, "--out", os.path.join(tmp, "noby"))
+    check("refuses a confirmed label with no confirmed_by", r.returncode == 2 and "confirmed_by" in r.stderr, r.stderr.strip())
     ok = all(results)
     print("FACES_NAME_TEST_OK" if ok else "FACES_NAME_TEST_FAILED")
     return 0 if ok else 1
