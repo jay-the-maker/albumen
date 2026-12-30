@@ -314,6 +314,19 @@ pub fn place_staged_by_capture(
     filename: &str,
     hints: &CaptureHints<'_>,
 ) -> Result<PlacedOriginal, PlaceError> {
+    place_staged_by_capture_checked(staged, archive, filename, hints, &|_| Ok(()))
+}
+
+/// Like the ordinary placement, but check the day folder before writing to it,
+/// so a symbolic link or mount inside the archive cannot send the copy into a
+/// folder the caller must not write.
+pub fn place_staged_by_capture_checked(
+    staged: &StagedUpload,
+    archive: &Path,
+    filename: &str,
+    hints: &CaptureHints<'_>,
+    check: &dyn Fn(&Path) -> Result<(), String>,
+) -> Result<PlacedOriginal, PlaceError> {
     // A file that resolves to its own capture day is filed on that day. A Live
     // Photo movie or .AAE sidecar can resolve to the day beside its still when
     // the two clocks fall on different sides of midnight, so a dated companion
@@ -335,6 +348,14 @@ pub fn place_staged_by_capture(
     let _guard = PLACE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if relative_is_inside(&relative) {
+        if let Some((folder, _)) = relative.rsplit_once('/') {
+            if let Err(reason) = check(&archive.join(folder)) {
+                dest::remove_file_best_effort(&staged.path);
+                return Err(PlaceError::Io(reason));
+            }
+        }
+    }
     let placed = place_keeping_both(staged, archive, &relative, filename)?;
     if let Some((_, name)) = placed.relative.rsplit_once('/') {
         let (folder, _) = placed.relative.rsplit_once('/').unwrap_or(("", ""));

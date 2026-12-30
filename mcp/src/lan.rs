@@ -2841,6 +2841,9 @@ fn require_archive(state: &State, caller: &Device) -> Result<std::path::PathBuf,
             &format!("Choose an archive directory on {} first", host.device_name),
         ));
     }
+    if let Err(reason) = crate::archive_cli::check_archive_separate(&state.library, &path) {
+        return Err(fail(409, &reason));
+    }
     if albumen_ingest::dest::create_dir_all(&path).is_err() {
         return Err(fail(
             409,
@@ -2951,7 +2954,21 @@ fn receive_original(
         device_supplied,
         folder_hint: None,
     };
-    match albumen_ingest::place_staged_by_capture(&staged, &archive, &filename, &hints) {
+    let refused_folder = std::cell::RefCell::new(None::<String>);
+    let check_folder = |folder: &Path| {
+        let result = crate::archive_cli::check_archive_separate(&state.library, folder);
+        if let Err(reason) = &result {
+            *refused_folder.borrow_mut() = Some(reason.clone());
+        }
+        result
+    };
+    match albumen_ingest::place_staged_by_capture_checked(
+        &staged,
+        &archive,
+        &filename,
+        &hints,
+        &check_folder,
+    ) {
         Ok(placed) => {
             remember_receipt(&state.home, &placed);
             let status = if placed.status == albumen_ingest::PlaceStatus::AlreadyPresent {
@@ -2978,7 +2995,10 @@ fn receive_original(
             fail(409, "A different original already uses that name.")
         }
         Err(albumen_ingest::PlaceError::BadName) => fail(400, "an original needs its filename"),
-        Err(albumen_ingest::PlaceError::Io(_)) => fail(500, "the original could not be saved"),
+        Err(albumen_ingest::PlaceError::Io(_)) => match refused_folder.borrow().as_deref() {
+            Some(reason) => fail(409, reason),
+            None => fail(500, "the original could not be saved"),
+        },
     }
 }
 
@@ -3188,6 +3208,21 @@ fn devices_roles_post(body: &[u8], state: &State, _caller: Option<&Device>) -> O
         .to_string();
     if id.is_empty() || id == "this" {
         return fail(400, "a device's real id is required");
+    }
+    if id == crate::roles::local_device_id(&state.home) {
+        let probe = crate::roles::apply_profile(&crate::roles::load_profile(&state.home), &value);
+        if value.get("archive_directory").is_some() {
+            if let Some(folder) = probe.archive_directory.as_deref() {
+                let path = Path::new(folder);
+                if path.is_absolute() {
+                    if let Err(reason) =
+                        crate::archive_cli::check_archive_separate(&state.library, path)
+                    {
+                        return fail(400, &reason);
+                    }
+                }
+            }
+        }
     }
     let base = value.get("base_version").and_then(Value::as_u64);
     // Every roles writer takes this lock first, including the local archive
