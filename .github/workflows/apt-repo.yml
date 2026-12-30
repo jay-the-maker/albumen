@@ -1,16 +1,22 @@
 name: apt repository
 
-# Builds the Ubuntu .deb and a signed apt repository for each release tag and
-# uploads them as a workflow artifact. Nothing is published or deployed.
-# Publishing stays disabled until Jay approves the host and the signing key
-# (see docs/design/apt-repo.md).
+# Builds the Ubuntu .deb and a signed apt repository, then publishes it to
+# GitHub Pages at https://jay-the-maker.github.io/albumen/apt/.
+# Release tags publish that release. workflow_dispatch publishes the current
+# main as the version in cli/Cargo.toml, without a new tag.
+# Publishing refuses to continue unless the repository is signed.
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: albumen-apt-pages
+  cancel-in-progress: false
 
 jobs:
   apt-repo:
@@ -29,32 +35,42 @@ jobs:
       - name: Install repository tools
         run: sudo apt-get update -qq && sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
 
-      - name: Work out the Debian version and check it increases
+      - name: Work out the Debian version
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          version=$(bash scripts/deb-version.sh "$tag")
-          # Compare in Debian version order, where 0.2.0~rc.1 comes before
-          # 0.2.0. The release must be newer than every earlier release tag.
-          newer_or_equal=""
-          while read -r other; do
-            [[ -n "$other" && "$other" != "$tag" ]] || continue
-            other_version=$(bash scripts/deb-version.sh "$other" 2>/dev/null) || continue
-            if ! dpkg --compare-versions "$version" gt "$other_version"; then
-              newer_or_equal="$newer_or_equal $other ($other_version)"
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+              echo "workflow_dispatch publishes main only, not $GITHUB_REF" >&2
+              exit 1
             fi
-          done < <(git tag --list 'v[0-9]*')
-          if [[ -n "$newer_or_equal" ]]; then
-            echo "release $tag ($version) is not newer than:$newer_or_equal" >&2
-            exit 1
+            version=$(awk -F'"' '/^version = / { print $2; exit }' cli/Cargo.toml)
+            [[ -n "$version" ]] || { echo "could not read the version from cli/Cargo.toml" >&2; exit 1; }
+            echo "workflow_dispatch -> Debian version $version from cli/Cargo.toml"
+          else
+            tag="$GITHUB_REF_NAME"
+            version=$(bash scripts/deb-version.sh "$tag")
+            # Compare in Debian version order, where 0.2.0~rc.1 comes before
+            # 0.2.0. The release must be newer than every earlier release tag.
+            newer_or_equal=""
+            while read -r other; do
+              [[ -n "$other" && "$other" != "$tag" ]] || continue
+              other_version=$(bash scripts/deb-version.sh "$other" 2>/dev/null) || continue
+              if ! dpkg --compare-versions "$version" gt "$other_version"; then
+                newer_or_equal="$newer_or_equal $other ($other_version)"
+              fi
+            done < <(git tag --list 'v[0-9]*')
+            if [[ -n "$newer_or_equal" ]]; then
+              echo "release $tag ($version) is not newer than:$newer_or_equal" >&2
+              exit 1
+            fi
+            echo "release $tag -> Debian version $version, newer than every earlier release tag"
           fi
-          echo "release $tag -> Debian version $version, newer than every earlier release tag"
           echo "DEB_VERSION=$version" >> "$GITHUB_ENV"
 
       - name: Build the .deb
-        run: bash scripts/build-deb.sh --release-tag "$GITHUB_REF_NAME" --out-dir dist
+        run: bash scripts/build-deb.sh --version "$DEB_VERSION" --out-dir dist
 
-      - name: Import the signing key when one is configured
+      - name: Import the signing key
         env:
           APT_SIGNING_KEY: ${{ secrets.ALBUMEN_APT_SIGNING_KEY }}
         run: |
@@ -62,25 +78,48 @@ jobs:
           export GNUPGHOME="$RUNNER_TEMP/apt-gnupg"
           mkdir -p "$GNUPGHOME" && chmod 700 "$GNUPGHOME"
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          if [[ -n "$APT_SIGNING_KEY" ]]; then
-            printf '%s' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
-            echo "APT_SIGNED=yes" >> "$GITHUB_ENV"
+          if [[ -z "$APT_SIGNING_KEY" ]]; then
+            echo "ALBUMEN_APT_SIGNING_KEY is not set; refusing to publish an unsigned repository." >&2
+            exit 1
+          fi
+          printf '%s' "$APT_SIGNING_KEY" | gpg --batch --quiet --import
+          imported=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          expected=$(gpg --batch --show-keys --with-colons packaging/apt/albumen-archive-keyring.asc | awk -F: '/^fpr:/ { print $10; exit }')
+          if [[ -z "$imported" || "$imported" != "$expected" ]]; then
+            echo "imported signing key $imported does not match the published keyring $expected" >&2
+            exit 1
+          fi
+          echo "signing key fingerprint $imported"
+
+      - name: Keep packages already published
+        run: |
+          set -euo pipefail
+          mkdir -p dist/existing/pool/main/a/albumen
+          if curl -fsSL --retry 3 -o /tmp/published-packages https://jay-the-maker.github.io/albumen/apt/dists/stable/main/binary-amd64/Packages; then
+            awk '/^Filename: / { print $2 }' /tmp/published-packages | while read -r file; do
+              dest="dist/existing/$file"
+              mkdir -p "$(dirname "$dest")"
+              curl -fsSL --retry 3 -o "$dest" "https://jay-the-maker.github.io/albumen/apt/$file"
+            done
+            echo "kept previously published packages:"
+            find dist/existing/pool -type f -name '*.deb' -printf '%P\n' | sort
           else
-            echo "APT_SIGNED=no" >> "$GITHUB_ENV"
-            echo "No signing key secret is configured; the repository artifact will be unsigned."
+            echo "no published apt repository yet; starting a new one"
           fi
 
-      - name: Build the apt repository
+      - name: Build the signed apt repository
         env:
           ALBUMEN_APT_KEY_PASSPHRASE: ${{ secrets.ALBUMEN_APT_SIGNING_KEY_PASSPHRASE }}
         run: |
           set -euo pipefail
-          if [[ "$APT_SIGNED" = yes ]]; then
-            key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
-            bash scripts/build-apt-repo.sh --out dist/apt-repo --key "$key" dist/albumen_*_amd64.deb
+          key=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+          if find dist/existing/pool -type f -name '*.deb' | grep -q .; then
+            bash scripts/build-apt-repo.sh --out dist/apt-repo --existing dist/existing --key "$key" dist/albumen_*_amd64.deb
           else
-            bash scripts/build-apt-repo.sh --out dist/apt-repo --unsigned dist/albumen_*_amd64.deb
+            bash scripts/build-apt-repo.sh --out dist/apt-repo --key "$key" dist/albumen_*_amd64.deb
           fi
+          test -f dist/apt-repo/dists/stable/InRelease
+          gpg --batch --verify dist/apt-repo/dists/stable/InRelease
 
       - name: Upload the .deb and the apt repository as an artifact
         uses: actions/upload-artifact@v4
@@ -92,13 +131,30 @@ jobs:
             dist/apt-repo/
           if-no-files-found: error
 
-      # ---------------------------------------------------------------------
-      # DISABLED PUBLISH STEP. Do not enable until Jay approves going live:
-      # the host (for example GitHub Pages on this repository), custody of the
-      # signing key, and the public key users will trust.
-      # See docs/design/apt-repo.md, "What Jay approves before going live".
-      # ---------------------------------------------------------------------
-      # - name: Publish the apt repository (disabled until Jay approves)
-      #   if: ${{ false }}
-      #   run: |
-      #     echo "Publishing is disabled until Jay approves the host and signing-key custody."
+      - name: Stage the apt repository for GitHub Pages
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pages/apt
+          cp -a dist/apt-repo/. dist/pages/apt/
+          touch dist/pages/.nojekyll
+
+      - name: Upload the GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/pages
+
+  publish:
+    name: publish apt repository
+    needs: apt-repo
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Publish the apt repository to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4

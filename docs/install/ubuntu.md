@@ -4,10 +4,7 @@ Albumen installs the normal Ubuntu way: add the Albumen apt source once, then
 `sudo apt install albumen`. Later versions arrive with `sudo apt upgrade`,
 together with the rest of the system updates.
 
-> **Not live yet.** The apt source is not published. The address below is a
-> placeholder (`https://albumen.example.invalid/apt`) until the repository
-> goes live. Until then, install the downloaded package with
-> `sudo apt install ./albumen_<version>_amd64.deb`.
+The apt source is `https://jay-the-maker.github.io/albumen/apt`.
 
 ## One-time setup
 
@@ -15,12 +12,12 @@ Add the Albumen signing key and apt source:
 
 ```
 sudo install -d -m 0755 /etc/apt/keyrings
-sudo curl -fsSL https://albumen.example.invalid/apt/albumen-archive-keyring.gpg \
+sudo curl -fsSL https://jay-the-maker.github.io/albumen/apt/albumen-archive-keyring.gpg \
   -o /etc/apt/keyrings/albumen-archive-keyring.gpg
 sudo chmod 0644 /etc/apt/keyrings/albumen-archive-keyring.gpg
 sudo tee /etc/apt/sources.list.d/albumen.sources >/dev/null <<'EOF'
 Types: deb
-URIs: https://albumen.example.invalid/apt
+URIs: https://jay-the-maker.github.io/albumen/apt
 Suites: stable
 Components: main
 Architectures: amd64
