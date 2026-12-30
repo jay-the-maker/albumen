@@ -231,6 +231,50 @@ def read_roster(path):
     return out
 
 
+def read_suggestions(path, units, roster):
+    """Optional suggestions from names that already exist elsewhere.
+
+    JSON: {"suggestions": [{"units": [unit id, ...], "name": "...",
+    "roster_id": "optional", "source": "plain words, e.g. your Contacts"}]}
+    A CSV with columns units,name,roster_id,source is also accepted; units are
+    separated by spaces or semicolons. Suggestions are never confirmations.
+    """
+    if not path:
+        return []
+    known = {u["id"] for u in units}
+    roster_ids = {p["id"] for p in roster}
+    if path.lower().endswith(".csv"):
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            items = list(csv.DictReader(fh))
+    else:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        items = doc.get("suggestions", doc) if isinstance(doc, dict) else doc
+        if not isinstance(items, list):
+            raise Fail("suggestions file must be a list")
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise Fail("each suggestion must be an object")
+        raw = item.get("units") or item.get("unit") or ""
+        if isinstance(raw, str):
+            ids = [x for x in re.split(r"[\s;]+", raw) if x]
+        else:
+            ids = [str(x).strip() for x in raw if str(x).strip()]
+        name = (item.get("name") or "").strip()
+        source = (item.get("source") or "").strip()
+        rid = (item.get("roster_id") or "").strip()
+        if not ids or not name or not source:
+            raise Fail("a suggestion needs units, a name and a source")
+        missing = [i for i in ids if i not in known]
+        if missing:
+            raise Fail("suggestion names unknown group %s" % missing[0])
+        if rid and rid not in roster_ids:
+            raise Fail("suggestion uses roster id %s that is not in the roster" % rid)
+        out.append({"units": ids, "name": name, "roster_id": rid, "source": source})
+    return out
+
+
 def read_mixed(path):
     if not path:
         return set()
@@ -401,6 +445,7 @@ def cmd_review(args):
     mixed = read_mixed(args.mixed)
     roster = read_roster(args.roster)
     units, entries = build_units(rows, mixed, args.split_threshold, args.link_threshold)
+    references = read_suggestions(args.suggestions or args.references, units, roster)
     guard_output(args.out, args.faces, rows, args.photo_root, [])
     data_units = []
     made_from_photos = 0
@@ -440,6 +485,7 @@ def cmd_review(args):
         "suggest_margin": args.suggest_margin,
         "has_embeddings": have_emb,
         "reviewer": args.reviewer or "",
+        "references": references,
     }
     os.makedirs(args.out)
     page = HTML.replace("/*DATA*/null", json.dumps(data, ensure_ascii=True).replace("<", "\\u003c"))
@@ -649,11 +695,27 @@ function suggestions(){
   });
   return out;
 }
-function entrySuggestion(entry, sug){
-  const hits = entry.units.map(i => sug[units[i].id]).filter(Boolean);
+function referenceSuggestion(entry){
+  const ids = new Set(entry.units.map(i => units[i].id));
+  const hits = (DATA.references || []).filter(r => (r.units || []).some(id => ids.has(id)));
   if (!hits.length) return null;
   const k = personKey(hits[0]);
-  return hits.every(h => personKey(h) === k) ? hits[0] : null;
+  if (!hits.every(h => personKey(h) === k)) return null;
+  const sources = [];
+  hits.forEach(h => { if (h.source && !sources.includes(h.source)) sources.push(h.source); });
+  return {roster_id: hits[0].roster_id || "", name: hits[0].name, source: sources.join(" and ")};
+}
+function entrySuggestion(entry, sug){
+  const hits = entry.units.map(i => sug[units[i].id]).filter(Boolean);
+  let fromConfirmed = null;
+  if (hits.length) {
+    const k = personKey(hits[0]);
+    if (hits.every(h => personKey(h) === k)) fromConfirmed = hits[0];
+  }
+  const fromRef = referenceSuggestion(entry);
+  if (fromConfirmed && fromRef && personKey(fromConfirmed) !== personKey(fromRef)) return fromConfirmed;
+  if (fromRef) return fromRef;
+  return fromConfirmed;
 }
 function tokens(s){ return String(s).toLowerCase().split(/[^a-z0-9#]+/).filter(Boolean); }
 function searchRoster(q){
@@ -700,7 +762,8 @@ function entryHtml(entry, n, sug){
     h += '<div class="decide"><span class="meta">Skipped</span> <button class="change">Change</button></div>';
   } else {
     const s = entrySuggestion(entry, sug);
-    if (s) h += '<div class="suggest">Is this <strong>' + esc(s.name) + '</strong>? <button class="accept primary" data-roster="' + esc(s.roster_id) + '" data-name="' + esc(s.name) + '">Yes, ' + esc(s.name) + '</button></div>';
+    if (s && s.source) h += '<div class="suggest">Looks like <strong>' + esc(s.name) + '</strong>, from ' + esc(s.source) + '. <button class="accept primary" data-roster="' + esc(s.roster_id) + '" data-name="' + esc(s.name) + '">Yes, ' + esc(s.name) + '</button></div>';
+    else if (s) h += '<div class="suggest">Is this <strong>' + esc(s.name) + '</strong>? <button class="accept primary" data-roster="' + esc(s.roster_id) + '" data-name="' + esc(s.name) + '">Yes, ' + esc(s.name) + '</button></div>';
     h += '<div class="decide"><div class="pick"><input type="text" class="q" placeholder="Type a name" autocomplete="off"><div class="list" hidden></div></div><button class="skip">Skip</button></div>';
   }
   return h;
@@ -827,6 +890,8 @@ def main(argv=None):
     r.add_argument("--suggest-threshold", type=float, default=0.50)
     r.add_argument("--suggest-margin", type=float, default=0.08)
     r.add_argument("--reviewer", default="", help="reviewer name filled in on the page")
+    r.add_argument("--suggestions", help="JSON or CSV of name suggestions from existing sources; never treated as confirmed")
+    r.add_argument("--references", help="same as --suggestions")
     e.add_argument("--labels", required=True, help="labels JSON downloaded from the review page")
     args = p.parse_args(argv)
     try:

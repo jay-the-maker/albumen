@@ -285,6 +285,32 @@ def main():
     json.dump(noby, open(noby_path, "w"))
     r = run("export", "--faces", faces_csv, "--roster", roster, "--labels", noby_path, "--out", os.path.join(tmp, "noby"))
     check("refuses a confirmed label with no confirmed_by", r.returncode == 2 and "confirmed_by" in r.stderr, r.stderr.strip())
+
+    # Existing-name suggestions are shown, and never exported as confirmed.
+    sug_path = os.path.join(tmp, "suggestions.json")
+    unit_ids = [u["id"] for u in json.load(open(os.path.join(review, "review-data.json")))["units"]]
+    json.dump({"suggestions": [
+        {"units": [unit_ids[-1]], "name": "Jordan Example", "source": "your Contacts"},
+    ]}, open(sug_path, "w"))
+    sug_review = os.path.join(tmp, "review-suggestions")
+    r = run("review", "--faces", faces_csv, "--embeddings", emb, "--roster", roster, "--mixed", mixed,
+            "--crops", os.path.join(src, "crops"), "--photo-root", photos, "--suggestions", sug_path,
+            "--out", sug_review)
+    sug_data = json.load(open(os.path.join(sug_review, "review-data.json"))) if r.returncode == 0 else {}
+    refs = sug_data.get("references") or []
+    page2 = open(os.path.join(sug_review, "Name faces.html")).read() if r.returncode == 0 else ""
+    check("suggestions input is stored on the review page",
+          r.returncode == 0 and len(refs) == 1 and refs[0]["name"] == "Jordan Example" and refs[0]["source"] == "your Contacts",
+          r.stderr.strip())
+    check("suggestion wording is on the page", "Looks like" in page2 and "from " in page2)
+    bad = os.path.join(tmp, "suggestions-bad.json")
+    json.dump({"suggestions": [{"units": ["no-such-group"], "name": "Nobody", "source": "your Contacts"}]}, open(bad, "w"))
+    r = run("review", "--faces", faces_csv, "--roster", roster, "--suggestions", bad, "--out", os.path.join(tmp, "review-bad"))
+    check("unknown suggestion group is refused", r.returncode == 2 and "unknown group" in r.stderr, r.stderr.strip())
+    ref_review = os.path.join(tmp, "review-references")
+    r = run("review", "--faces", faces_csv, "--roster", roster, "--references", sug_path, "--out", ref_review)
+    check("--references is the same input", r.returncode == 0 and (json.load(open(os.path.join(ref_review, "review-data.json"))).get("references") or [{}])[0].get("name") == "Jordan Example", r.stderr.strip())
+
     ok = all(results)
     print("FACES_NAME_TEST_OK" if ok else "FACES_NAME_TEST_FAILED")
     return 0 if ok else 1
