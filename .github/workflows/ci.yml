@@ -317,6 +317,24 @@ jobs:
       - name: Verified copy on the iOS Simulator
         run: scripts/ios-simulator.sh
 
+
+  ubuntu-package:
+    name: ubuntu package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2.9.2
+
+      - name: Build the .deb, install it in a throwaway container, and browse the packaged server
+        run: bash scripts/check-deb-package.sh
+
+      - name: Scrub heals thumbnails and sidecars and reports a damaged archive copy
+        run: bash scripts/check-scrub.sh
+
   mcp-image:
     name: albumen-mcp image
     runs-on: ubuntu-24.04
