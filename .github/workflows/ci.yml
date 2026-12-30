@@ -335,6 +335,12 @@ jobs:
       - name: Scrub heals thumbnails and sidecars and reports a damaged archive copy
         run: bash scripts/check-scrub.sh
 
+      - name: Install repository tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
+
+      - name: Install and upgrade Albumen from the signed apt repository in a clean Ubuntu container
+        run: bash scripts/check-apt-repo.sh
+
   mcp-image:
     name: albumen-mcp image
     runs-on: ubuntu-24.04

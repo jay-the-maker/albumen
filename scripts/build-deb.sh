@@ -7,10 +7,14 @@
 # Photo folders are only read. Albumen state stays in /var/lib/albumen.
 #
 # Usage:
-#   bash scripts/build-deb.sh [--bin-dir DIR] [--out-dir DIR]
+#   bash scripts/build-deb.sh [--bin-dir DIR] [--out-dir DIR] [--version VER | --release-tag TAG]
 #
 #   --bin-dir DIR  Use already built release binaries from DIR instead of compiling.
 #   --out-dir DIR  Write the .deb to DIR (default: dist/).
+#   --version VER  Use VER as the Debian package version.
+#   --release-tag TAG
+#                  Use the Debian version for release tag TAG (scripts/deb-version.sh).
+#                  With neither option, the version comes from cli/Cargo.toml.
 set -euo pipefail
 
 die() { echo "build-deb.sh: $*" >&2; exit 1; }
@@ -18,10 +22,14 @@ die() { echo "build-deb.sh: $*" >&2; exit 1; }
 root="$(cd "$(dirname "$0")/.." && pwd)"
 bin_dir=""
 out_dir="$root/dist"
+version_arg=""
+release_tag=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --bin-dir) [[ $# -ge 2 ]] || die "--bin-dir needs a directory"; bin_dir=$2; shift 2 ;;
     --out-dir) [[ $# -ge 2 ]] || die "--out-dir needs a directory"; out_dir=$2; shift 2 ;;
+    --version) [[ $# -ge 2 ]] || die "--version needs a version"; version_arg=$2; shift 2 ;;
+    --release-tag) [[ $# -ge 2 ]] || die "--release-tag needs a tag"; release_tag=$2; shift 2 ;;
     -h|--help) sed -n '8,11p' "$0"; exit 0 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -29,8 +37,20 @@ done
 
 command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb is required (package dpkg)"
 
-version=$(awk -F'"' '/^version = / { print $2; exit }' "$root/cli/Cargo.toml")
-[[ -n "$version" ]] || die "could not read the version from cli/Cargo.toml"
+if [[ -n "$version_arg" && -n "$release_tag" ]]; then
+  die "use either --version or --release-tag"
+fi
+if [[ -n "$release_tag" ]]; then
+  version=$(bash "$root/scripts/deb-version.sh" "$release_tag")
+elif [[ -n "$version_arg" ]]; then
+  version=$version_arg
+else
+  version=$(awk -F'"' '/^version = / { print $2; exit }' "$root/cli/Cargo.toml")
+fi
+[[ -n "$version" ]] || die "could not determine the package version"
+if command -v dpkg >/dev/null 2>&1; then
+  dpkg --validate-version "$version" >/dev/null 2>&1 || die "invalid Debian version: $version"
+fi
 
 if command -v dpkg >/dev/null 2>&1; then
   arch=$(dpkg --print-architecture)

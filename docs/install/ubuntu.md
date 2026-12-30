@@ -1,13 +1,44 @@
 # Install Albumen on Ubuntu
 
-Install the downloaded package:
+Albumen installs the normal Ubuntu way: add the Albumen apt source once, then
+`sudo apt install albumen`. Later versions arrive with `sudo apt upgrade`,
+together with the rest of the system updates.
+
+> **Not live yet.** The apt source is not published. The address below is a
+> placeholder (`https://albumen.example.invalid/apt`) until the repository
+> goes live. Until then, install the downloaded package with
+> `sudo apt install ./albumen_<version>_amd64.deb`.
+
+## One-time setup
+
+Add the Albumen signing key and apt source:
 
 ```
-sudo apt install ./albumen_<version>_<arch>.deb
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://albumen.example.invalid/apt/albumen-archive-keyring.gpg \
+  -o /etc/apt/keyrings/albumen-archive-keyring.gpg
+sudo chmod 0644 /etc/apt/keyrings/albumen-archive-keyring.gpg
+sudo tee /etc/apt/sources.list.d/albumen.sources >/dev/null <<'EOF'
+Types: deb
+URIs: https://albumen.example.invalid/apt
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: /etc/apt/keyrings/albumen-archive-keyring.gpg
+EOF
 ```
 
-The install creates the `albumen` service user and enables the library server
-and the weekly scrub timer.
+## Install
+
+```
+sudo apt update
+sudo apt install albumen
+```
+
+The install creates the `albumen` service user, enables the library server
+(`albumen.service`), and enables the weekly scrub timer
+(`albumen-scrub.timer`). `ffmpeg` and `avahi-daemon` are recommended and
+installed by default; `--no-install-recommends` leaves them out.
 
 ## Choose the photo folder
 
@@ -56,3 +87,20 @@ ReadWritePaths=/srv/albumen/archive
 
 Then run `sudo systemctl restart albumen`. The photo library itself stays
 read-only for Albumen.
+
+## Updates
+
+```
+sudo apt update
+sudo apt upgrade
+```
+
+## Remove
+
+```
+sudo apt remove albumen
+```
+
+Removing the package leaves `/var/lib/albumen` and your photo folder in
+place. To stop using the apt source, remove
+`/etc/apt/sources.list.d/albumen.sources`.
