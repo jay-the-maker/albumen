@@ -1,7 +1,8 @@
 # Apt repository for Ubuntu
 
-Status: built and checked in CI, not published. Going live needs Jay's
-approval (see the end of this document).
+Status: published on GitHub Pages at
+`https://jay-the-maker.github.io/albumen/apt/`. Jay approved going live on
+2026-12-29.
 
 ## Goal
 
@@ -49,14 +50,16 @@ far are `v0.1.0` and `v0.1.1`, so the next release is `v0.1.2` or higher.
 
 ## Release workflow
 
-`.github/workflows/apt-repo.yml` runs on release tags only. It checks that
-the version increases, builds the `.deb`, builds the repository, and uploads
-both as a workflow artifact. It does not deploy anywhere. The publish step is
-present but commented out and disabled.
+`.github/workflows/apt-repo.yml` runs on release tags and on
+`workflow_dispatch`. A release tag publishes that release, after checking
+that its version increases. `workflow_dispatch` on `main` publishes the
+version in `cli/Cargo.toml`, so the current main can be published without a
+new tag. The workflow builds the `.deb`, adds it to the packages already
+published, signs the repository, and deploys it to GitHub Pages.
 
-If the secret `ALBUMEN_APT_SIGNING_KEY` exists, the repository is signed
-with it. Until that secret is created, the artifact is unsigned and marked
-so. An unsigned repository is only for inspection; apt refuses it by default.
+The repository is signed with `ALBUMEN_APT_SIGNING_KEY`. The workflow stops
+if that secret is missing or if the imported key does not match
+`packaging/apt/albumen-archive-keyring.asc`.
 
 ## Checks
 
@@ -70,9 +73,9 @@ it. On a machine without docker or podman,
 `ALBUMEN_APT_CHECK_CHROOT=1` uses a clean Ubuntu 24.04 chroot built with
 mmdebstrap instead.
 
-## Where the repository would live
+## Where the repository lives
 
-Proposal: GitHub Pages on the `jay-the-maker/albumen` repository, served at
+GitHub Pages on the `jay-the-maker/albumen` repository, served at
 `https://jay-the-maker.github.io/albumen/apt/`. It is static hosting of
 plain files, needs no new service, and is served over HTTPS. Each release
 would add its packages to the published tree and rebuild the signed indexes
@@ -94,7 +97,13 @@ directly because it expects the `dists/` and `pool/` layout at one address.
   kept by Jay.
 - CI checks use throwaway keys generated during the run and discarded with
   the run's scratch folder.
-- No real signing key has been generated yet.
+- The dedicated signing key is Ed25519, created 2026-12-30 UTC, and expires
+  on 2028-12-29. Its fingerprint is
+  `DF35CE88AF899BF0820A80960F1971C7A6E2E399`. The armored public key is committed as
+  `packaging/apt/albumen-archive-keyring.asc`. The published repository
+  also serves the binary keyring `albumen-archive-keyring.gpg`.
+- The key has no passphrase, so CI can sign without one.
+- Rotate the key before it expires, following the steps below.
 
 ## Key rotation
 
@@ -108,17 +117,11 @@ directly because it expects the `dists/` and `pool/` layout at one address.
 4. If a key is compromised, publish its revocation certificate, replace the
    keyring, and tell users in the release notes to refresh the keyring.
 
-## What Jay approves before going live
+## Going live
 
-1. **Host:** where the repository is served, for example GitHub Pages on
-   `jay-the-maker/albumen`, and turning Pages on.
-2. **Signing key:** creating the dedicated signing key, storing it as the
-   GitHub Actions secret `ALBUMEN_APT_SIGNING_KEY`, and keeping the offline
-   backup.
-3. **Publishing:** enabling the publish step in
-   `.github/workflows/apt-repo.yml`, which makes the repository public.
-4. **Install address:** replacing the placeholder address in
-   `docs/install/ubuntu.md` with the live address.
+Jay approved going live on 2026-12-29: GitHub Pages as the host, the
+dedicated signing key, and publishing. The install address in
+`docs/install/ubuntu.md` is the live address.
 
 ## Configuration and state across upgrades
 
