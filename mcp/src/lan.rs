@@ -55,6 +55,7 @@ const DEFAULT_CONNECTIONS: usize = 64;
 
 const STATUS_FILE: &str = "lan-server.json";
 const PORT_FILE: &str = "lan-port.txt";
+pub(crate) const SERVED_LIBRARY_FILE: &str = "lan-library.txt";
 /// The port a fresh data folder tries first. A saved port and `ALBUMEN_LAN_PORT` win.
 pub const PREFERRED_LAN_PORT: u16 = 47821;
 const DEVICES_FILE: &str = "paired-devices.json";
@@ -393,6 +394,16 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
     };
     let library_name = state.library_name.clone();
     let device_id = crate::roles::local_device_id(home);
+    // Remember the served library, also after the server stops, so the local
+    // archive command never chooses a folder inside it.
+    let served = library
+        .canonicalize()
+        .unwrap_or_else(|_| library.to_path_buf());
+    let served = crate::browser::simplified_path(&served.to_string_lossy());
+    let served_file = home.join(SERVED_LIBRARY_FILE);
+    if fs::read_to_string(&served_file).ok().as_deref() != Some(served.as_str()) {
+        write_private(&served_file, served.as_bytes())?;
+    }
     write_status(
         home,
         port,
@@ -3179,24 +3190,26 @@ fn devices_roles_post(body: &[u8], state: &State, _caller: Option<&Device>) -> O
         return fail(400, "a device's real id is required");
     }
     let base = value.get("base_version").and_then(Value::as_u64);
+    // Every roles writer takes this lock first, including the local archive
+    // command, so a change made from the command line and one made in an app
+    // cannot overwrite each other.
+    let held = match crate::roles::lock_updates(&state.home) {
+        Ok(held) => held,
+        Err(err) => return fail(500, &err),
+    };
     let local_id = crate::roles::local_device_id(&state.home);
     if id == local_id {
         let current_version = role_version(&state.home, &id);
         if let Some(base) = base {
             if base != current_version {
-                let mut out = devices_get(state);
-                out = conflict_out(out);
-                return out;
+                drop(held);
+                return conflict_out(devices_get(state));
             }
         }
-        let host = crate::roles::load_profile(&state.home);
-        let profile = crate::roles::apply_profile(&host, &value);
-        if let Err(err) = crate::roles::save_profile(&state.home, &profile) {
+        if let Err(err) = save_host_change(&state.home, &id, &value, false) {
             return fail(500, &err);
         }
-        if let Err(err) = bump_role_version(&state.home, &id) {
-            return fail(500, &err);
-        }
+        drop(held);
         return devices_get(state);
     }
     let mut records = lock(&state.records);
@@ -3232,7 +3245,35 @@ fn devices_roles_post(body: &[u8], state: &State, _caller: Option<&Device>) -> O
         return fail(500, &err);
     }
     drop(records);
+    drop(held);
     devices_get(state)
+}
+
+/// Save one change to this server's roles and advance its version. The caller
+/// holds `crate::roles::lock_updates`.
+fn save_host_change(home: &Path, id: &str, value: &Value, strict: bool) -> Result<(), String> {
+    let host = if strict {
+        crate::roles::read_profile_strict(home)?
+    } else {
+        crate::roles::load_profile(home)
+    };
+    let profile = crate::roles::apply_profile(&host, value);
+    crate::roles::save_profile(home, &profile)?;
+    bump_role_version(home, id)?;
+    Ok(())
+}
+
+/// Apply a roles change to this server's own data folder, as the local
+/// `archive` command does. A running server reads the same record on its next
+/// request.
+pub(crate) fn update_local_host(
+    home: &Path,
+    value: &Value,
+) -> Result<crate::roles::DeviceProfile, String> {
+    let _held = crate::roles::lock_updates(home)?;
+    let id = crate::roles::local_device_id(home);
+    save_host_change(home, &id, value, true)?;
+    crate::roles::read_profile_strict(home)
 }
 
 fn conflict_out(mut out: Out) -> Out {
