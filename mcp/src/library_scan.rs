@@ -380,13 +380,13 @@ pub(crate) fn rescan_and_enrich(
     Ok(true)
 }
 
-fn scan_locked<'a>(
+fn scan_locked(
     library: &Path,
     stop_after: Option<usize>,
     echo: bool,
     watch_parent: bool,
     data: &Path,
-    shutdown: Option<&'a AtomicBool>,
+    shutdown: Option<&AtomicBool>,
 ) -> Result<(Outcome, bool), String> {
     if watch_parent {
         remember_library(library)?;
