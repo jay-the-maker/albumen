@@ -9,6 +9,8 @@
 //!
 //! Bounds that protect this process from unauthenticated input:
 //!
+//! - `ALBUMEN_RESCAN_SECS` — seconds between automatic library scans, default
+//!   900. `0` turns automatic scans off.
 //! - `ALBUMEN_PAIR_TTL_SECS` — one-time pairing code lifetime, default 600,
 //!   capped at 3600. `0` expires the code immediately.
 //! - `ALBUMEN_LAN_MAX_DEVICES` — paired device records, default 32.
@@ -1723,21 +1725,97 @@ fn geo_backfill_enabled() -> bool {
         .is_some_and(|text| text.trim() == "1")
 }
 
+const DEFAULT_RESCAN_SECS: u64 = 900;
+
+/// Seconds between automatic library scans. Zero turns them off.
+fn parse_rescan_secs(value: Option<&str>) -> u64 {
+    value
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_RESCAN_SECS)
+}
+
+fn rescan_secs() -> u64 {
+    parse_rescan_secs(std::env::var("ALBUMEN_RESCAN_SECS").ok().as_deref())
+}
+
+fn wait_for_rescan(interval: Duration, shutdown: &AtomicBool) -> bool {
+    let started = std::time::Instant::now();
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return false;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= interval {
+            return true;
+        }
+        thread::sleep((interval - elapsed).min(Duration::from_millis(100)));
+    }
+}
+
+fn periodic_rescan(
+    library: &Path,
+    catalog: &Path,
+    shutdown: &AtomicBool,
+    secs: u64,
+    mut enrich_pending: bool,
+) {
+    if secs == 0 {
+        return;
+    }
+    let interval = Duration::from_secs(secs);
+    let mut last_catalog = crate::organize::file_stamp(catalog);
+    let mut last_error: Option<String> = None;
+    while wait_for_rescan(interval, shutdown) {
+        // Another scanner, such as a manual rescan, may have published a
+        // catalog without media details.
+        let changed = crate::organize::file_stamp(catalog) != last_catalog;
+        match crate::library_scan::rescan_and_enrich(
+            library,
+            catalog,
+            shutdown,
+            enrich_pending || changed,
+        ) {
+            Ok(true) => {
+                enrich_pending = false;
+                last_catalog = crate::organize::file_stamp(catalog);
+                last_error = None;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                enrich_pending = true;
+                if last_error.as_deref() != Some(err.as_str()) {
+                    eprintln!("albumen rescan: {err}");
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+}
+
 fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
+    let secs = rescan_secs();
     let catalog = catalog_path(&home, &library);
     if !crate::media_kind::catalog_needs_pass(&catalog) {
-        let _ = crate::media_kind::enrich(&library, &catalog, &shutdown);
+        let enriched = crate::media_kind::enrich(&library, &catalog, &shutdown);
+        periodic_rescan(&library, &catalog, &shutdown, secs, enriched.is_err());
         return;
     }
     thread::sleep(Duration::from_millis(400));
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    let _ = crate::library_scan::scan(&library, None);
+    let scanned = crate::library_scan::scan(&library, None);
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    let _ = crate::media_kind::enrich(&library, &catalog_path(&home, &library), &shutdown);
+    let enriched = crate::media_kind::enrich(&library, &catalog, &shutdown);
+    periodic_rescan(
+        &library,
+        &catalog,
+        &shutdown,
+        secs,
+        scanned.is_err() || enriched.is_err(),
+    );
 }
 
 fn media_types_get(state: &State) -> Out {
@@ -1877,12 +1955,20 @@ fn browser_catalog_loop(library: PathBuf, shutdown: Arc<AtomicBool>) {
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
-    let _ = crate::library_scan::scan(&library, None);
+    let secs = rescan_secs();
+    let scanned = crate::library_scan::scan(&library, None);
     if shutdown.load(Ordering::Relaxed) {
         return;
     }
     let catalog = crate::library_scan::catalog_file(&library);
-    let _ = crate::media_kind::enrich(&library, &catalog, &shutdown);
+    let enriched = crate::media_kind::enrich(&library, &catalog, &shutdown);
+    periodic_rescan(
+        &library,
+        &catalog,
+        &shutdown,
+        secs,
+        scanned.is_err() || enriched.is_err(),
+    );
 }
 
 fn events_layout(state: &State) -> Out {
@@ -2060,7 +2146,7 @@ fn stamp_token(path: &Path) -> String {
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    format!("{}:{modified}", stamp.len)
+    format!("{}:{modified}:{}", stamp.len, stamp.file_id)
 }
 
 fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
@@ -4704,5 +4790,33 @@ search example-mesh.ts.net local
         // Admin routes remain loopback-only even from VPN peers.
         let admin_denied = dispatch(vpn_peer, "GET", "/v1/admin/devices", &auth_hdr, b"", &state);
         assert_eq!(admin_denied.status, 404);
+    }
+}
+
+#[cfg(test)]
+mod periodic_rescan_tests {
+    use super::*;
+
+    #[test]
+    fn rescan_interval_defaults_and_can_be_disabled() {
+        assert_eq!(parse_rescan_secs(None), 900);
+        assert_eq!(parse_rescan_secs(Some("invalid")), 900);
+        assert_eq!(parse_rescan_secs(Some("-1")), 900);
+        assert_eq!(parse_rescan_secs(Some(" 30 ")), 30);
+        assert_eq!(parse_rescan_secs(Some("0")), 0);
+    }
+
+    #[test]
+    fn waiting_for_rescan_stops_promptly_on_shutdown() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let set = Arc::clone(&flag);
+        let worker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            set.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        assert!(!wait_for_rescan(Duration::from_secs(u64::MAX), &flag));
+        worker.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

@@ -33,8 +33,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::BufRead;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use albumen_ingest::dest;
@@ -61,7 +63,7 @@ pub struct ScanPhoto {
     pub longitude: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct FileNote {
     name: String,
     mtime: i64,
@@ -73,6 +75,10 @@ struct FileNote {
 #[derive(Clone, Debug)]
 struct DirNote {
     mtime: i64,
+    /// Subsecond part of the directory time. Older checkpoints lack it.
+    mtime_ns: Option<u32>,
+    /// Listed so soon after a change that another change could share its time.
+    unsettled: bool,
     /// `1` once this directory was listed with the current media extensions.
     epoch: i64,
     files: Vec<FileNote>,
@@ -314,10 +320,78 @@ fn scan_inner(
         Err(LockError::Busy) => return Ok(Outcome::Busy),
         Err(LockError::Io(err)) => return Err(err),
     };
+    scan_locked(library, stop_after, echo, watch_parent, &data, None).map(|(outcome, _)| outcome)
+}
+
+fn pending_file(library: &Path) -> PathBuf {
+    catalog_file(library).with_file_name("rescan-pending")
+}
+
+fn finished_catalog(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut line = String::new();
+    if std::io::BufReader::new(file).read_line(&mut line).is_err() {
+        return false;
+    }
+    serde_json::from_str::<Value>(&line)
+        .ok()
+        .is_some_and(|header| header.get("complete") == Some(&Value::Bool(true)))
+}
+
+/// One automatic pass. The scan lock covers both the walk and media
+/// enrichment. Ok(false) means another scanner holds the lock, so this cycle
+/// does nothing. An unchanged, finished catalog stays as it is.
+pub(crate) fn rescan_and_enrich(
+    library: &Path,
+    catalog: &Path,
+    shutdown: &AtomicBool,
+    force_enrich: bool,
+) -> Result<bool, String> {
+    let data = import::data_folder(library)?;
+    refuse_catalog_inside(library, &data)?;
+    refuse_catalog_inside(library, &catalog_root())?;
+    if let Some(parent) = catalog.parent() {
+        refuse_catalog_inside(library, parent)?;
+    }
+    let _held = match ScanLock::try_acquire(&data) {
+        Ok(lock) => lock,
+        Err(LockError::Busy) => return Ok(false),
+        Err(LockError::Io(err)) => return Err(err),
+    };
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+    if !library.is_dir() {
+        return Err("the library folder is not available".to_string());
+    }
+    let pending = pending_file(library);
+    let (_, published) = scan_locked(library, None, false, false, &data, Some(shutdown))?;
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(true);
+    }
+    if published || force_enrich || pending.exists() {
+        crate::media_kind::enrich(library, catalog, shutdown)?;
+    }
+    if !shutdown.load(Ordering::Relaxed) && pending.exists() {
+        dest::remove_file(&pending).map_err(|err| err.to_string())?;
+    }
+    Ok(true)
+}
+
+fn scan_locked<'a>(
+    library: &Path,
+    stop_after: Option<usize>,
+    echo: bool,
+    watch_parent: bool,
+    data: &Path,
+    shutdown: Option<&'a AtomicBool>,
+) -> Result<(Outcome, bool), String> {
     if watch_parent {
         remember_library(library)?;
     }
-    let checkpoint = checkpoint_file(&data, library);
+    let checkpoint = checkpoint_file(data, library);
     let dirs = load_checkpoint(&checkpoint)?;
     let started = Instant::now();
     let mut ctx = Ctx {
@@ -348,8 +422,11 @@ fn scan_inner(
             .into_iter()
             .collect(),
         upgrade_seen: 0,
+        shutdown,
+        keep_catalog: shutdown.is_some() && finished_catalog(&catalog_file(library)),
+        catalog_changed: false,
     };
-    if !ctx.dirs.is_empty() {
+    if !ctx.dirs.is_empty() && !ctx.keep_catalog {
         ctx.write_catalog_snapshot(false)?;
         ctx.flushed_at = photos_from_dirs(&ctx.dirs).len() as u64;
     }
@@ -357,18 +434,30 @@ fn scan_inner(
     ctx.walk(library, "")?;
     ctx.note_resumed();
     if ctx.parent_left {
-        ctx.write_catalog_snapshot(false)?;
-        return Ok(Outcome::ParentLeft);
+        if !ctx.keep_catalog {
+            ctx.write_catalog_snapshot(false)?;
+        }
+        return Ok((Outcome::ParentLeft, false));
     }
     ctx.replay_cached();
     if ctx.parent_left {
-        ctx.write_catalog_snapshot(false)?;
-        return Ok(Outcome::ParentLeft);
+        if !ctx.keep_catalog {
+            ctx.write_catalog_snapshot(false)?;
+        }
+        return Ok((Outcome::ParentLeft, false));
     }
     let finished = !ctx.stop;
+    let mut published = false;
     if finished {
-        ctx.compact()?;
-        ctx.write_catalog_snapshot(true)?;
+        let unchanged = ctx.keep_catalog && !ctx.catalog_changed && !pending_file(library).exists();
+        if !unchanged {
+            if shutdown.is_some() {
+                ctx.mark_pending()?;
+            }
+            ctx.compact()?;
+            ctx.write_catalog_snapshot(true)?;
+            published = true;
+        }
     } else {
         ctx.write_catalog_snapshot(false)?;
     }
@@ -379,18 +468,25 @@ fn scan_inner(
         ctx.opened_files.len() as u64,
         started.elapsed().as_secs_f64(),
     );
-    Ok(Outcome::Summary(ScanSummary {
-        listed_dirs: ctx.listed_dirs,
-        opened_files: ctx.opened_files,
-        completed_dirs: ctx.completed_dirs,
-        seen: ctx.seen,
-        photos: ctx.photos,
-        finished,
-        read_dirs: ctx.read_dirs,
-    }))
+    Ok((
+        Outcome::Summary(ScanSummary {
+            listed_dirs: ctx.listed_dirs,
+            opened_files: ctx.opened_files,
+            completed_dirs: ctx.completed_dirs,
+            seen: ctx.seen,
+            photos: ctx.photos,
+            finished,
+            read_dirs: ctx.read_dirs,
+        }),
+        published,
+    ))
 }
 
-struct Ctx {
+struct Ctx<'a> {
+    shutdown: Option<&'a AtomicBool>,
+    /// An automatic rescan serves the finished catalog until it ends.
+    keep_catalog: bool,
+    catalog_changed: bool,
     library: PathBuf,
     checkpoint: PathBuf,
     echo: bool,
@@ -421,28 +517,57 @@ struct Ctx {
     upgrade_seen: u64,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     fn walk(&mut self, path: &Path, relative: &str) -> Result<(), String> {
         if self.stop || self.parent_stopped() {
             return Ok(());
         }
-        let current = mtime_of(path)?;
+        let directory_meta = fs::metadata(path).map_err(|err| err.to_string())?;
+        let current = mtime_secs(&directory_meta);
+        let current_ns = mtime_nanos(&directory_meta);
         let gentle = self
             .dirs
             .get(relative)
             .is_some_and(|prev| prev.epoch < crate::media_kind::EPOCH);
-        if let Some(prev) = self.dirs.get(relative).cloned() {
-            if prev.mtime == current && prev.epoch >= crate::media_kind::EPOCH {
-                self.emit_cached(relative, &prev);
-                for name in prev.subdirs {
-                    let child = path.join(&name);
-                    let child_rel = join_rel(relative, &name);
+        let previous = self.dirs.get(relative).cloned();
+        if let Some(prev) = previous.as_ref() {
+            let same_time =
+                prev.mtime == current && prev.mtime_ns.is_none_or(|ns| ns == current_ns);
+            let verify = self.shutdown.is_some() && prev.unsettled;
+            if same_time && !verify && prev.epoch >= crate::media_kind::EPOCH {
+                self.emit_cached(relative, prev);
+                for name in &prev.subdirs {
+                    let child = path.join(name);
+                    let child_rel = join_rel(relative, name);
                     self.walk(&child, &child_rel)?;
                 }
                 return Ok(());
             }
-            self.dirs.remove(relative);
         }
+        let verifying = self.shutdown.is_some()
+            && previous.as_ref().is_some_and(|prev| {
+                prev.unsettled
+                    && prev.mtime == current
+                    && prev.mtime_ns.is_none_or(|ns| ns == current_ns)
+                    && prev.epoch >= crate::media_kind::EPOCH
+            });
+        if self.shutdown.is_some() && !verifying {
+            self.mark_pending()?;
+        }
+        self.dirs.remove(relative);
+        let reusable: HashMap<String, FileNote> = if verifying {
+            previous
+                .as_ref()
+                .map(|prev| {
+                    prev.files
+                        .iter()
+                        .map(|file| (file.name.clone(), file.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         // Write the resume line before listing a changed directory. A long
         // listing must not hold the line until the walk returns.
         self.note_resumed();
@@ -488,15 +613,21 @@ impl Ctx {
                 continue;
             }
             let child_rel = join_rel(relative, &text);
-            self.opened_files.push(child_rel.clone());
-            let day = capture_day(&child).unwrap_or_default();
-            let point = crate::geo::locate(&child);
-            let note = FileNote {
-                name: text.to_string(),
-                mtime: mtime_secs(&meta),
-                day,
-                latitude: point.map(|item| item.0),
-                longitude: point.map(|item| item.1),
+            let file_time = mtime_secs(&meta);
+            let note = match reusable.get(text.as_ref()) {
+                Some(saved) if saved.mtime == file_time => saved.clone(),
+                _ => {
+                    self.opened_files.push(child_rel.clone());
+                    let day = capture_day(&child).unwrap_or_default();
+                    let point = crate::geo::locate(&child);
+                    FileNote {
+                        name: text.to_string(),
+                        mtime: file_time,
+                        day,
+                        latitude: point.map(|item| item.0),
+                        longitude: point.map(|item| item.1),
+                    }
+                }
             };
             let photo = photo_from(relative, &note);
             self.keep(photo);
@@ -524,10 +655,21 @@ impl Ctx {
             .unwrap_or_default();
         let note = DirNote {
             mtime: current,
+            mtime_ns: Some(current_ns),
             epoch: crate::media_kind::EPOCH,
+            unsettled: recently_changed(current),
             files,
             subdirs,
         };
+        let changed = previous
+            .as_ref()
+            .is_none_or(|prev| prev.files != note.files || prev.subdirs != note.subdirs);
+        if changed {
+            self.catalog_changed = true;
+            if self.shutdown.is_some() {
+                self.mark_pending()?;
+            }
+        }
         self.append_dir(relative, &note)?;
         self.dirs.insert(relative.to_string(), note);
         self.completed_dirs.push(relative.to_string());
@@ -538,8 +680,29 @@ impl Ctx {
         Ok(())
     }
 
+    /// Saved before the checkpoint moves ahead of the published catalog, so
+    /// an interrupted automatic pass publishes on the next attempt.
+    fn mark_pending(&self) -> Result<(), String> {
+        let pending = pending_file(&self.library);
+        if pending.exists() {
+            return Ok(());
+        }
+        write_text(&pending, "")
+    }
+
     fn parent_stopped(&mut self) -> bool {
-        if !self.watch_parent || self.parent_left {
+        if self.parent_left {
+            return false;
+        }
+        if self
+            .shutdown
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            self.stop = true;
+            self.parent_left = true;
+            return true;
+        }
+        if !self.watch_parent {
             return false;
         }
         if scan_lock::parent_left() {
@@ -635,6 +798,9 @@ impl Ctx {
     }
 
     fn maybe_flush_catalog(&mut self) -> Result<(), String> {
+        if self.keep_catalog {
+            return Ok(());
+        }
         if self.seen == 0 || self.seen == self.flushed_at {
             return Ok(());
         }
@@ -800,13 +966,20 @@ fn attach_point(value: &mut Value, latitude: Option<f64>, longitude: Option<f64>
 }
 
 fn dir_json(relative: &str, note: &DirNote) -> Value {
-    json!({
+    let mut value = json!({
         "dir": relative,
         "mtime": note.mtime,
         "epoch": note.epoch,
         "subdirs": note.subdirs,
         "files": note.files.iter().map(file_record).collect::<Vec<_>>(),
-    })
+    });
+    if let Some(ns) = note.mtime_ns {
+        value["mtime_ns"] = json!(ns);
+    }
+    if note.unsettled {
+        value["unsettled"] = json!(true);
+    }
+    value
 }
 
 fn load_checkpoint(path: &Path) -> Result<BTreeMap<String, DirNote>, String> {
@@ -851,6 +1024,10 @@ fn note_from(value: &Value) -> DirNote {
         .collect();
     DirNote {
         mtime: value["mtime"].as_i64().unwrap_or(0),
+        mtime_ns: value["mtime_ns"]
+            .as_u64()
+            .and_then(|ns| u32::try_from(ns).ok()),
+        unsettled: value["unsettled"].as_bool().unwrap_or(false),
         epoch: value["epoch"].as_i64().unwrap_or(0),
         files,
         subdirs,
@@ -870,9 +1047,29 @@ fn is_package(name: &str) -> bool {
     matches!(ext, "photoslibrary" | "app" | "bundle" | "framework")
 }
 
-fn mtime_of(path: &Path) -> Result<i64, String> {
-    let meta = fs::metadata(path).map_err(|err| err.to_string())?;
-    Ok(mtime_secs(&meta))
+fn mtime_nanos(meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mtime_nsec() as u32
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or(0)
+    }
+}
+
+/// Some filesystems store times with one- or two-second precision.
+fn recently_changed(mtime: i64) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0);
+    now.abs_diff(mtime) <= 2
 }
 
 fn mtime_secs(meta: &fs::Metadata) -> i64 {

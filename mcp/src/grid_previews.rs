@@ -990,11 +990,15 @@ pub fn run_loop(library: &Path, home: &Path, catalog: &Path, shutdown: &AtomicBo
             std::thread::sleep(Duration::from_millis(250));
         }
     };
-    let mut last_stamp: Option<(u64, std::time::SystemTime)> = None;
+    let mut last_stamp: Option<(u64, std::time::SystemTime, u64)> = None;
     while !shutdown.load(Ordering::Relaxed) {
-        let stamp = std::fs::metadata(catalog)
-            .ok()
-            .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+        let stamp = std::fs::metadata(catalog).ok().and_then(|meta| {
+            Some((
+                meta.len(),
+                meta.modified().ok()?,
+                crate::organize::file_id(&meta),
+            ))
+        });
         if stamp.is_none() || stamp == last_stamp {
             sleep(30);
             continue;
