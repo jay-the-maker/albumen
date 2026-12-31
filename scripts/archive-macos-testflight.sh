@@ -120,6 +120,12 @@ fi
 if [[ ! -f "$ICON_PNG" ]]; then
   python3 "$ROOT/scripts/generate-ios-appicon.py" "$ICON_PNG"
 fi
+# The Mac App Store requires a compiled asset catalog, so the Mac AppIcon set
+# is filled from the same artwork before the archive.
+MAC_ICONSET="$ROOT/mobile/macos/Mac/Assets.xcassets/AppIcon.appiconset"
+for px in 16 32 64 128 256 512 1024; do
+  sips -z "$px" "$px" "$ICON_PNG" --out "$MAC_ICONSET/icon_${px}x${px}.png" >/dev/null
+done
 ICONSET="$DERIVED/AppIcon.iconset"
 ICNS="$DERIVED/AppIcon.icns"
 rm -rf "$ICONSET"
@@ -221,6 +227,10 @@ codesign --force --timestamp --options runtime --entitlements "$ENTITLEMENTS" --
 codesign --verify --strict "$MACOS_DIR/albumen-mcp"
 codesign --verify --deep --strict "$APP_BUNDLE"
 
+if [[ ! -f "$APP_BUNDLE/Contents/Resources/Assets.car" ]]; then
+  echo "Archived Mac app is missing compiled Assets.car (asset catalog)." >&2
+  exit 1
+fi
 if [[ ! -f "$APP_BUNDLE/Contents/Resources/PrivacyInfo.xcprivacy" ]]; then
   echo "Archived app is missing PrivacyInfo.xcprivacy" >&2
   exit 1
