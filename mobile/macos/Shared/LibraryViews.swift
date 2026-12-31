@@ -4713,7 +4713,7 @@ struct LanStayAvailableToggle: View {
     @State private var stayAvailable = true
 
     var body: some View {
-        Toggle("Keep the library available when the window is closed", isOn: $stayAvailable)
+        Toggle("Share library with my devices", isOn: $stayAvailable)
             .foregroundStyle(AlbumenTheme.ink)
             .onAppear { stayAvailable = current() }
             .onChange(of: stayAvailable) { _, value in

@@ -57,3 +57,11 @@ Every Xcode build of AlbumenMac generates its app icon with scripts/generate-mac
 The albumen-mcp inside the sandboxed app is signed to inherit Albumen's sandbox. Only the Albumen app launches it. An external agent cannot start that copy directly.
 
 To connect an external agent, install the standalone albumen-macos-arm64 release from [Albumen releases](https://github.com/jay-the-maker/albumen/releases), or build one from this repository with cargo build --release --locked -p albumen-mcp. In the Albumen settings' Agents panel, replace /absolute/path/to/albumen-mcp in the configuration with the standalone executable's path. Allow the external agent to read the photo folder if macOS asks. The standalone agent keeps its own index and cache in ~/Library/Application Support/albumen-agents, separate from the sandboxed app's data, and reads the original library without writing to it.
+
+## Serving the phone library from the Mac app
+
+The Mac app starts its bundled albumen-mcp --serve-lan for the folder the person chose. A sandboxed TestFlight or Mac App Store build keeps access to that folder with the saved security-scoped bookmark, and the helper inherits the app sandbox. Sharing is on by default: the library stays available to paired devices while the window is closed.
+
+The first launch turns on Open Albumen at Login, so the app starts again after a restart or a TestFlight update and serves the saved folder. Turning that login item off is remembered.
+
+The sandboxed app keeps its own data folder inside its container. It cannot read the data folder of an earlier unsandboxed library server, so paired devices and the saved port stay with that earlier server. A phone pairs with the app by scanning the QR code in Settings, Pair iPhone.
