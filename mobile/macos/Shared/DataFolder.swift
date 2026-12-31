@@ -102,6 +102,13 @@ enum AlbumenDataFolder {
 
 /// Remembers the folder the person chose. The record lives in the data folder.
 enum LibraryBookmark {
+    #if os(macOS)
+    /// True when this process runs inside the macOS App Sandbox.
+    static var isSandboxed: Bool {
+        ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+    }
+    #endif
+
     static func save(_ url: URL) throws {
         if url.path.isEmpty {
             throw AlbumenDataFolder.Failure.unreadable
@@ -112,6 +119,21 @@ enum LibraryBookmark {
         try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
         #else
         let root = try AlbumenDataFolder.root()
+        if isSandboxed {
+            // A sandboxed build (Mac App Store / TestFlight) keeps access to the
+            // folder the person chose across launches with an app-scoped,
+            // security-scoped bookmark. The entitlement grants read-only access.
+            do {
+                let data = try url.bookmarkData(
+                    options: [.withSecurityScope],
+                    includingResourceValuesForKeys: nil,
+                    relativeTo: nil
+                )
+                try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
+            } catch {
+                throw AlbumenDataFolder.Failure.save(error.localizedDescription)
+            }
+        }
         let text = url.path + "\n"
         do {
             try text.write(
@@ -144,6 +166,30 @@ enum LibraryBookmark {
         #else
         let root = (try? AlbumenDataFolder.root()) ?? (try? AlbumenDataFolder.browserRoot())
         guard let root else { return nil }
+        if isSandboxed {
+            let bookmark = root.appendingPathComponent("library.bookmark")
+            if let data = try? Data(contentsOf: bookmark) {
+                var stale = false
+                if let url = try? URL(
+                    resolvingBookmarkData: data,
+                    options: [.withSecurityScope],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &stale
+                ) {
+                    // Kept open for the life of the app so the bundled
+                    // albumen-mcp, which inherits this sandbox, can read it.
+                    _ = url.startAccessingSecurityScopedResource()
+                    if stale, let fresh = try? url.bookmarkData(
+                        options: [.withSecurityScope],
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
+                    ) {
+                        try? fresh.write(to: bookmark, options: .atomic)
+                    }
+                    return url
+                }
+            }
+        }
         let preferred = root.appendingPathComponent("library-path.txt")
         let legacy = (try? AlbumenDataFolder.browserRoot())?.appendingPathComponent("library-path.txt")
         let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
