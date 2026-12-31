@@ -62,6 +62,10 @@ fn write_photo(path: &std::path::Path, shade: u8) {
 
 impl Server {
     fn start(interval: &str, initial_catalog: bool) -> Self {
+        Self::start_with(interval, initial_catalog, None)
+    }
+
+    fn start_with(interval: &str, initial_catalog: bool, watch: Option<&str>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let library = temp.path().join("library");
         let home = temp.path().join("data");
@@ -104,6 +108,7 @@ impl Server {
             .arg("--serve-lan")
             .env("ALBUMEN_HOME", &home)
             .env("ALBUMEN_RESCAN_SECS", interval)
+            .env("ALBUMEN_WATCH", watch.unwrap_or("1"))
             .env("ALBUMEN_MEDIA_PASS", "1")
             .env("ALBUMEN_FINGERPRINT", "0")
             .env("ALBUMEN_PREVIEWS", "0")
@@ -279,7 +284,7 @@ fn server_without_a_catalog_builds_one_and_skips_busy_cycles() {
 
 #[test]
 fn zero_disables_automatic_rescans() {
-    let mut server = Server::start("0", true);
+    let mut server = Server::start_with("0", true, Some("0"));
     server.wait_for_enriched("first.jpg");
     write_photo(&server.library.join("later.jpg"), 30);
     std::thread::sleep(Duration::from_millis(1500));

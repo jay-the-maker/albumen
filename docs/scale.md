@@ -22,6 +22,10 @@ The files and sidecars stay the source of truth. A process-local metadata cache 
 | Android backup pass | 4 minutes | `budgetMillis` on `CameraRollBackupWorker.enqueue` | How long one WorkManager run copies before it pauses and resumes. Not a limit on the camera roll. |
 | Library server port | 47821 | `ALBUMEN_LAN_PORT`, otherwise the port saved in the data folder | The port a fresh library server tries first. A busy port uses another one, and that port is the one saved and published. |
 | Phone preview cache | 512 MiB | the cap passed to the phone thumbnail cache | Disposable previews in the app cache. Dropping them leaves the originals on the Mac. |
+| New-file watching | on | `ALBUMEN_WATCH=0` turns it off | The library server watches the served library with file-system events (FSEvents, inotify, ReadDirectoryChangesW) and only reads it. Pending changes are tracked per folder, so memory follows the number of changed folders, not the number of files. |
+| Settle window | 5 seconds | `ALBUMEN_SETTLE_SECS` | A changed folder is checked after this much quiet, then checked again 1 second later (or after the window, if shorter). It is cataloged only when both listings show the same names, sizes and modification times, so a file still being copied waits until its copy finishes and gets its preview built once. |
+| Catalog publish batch | 64 folders | `ALBUMEN_WATCH_BATCH_DIRS` | Folders listed between two catalog publishes while new files are picked up, so a large dump appears in steps. |
+| Safety-net sweep | 21600 seconds (6 hours) while every folder is watched; 900 seconds otherwise | `ALBUMEN_RESCAN_SECS` (`0` turns sweeps off) | Finds changes the watcher cannot see: network mounts (SMB, NFS and similar), folders past the Linux watch limit, or a watcher that could not start. Those cases are logged once. |
 
 A page walks files in relative-path order and stops when the page is full. It does not load the library into a vector and then truncate it. Metadata for a page is read in batches, including the XMP or AAE sidecar beside a file, and records that are not on the page are not kept.
 

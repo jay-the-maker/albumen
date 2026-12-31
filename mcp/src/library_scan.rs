@@ -485,6 +485,35 @@ fn scan_locked(
     ))
 }
 
+thread_local! {
+    /// Directories still settling. The walk leaves their saved record as it
+    /// is, so a file that is still being copied is not cataloged yet.
+    static DEFERRED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    /// Directories listed between progressive catalog publishes. 0 publishes
+    /// only at the end of the walk.
+    static PROGRESSIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LISTED_SINCE_PUBLISH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One automatic pass that leaves `defer` directories as they were saved.
+pub(crate) fn rescan_deferring(
+    library: &Path,
+    catalog: &Path,
+    shutdown: &AtomicBool,
+    defer: &std::collections::BTreeSet<String>,
+    progressive: usize,
+    force_enrich: bool,
+) -> Result<bool, String> {
+    DEFERRED.with(|slot| *slot.borrow_mut() = defer.clone());
+    PROGRESSIVE.with(|slot| slot.set(progressive));
+    LISTED_SINCE_PUBLISH.with(|slot| slot.set(0));
+    let result = rescan_and_enrich(library, catalog, shutdown, force_enrich);
+    DEFERRED.with(|slot| slot.borrow_mut().clear());
+    PROGRESSIVE.with(|slot| slot.set(0));
+    result
+}
+
 struct Ctx<'a> {
     shutdown: Option<&'a AtomicBool>,
     /// An automatic rescan serves the finished catalog until it ends.
@@ -528,6 +557,17 @@ impl Ctx<'_> {
         let directory_meta = fs::metadata(path).map_err(|err| err.to_string())?;
         let current = mtime_secs(&directory_meta);
         let current_ns = mtime_nanos(&directory_meta);
+        if DEFERRED.with(|slot| slot.borrow().contains(relative)) {
+            if let Some(prev) = self.dirs.get(relative).cloned() {
+                self.emit_cached(relative, &prev);
+                for name in &prev.subdirs {
+                    let child = path.join(name);
+                    let child_rel = join_rel(relative, name);
+                    self.walk(&child, &child_rel)?;
+                }
+            }
+            return Ok(());
+        }
         let gentle = self
             .dirs
             .get(relative)
@@ -598,7 +638,7 @@ impl Ctx<'_> {
                 continue;
             }
             if meta.is_dir() {
-                if is_package(&text) {
+                if is_package_dir(&text) {
                     continue;
                 }
                 let child_rel = join_rel(relative, &text);
@@ -673,6 +713,17 @@ impl Ctx<'_> {
         self.append_dir(relative, &note)?;
         self.dirs.insert(relative.to_string(), note);
         self.completed_dirs.push(relative.to_string());
+        let progressive = PROGRESSIVE.with(|slot| slot.get());
+        if progressive > 0 && self.keep_catalog {
+            let listed = LISTED_SINCE_PUBLISH.with(|slot| {
+                slot.set(slot.get() + 1);
+                slot.get()
+            });
+            if listed >= progressive {
+                LISTED_SINCE_PUBLISH.with(|slot| slot.set(0));
+                self.write_catalog_snapshot(true)?;
+            }
+        }
         self.maybe_flush_catalog()?;
         if self.stop_after == Some(self.completed_dirs.len()) {
             self.stop = true;
@@ -1042,7 +1093,7 @@ fn join_rel(parent: &str, name: &str) -> String {
     }
 }
 
-fn is_package(name: &str) -> bool {
+pub(crate) fn is_package_dir(name: &str) -> bool {
     let ext = name.rsplit('.').next().unwrap_or("");
     matches!(ext, "photoslibrary" | "app" | "bundle" | "framework")
 }

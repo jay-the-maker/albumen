@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Notices new files in the served library within seconds, through
+//! file-system events, and lets them into the catalog only once they settle.
+//!
+//! The library is only read. The watcher registers read-only change
+//! notifications (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
+//! on Windows) and never creates or writes anything in the library. Pending
+//! changes are tracked per directory, so memory grows with the number of
+//! changed folders, not with the number of files in a dump.
+//!
+//! A changed directory is listed only after it has been quiet for the settle
+//! window (\`ALBUMEN_SETTLE_SECS\`, default 5) and a second listing, taken a
+//! settle window later, shows the same names, sizes and modification times.
+//! A file that is still being copied keeps changing, so it is not cataloged,
+//! hashed or previewed until its copy finishes. Settled directories are then
+//! picked up by the existing checkpoint walk, which relists only directories
+//! whose time changed, and the catalog is published in batches.
+//!
+//! A slow periodic sweep stays as a safety net for folders the watcher does
+//! not cover: network mounts, folders past the Linux watch limit, or a
+//! watcher that could not start. \`ALBUMEN_WATCH=0\` turns watching off.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use notify::{RecursiveMode, Watcher};
+
+pub const DEFAULT_SETTLE_SECS: u64 = 5;
+/// Gap between the two listing checks that confirm a folder stopped changing.
+const CONFIRM: Duration = Duration::from_secs(1);
+pub const DEFAULT_SWEEP_SECS: u64 = 6 * 3600;
+pub const DEFAULT_FALLBACK_SWEEP_SECS: u64 = 900;
+pub const DEFAULT_BATCH_DIRS: usize = 64;
+
+/// How new files are noticed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Watching is off (\`ALBUMEN_WATCH=0\`).
+    Off,
+    /// Every library folder is watched.
+    Events,
+    /// Some folders are watched; the rest rely on the sweep.
+    Partial,
+    /// Nothing is watched; the sweep finds new files.
+    SweepOnly,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "off",
+            Mode::Events => "events",
+            Mode::Partial => "partial",
+            Mode::SweepOnly => "sweep-only",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Status {
+    mode: Mode,
+    pending_dirs: usize,
+    settling_dirs: usize,
+    watched_dirs: usize,
+    unwatched_dirs: usize,
+    network: bool,
+    settle_secs: u64,
+    sweep_secs: u64,
+    last_sweep: Option<u64>,
+    last_event_scan: Option<u64>,
+    event_scans: u64,
+}
+
+impl Default for Status {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Off,
+            pending_dirs: 0,
+            settling_dirs: 0,
+            watched_dirs: 0,
+            unwatched_dirs: 0,
+            network: false,
+            settle_secs: DEFAULT_SETTLE_SECS,
+            sweep_secs: DEFAULT_FALLBACK_SWEEP_SECS,
+            last_sweep: None,
+            last_event_scan: None,
+            event_scans: 0,
+        }
+    }
+}
+
+fn status_cell() -> &'static Mutex<Status> {
+    static STATUS: OnceLock<Mutex<Status>> = OnceLock::new();
+    STATUS.get_or_init(|| Mutex::new(Status::default()))
+}
+
+fn update_status(change: impl FnOnce(&mut Status)) {
+    let mut status = status_cell().lock().unwrap_or_else(|err| err.into_inner());
+    change(&mut status);
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The \`watch\` object for \`GET /v1/library\`.
+pub fn status_json() -> serde_json::Value {
+    let status = status_cell()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    serde_json::json!({
+        "mode": status.mode.name(),
+        "pending_dirs": status.pending_dirs,
+        "settling_dirs": status.settling_dirs,
+        "watched_dirs": status.watched_dirs,
+        "unwatched_dirs": status.unwatched_dirs,
+        "network_mount": status.network,
+        "settle_secs": status.settle_secs,
+        "sweep_secs": status.sweep_secs,
+        "last_sweep": status.last_sweep,
+        "last_event_scan": status.last_event_scan,
+        "event_scans": status.event_scans,
+    })
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+}
+
+pub fn enabled() -> bool {
+    std::env::var("ALBUMEN_WATCH")
+        .ok()
+        .map(|text| text.trim() != "0")
+        .unwrap_or(true)
+}
+
+pub fn settle_window() -> Duration {
+    Duration::from_secs(env_u64("ALBUMEN_SETTLE_SECS").unwrap_or(DEFAULT_SETTLE_SECS))
+}
+
+/// Seconds between safety sweeps. \`ALBUMEN_RESCAN_SECS\` wins when set, and
+/// \`0\` turns sweeps off. Otherwise a fully watched local library is swept
+/// every 6 hours, and anything the watcher does not fully cover every 15
+/// minutes.
+pub fn sweep_secs(mode: Mode) -> u64 {
+    if let Some(secs) = env_u64("ALBUMEN_RESCAN_SECS") {
+        return secs;
+    }
+    match mode {
+        Mode::Events => DEFAULT_SWEEP_SECS,
+        _ => DEFAULT_FALLBACK_SWEEP_SECS,
+    }
+}
+
+/// True when \`path\` lives on a network file system, where change events
+/// from other computers do not arrive reliably.
+pub fn network_mount(path: &Path) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut buf) } != 0 {
+            return false;
+        }
+        let kind = buf.f_type as u64 & 0xffff_ffff;
+        matches!(
+            kind,
+            0x6969      // NFS
+                | 0x517B    // SMB
+                | 0xFE53_4D42 // SMB2
+                | 0xFF53_4D42 // CIFS
+                | 0x0102_1997 // 9P
+                | 0x00C3_6400 // Ceph
+                | 0x5346_414F // AFS
+                | 0x6B41_4653 // AFS
+                | 0x564C // NCP
+        )
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut buf) } != 0 {
+            return false;
+        }
+        let name: Vec<u8> = buf
+            .f_fstypename
+            .iter()
+            .take_while(|c| **c != 0)
+            .map(|c| *c as u8)
+            .collect();
+        let name = String::from_utf8_lossy(&name).to_ascii_lowercase();
+        matches!(
+            name.as_str(),
+            "smbfs" | "nfs" | "afpfs" | "webdav" | "ftp" | "cifs"
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let text = path.to_string_lossy();
+        if text.starts_with("\\\\") {
+            return true;
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // DRIVE_REMOTE is 4.
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) == 4 }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        windows
+    )))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn skipped_dir(name: &str) -> bool {
+    name.starts_with('.') || crate::library_scan::is_package_dir(name)
+}
+
+/// Every directory under the library that a scan would visit.
+fn library_dirs(library: &Path, data: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![library.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if data.is_some_and(|data| dir == data) {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        out.push(dir.clone());
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if skipped_dir(&name) {
+                continue;
+            }
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    out
+}
+
+enum Note {
+    Path(PathBuf),
+    Rescan,
+}
+
+struct Watch {
+    watcher: notify::RecommendedWatcher,
+    rx: Receiver<Note>,
+    watched: BTreeSet<PathBuf>,
+    limited: bool,
+}
+
+impl Watch {
+    fn start() -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        let watcher =
+            notify::recommended_watcher(
+                move |result: notify::Result<notify::Event>| match result {
+                    Ok(event) => {
+                        if event.need_rescan() {
+                            let _ = tx.send(Note::Rescan);
+                        }
+                        if matches!(event.kind, notify::EventKind::Access(_)) {
+                            return;
+                        }
+                        for path in event.paths {
+                            let _ = tx.send(Note::Path(path));
+                        }
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Note::Rescan);
+                    }
+                },
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            watcher,
+            rx,
+            watched: BTreeSet::new(),
+            limited: false,
+        })
+    }
+
+    /// Watches one directory (not its children). False when the platform
+    /// refused, for example past the Linux watch limit.
+    fn add(&mut self, dir: &Path) -> bool {
+        if self.watched.contains(dir) {
+            return true;
+        }
+        if self.limited {
+            return false;
+        }
+        match self.watcher.watch(dir, RecursiveMode::NonRecursive) {
+            Ok(()) => {
+                self.watched.insert(dir.to_path_buf());
+                true
+            }
+            Err(_) => {
+                self.limited = true;
+                false
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    last_event: Option<Instant>,
+    /// Listing signature at the previous settle check.
+    signature: Option<u64>,
+    checked_at: Option<Instant>,
+}
+
+/// Signature of a directory's direct entries: names, sizes, mtimes. Constant
+/// memory: entries are folded into one hash as they are listed.
+fn signature(dir: &Path) -> u64 {
+    let mut names: Vec<(std::ffi::OsString, u64, i128)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as i128)
+                .unwrap_or(0);
+            names.push((entry.file_name(), meta.len(), mtime));
+        }
+    }
+    names.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    names.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn relative_dir(library: &Path, dir: &Path) -> Option<String> {
+    let rel = dir.strip_prefix(library).ok()?;
+    let mut parts = Vec::new();
+    for part in rel.components() {
+        parts.push(part.as_os_str().to_string_lossy().into_owned());
+    }
+    Some(parts.join("/"))
+}
+
+/// Runs the watch loop for the served library until \`shutdown\`. \`sweep\`
+/// runs one full checkpoint pass and returns false when another scanner held
+/// the lock.
+pub fn run(
+    library: &Path,
+    shutdown: &AtomicBool,
+    initial_scan_now: bool,
+    mut sweep: impl FnMut(&BTreeSet<String>) -> bool,
+    mut scan_settled: impl FnMut(&BTreeSet<String>, &BTreeSet<String>) -> bool,
+) {
+    let data = crate::paths::default_data_dir().0;
+    let data_inside = data.starts_with(library).then(|| data.clone());
+    let settle = settle_window();
+    let network = network_mount(library);
+    let on = enabled();
+
+    let mut watch = if on {
+        match Watch::start() {
+            Ok(watch) => Some(watch),
+            Err(err) => {
+                eprintln!("albumen watch: file-system events are unavailable ({err}); the periodic sweep finds new files");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut unwatched: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(watch) = watch.as_mut() {
+        let mut refused = 0usize;
+        for dir in library_dirs(library, data_inside.as_deref()) {
+            if !watch.add(&dir) {
+                refused += 1;
+                unwatched.insert(dir);
+            }
+        }
+        if refused > 0 {
+            eprintln!(
+                "albumen watch: {refused} folders could not be watched (the system watch limit was reached); the periodic sweep covers them"
+            );
+        }
+    }
+    let watched_count = watch.as_ref().map(|w| w.watched.len()).unwrap_or(0);
+    let mode = if !on {
+        Mode::Off
+    } else if watch.is_none() || watched_count == 0 {
+        Mode::SweepOnly
+    } else if network || !unwatched.is_empty() {
+        Mode::Partial
+    } else {
+        Mode::Events
+    };
+    if network && mode == Mode::Partial {
+        eprintln!("albumen watch: the library is on a network mount, where change events can be missed; the periodic sweep also runs");
+    }
+    let sweep_every = sweep_secs(mode);
+    eprintln!(
+        "albumen watch: mode {}, {watched_count} folders watched, settle {} s, sweep {} s",
+        mode.name(),
+        settle.as_secs(),
+        sweep_every
+    );
+    update_status(|status| {
+        status.mode = mode;
+        status.watched_dirs = watched_count;
+        status.unwatched_dirs = unwatched.len();
+        status.network = network;
+        status.settle_secs = settle.as_secs();
+        status.sweep_secs = sweep_every;
+    });
+
+    let mut pending: BTreeMap<PathBuf, Pending> = BTreeMap::new();
+    let mut ready: BTreeSet<String> = BTreeSet::new();
+    let mut ready_full = false;
+    let mut sweep_due = initial_scan_now;
+    let mut next_sweep = Instant::now() + Duration::from_secs(sweep_every);
+    let mut sweep_retry = false;
+    // Directory signatures from the previous sweep, for folders without events.
+    let mut sweep_signatures: HashMap<PathBuf, u64> = HashMap::new();
+    if mode != Mode::Events {
+        for dir in library_dirs(library, data_inside.as_deref()) {
+            let sig = signature(&dir);
+            sweep_signatures.insert(dir, sig);
+        }
+    }
+    let tick = Duration::from_millis(250).min(settle.max(Duration::from_millis(50)));
+
+    let mark = |pending: &mut BTreeMap<PathBuf, Pending>, dir: PathBuf| {
+        let entry = pending.entry(dir).or_default();
+        entry.last_event = Some(Instant::now());
+    };
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
+        // Collect events.
+        if let Some(active) = watch.as_mut() {
+            let first = active.rx.recv_timeout(tick);
+            let mut notes = Vec::new();
+            match first {
+                Ok(note) => notes.push(note),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+            while let Ok(note) = active.rx.try_recv() {
+                notes.push(note);
+                if notes.len() > 10_000 {
+                    break;
+                }
+            }
+            for note in notes {
+                match note {
+                    Note::Rescan => ready_full = true,
+                    Note::Path(path) => {
+                        if data_inside
+                            .as_deref()
+                            .is_some_and(|data| path.starts_with(data))
+                        {
+                            continue;
+                        }
+                        if !path.starts_with(library) {
+                            continue;
+                        }
+                        let is_dir = fs::symlink_metadata(&path)
+                            .map(|meta| meta.is_dir())
+                            .unwrap_or(false);
+                        if is_dir && path != library {
+                            let name = path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if skipped_dir(&name) {
+                                continue;
+                            }
+                            // A new folder: watch it and everything below,
+                            // and check it once it settles.
+                            for dir in library_dirs(&path, data_inside.as_deref()) {
+                                if !active.add(&dir) {
+                                    unwatched.insert(dir.clone());
+                                }
+                                mark(&mut pending, dir);
+                            }
+                        }
+                        let dir = if is_dir {
+                            path.clone()
+                        } else {
+                            path.parent().map(Path::to_path_buf).unwrap_or(path.clone())
+                        };
+                        if dir
+                            .file_name()
+                            .map(|n| skipped_dir(&n.to_string_lossy()) && dir != library)
+                            .unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        mark(&mut pending, dir);
+                    }
+                }
+            }
+            let watched_now = active.watched.len();
+            update_status(|status| {
+                status.watched_dirs = watched_now;
+                status.unwatched_dirs = unwatched.len();
+                if status.mode == Mode::Events && !unwatched.is_empty() {
+                    status.mode = Mode::Partial;
+                }
+            });
+        } else {
+            std::thread::sleep(tick);
+        }
+
+        // Settle checks, one directory at a time.
+        let now = Instant::now();
+        let dirs: Vec<PathBuf> = pending.keys().cloned().collect();
+        for dir in dirs {
+            let Some(entry) = pending.get_mut(&dir) else {
+                continue;
+            };
+            let quiet_since = entry
+                .checked_at
+                .into_iter()
+                .chain(entry.last_event)
+                .max()
+                .unwrap_or(now);
+            // The first check waits for the full quiet window. The confirming
+            // check waits one more second (or the window, if shorter).
+            let wait = if entry.signature.is_some() {
+                settle.min(CONFIRM)
+            } else {
+                settle
+            };
+            if now.duration_since(quiet_since) < wait {
+                continue;
+            }
+            if !dir.is_dir() {
+                // Removed folder: let the walk notice.
+                pending.remove(&dir);
+                if let Some(rel) = relative_dir(library, &dir) {
+                    ready.insert(rel);
+                }
+                if let Some(parent) = dir.parent() {
+                    if let Some(rel) = relative_dir(library, parent) {
+                        ready.insert(rel);
+                    }
+                }
+                continue;
+            }
+            let sig = signature(&dir);
+            let stable = entry.signature == Some(sig)
+                && entry
+                    .last_event
+                    .zip(entry.checked_at)
+                    .is_none_or(|(event, checked)| event <= checked);
+            if stable {
+                pending.remove(&dir);
+                if let Some(rel) = relative_dir(library, &dir) {
+                    ready.insert(rel);
+                }
+            } else {
+                entry.signature = Some(sig);
+                entry.checked_at = Some(now);
+            }
+        }
+
+        // Publish settled directories in batches. Waiting directories stay
+        // deferred, so a folder still being copied never holds back folders
+        // that have settled.
+        if !ready.is_empty() || ready_full {
+            let batch = std::mem::take(&mut ready);
+            let defer: BTreeSet<String> = pending
+                .keys()
+                .filter_map(|dir| relative_dir(library, dir))
+                .collect();
+            let full = std::mem::take(&mut ready_full);
+            // Events were lost, so every folder is checked again, except
+            // those still settling.
+            let done = if full {
+                sweep(&defer)
+            } else {
+                scan_settled(&batch, &defer)
+            };
+            if done {
+                update_status(|status| {
+                    status.last_event_scan = Some(unix_now());
+                    status.event_scans += 1;
+                });
+            } else {
+                // Another scanner held the lock; try again shortly.
+                ready.extend(batch);
+                ready_full = full;
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        // Safety sweep.
+        let sweep_now =
+            sweep_due || ((sweep_every > 0 || sweep_retry) && Instant::now() >= next_sweep);
+        if sweep_now {
+            sweep_due = false;
+            // Folders the watcher does not cover are checked for stability
+            // across sweeps, so a copy still running is left for later.
+            let mut unstable = false;
+            if mode != Mode::Events {
+                let covered: Vec<PathBuf> = if mode == Mode::Partial && !network {
+                    unwatched.iter().cloned().collect()
+                } else {
+                    library_dirs(library, data_inside.as_deref())
+                };
+                for dir in covered {
+                    let sig = signature(&dir);
+                    if sweep_signatures.get(&dir).is_some_and(|prev| *prev != sig) {
+                        unstable = true;
+                    }
+                    sweep_signatures.insert(dir, sig);
+                }
+            }
+            if unstable {
+                // Something in an unwatched folder is still changing. Look
+                // again after the settle window instead of cataloging it.
+                sweep_retry = true;
+                next_sweep = Instant::now() + settle.max(Duration::from_secs(1));
+            } else {
+                let defer: BTreeSet<String> = pending
+                    .keys()
+                    .filter_map(|dir| relative_dir(library, dir))
+                    .collect();
+                let done = sweep(&defer);
+                sweep_retry = !done;
+                next_sweep = Instant::now()
+                    + if done {
+                        Duration::from_secs(sweep_every)
+                    } else {
+                        Duration::from_secs(5)
+                    };
+                if done {
+                    update_status(|status| status.last_sweep = Some(unix_now()));
+                }
+            }
+        }
+
+        let pending_count = pending.len() + ready.len();
+        let settling = pending
+            .values()
+            .filter(|entry| entry.signature.is_some())
+            .count();
+        update_status(|status| {
+            status.pending_dirs = pending_count;
+            status.settling_dirs = settling;
+        });
+    }
+}
