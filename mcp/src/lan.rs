@@ -1758,6 +1758,7 @@ fn periodic_rescan(
     shutdown: &AtomicBool,
     secs: u64,
     mut enrich_pending: bool,
+    mut scan_now: bool,
 ) {
     if secs == 0 {
         return;
@@ -1765,7 +1766,14 @@ fn periodic_rescan(
     let interval = Duration::from_secs(secs);
     let mut last_catalog = crate::organize::file_stamp(catalog);
     let mut last_error: Option<String> = None;
-    while wait_for_rescan(interval, shutdown) {
+    loop {
+        if !scan_now && !wait_for_rescan(interval, shutdown) {
+            return;
+        }
+        scan_now = false;
+        if shutdown.load(Ordering::Relaxed) {
+            return;
+        }
         // Another scanner, such as a manual rescan, may have published a
         // catalog without media details.
         let changed = crate::organize::file_stamp(catalog) != last_catalog;
@@ -1797,7 +1805,15 @@ fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
     let catalog = catalog_path(&home, &library);
     if !crate::media_kind::catalog_needs_pass(&catalog) {
         let enriched = crate::media_kind::enrich(&library, &catalog, &shutdown);
-        periodic_rescan(&library, &catalog, &shutdown, secs, enriched.is_err());
+        let missing = !catalog.is_file();
+        periodic_rescan(
+            &library,
+            &catalog,
+            &shutdown,
+            secs,
+            enriched.is_err(),
+            missing,
+        );
         return;
     }
     thread::sleep(Duration::from_millis(400));
@@ -1815,6 +1831,7 @@ fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
         &shutdown,
         secs,
         scanned.is_err() || enriched.is_err(),
+        false,
     );
 }
 
@@ -1968,6 +1985,7 @@ fn browser_catalog_loop(library: PathBuf, shutdown: Arc<AtomicBool>) {
         &shutdown,
         secs,
         scanned.is_err() || enriched.is_err(),
+        false,
     );
 }
 

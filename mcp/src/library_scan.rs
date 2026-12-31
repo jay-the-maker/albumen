@@ -337,7 +337,10 @@ fn finished_catalog(path: &Path) -> bool {
     }
     serde_json::from_str::<Value>(&line)
         .ok()
-        .is_some_and(|header| header.get("complete") == Some(&Value::Bool(true)))
+        .is_some_and(|header| {
+            header.get("v") == Some(&json!(1))
+                && header.get("complete") != Some(&Value::Bool(false))
+        })
 }
 
 /// One automatic pass. The scan lock covers both the walk and media
@@ -551,9 +554,6 @@ impl Ctx<'_> {
                     && prev.mtime_ns.is_none_or(|ns| ns == current_ns)
                     && prev.epoch >= crate::media_kind::EPOCH
             });
-        if self.shutdown.is_some() && !verifying {
-            self.mark_pending()?;
-        }
         self.dirs.remove(relative);
         let reusable: HashMap<String, FileNote> = if verifying {
             previous
