@@ -152,7 +152,8 @@ enum LoginItem {
         guard let root = try? AlbumenDataFolder.root() else { return }
         let marker = root.appendingPathComponent(decidedFile)
         if FileManager.default.fileExists(atPath: marker.path) { return }
-        if SMAppService.mainApp.status == .notRegistered {
+        let status = SMAppService.mainApp.status
+        if status != .enabled && status != .requiresApproval {
             do {
                 try SMAppService.mainApp.register()
             } catch {
