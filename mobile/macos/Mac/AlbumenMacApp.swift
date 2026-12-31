@@ -138,13 +138,36 @@ struct MenuBarLibraryMenu: View {
     }
 }
 
-/// A login item is only offered. It stays off until the person turns it on.
+/// Albumen opens at login so the library stays available to paired devices
+/// after a restart or an update. This is set once. If the person later turns
+/// it off, that choice is kept.
 enum LoginItem {
+    static let decidedFile = "login-item-default"
+
     static var isEnabled: Bool {
         SMAppService.mainApp.status == .enabled
     }
 
+    static func enableByDefaultIfNeeded() {
+        guard let root = try? AlbumenDataFolder.root() else { return }
+        let marker = root.appendingPathComponent(decidedFile)
+        if FileManager.default.fileExists(atPath: marker.path) { return }
+        let status = SMAppService.mainApp.status
+        if status != .enabled && status != .requiresApproval {
+            do {
+                try SMAppService.mainApp.register()
+            } catch {
+                ActivityLog.append(level: "error", message: "login item could not be turned on")
+                return
+            }
+        }
+        try? Data("1\n".utf8).write(to: marker, options: .atomic)
+    }
+
     static func setEnabled(_ on: Bool) {
+        if let root = try? AlbumenDataFolder.root() {
+            try? Data("1\n".utf8).write(to: root.appendingPathComponent(decidedFile), options: .atomic)
+        }
         do {
             if on {
                 try SMAppService.mainApp.register()
@@ -170,6 +193,7 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.current = self
+        LoginItem.enableByDefaultIfNeeded()
         let library = AlbumenMacApp.libraryURL(arguments: CommandLine.arguments, saved: LibraryBookmark.restore())
         let stay = (try? AlbumenDataFolder.root()).map { LanAvailability.stayAvailable(in: $0) } ?? true
         let dismissed = stay && !LibraryBookmark.needsReselection && ((try? AlbumenDataFolder.root()).map { WindowDismissal.isDismissed(in: $0) } ?? false)
