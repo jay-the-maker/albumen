@@ -9,8 +9,12 @@
 //!
 //! Bounds that protect this process from unauthenticated input:
 //!
-//! - `ALBUMEN_RESCAN_SECS` — seconds between automatic library scans, default
-//!   900. `0` turns automatic scans off.
+//! - `ALBUMEN_RESCAN_SECS` — seconds between safety-net library sweeps.
+//!   Default 21600 while every folder is watched, 900 otherwise. `0` turns
+//!   sweeps off.
+//! - `ALBUMEN_WATCH` — `0` turns file-system watching off.
+//! - `ALBUMEN_SETTLE_SECS` — quiet time before a changed folder is checked,
+//!   default 5.
 //! - `ALBUMEN_PAIR_TTL_SECS` — one-time pairing code lifetime, default 600,
 //!   capped at 3600. `0` expires the code immediately.
 //! - `ALBUMEN_LAN_MAX_DEVICES` — paired device records, default 32.
@@ -1340,6 +1344,7 @@ fn library_info(state: &State) -> Out {
             "host_id": crate::roles::local_device_id(&state.home),
             "legacy_host_ids": crate::roles::legacy_device_ids(&state.home),
             "endpoints": advertised_urls(state),
+            "watch": crate::library_watch::status_json(),
             "previews": previews_store(state)
                 .map(|store| store.status().to_json())
                 .unwrap_or(Value::Null),
@@ -1738,66 +1743,74 @@ fn rescan_secs() -> u64 {
     parse_rescan_secs(std::env::var("ALBUMEN_RESCAN_SECS").ok().as_deref())
 }
 
-fn wait_for_rescan(interval: Duration, shutdown: &AtomicBool) -> bool {
-    let started = std::time::Instant::now();
-    loop {
-        if shutdown.load(Ordering::Relaxed) {
-            return false;
-        }
-        let elapsed = started.elapsed();
-        if elapsed >= interval {
-            return true;
-        }
-        thread::sleep((interval - elapsed).min(Duration::from_millis(100)));
-    }
-}
-
 fn periodic_rescan(
     library: &Path,
     catalog: &Path,
     shutdown: &AtomicBool,
-    secs: u64,
-    mut enrich_pending: bool,
-    mut scan_now: bool,
+    _secs: u64,
+    enrich_pending: bool,
+    scan_now: bool,
 ) {
-    if secs == 0 {
-        return;
-    }
-    let interval = Duration::from_secs(secs);
-    let mut last_catalog = crate::organize::file_stamp(catalog);
-    let mut last_error: Option<String> = None;
-    loop {
-        if !scan_now && !wait_for_rescan(interval, shutdown) {
-            return;
-        }
-        scan_now = false;
-        if shutdown.load(Ordering::Relaxed) {
-            return;
-        }
-        // Another scanner, such as a manual rescan, may have published a
-        // catalog without media details.
-        let changed = crate::organize::file_stamp(catalog) != last_catalog;
-        match crate::library_scan::rescan_and_enrich(
+    let retry_enrich = std::rc::Rc::new(std::cell::Cell::new(enrich_pending));
+    let sweep_enrich = std::rc::Rc::clone(&retry_enrich);
+    crate::library_watch::run(
+        library,
+        shutdown,
+        scan_now,
+        |defer| {
+            if shutdown.load(Ordering::Relaxed) {
+                return true;
+            }
+            match crate::library_scan::rescan_deferring(
+                library,
+                catalog,
+                shutdown,
+                defer,
+                watch_batch_dirs(),
+                sweep_enrich.get(),
+            ) {
+                Ok(true) => {
+                    sweep_enrich.set(false);
+                    true
+                }
+                Ok(false) => false,
+                Err(err) => {
+                    sweep_enrich.set(true);
+                    crate::library_watch::log_scan_error("rescan", &err);
+                    false
+                }
+            }
+        },
+        |_batch, defer| match crate::library_scan::rescan_deferring(
             library,
             catalog,
             shutdown,
-            enrich_pending || changed,
+            defer,
+            watch_batch_dirs(),
+            retry_enrich.get(),
         ) {
-            Ok(true) => {
-                enrich_pending = false;
-                last_catalog = crate::organize::file_stamp(catalog);
-                last_error = None;
-            }
-            Ok(false) => {}
-            Err(err) => {
-                enrich_pending = true;
-                if last_error.as_deref() != Some(err.as_str()) {
-                    eprintln!("albumen rescan: {err}");
+            Ok(done) => {
+                if done {
+                    retry_enrich.set(false);
                 }
-                last_error = Some(err);
+                done
             }
-        }
-    }
+            Err(err) => {
+                // Keep these folders queued; the watch loop tries again.
+                retry_enrich.set(true);
+                crate::library_watch::log_scan_error("watch", &err);
+                false
+            }
+        },
+    );
+}
+
+fn watch_batch_dirs() -> usize {
+    std::env::var("ALBUMEN_WATCH_BATCH_DIRS")
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .filter(|count| *count >= 1)
+        .unwrap_or(crate::library_watch::DEFAULT_BATCH_DIRS)
 }
 
 fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
@@ -4822,19 +4835,5 @@ mod periodic_rescan_tests {
         assert_eq!(parse_rescan_secs(Some("-1")), 900);
         assert_eq!(parse_rescan_secs(Some(" 30 ")), 30);
         assert_eq!(parse_rescan_secs(Some("0")), 0);
-    }
-
-    #[test]
-    fn waiting_for_rescan_stops_promptly_on_shutdown() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let set = Arc::clone(&flag);
-        let worker = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            set.store(true, Ordering::Relaxed);
-        });
-        let started = std::time::Instant::now();
-        assert!(!wait_for_rescan(Duration::from_secs(u64::MAX), &flag));
-        worker.join().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

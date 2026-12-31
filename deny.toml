@@ -10,6 +10,12 @@ all-features = false
 allow = ["MIT", "Apache-2.0", "Zlib"]
 confidence-threshold = 0.9
 exceptions = [
+    # notify watches the served library for new files through the operating
+    # system's change events. These permissive licenses cover only these crates.
+    { crate = "notify", allow = ["CC0-1.0"] },
+    { crate = "inotify", allow = ["ISC"] },
+    { crate = "inotify-sys", allow = ["ISC"] },
+    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
     { crate = "aws-lc-rs", allow = ["ISC"] },
     { crate = "aws-lc-sys", allow = ["BSD-3-Clause", "ISC", "MIT-0"] },
     { crate = "curve25519-dalek", allow = ["BSD-3-Clause"] },

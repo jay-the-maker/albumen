@@ -26,6 +26,7 @@ pub mod lan;
 pub mod library_file;
 mod library_organize;
 pub mod library_scan;
+pub mod library_watch;
 pub mod media_kind;
 pub mod metadata;
 pub mod mount;
