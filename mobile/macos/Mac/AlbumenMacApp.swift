@@ -9,11 +9,24 @@ import ServiceManagement
 struct AlbumenMacApp: App {
     @NSApplicationDelegateAdaptor(AlbumenAppDelegate.self) private var appDelegate
     @StateObject private var model = LibraryModel()
+    @StateObject private var folderAccess = MacFolderAccess.shared
 
     var body: some Scene {
         WindowGroup(id: "library") {
             LibraryScreen(model: model, chooseFolder: chooseFolder, chooseLibrary: nil)
                 .frame(minWidth: 960, minHeight: 640)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if folderAccess.needsReselection {
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.badge.questionmark")
+                            Text(LibraryBookmark.reselectionMessage)
+                            Spacer()
+                            Button("Choose folder…") { chooseFolder() }
+                        }
+                        .padding(12)
+                        .background(.bar)
+                    }
+                }
                 .task {
                     MacBrowseDrive.startIfRequested(model: model)
                     if let chosen = launchLibrary() {
@@ -22,7 +35,11 @@ struct AlbumenMacApp: App {
                         await model.openFolder(saved)
                     } else {
                         AgentHost.shared.start(library: nil)
+                        if LibraryBookmark.needsReselection {
+                            model.status = LibraryBookmark.reselectionMessage
+                        }
                     }
+                    folderAccess.refresh()
                 }
         }
         .commands {
@@ -61,7 +78,10 @@ struct AlbumenMacApp: App {
         panel.prompt = "Choose"
         panel.message = "Albumen only reads this folder."
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task { await model.openFolder(url) }
+        Task {
+            await model.openFolder(url)
+            folderAccess.refresh()
+        }
     }
 
     /// `--library <path>` from launch or from an agent. An empty value is ignored.
@@ -152,7 +172,7 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
         Self.current = self
         let library = AlbumenMacApp.libraryURL(arguments: CommandLine.arguments, saved: LibraryBookmark.restore())
         let stay = (try? AlbumenDataFolder.root()).map { LanAvailability.stayAvailable(in: $0) } ?? true
-        let dismissed = stay && ((try? AlbumenDataFolder.root()).map { WindowDismissal.isDismissed(in: $0) } ?? false)
+        let dismissed = stay && !LibraryBookmark.needsReselection && ((try? AlbumenDataFolder.root()).map { WindowDismissal.isDismissed(in: $0) } ?? false)
         let decision = MacLaunchPlan.decide(
             hasLibrary: library != nil,
             windowVisible: Self.hasLibraryWindow(),
@@ -228,6 +248,16 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
             return true
         }
         return String(describing: type(of: window)).contains("StatusBar")
+    }
+}
+
+@MainActor
+final class MacFolderAccess: ObservableObject {
+    static let shared = MacFolderAccess()
+    @Published var needsReselection = false
+
+    func refresh() {
+        needsReselection = LibraryBookmark.needsReselection
     }
 }
 
@@ -316,8 +346,16 @@ final class AgentHost {
         return pid
     }
 
+    /// Inside the sandbox, Foundation's home directory is the app container.
+    private func userHome() -> URL {
+        if let entry = getpwuid(getuid()), let home = entry.pointee.pw_dir {
+            return URL(fileURLWithPath: String(cString: home), isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
     private func writeConfig(data: URL, library: String, command: String, attached: Bool, pid: Int32) {
-        let snippet = """
+        var snippet = """
         {
           "mcpServers": {
             "albumen": {
@@ -328,6 +366,24 @@ final class AgentHost {
           }
         }
         """
+        let sandboxed = LibraryBookmark.isSandboxed
+        if sandboxed {
+            // Only Albumen can launch its inherited sandbox helper. External
+            // agents use a standalone helper and a separate data folder.
+            let home = userHome().appendingPathComponent("Library/Application Support/albumen-agents").path
+            let config: [String: Any] = [
+                "mcpServers": [
+                    "albumen": [
+                        "command": "/absolute/path/to/albumen-mcp",
+                        "args": ["--library", library],
+                        "env": ["ALBUMEN_HOME": home]
+                    ]
+                ]
+            ]
+            if let bytes = try? JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) {
+                snippet = String(decoding: bytes, as: UTF8.self)
+            }
+        }
         let record: [String: Any] = [
             "transport": "stdio",
             "attached": attached,
@@ -338,6 +394,10 @@ final class AgentHost {
             try? bytes.write(to: data.appendingPathComponent("mcp.json"))
         }
         AgentConfig.shared.snippet = snippet
+        if sandboxed {
+            AgentConfig.shared.status = "External agents need a separate standalone albumen-mcp. The helper inside this app works only with Albumen. Download albumen-macos-arm64 from https://github.com/jay-the-maker/albumen/releases, replace /absolute/path/to/albumen-mcp below with its location, and allow your agent to read the photo folder."
+            return
+        }
         AgentConfig.shared.status = attached
             ? "Attached to the server already running for this data folder."
             : "This app started albumen-mcp on stdio. It is not listening on a port."

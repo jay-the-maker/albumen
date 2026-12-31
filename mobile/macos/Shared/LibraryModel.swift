@@ -496,6 +496,9 @@ final class LibraryModel: ObservableObject {
         do {
             try LibraryBookmark.save(url)
             sourceLabel = url.path
+            #if os(macOS)
+            MacFolderAccess.shared.needsReselection = false
+            #endif
             return true
         } catch {
             status = error.localizedDescription
@@ -512,6 +515,18 @@ final class LibraryModel: ObservableObject {
             status = "Choose a folder first."
             return
         }
+        #if os(macOS)
+        if LibraryBookmark.isSandboxed {
+            do {
+                try LibraryBookmark.save(url)
+            } catch {
+                status = LibraryBookmark.reselectionMessage
+                MacFolderAccess.shared.needsReselection = true
+                ActivityLog.append(level: "error", message: "could not save access to the library folder")
+                return
+            }
+        }
+        #endif
         let switched = url.path != session.libraryPath
         if switched {
             session.switchLibrary(to: url.path)

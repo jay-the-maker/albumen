@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 
 /// Albumen's own files. `ALBUMEN_HOME` wins when it is set. Otherwise on a
 /// Mac this is Application Support, and on iPhone it is the app's sandbox.
@@ -131,6 +134,7 @@ enum LibraryBookmark {
                 )
                 try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
             } catch {
+                needsReselection = true
                 throw AlbumenDataFolder.Failure.save(error.localizedDescription)
             }
         }
@@ -144,8 +148,76 @@ enum LibraryBookmark {
         } catch {
             throw AlbumenDataFolder.Failure.save(error.localizedDescription)
         }
+        needsReselection = false
         #endif
     }
+
+    #if os(macOS)
+    static let reselectionMessage = "Albumen needs permission to read your saved library again. Choose the folder again."
+    private(set) static var needsReselection = false
+
+    struct MacRestore {
+        let url: URL?
+        let needsReselection: Bool
+    }
+
+    /// A sandboxed app restores access only through a security-scoped bookmark.
+    /// A saved path alone is a record, never a grant to read the folder.
+    static func restoreMac(root: URL, legacyRoot: URL?, sandboxed: Bool) -> MacRestore {
+        let preferred = root.appendingPathComponent("library-path.txt")
+        let legacy = legacyRoot?.appendingPathComponent("library-path.txt")
+        let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
+        let savedText = (try? String(contentsOf: file, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if sandboxed {
+            let bookmark = root.appendingPathComponent("library.bookmark")
+            let hasBookmark = FileManager.default.fileExists(atPath: bookmark.path)
+            if let data = try? Data(contentsOf: bookmark) {
+                var stale = false
+                if let url = try? URL(
+                    resolvingBookmarkData: data,
+                    options: [.withSecurityScope, .withoutUI],
+                    relativeTo: nil,
+                    bookmarkDataIsStale: &stale
+                ) {
+                    // Kept open for the life of the app so the bundled
+                    // albumen-mcp, which inherits this sandbox, can read it.
+                    let started = url.startAccessingSecurityScopedResource()
+                    var usable = started && canReadDirectory(url)
+                    if usable && stale {
+                        do {
+                            let fresh = try url.bookmarkData(
+                                options: [.withSecurityScope],
+                                includingResourceValuesForKeys: nil,
+                                relativeTo: nil
+                            )
+                            try fresh.write(to: bookmark, options: .atomic)
+                        } catch {
+                            usable = false
+                        }
+                    }
+                    if usable {
+                        return MacRestore(url: url, needsReselection: false)
+                    }
+                    if started {
+                        url.stopAccessingSecurityScopedResource()
+                    }
+                }
+            }
+            return MacRestore(url: nil, needsReselection: hasBookmark || !savedText.isEmpty)
+        }
+
+        guard !savedText.isEmpty else { return MacRestore(url: nil, needsReselection: false) }
+        return MacRestore(url: URL(fileURLWithPath: savedText, isDirectory: true), needsReselection: false)
+    }
+
+    private static func canReadDirectory(_ url: URL) -> Bool {
+        guard let directory = opendir(url.path) else { return false }
+        closedir(directory)
+        return true
+    }
+    #endif
 
     /// The saved folder, or nil when there is none. On iPhone this starts
     /// security-scoped access and the caller keeps the URL for the session.
@@ -166,37 +238,9 @@ enum LibraryBookmark {
         #else
         let root = (try? AlbumenDataFolder.root()) ?? (try? AlbumenDataFolder.browserRoot())
         guard let root else { return nil }
-        if isSandboxed {
-            let bookmark = root.appendingPathComponent("library.bookmark")
-            if let data = try? Data(contentsOf: bookmark) {
-                var stale = false
-                if let url = try? URL(
-                    resolvingBookmarkData: data,
-                    options: [.withSecurityScope],
-                    relativeTo: nil,
-                    bookmarkDataIsStale: &stale
-                ) {
-                    // Kept open for the life of the app so the bundled
-                    // albumen-mcp, which inherits this sandbox, can read it.
-                    _ = url.startAccessingSecurityScopedResource()
-                    if stale, let fresh = try? url.bookmarkData(
-                        options: [.withSecurityScope],
-                        includingResourceValuesForKeys: nil,
-                        relativeTo: nil
-                    ) {
-                        try? fresh.write(to: bookmark, options: .atomic)
-                    }
-                    return url
-                }
-            }
-        }
-        let preferred = root.appendingPathComponent("library-path.txt")
-        let legacy = (try? AlbumenDataFolder.browserRoot())?.appendingPathComponent("library-path.txt")
-        let file = FileManager.default.fileExists(atPath: preferred.path) ? preferred : (legacy ?? preferred)
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
-        let path = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { return nil }
-        return URL(fileURLWithPath: path, isDirectory: true)
+        let result = restoreMac(root: root, legacyRoot: try? AlbumenDataFolder.browserRoot(), sandboxed: isSandboxed)
+        needsReselection = result.needsReselection
+        return result.url
         #endif
     }
 }

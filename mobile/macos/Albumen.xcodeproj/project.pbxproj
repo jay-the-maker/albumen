@@ -244,6 +244,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = A10000000000000000000032 /* Build configuration list for PBXNativeTarget "AlbumenMac" */;
 			buildPhases = (
+				A1000000000000000000A203 /* Ensure Mac AppIcon */,
 				A10000000000000000000011 /* Sources */,
 				A10000000000000000000013 /* Frameworks */,
 				A10000000000000000000015 /* Resources */,
@@ -348,6 +349,21 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "python3 \"$SRCROOT/../../scripts/generate-ios-appicon.py\"\n";
+		};
+		A1000000000000000000A203 /* Ensure Mac AppIcon */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+			);
+			name = "Ensure Mac AppIcon";
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -e\n/usr/bin/env python3 \"$SRCROOT/../../scripts/generate-macos-appicon.py\"\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 

@@ -122,10 +122,8 @@ if [[ ! -f "$ICON_PNG" ]]; then
 fi
 # The Mac App Store requires a compiled asset catalog, so the Mac AppIcon set
 # is filled from the same artwork before the archive.
-MAC_ICONSET="$ROOT/mobile/macos/Mac/Assets.xcassets/AppIcon.appiconset"
-for px in 16 32 64 128 256 512 1024; do
-  sips -z "$px" "$px" "$ICON_PNG" --out "$MAC_ICONSET/icon_${px}x${px}.png" >/dev/null
-done
+# The Xcode project's Mac build phase generates the same set for every build.
+python3 "$ROOT/scripts/generate-macos-appicon.py"
 ICONSET="$DERIVED/AppIcon.iconset"
 ICNS="$DERIVED/AppIcon.icns"
 rm -rf "$ICONSET"
