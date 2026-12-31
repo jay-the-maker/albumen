@@ -26,8 +26,8 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Condvar, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use notify::{RecursiveMode, Watcher};
@@ -217,11 +217,22 @@ pub fn network_mount(path: &Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        let text = path.to_string_lossy();
-        if text.starts_with("\\\\") {
-            return true;
-        }
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        use std::path::{Component, Prefix};
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let root = match absolute.components().next() {
+            Some(Component::Prefix(prefix)) => match prefix.kind() {
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => return true,
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    format!("{}:\\", drive as char)
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let wide: Vec<u16> = std::ffi::OsStr::new(&root)
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         // DRIVE_REMOTE is 4.
         unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) == 4 }
     }
@@ -266,54 +277,134 @@ fn library_dirs(library: &Path, data: Option<&Path>) -> Vec<PathBuf> {
     out
 }
 
-enum Note {
-    Path(PathBuf),
-    Rescan,
+#[derive(Default)]
+struct Notes {
+    paths: BTreeSet<PathBuf>,
+    rescan: bool,
 }
+
+#[derive(Default)]
+struct Inbox {
+    notes: Mutex<Notes>,
+    arrived: Condvar,
+}
+
+/// FSEvents and ReadDirectoryChangesW watch a whole tree with one handle.
+/// Linux inotify needs a watch per folder, so there the watcher adds them
+/// one by one and can stop partway when the system limit is reached.
+const NATIVE_RECURSIVE: bool = cfg!(any(target_os = "macos", windows));
 
 struct Watch {
     watcher: notify::RecommendedWatcher,
-    rx: Receiver<Note>,
+    inbox: Arc<Inbox>,
+    root: PathBuf,
     watched: BTreeSet<PathBuf>,
     limited: bool,
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 impl Watch {
-    fn start() -> Result<Self, String> {
-        let (tx, rx) = mpsc::channel();
-        let watcher =
-            notify::recommended_watcher(
-                move |result: notify::Result<notify::Event>| match result {
-                    Ok(event) => {
-                        if event.need_rescan() {
-                            let _ = tx.send(Note::Rescan);
-                        }
-                        if matches!(event.kind, notify::EventKind::Access(_)) {
-                            return;
-                        }
+    fn start(library: &Path, data_inside: Option<&Path>) -> Result<Self, String> {
+        let inbox = Arc::new(Inbox::default());
+        let incoming = Arc::clone(&inbox);
+        let root = library.to_path_buf();
+        let canonical_root = library.canonicalize().unwrap_or_else(|_| root.clone());
+        let canonical = canonical_root.clone();
+        let data = data_inside.map(Path::to_path_buf);
+        let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+            let mut notes = lock(&incoming.notes);
+            match result {
+                Ok(event) => {
+                    if event.need_rescan() {
+                        notes.rescan = true;
+                    }
+                    if !matches!(event.kind, notify::EventKind::Access(_)) {
                         for path in event.paths {
-                            let _ = tx.send(Note::Path(path));
+                            let path = if path.starts_with(&root) {
+                                path
+                            } else if let Ok(rel) = path.strip_prefix(&canonical) {
+                                root.join(rel)
+                            } else {
+                                continue;
+                            };
+                            if data.as_deref().is_some_and(|data| path.starts_with(data)) {
+                                continue;
+                            }
+                            let hidden = path
+                                .strip_prefix(&root)
+                                .map(|rel| {
+                                    rel.components().any(|part| {
+                                        skipped_dir(&part.as_os_str().to_string_lossy())
+                                    })
+                                })
+                                .unwrap_or(true);
+                            if hidden {
+                                continue;
+                            }
+                            // Keep the folder itself for directory events and
+                            // remember only directories and parent folders.
+                            // A removed path is checked through its parent.
+                            let is_dir = fs::symlink_metadata(&path)
+                                .map(|meta| meta.is_dir())
+                                .unwrap_or(false);
+                            if is_dir {
+                                notes.paths.insert(path.clone());
+                                if let Some(parent) = path.parent() {
+                                    if parent.starts_with(&root) {
+                                        notes.paths.insert(parent.to_path_buf());
+                                    }
+                                }
+                            } else if let Some(parent) = path.parent() {
+                                if parent.starts_with(&root) {
+                                    notes.paths.insert(parent.to_path_buf());
+                                }
+                            }
                         }
                     }
-                    Err(_) => {
-                        let _ = tx.send(Note::Rescan);
-                    }
-                },
-            )
-            .map_err(|err| err.to_string())?;
+                }
+                Err(_) => notes.rescan = true,
+            }
+            if notes.rescan || !notes.paths.is_empty() {
+                incoming.arrived.notify_one();
+            }
+        })
+        .map_err(|err| err.to_string())?;
         Ok(Self {
             watcher,
-            rx,
+            inbox,
+            root: library.to_path_buf(),
             watched: BTreeSet::new(),
             limited: false,
         })
     }
 
-    /// Watches one directory (not its children). False when the platform
-    /// refused, for example past the Linux watch limit.
+    /// Watches the whole tree on macOS and Windows, and one directory on
+    /// Linux. False when the platform refused, for example past the Linux
+    /// watch limit.
     fn add(&mut self, dir: &Path) -> bool {
         if self.watched.contains(dir) {
             return true;
+        }
+        if NATIVE_RECURSIVE {
+            if dir == self.root {
+                if self.limited {
+                    return false;
+                }
+                match self.watcher.watch(dir, RecursiveMode::Recursive) {
+                    Ok(()) => {
+                        self.watched.insert(dir.to_path_buf());
+                        return true;
+                    }
+                    Err(_) => {
+                        self.limited = true;
+                        return false;
+                    }
+                }
+            }
+            return self.watched.contains(&self.root);
         }
         if self.limited {
             return false;
@@ -328,6 +419,19 @@ impl Watch {
                 false
             }
         }
+    }
+
+    fn take(&self, tick: Duration) -> Notes {
+        let mut notes = lock(&self.inbox.notes);
+        if notes.paths.is_empty() && !notes.rescan {
+            notes = self
+                .inbox
+                .arrived
+                .wait_timeout(notes, tick)
+                .unwrap_or_else(|err| err.into_inner())
+                .0;
+        }
+        std::mem::take(&mut *notes)
     }
 }
 
@@ -389,7 +493,7 @@ pub fn run(
     let on = enabled();
 
     let mut watch = if on {
-        match Watch::start() {
+        match Watch::start(library, data_inside.as_deref()) {
             Ok(watch) => Some(watch),
             Err(err) => {
                 eprintln!("albumen watch: file-system events are unavailable ({err}); the periodic sweep finds new files");
@@ -444,6 +548,11 @@ pub fn run(
         status.sweep_secs = sweep_every;
     });
 
+    let mut known: BTreeSet<PathBuf> = library_dirs(library, data_inside.as_deref())
+        .into_iter()
+        .collect();
+    // The watcher may have recorded nothing yet if it is off.
+    known.insert(library.to_path_buf());
     let mut pending: BTreeMap<PathBuf, Pending> = BTreeMap::new();
     let mut ready: BTreeSet<String> = BTreeSet::new();
     let mut ready_full = false;
@@ -471,67 +580,44 @@ pub fn run(
         }
         // Collect events.
         if let Some(active) = watch.as_mut() {
-            let first = active.rx.recv_timeout(tick);
-            let mut notes = Vec::new();
-            match first {
-                Ok(note) => notes.push(note),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {}
+            let inbox = active.take(tick);
+            if inbox.rescan {
+                ready_full = true;
             }
-            while let Ok(note) = active.rx.try_recv() {
-                notes.push(note);
-                if notes.len() > 10_000 {
-                    break;
+            let notes = inbox.paths;
+            for path in notes {
+                let is_dir = fs::symlink_metadata(&path)
+                    .map(|meta| meta.is_dir())
+                    .unwrap_or(false);
+                if !is_dir {
+                    // A folder that was removed or renamed.
+                    known.remove(&path);
+                    if active.watched.remove(&path) {
+                        let _ = active.watcher.unwatch(&path);
+                    }
+                    if let Some(parent) = path.parent() {
+                        if parent.starts_with(library) {
+                            mark(&mut pending, parent.to_path_buf());
+                        }
+                    }
+                    continue;
                 }
-            }
-            for note in notes {
-                match note {
-                    Note::Rescan => ready_full = true,
-                    Note::Path(path) => {
-                        if data_inside
-                            .as_deref()
-                            .is_some_and(|data| path.starts_with(data))
-                        {
-                            continue;
-                        }
-                        if !path.starts_with(library) {
-                            continue;
-                        }
-                        let is_dir = fs::symlink_metadata(&path)
-                            .map(|meta| meta.is_dir())
-                            .unwrap_or(false);
-                        if is_dir && path != library {
-                            let name = path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            if skipped_dir(&name) {
-                                continue;
-                            }
-                            // A new folder: watch it and everything below,
-                            // and check it once it settles.
-                            for dir in library_dirs(&path, data_inside.as_deref()) {
-                                if !active.add(&dir) {
-                                    unwatched.insert(dir.clone());
-                                }
-                                mark(&mut pending, dir);
-                            }
-                        }
-                        let dir = if is_dir {
-                            path.clone()
-                        } else {
-                            path.parent().map(Path::to_path_buf).unwrap_or(path.clone())
-                        };
-                        if dir
-                            .file_name()
-                            .map(|n| skipped_dir(&n.to_string_lossy()) && dir != library)
-                            .unwrap_or(false)
-                        {
-                            continue;
+                if known.insert(path.clone()) {
+                    // A new folder, possibly moved in with a whole tree.
+                    for dir in library_dirs(&path, data_inside.as_deref()) {
+                        known.insert(dir.clone());
+                        if !active.add(&dir) {
+                            unwatched.insert(dir.clone());
                         }
                         mark(&mut pending, dir);
                     }
+                    if let Some(parent) = path.parent() {
+                        if parent.starts_with(library) {
+                            mark(&mut pending, parent.to_path_buf());
+                        }
+                    }
                 }
+                mark(&mut pending, path);
             }
             let watched_now = active.watched.len();
             update_status(|status| {
