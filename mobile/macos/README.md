@@ -45,3 +45,15 @@ On the iPhone, Library, Photos on this iPhone. The prompt says Albumen shows the
 ## What this machine cannot check
 
 A Linux checkout has no Xcode. `scripts/build-apple.sh` exits there before it compiles. Confirm on the Mac: the Mac app opens, a fixture folder stays unchanged, previews appear under Application Support, and the iPhone app installs with the personal team.
+
+## TestFlight and Mac App Store builds
+
+scripts/archive-macos-testflight.sh builds a sandboxed Albumen Mac app. Choose the photo folder with File > Choose Folder…. Albumen saves a read-only, security-scoped bookmark in its sandbox container. If that bookmark is missing or can no longer restore access, Albumen leaves the library closed and asks you to choose the folder again. Local builds made with scripts/build-apple.sh are unsandboxed and remember a plain folder path.
+
+Every Xcode build of AlbumenMac generates its app icon with scripts/generate-macos-appicon.py, including builds from a clean checkout.
+
+### External agents and the sandboxed app
+
+The albumen-mcp inside the sandboxed app is signed to inherit Albumen's sandbox. Only the Albumen app launches it. An external agent cannot start that copy directly.
+
+To connect an external agent, install the standalone albumen-macos-arm64 release from [Albumen releases](https://github.com/jay-the-maker/albumen/releases), or build one from this repository with cargo build --release --locked -p albumen-mcp. In the Albumen settings' Agents panel, replace /absolute/path/to/albumen-mcp in the configuration with the standalone executable's path. Allow the external agent to read the photo folder if macOS asks. The standalone agent keeps its own index and cache in ~/Library/Application Support/albumen-agents, separate from the sandboxed app's data, and reads the original library without writing to it.

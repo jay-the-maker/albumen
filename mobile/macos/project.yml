@@ -25,6 +25,7 @@ targets:
         buildPhase: resources
     settings:
       base:
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         PRODUCT_BUNDLE_IDENTIFIER: photos.albumen.browse.mac
         PRODUCT_NAME: AlbumenMac
         GENERATE_INFOPLIST_FILE: NO
@@ -37,6 +38,11 @@ targets:
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
+    preBuildScripts:
+      - name: Ensure Mac AppIcon
+        script: |
+          set -e
+          /usr/bin/env python3 "$SRCROOT/../../scripts/generate-macos-appicon.py"
   AlbumenIOS:
     type: application
     platform: iOS
