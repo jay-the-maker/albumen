@@ -494,6 +494,10 @@ thread_local! {
     /// only at the end of the walk.
     static PROGRESSIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LISTED_SINCE_PUBLISH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Earlier contents of folders whose listing is still open. A progressive
+    /// publish keeps those entries until the folder has been listed fully.
+    static OPEN_PREVIOUS: std::cell::RefCell<HashMap<String, Vec<FileNote>>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// One automatic pass that leaves `defer` directories as they were saved.
@@ -508,7 +512,9 @@ pub(crate) fn rescan_deferring(
     DEFERRED.with(|slot| *slot.borrow_mut() = defer.clone());
     PROGRESSIVE.with(|slot| slot.set(progressive));
     LISTED_SINCE_PUBLISH.with(|slot| slot.set(0));
+    OPEN_PREVIOUS.with(|slot| slot.borrow_mut().clear());
     let result = rescan_and_enrich(library, catalog, shutdown, force_enrich);
+    OPEN_PREVIOUS.with(|slot| slot.borrow_mut().clear());
     DEFERRED.with(|slot| slot.borrow_mut().clear());
     PROGRESSIVE.with(|slot| slot.set(0));
     result
@@ -594,6 +600,14 @@ impl Ctx<'_> {
                     && prev.mtime_ns.is_none_or(|ns| ns == current_ns)
                     && prev.epoch >= crate::media_kind::EPOCH
             });
+        if PROGRESSIVE.with(|slot| slot.get()) > 0 {
+            if let Some(prev) = previous.as_ref() {
+                OPEN_PREVIOUS.with(|slot| {
+                    slot.borrow_mut()
+                        .insert(relative.to_string(), prev.files.clone());
+                });
+            }
+        }
         self.dirs.remove(relative);
         let reusable: HashMap<String, FileNote> = if verifying {
             previous
@@ -711,6 +725,9 @@ impl Ctx<'_> {
             }
         }
         self.append_dir(relative, &note)?;
+        OPEN_PREVIOUS.with(|slot| {
+            slot.borrow_mut().remove(relative);
+        });
         self.dirs.insert(relative.to_string(), note);
         self.completed_dirs.push(relative.to_string());
         let progressive = PROGRESSIVE.with(|slot| slot.get());
@@ -721,7 +738,7 @@ impl Ctx<'_> {
             });
             if listed >= progressive {
                 LISTED_SINCE_PUBLISH.with(|slot| slot.set(0));
-                self.write_catalog_snapshot(true)?;
+                self.write_progressive_snapshot()?;
             }
         }
         self.maybe_flush_catalog()?;
@@ -868,11 +885,40 @@ impl Ctx<'_> {
 
     /// `complete` is true only when the walk finished. A snapshot uses the
     /// same atomic replace as the finished catalog, under the data folder.
+    /// Publish what the walk has found so far without dropping photos from
+    /// parent folders that are still being listed.
+    fn write_progressive_snapshot(&self) -> Result<(), String> {
+        let mut inflight = self.inflight.clone();
+        OPEN_PREVIOUS.with(|slot| {
+            let previous = slot.borrow();
+            for (dir, files) in &mut inflight {
+                if let Some(prev) = previous.get(dir) {
+                    let seen: std::collections::HashSet<String> =
+                        files.iter().map(|file| file.name.clone()).collect();
+                    files.extend(
+                        prev.iter()
+                            .filter(|file| !seen.contains(&file.name))
+                            .cloned(),
+                    );
+                }
+            }
+        });
+        self.write_catalog_with(true, &inflight)
+    }
+
     fn write_catalog_snapshot(&self, complete: bool) -> Result<(), String> {
+        self.write_catalog_with(complete, &self.inflight)
+    }
+
+    fn write_catalog_with(
+        &self,
+        complete: bool,
+        inflight: &[(String, Vec<FileNote>)],
+    ) -> Result<(), String> {
         let home = catalog_root();
         refuse_catalog_inside(&self.library, &home)?;
         let mut photos = photos_from_dirs(&self.dirs);
-        for (dir, files) in &self.inflight {
+        for (dir, files) in inflight {
             for file in files {
                 photos.push(photo_from(dir, file));
             }
@@ -892,7 +938,7 @@ impl Ctx<'_> {
         let mut text = String::new();
         text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
         text.push('\n');
-        append_catalog_lines(&mut text, &self.dirs, &self.inflight, &self.enriched)?;
+        append_catalog_lines(&mut text, &self.dirs, inflight, &self.enriched)?;
         let _ = photos;
         write_text(&path, &text)
     }

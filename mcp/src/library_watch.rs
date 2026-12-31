@@ -280,6 +280,9 @@ fn library_dirs(library: &Path, data: Option<&Path>) -> Vec<PathBuf> {
 #[derive(Default)]
 struct Notes {
     paths: BTreeSet<PathBuf>,
+    /// Folders created, removed or renamed. A folder replaced at the same
+    /// path needs new watches even if it exists again already.
+    structural: BTreeSet<PathBuf>,
     rescan: bool,
 }
 
@@ -350,7 +353,16 @@ impl Watch {
                             let is_dir = fs::symlink_metadata(&path)
                                 .map(|meta| meta.is_dir())
                                 .unwrap_or(false);
+                            let structural = matches!(
+                                event.kind,
+                                notify::EventKind::Create(_)
+                                    | notify::EventKind::Remove(_)
+                                    | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            );
                             if is_dir {
+                                if structural {
+                                    notes.structural.insert(path.clone());
+                                }
                                 notes.paths.insert(path.clone());
                                 if let Some(parent) = path.parent() {
                                     if parent.starts_with(&root) {
@@ -435,6 +447,45 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// Forget a removed or replaced folder and everything below it.
+    fn forget_tree(
+        &mut self,
+        path: &Path,
+        known: &mut BTreeMap<PathBuf, String>,
+        unwatched: &mut BTreeSet<PathBuf>,
+    ) {
+        known.retain(|dir, _| !dir.starts_with(path));
+        unwatched.retain(|dir| !dir.starts_with(path));
+        let gone: Vec<PathBuf> = self
+            .watched
+            .range(path.to_path_buf()..)
+            .take_while(|dir| dir.starts_with(path))
+            .cloned()
+            .collect();
+        for dir in gone {
+            self.watched.remove(&dir);
+            let _ = self.watcher.unwatch(&dir);
+        }
+    }
+}
+
+/// Identifies a folder so a different folder at the same path is noticed.
+fn dir_identity(dir: &Path) -> String {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return String::new();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{}:{}:{:?}", meta.dev(), meta.ino(), meta.created().ok())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{:?}", meta.created().ok())
+    }
+}
+
 #[derive(Default)]
 struct Pending {
     last_event: Option<Instant>,
@@ -449,8 +500,20 @@ fn signature(dir: &Path) -> u64 {
     let mut names: Vec<(std::ffi::OsString, u64, i128)> = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            let Ok(meta) = entry.metadata() else {
+            // Does not follow symbolic links, which the library walk skips.
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
                 continue;
+            };
+            // Windows directory data can lag behind a file that is still
+            // being written. Read the current metadata through a read-only
+            // handle.
+            #[cfg(windows)]
+            let meta = if meta.is_file() {
+                fs::File::open(entry.path())
+                    .and_then(|file| file.metadata())
+                    .unwrap_or(meta)
+            } else {
+                meta
             };
             let mtime = meta
                 .modified()
@@ -520,7 +583,7 @@ pub fn run(
         }
     }
     let watched_count = watch.as_ref().map(|w| w.watched.len()).unwrap_or(0);
-    let mode = if !on {
+    let mut mode = if !on {
         Mode::Off
     } else if watch.is_none() || watched_count == 0 {
         Mode::SweepOnly
@@ -532,7 +595,7 @@ pub fn run(
     if network && mode == Mode::Partial {
         eprintln!("albumen watch: the library is on a network mount, where change events can be missed; the periodic sweep also runs");
     }
-    let sweep_every = sweep_secs(mode);
+    let mut sweep_every = sweep_secs(mode);
     eprintln!(
         "albumen watch: mode {}, {watched_count} folders watched, settle {} s, sweep {} s",
         mode.name(),
@@ -548,17 +611,23 @@ pub fn run(
         status.sweep_secs = sweep_every;
     });
 
-    let mut known: BTreeSet<PathBuf> = library_dirs(library, data_inside.as_deref())
+    let mut known: BTreeMap<PathBuf, String> = library_dirs(library, data_inside.as_deref())
         .into_iter()
+        .map(|dir| {
+            let id = dir_identity(&dir);
+            (dir, id)
+        })
         .collect();
-    // The watcher may have recorded nothing yet if it is off.
-    known.insert(library.to_path_buf());
+    known
+        .entry(library.to_path_buf())
+        .or_insert_with(|| dir_identity(library));
     let mut pending: BTreeMap<PathBuf, Pending> = BTreeMap::new();
     let mut ready: BTreeSet<String> = BTreeSet::new();
     let mut ready_full = false;
     let mut sweep_due = initial_scan_now;
     let mut next_sweep = Instant::now() + Duration::from_secs(sweep_every);
     let mut sweep_retry = false;
+    let mut retry_at: Option<Instant> = None;
     // Directory signatures from the previous sweep, for folders without events.
     let mut sweep_signatures: HashMap<PathBuf, u64> = HashMap::new();
     if mode != Mode::Events {
@@ -591,10 +660,7 @@ pub fn run(
                     .unwrap_or(false);
                 if !is_dir {
                     // A folder that was removed or renamed.
-                    known.remove(&path);
-                    if active.watched.remove(&path) {
-                        let _ = active.watcher.unwatch(&path);
-                    }
+                    active.forget_tree(&path, &mut known, &mut unwatched);
                     if let Some(parent) = path.parent() {
                         if parent.starts_with(library) {
                             mark(&mut pending, parent.to_path_buf());
@@ -602,10 +668,22 @@ pub fn run(
                     }
                     continue;
                 }
-                if known.insert(path.clone()) {
+                let identity = dir_identity(&path);
+                let replaced = known.get(&path).is_some_and(|old| {
+                    *old != identity
+                        || (inbox.structural.contains(&path)
+                            && !NATIVE_RECURSIVE
+                            && !active.watched.contains(&path)
+                            && !unwatched.contains(&path))
+                });
+                if replaced && path != library {
+                    active.forget_tree(&path, &mut known, &mut unwatched);
+                }
+                if !known.contains_key(&path) {
+                    known.insert(path.clone(), identity);
                     // A new folder, possibly moved in with a whole tree.
                     for dir in library_dirs(&path, data_inside.as_deref()) {
-                        known.insert(dir.clone());
+                        known.insert(dir.clone(), dir_identity(&dir));
                         if !active.add(&dir) {
                             unwatched.insert(dir.clone());
                         }
@@ -619,8 +697,24 @@ pub fn run(
                 }
                 mark(&mut pending, path);
             }
+            if mode == Mode::Events && !unwatched.is_empty() {
+                mode = Mode::Partial;
+                sweep_every = sweep_secs(mode);
+                eprintln!(
+                    "albumen watch: {} folders could not be watched (the system watch limit was reached); the periodic sweep covers them every {} s",
+                    unwatched.len(),
+                    sweep_every
+                );
+                for dir in &unwatched {
+                    sweep_signatures.insert(dir.clone(), signature(dir));
+                }
+                if sweep_every > 0 {
+                    next_sweep = next_sweep.min(Instant::now() + Duration::from_secs(sweep_every));
+                }
+            }
             let watched_now = active.watched.len();
             update_status(|status| {
+                status.sweep_secs = sweep_every;
                 status.watched_dirs = watched_now;
                 status.unwatched_dirs = unwatched.len();
                 if status.mode == Mode::Events && !unwatched.is_empty() {
@@ -687,7 +781,7 @@ pub fn run(
         // Publish settled directories in batches. Waiting directories stay
         // deferred, so a folder still being copied never holds back folders
         // that have settled.
-        if !ready.is_empty() || ready_full {
+        if (!ready.is_empty() || ready_full) && retry_at.is_none_or(|at| Instant::now() >= at) {
             let batch = std::mem::take(&mut ready);
             let defer: BTreeSet<String> = pending
                 .keys()
@@ -707,10 +801,12 @@ pub fn run(
                     status.event_scans += 1;
                 });
             } else {
-                // Another scanner held the lock; try again shortly.
+                // Another scanner held the lock, or the scan failed. Keep
+                // the folders and try again shortly while still collecting
+                // events.
                 ready.extend(batch);
                 ready_full = full;
-                std::thread::sleep(Duration::from_millis(500));
+                retry_at = Some(Instant::now() + Duration::from_secs(2));
             }
         }
 
@@ -724,7 +820,20 @@ pub fn run(
             let mut unstable = false;
             if mode != Mode::Events {
                 let covered: Vec<PathBuf> = if mode == Mode::Partial && !network {
-                    unwatched.iter().cloned().collect()
+                    // Include folders created below an unwatched folder,
+                    // which the watcher cannot report.
+                    let mut covered = BTreeSet::new();
+                    for dir in &unwatched {
+                        if !dir
+                            .parent()
+                            .is_some_and(|parent| unwatched.contains(parent))
+                        {
+                            covered.extend(library_dirs(dir, data_inside.as_deref()));
+                        }
+                    }
+                    unwatched.extend(covered.iter().cloned());
+                    unwatched.retain(|dir| dir.is_dir());
+                    covered.into_iter().collect()
                 } else {
                     library_dirs(library, data_inside.as_deref())
                 };
@@ -770,4 +879,19 @@ pub fn run(
             status.settling_dirs = settling;
         });
     }
+}
+
+/// Log a scan error once while the same error keeps repeating.
+pub(crate) fn log_scan_error(source: &str, err: &str) {
+    thread_local! {
+        static LAST: std::cell::RefCell<HashMap<String, String>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.get(source).map(String::as_str) != Some(err) {
+            eprintln!("albumen {source}: {err}");
+            last.insert(source.to_string(), err.to_string());
+        }
+    });
 }

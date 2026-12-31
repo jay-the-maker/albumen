@@ -80,7 +80,15 @@ impl Server {
         Self::start_settle(Some("1"))
     }
 
+    fn start_with_batch(batch: &str) -> Self {
+        Self::start_options(Some("1"), batch)
+    }
+
     fn start_settle(settle: Option<&str>) -> Self {
+        Self::start_options(settle, "64")
+    }
+
+    fn start_options(settle: Option<&str>, batch: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let library = temp.path().join("library");
         let home = temp.path().join("data");
@@ -89,6 +97,9 @@ impl Server {
         fs::create_dir(library.join("roll")).unwrap();
         write_photo(&library.join("first.jpg"), 10);
         let mut command = Command::new(env!("CARGO_BIN_EXE_albumen-mcp"));
+        command
+            .env("ALBUMEN_WATCH_BATCH_DIRS", batch)
+            .env_remove("ALBUMEN_SETTLE_SECS");
         if let Some(settle) = settle {
             command.env("ALBUMEN_SETTLE_SECS", settle);
         } else {
@@ -437,4 +448,63 @@ fn default_settle_window_latency() {
         "default-settle new-file latency: {latency:?} (timer start {:?})",
         started.elapsed()
     );
+}
+
+#[test]
+fn replaced_folder_and_progressive_catalog_keep_existing_photos() {
+    let mut server = Server::start_with_batch("1");
+    // Fill a parent folder with existing photos whose names sort after a
+    // subfolder, then add subfolders that trigger intermediate publishes.
+    let parent = server.library.join("roll");
+    write_photo(&parent.join("z-existing.jpg"), 44);
+    server.wait_catalog("roll/z-existing.jpg", Duration::from_secs(20));
+    std::thread::sleep(Duration::from_secs(3));
+
+    for index in 0..4 {
+        fs::create_dir(parent.join(format!("a-{index}"))).unwrap();
+        write_photo(&parent.join(format!("a-{index}/new.jpg")), 50 + index as u8);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let paths = server.catalog_paths();
+        assert!(
+            paths.iter().any(|path| path == "roll/z-existing.jpg"),
+            "an existing photo disappeared during a progressive publish: {paths:?}"
+        );
+        if (0..4).all(|index| {
+            paths
+                .iter()
+                .any(|path| path == &format!("roll/a-{index}/new.jpg"))
+        }) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "new subfolders did not appear");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let folder = parent.join("replace");
+    fs::create_dir(&folder).unwrap();
+    write_photo(&folder.join("before.jpg"), 60);
+    server.wait_catalog("roll/replace/before.jpg", Duration::from_secs(20));
+    fs::remove_dir_all(&folder).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(folder.join("nested")).unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    write_photo(&folder.join("nested/after.jpg"), 61);
+    server.wait_catalog("roll/replace/nested/after.jpg", Duration::from_secs(20));
+    assert!(server.child.try_wait().unwrap().is_none());
+}
+
+#[test]
+fn existing_library_link_does_not_hold_back_photos() {
+    #[cfg(unix)]
+    {
+        let server = Server::start();
+        let outside = server.home.join("outside-link-target");
+        fs::write(&outside, b"start").unwrap();
+        std::os::unix::fs::symlink(&outside, server.library.join("roll/link")).unwrap();
+        write_photo(&server.library.join("roll/linked-neighbor.jpg"), 70);
+        server.wait_catalog("roll/linked-neighbor.jpg", Duration::from_secs(20));
+        assert!(!server.in_catalog("roll/link"));
+    }
 }

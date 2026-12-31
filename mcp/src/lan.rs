@@ -1748,9 +1748,11 @@ fn periodic_rescan(
     catalog: &Path,
     shutdown: &AtomicBool,
     _secs: u64,
-    mut enrich_pending: bool,
+    enrich_pending: bool,
     scan_now: bool,
 ) {
+    let retry_enrich = std::rc::Rc::new(std::cell::Cell::new(enrich_pending));
+    let sweep_enrich = std::rc::Rc::clone(&retry_enrich);
     crate::library_watch::run(
         library,
         shutdown,
@@ -1765,17 +1767,17 @@ fn periodic_rescan(
                 shutdown,
                 defer,
                 watch_batch_dirs(),
-                enrich_pending,
+                sweep_enrich.get(),
             ) {
                 Ok(true) => {
-                    enrich_pending = false;
+                    sweep_enrich.set(false);
                     true
                 }
                 Ok(false) => false,
                 Err(err) => {
-                    enrich_pending = true;
-                    eprintln!("albumen rescan: {err}");
-                    true
+                    sweep_enrich.set(true);
+                    crate::library_watch::log_scan_error("rescan", &err);
+                    false
                 }
             }
         },
@@ -1785,12 +1787,19 @@ fn periodic_rescan(
             shutdown,
             defer,
             watch_batch_dirs(),
-            false,
+            retry_enrich.get(),
         ) {
-            Ok(done) => done,
+            Ok(done) => {
+                if done {
+                    retry_enrich.set(false);
+                }
+                done
+            }
             Err(err) => {
-                eprintln!("albumen watch: {err}");
-                true
+                // Keep these folders queued; the watch loop tries again.
+                retry_enrich.set(true);
+                crate::library_watch::log_scan_error("watch", &err);
+                false
             }
         },
     );
