@@ -134,7 +134,6 @@ enum LibraryBookmark {
                 )
                 try data.write(to: root.appendingPathComponent("library.bookmark"), options: .atomic)
             } catch {
-                needsReselection = true
                 throw AlbumenDataFolder.Failure.save(error.localizedDescription)
             }
         }
@@ -155,6 +154,10 @@ enum LibraryBookmark {
     #if os(macOS)
     static let reselectionMessage = "Albumen needs permission to read your saved library again. Choose the folder again."
     private(set) static var needsReselection = false
+
+    static func markReselectionNeeded() {
+        needsReselection = true
+    }
 
     struct MacRestore {
         let url: URL?
@@ -194,7 +197,9 @@ enum LibraryBookmark {
                             )
                             try fresh.write(to: bookmark, options: .atomic)
                         } catch {
-                            usable = false
+                            // The existing bookmark still grants read access.
+                            // Keep using it and try to renew it on a later launch.
+                            ActivityLog.append(level: "warning", message: "could not renew the saved library bookmark")
                         }
                     }
                     if usable {

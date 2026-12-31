@@ -517,12 +517,13 @@ final class LibraryModel: ObservableObject {
         }
         #if os(macOS)
         if LibraryBookmark.isSandboxed {
-            do {
-                try LibraryBookmark.save(url)
-            } catch {
+            if let directory = opendir(url.path) {
+                closedir(directory)
+            } else {
                 status = LibraryBookmark.reselectionMessage
+                LibraryBookmark.markReselectionNeeded()
                 MacFolderAccess.shared.needsReselection = true
-                ActivityLog.append(level: "error", message: "could not save access to the library folder")
+                ActivityLog.append(level: "error", message: "could not read the library folder")
                 return
             }
         }

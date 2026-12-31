@@ -15,7 +15,14 @@ SIZES = (16, 32, 64, 128, 256, 512, 1024)
 
 def main() -> int:
     outputs = {size: DEST / f"icon_{size}x{size}.png" for size in SIZES}
-    if "--force" not in sys.argv[1:] and all(p.is_file() and p.stat().st_size > 0 for p in outputs.values()):
+    source_time = max(
+        pathlib.Path(__file__).stat().st_mtime,
+        (ROOT / "scripts/generate-ios-appicon.py").stat().st_mtime,
+    )
+    if "--force" not in sys.argv[1:] and all(
+        p.is_file() and p.stat().st_size > 0 and p.stat().st_mtime >= source_time
+        for p in outputs.values()
+    ):
         return 0
     spec = importlib.util.spec_from_file_location("albumen_appicon", ROOT / "scripts/generate-ios-appicon.py")
     artwork = importlib.util.module_from_spec(spec)
