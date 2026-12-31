@@ -762,9 +762,13 @@ pub fn lower_thread_priority() {
     }
 }
 
-fn catalog_stamp(catalog: &Path) -> Option<(u64, SystemTime)> {
+fn catalog_stamp(catalog: &Path) -> Option<(u64, SystemTime, u64)> {
     let meta = fs::metadata(catalog).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
+    Some((
+        meta.len(),
+        meta.modified().ok()?,
+        crate::organize::file_id(&meta),
+    ))
 }
 
 /// Run passes until `shutdown`. Waits for the catalog, indexes it, then looks
@@ -794,7 +798,7 @@ pub fn run_loop(
     };
     progress.rows.store(index.rows(), Ordering::Relaxed);
     let mut last_pass: Option<Instant> = None;
-    let mut last_stamp: Option<(u64, SystemTime)> = None;
+    let mut last_stamp: Option<(u64, SystemTime, u64)> = None;
     while !shutdown.load(Ordering::Relaxed) {
         let current = catalog_stamp(catalog);
         let due = match (last_pass, current.as_ref()) {

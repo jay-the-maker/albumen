@@ -201,6 +201,7 @@ pub fn background_pause() -> std::time::Duration {
 /// stamps mean places() would return the same list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlacesStamp {
+    catalog_id: u64,
     geo_len: u64,
     geo_mtime: Option<std::time::SystemTime>,
     catalog_len: u64,
@@ -218,6 +219,9 @@ pub fn places_stamp(home: &Path, library: &Path) -> PlacesStamp {
     let (geo_len, geo_mtime) = file_stamp(&cache_file(home, library));
     let (catalog_len, catalog_mtime) = file_stamp(&catalog_path(home, library));
     PlacesStamp {
+        catalog_id: fs::metadata(catalog_path(home, library))
+            .map(|meta| crate::organize::file_id(&meta))
+            .unwrap_or(0),
         geo_len,
         geo_mtime,
         catalog_len,

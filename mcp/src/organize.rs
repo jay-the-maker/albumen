@@ -36,6 +36,22 @@ const META_CAP: usize = 256 * 1024;
 pub struct OrganizeStamp {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
+    /// Changes when an atomic replace publishes a new file.
+    pub(crate) file_id: u64,
+}
+
+/// Identity of a file that is replaced atomically. Zero where unavailable.
+pub(crate) fn file_id(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        0
+    }
 }
 
 pub fn file_stamp(path: &Path) -> OrganizeStamp {
@@ -43,10 +59,12 @@ pub fn file_stamp(path: &Path) -> OrganizeStamp {
         Ok(meta) => OrganizeStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
+            file_id: file_id(&meta),
         },
         Err(_) => OrganizeStamp {
             len: 0,
             modified: None,
+            file_id: 0,
         },
     }
 }

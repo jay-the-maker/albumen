@@ -67,7 +67,8 @@ struct Cli {
     catalog: bool,
     /// Serve the saved catalog on the local network for a paired iPhone.
     /// Reads the library. Pairing records and thumbnails stay in the data folder.
-    /// This does not scan the library.
+    /// Looks for new files every 15 minutes by default.
+    /// `ALBUMEN_RESCAN_SECS` sets the interval in seconds; `0` turns automatic scans off.
     #[arg(long)]
     serve_lan: bool,
     /// Keep `--serve-lan` running when stdin is closed (for systemd and headless Linux/NAS services).
