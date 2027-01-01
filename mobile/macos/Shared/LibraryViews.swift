@@ -700,12 +700,11 @@ struct LibraryScreen: View {
                 ToolbarItem(placement: .primaryAction) {
                     if !model.showingPlaces && !model.showingPeople && !showAlbumList {
                         Button(phoneSelecting ? "Done" : "Select") {
+                            // Opening a photo records it as the current photo. Each selection starts empty.
+                            selectedPhotos = []
+                            selectedEvents = []
                             phoneSelecting.toggle()
                             selectionMessage = nil
-                            if !phoneSelecting {
-                                selectedPhotos = []
-                                selectedEvents = []
-                            }
                         }
                         .accessibilityIdentifier("phone-select")
                     }

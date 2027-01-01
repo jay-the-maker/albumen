@@ -89,6 +89,8 @@ final class PhoneFeedbackFixesTests: XCTestCase {
         XCTAssertEqual(message, "Backup is waiting for an archive folder. On Studio Mac, open Albumen and choose an archive folder in Settings > Devices & Roles. These photos back up on their own once it is chosen.")
         XCTAssertNotNil(BackupDestinationWait.queueMessage(problem: nil, notes: [nil, "Waiting for an archive folder on Studio Mac."]))
         XCTAssertNil(BackupDestinationWait.queueMessage(problem: "Pair again.", notes: ["Waiting for Wi-Fi."]))
+        XCTAssertNil(BackupDestinationWait.queueMessage(problem: "Pair again.", notes: ["Waiting for an archive folder on Studio Mac."]), "a later stop reason is shown instead of an earlier wait")
+        XCTAssertNotNil(BackupDestinationWait.queueMessage(problem: "Choose an archive directory on Studio Mac first.", notes: []))
         XCTAssertEqual(BackupDestinationWait.hostName(in: "Choose an archive directory on Jay's Mac mini first."), "Jay's Mac mini")
     }
 
