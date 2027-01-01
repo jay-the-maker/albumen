@@ -27,6 +27,7 @@ stop_synth() {
   sleep 1
 }
 cleanup_synth() {
+  bash "$ROOT/scripts/uninstall-uitest-runner.sh" || true
   stop_synth
   xcrun simctl terminate "$SIM" photos.albumen.browse.ios >/dev/null 2>&1 || true
 }

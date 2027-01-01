@@ -10,6 +10,7 @@
 #   DEVELOPMENT_TEAM=ABCDE12345 scripts/build-apple.sh
 #   ALBUMEN_BUNDLE_PREFIX=photos.albumen.browse DEVELOPMENT_TEAM=ABCDE12345 scripts/build-apple.sh
 #
+# ALBUMEN_BUILD_ONLY=1 builds without installing on a device.
 # DEVICE_UDID overrides device discovery. ALBUMEN_NO_OPEN=1 skips opening
 # the Mac app. The bundle prefix defaults to photos.albumen.browse.
 set -euo pipefail
@@ -24,6 +25,11 @@ if ! command -v xcodebuild >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# One Mac job at a time: wait in line for the shared lock (scripts/mac-lock.sh).
+# shellcheck source=scripts/mac-lock.sh
+source "$ROOT/scripts/mac-lock.sh"
+albumen_mac_lock "build-apple.sh" || exit $?
 PROJECT="$ROOT/mobile/macos/Albumen.xcodeproj"
 DERIVED="${ALBUMEN_DERIVED:-$ROOT/build/apple}"
 PREFIX="${ALBUMEN_BUNDLE_PREFIX:-photos.albumen.browse}"
@@ -186,7 +192,11 @@ if [[ -n "$UDID" ]]; then
   else
     echo "Requirements gate passed for $HEAD_SHA."
   fi
-  xcrun devicectl device install app --device "$UDID" "$IOS_APP"
-  xcrun devicectl device process launch --device "$UDID" "${PREFIX}.ios" || true
-  echo "Installed and launched ${PREFIX}.ios on $UDID"
+  if [[ "${ALBUMEN_BUILD_ONLY:-0}" == "1" ]]; then
+    echo "ALBUMEN_BUILD_ONLY=1: built the iPhone app without installing it."
+  else
+    xcrun devicectl device install app --device "$UDID" "$IOS_APP"
+    xcrun devicectl device process launch --device "$UDID" "${PREFIX}.ios" || true
+    echo "Installed and launched ${PREFIX}.ios on $UDID"
+  fi
 fi

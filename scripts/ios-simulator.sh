@@ -48,6 +48,7 @@ install_applesimutils() {
 scale=${ALBUMEN_SOAK_ITEMS:-}
 receiver_pid=""
 cleanup() {
+  bash "$(cd "$(dirname "$0")/.." && pwd)/scripts/uninstall-uitest-runner.sh" || true
   if [[ -n "$receiver_pid" ]] && kill -0 "$receiver_pid" 2>/dev/null; then
     kill "$receiver_pid" 2>/dev/null || true
     wait "$receiver_pid" 2>/dev/null || true
