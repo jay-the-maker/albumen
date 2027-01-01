@@ -107,6 +107,11 @@ struct LibraryScreen: View {
     @State private var newAlbumName = ""
     @State private var pairAfterConnectionSheet = false
     @State private var showPhoneSettings = false
+    /// iPhone selection mode, entered with the visible Select button.
+    @State private var phoneSelecting = false
+    @State private var showNewAlbumForSelection = false
+    @State private var newAlbumForSelection = ""
+    @State private var selectionMessage: String?
 
     /// One sheet has to finish closing before iOS can present the pairing sheet.
     private var pairFromConnectionSheet: (() -> Void)? {
@@ -692,6 +697,49 @@ struct LibraryScreen: View {
                 ToolbarItem(placement: .primaryAction) {
                     phoneMoreMenu
                 }
+                ToolbarItem(placement: .primaryAction) {
+                    if !model.showingPlaces && !model.showingPeople && !showAlbumList {
+                        Button(phoneSelecting ? "Done" : "Select") {
+                            phoneSelecting.toggle()
+                            selectionMessage = nil
+                            if !phoneSelecting {
+                                selectedPhotos = []
+                                selectedEvents = []
+                            }
+                        }
+                        .accessibilityIdentifier("phone-select")
+                    }
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if phoneSelecting && phoneSelectionScreenVisible {
+                    phoneSelectionBar
+                }
+            }
+            .onChange(of: model.section) { _, _ in endPhoneSelection() }
+            .onChange(of: model.openDay) { _, _ in endPhoneSelection() }
+            .onChange(of: model.showingPlaces) { _, _ in endPhoneSelection() }
+            .onChange(of: model.showingPeople) { _, _ in endPhoneSelection() }
+            .onChange(of: showAlbumList) { _, _ in endPhoneSelection() }
+            .alert("New Album", isPresented: $showNewAlbumForSelection) {
+                TextField("Album name", text: $newAlbumForSelection)
+                Button("Cancel", role: .cancel) { newAlbumForSelection = "" }
+                Button("Create") {
+                    let name = newAlbumForSelection.trimmingCharacters(in: .whitespacesAndNewlines)
+                    newAlbumForSelection = ""
+                    guard !name.isEmpty else { return }
+                    Task {
+                        guard !phoneSelectionIncomplete else {
+                            selectionMessage = "Still loading this library. Try again in a moment."
+                            return
+                        }
+                        let ids = phoneSelectionPhotoIDs
+                        if let id = await model.createAlbum(named: name) {
+                            await model.addToAlbum(id, paths: ids)
+                            selectionMessage = "Added \(ids.count) to \(name)"
+                        }
+                    }
+                }
             }
         }
     }
@@ -1263,6 +1311,7 @@ struct LibraryScreen: View {
                         selectedEvents.insert(event.id)
                     }
                 },
+                selecting: phoneSelecting,
                 dropPhotos: { event, paths in
                     Task { await model.movePhotos(paths, to: event.id) }
                 },
@@ -1360,7 +1409,8 @@ struct LibraryScreen: View {
                         } else {
                             selectedPhotos.insert(photo.id)
                         }
-                    }
+                    },
+                    selecting: phoneSelecting,
                 ) { photo in
                     #if os(macOS)
                     if NSEvent.modifierFlags.contains(.command) {
@@ -1615,6 +1665,155 @@ struct LibraryScreen: View {
         .background(AlbumenTheme.canvas)
     }
 
+    private var phoneSelectionScreenVisible: Bool {
+        !model.showingPlaces && !model.showingPeople && !showAlbumList
+    }
+
+    /// Leaving the screen ends selection mode, so a later action never uses an earlier selection.
+    private func endPhoneSelection() {
+        guard phoneSelecting else { return }
+        phoneSelecting = false
+        selectedPhotos = []
+        selectedEvents = []
+        selectionMessage = nil
+    }
+
+    /// Photo ids the current iPhone selection covers: selected photos, plus every photo of a selected event.
+    private var phoneSelectionPhotoIDs: [String] {
+        var ids = selectedPhotos
+        if showsEvents && model.openDay == nil {
+            for event in gridEvents where selectedEvents.contains(event.id) {
+                for photo in event.photos { ids.insert(photo.id) }
+            }
+        }
+        return ids.sorted()
+    }
+
+    /// True when a selected event is still a saved summary, which holds only its cover,
+    /// so the event's other photos are not known yet.
+    private var phoneSelectionIncomplete: Bool {
+        guard showsEvents, model.openDay == nil else { return false }
+        return gridEvents.contains { event in
+            selectedEvents.contains(event.id) && (event.summaryCount ?? event.photos.count) > event.photos.count
+        }
+    }
+
+    private var phoneSelectionCountText: String {
+        if showsEvents && model.openDay == nil && selectedPhotos.isEmpty {
+            let n = selectedEvents.count
+            return n == 0 ? "Select Events" : (n == 1 ? "1 Event Selected" : "\(n) Events Selected")
+        }
+        let n = selectedPhotos.count
+        return n == 0 ? "Select Photos" : (n == 1 ? "1 Photo Selected" : "\(n) Photos Selected")
+    }
+
+    private var phoneSelectionPhotos: [LibraryPhoto] {
+        let ids = Set(phoneSelectionPhotoIDs)
+        var seen = Set<String>()
+        var out: [LibraryPhoto] = []
+        let eventPhotos = gridEvents.flatMap(\.photos)
+        for photo in model.photos + gridPhotos + model.localPhonePhotos + eventPhotos where ids.contains(photo.id) && seen.insert(photo.id).inserted {
+            out.append(photo)
+        }
+        return out
+    }
+
+    /// Photos whose favorite can be changed here. A phone photo shown beside the Mac library
+    /// cannot be marked from this view, the same as in the viewer.
+    private var phoneSelectionMarkablePhotos: [LibraryPhoto] {
+        phoneSelectionPhotos.filter { $0.assetLocalID == nil || model.browsingPhonePhotos }
+    }
+
+    /// Count and actions while the iPhone is in selection mode.
+    private var phoneSelectionBar: some View {
+        let ids = phoneSelectionPhotoIDs
+        let markableNow = phoneSelectionMarkablePhotos
+        let allFavorite = !markableNow.isEmpty && markableNow.allSatisfy { model.isFavorite($0) }
+        return VStack(spacing: 6) {
+            Text(phoneSelectionCountText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+                .accessibilityIdentifier("phone-selection-count")
+            if let selectionMessage {
+                Text(selectionMessage)
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .accessibilityIdentifier("phone-selection-message")
+            }
+            HStack(spacing: 18) {
+                Button {
+                    Task {
+                        guard !phoneSelectionIncomplete else {
+                            selectionMessage = "Still loading this library. Try again in a moment."
+                            return
+                        }
+                        let markable = phoneSelectionMarkablePhotos
+                        guard !markable.isEmpty else {
+                            selectionMessage = "These photos can't be marked as favorites here."
+                            return
+                        }
+                        for photo in markable where model.isFavorite(photo) == allFavorite {
+                            await model.toggleFavorite(photo)
+                        }
+                        let skipped = phoneSelectionPhotos.count - markable.count
+                        var message = allFavorite ? "Removed from Favorites" : "Added to Favorites"
+                        if skipped > 0 { message += " (\(skipped) could not be changed here)" }
+                        selectionMessage = message
+                    }
+                } label: {
+                    Label(allFavorite ? "Unfavorite" : "Favorite", systemImage: allFavorite ? "heart.slash" : "heart")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                }
+                .disabled(ids.isEmpty)
+                .accessibilityLabel(allFavorite ? "Unfavorite" : "Favorite")
+                .accessibilityIdentifier("phone-selection-favorite")
+
+                Menu {
+                    ForEach(model.albumBook.userAlbums) { album in
+                        Button(album.name) {
+                            Task {
+                                guard !phoneSelectionIncomplete else {
+                                    selectionMessage = "Still loading this library. Try again in a moment."
+                                    return
+                                }
+                                let current = phoneSelectionPhotoIDs
+                                await model.addToAlbum(album.id, paths: current)
+                                selectionMessage = "Added \(current.count) to \(album.name)"
+                            }
+                        }
+                    }
+                    Button("New Album…") { showNewAlbumForSelection = true }
+                } label: {
+                    Label("Add to Album", systemImage: "rectangle.stack.badge.plus")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                }
+                .disabled(ids.isEmpty)
+                .accessibilityLabel("Add to Album")
+                .accessibilityIdentifier("phone-selection-add-album")
+
+                #if os(iOS)
+                Button {
+                    PhoneBackupRunner.shared.backUpNow()
+                    selectionMessage = "Backing up now"
+                } label: {
+                    Label("Back up", systemImage: "arrow.up.circle")
+                        .labelStyle(.iconOnly)
+                        .font(.title3)
+                }
+                .accessibilityLabel("Back up")
+                .accessibilityIdentifier("phone-selection-back-up")
+                #endif
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 8)
+        .background(.bar)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("phone-selection-bar")
+    }
+
     private func flagSelection() {
         let ids = selectedPhotos
         let photo = model.viewer ?? model.photos.first { ids.contains($0.id) }
@@ -1782,6 +1981,8 @@ struct EventGrid: View {
     var selected: Set<String> = []
     let open: (LibraryEvent) -> Void
     var toggle: ((LibraryEvent) -> Void)?
+    /// iPhone selection mode: a tap selects the event instead of opening it.
+    var selecting = false
     var dropPhotos: ((LibraryEvent, [String]) -> Void)?
     var dropEvent: ((LibraryEvent, String) -> Void)?
 
@@ -1828,6 +2029,12 @@ struct EventGrid: View {
                         Button {
                             #if os(macOS)
                             if NSEvent.modifierFlags.contains(.command) {
+                                toggle?(event)
+                                return
+                            }
+                            #endif
+                            #if os(iOS)
+                            if selecting {
                                 toggle?(event)
                                 return
                             }
@@ -2018,6 +2225,8 @@ struct PhotoGrid: View {
     var setKeyPhoto: ((LibraryPhoto) -> Void)?
     var removeFromPerson: ((LibraryPhoto) -> Void)?
     var togglePhoto: ((LibraryPhoto) -> Void)? = nil
+    /// iPhone selection mode: a tap selects the photo instead of opening it.
+    var selecting = false
     let open: (LibraryPhoto) -> Void
 
     private let columns = [GridItem(.adaptive(minimum: 150, maximum: 220), spacing: 14)]
@@ -2054,7 +2263,15 @@ struct PhotoGrid: View {
                     spacing: metrics?.rowSpacing ?? 16
                 ) {
                     ForEach(photos) { photo in
-                        Button { open(photo) } label: {
+                        Button {
+                            #if os(iOS)
+                            if selecting, let togglePhoto {
+                                togglePhoto(photo)
+                                return
+                            }
+                            #endif
+                            open(photo)
+                        } label: {
                             PhotoTile(
                                 photo: photo,
                                 thumbs: thumbs,
@@ -6599,7 +6816,14 @@ struct UploadQueueScreen: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("upload-queue-photo-detail")
             }
-            if let problem = queue.problem {
+            if let waiting = BackupDestinationWait.queueMessage(problem: queue.problem, notes: (queue.queued + queue.failed).map(\.note)) {
+                Label(waiting, systemImage: "clock")
+                    .font(.caption)
+                    .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("upload-queue-waiting-archive")
+            } else if let problem = queue.problem {
                 Label("Backup stopped: \(problem)", systemImage: "exclamationmark.triangle")
                     .font(.caption)
                     .foregroundStyle(Color(red: 0.95, green: 0.72, blue: 0.32))
@@ -6642,6 +6866,7 @@ struct UploadQueueRow: View {
     @ObservedObject var thumbs: ThumbnailStore
     var retry: () -> Void
     @State private var saved: CGImage?
+    @State private var copiedDetails = false
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -6661,6 +6886,19 @@ struct UploadQueueRow: View {
                         .font(.caption)
                         .foregroundStyle(entry.group == .failed ? Color(red: 0.95, green: 0.55, blue: 0.45) : AlbumenTheme.mute)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("upload-queue-row-note")
+                    if entry.group == .failed {
+                        Button {
+                            copyDetails()
+                            copiedDetails = true
+                        } label: {
+                            Label(copiedDetails ? "Copied" : "Copy details", systemImage: copiedDetails ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("upload-queue-copy-details")
+                    }
                 }
             }
             Spacer(minLength: 4)
@@ -6679,9 +6917,27 @@ struct UploadQueueRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityIdentifier("upload-queue-row")
+        .contextMenu {
+            Button {
+                copyDetails()
+            } label: {
+                Label("Copy details", systemImage: "doc.on.doc")
+            }
+            .accessibilityIdentifier("upload-queue-copy-details")
+        }
         .task(id: UploadQueue.previewLoadKey(for: entry)) {
             saved = await UploadQueuePreview.saved(for: entry)
         }
+    }
+
+    private func copyDetails() {
+        let text = entry.copyDetails
+        #if os(macOS)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        #else
+        UIPasteboard.general.string = text
+        #endif
     }
 
     @ViewBuilder
