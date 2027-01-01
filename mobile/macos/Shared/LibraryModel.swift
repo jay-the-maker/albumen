@@ -1239,7 +1239,8 @@ final class LibraryModel: ObservableObject {
         var source: CGImage?
         var fromGridPreview = false
         if let root {
-            let paths = [photo.id, cover]
+            // The face box belongs to the cover. A member preview cropped with that box is the wrong face.
+            let paths = [cover]
             let preview = await Task.detached(priority: .userInitiated) {
                 GridPreviewReader.image(dataRoot: root, paths: paths).map(FaceImageBox.init)
             }.value
@@ -1248,7 +1249,7 @@ final class LibraryModel: ObservableObject {
                 fromGridPreview = min(preview.image.width, preview.image.height) >= 400
             }
         }
-        if source == nil {
+        if source == nil, photo.id == cover {
             await thumbs.loadThumb(photo)
             source = thumbs.image(for: photo.id)
         }

@@ -2505,6 +2505,10 @@ fn the_people_summary_leaves_out_photo_lists_and_one_person_brings_theirs() {
     assert_eq!(face.status, 200, "{}", face.text());
     assert_eq!(face.content_type, "image/jpeg");
     assert_eq!(face.body, b"face-bytes");
+    fs::write(faces.join("p1.v2.jpg"), b"square-face").unwrap();
+    let square = get(fix.server.port, "/v1/people/thumb?id=p1", Some(&token));
+    assert_eq!(square.status, 200, "{}", square.text());
+    assert_eq!(square.body, b"square-face");
     assert_eq!(
         get(fix.server.port, "/v1/people/thumb?id=..%2Fp1", Some(&token)).status,
         404
