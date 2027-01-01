@@ -134,7 +134,7 @@ jobs:
           ALBUMEN_SOAK_SHARD: ${{ matrix.shard }}
           ALBUMEN_SOAK_SHARDS: ${{ needs.plan.outputs.shards }}
           ALBUMEN_SOAK_SEED: ${{ needs.plan.outputs.seed }}
-        run: scripts/ios-simulator.sh
+        run: bash scripts/ios-simulator.sh
 
       - name: Upload shard result
         if: always()
