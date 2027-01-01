@@ -542,6 +542,7 @@ struct LibraryScreen: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(AlbumenTheme.line, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Remove filter \(title)")
@@ -2002,7 +2003,9 @@ struct EventGrid: View {
     private func eventScroll(_ metrics: PhoneGridLayout.Metrics?) -> some View {
         ScrollView {
             VStack(spacing: 0) {
+            // Later tiles are on top by default; the header keeps its own touches.
             header
+                .zIndex(1)
             PhoneWidthProbe()
             if events.isEmpty {
                 if content == .loading {
@@ -2047,7 +2050,9 @@ struct EventGrid: View {
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 6)
                                         .stroke(selected.contains(event.id) ? AlbumenTheme.select : Color.clear, lineWidth: 3)
+                                        .allowsHitTesting(false)
                                 )
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
         .accessibilityIdentifier("tile")
@@ -2134,6 +2139,8 @@ struct EventTile: View {
                 .frame(width: metrics.tile, height: metrics.captionHeight, alignment: .topLeading)
             }
             .frame(width: metrics.tile, height: metrics.rowHeight, alignment: .topLeading)
+            // Include the caption and bound the tile to what is visible.
+            .contentShape(Rectangle())
             .task(id: event.photos.first?.id) {
                 if let photo = event.photos.first {
                     await thumbs.loadThumb(photo)
@@ -2178,6 +2185,7 @@ struct EventTile: View {
                     PlatformImage.view(image)
                         .resizable()
                         .scaledToFill()
+                        .allowsHitTesting(false)
                 }
         } else {
             tileImage
@@ -2195,6 +2203,7 @@ struct EventTile: View {
                     PlatformImage.view(image)
                         .resizable()
                         .scaledToFill()
+                        .allowsHitTesting(false)
                 } else if let id = event.photos.first?.id, thumbs.isUnavailable(id) {
                     Text("Preview not saved")
                         .font(.caption2)
@@ -2249,7 +2258,9 @@ struct PhotoGrid: View {
     private func photoScroll(_ metrics: PhoneGridLayout.Metrics?) -> some View {
         ScrollView {
             VStack(spacing: 0) {
+            // Later tiles are on top by default; the header keeps its own touches.
             header
+                .zIndex(1)
             PhoneWidthProbe()
             if photos.isEmpty {
                 Text(emptyText)
@@ -2282,6 +2293,7 @@ struct PhotoGrid: View {
                                 transcriptSnippet: transcriptSnippets[photo.id],
                                 side: metrics?.tile
                             )
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("tile")
@@ -2357,6 +2369,7 @@ struct PhotoTile: View {
                         PlatformImage.view(image)
                             .resizable()
                             .scaledToFill()
+                            .allowsHitTesting(false)
                     } else if MediaKind.kind(of: photo) == "video" || MediaPlayback.isVideo(name: photo.name) {
                         ZStack {
                             AlbumenTheme.line
@@ -2488,6 +2501,7 @@ struct PhoneStatusLine: View {
                             .foregroundStyle(AlbumenTheme.mute)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     if let percent {
@@ -2520,6 +2534,7 @@ struct PhoneStatusLine: View {
                         .foregroundStyle(AlbumenTheme.mute)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 if let percent {
@@ -3742,6 +3757,7 @@ struct PersonAvatar: View {
                 PlatformImage.view(image)
                     .resizable()
                     .scaledToFill()
+                    .allowsHitTesting(false)
             } else {
                 Circle()
                     .fill(AlbumenTheme.line)
@@ -3754,6 +3770,7 @@ struct PersonAvatar: View {
         }
         .frame(width: side, height: side)
         .clipShape(Circle())
+        .contentShape(Circle())
         .task(id: "\(focus.id)|\(focus.coverPath)|\(focus.cropX)|\(focus.cropY)") {
             image = await model.faceThumb(for: focus)
         }
