@@ -3123,7 +3123,7 @@ fn receive_original(
             } else {
                 "stored"
             };
-            json_out(
+            let mut out = json_out(
                 status,
                 json!({
                     "status": label,
@@ -3131,7 +3131,13 @@ fn receive_original(
                     "stored_path": placed.relative,
                     "bytes": placed.bytes,
                 }),
-            )
+            );
+            // The fingerprint the archive verified, also as a header, so a
+            // client that receives the status without the body can still
+            // confirm the stored copy.
+            out.extra
+                .push(("X-Albumen-Sha256".to_string(), placed.sha256.clone()));
+            out
         }
         Err(albumen_ingest::PlaceError::DifferentBytes) => {
             fail(409, "A different original already uses that name.")
@@ -4375,6 +4381,7 @@ fn write_head(
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
         204 => "No Content",
         206 => "Partial Content",
         400 => "Bad Request",
