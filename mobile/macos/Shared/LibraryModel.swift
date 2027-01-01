@@ -81,6 +81,15 @@ final class LibraryModel: ObservableObject {
     @Published var showingPlaces = false
     @Published var placeFocus: GeoPoint?
     @Published private(set) var peopleClusters: [PeopleCluster] = []
+    /// Face images supplied for an offscreen snapshot. Empty in the app.
+    var snapshotFaces: [String: CGImage] = [:]
+
+    /// Supplies People data for an offscreen snapshot. Not used by the app.
+    func applyPeopleSnapshot(_ clusters: [PeopleCluster], faces: [String: CGImage]) {
+        peopleClusters = clusters
+        snapshotFaces = faces
+        peopleStatus = ""
+    }
     @Published private(set) var peopleStatus = ""
     @Published var peoplePaused = false
     @Published var showingPeople = false
@@ -1206,7 +1215,7 @@ final class LibraryModel: ObservableObject {
             if let cover = await thumbs.coverThumb(path: focus.coverPath) {
                 let box = FaceImageBox(cover)
                 let cropped = await Task.detached(priority: .utility) {
-                    FaceCrop.crop(box.image, x: focus.cropX, y: focus.cropY, width: focus.cropW, height: focus.cropH)
+                    FaceCrop.portrait(box.image, x: focus.cropX, y: focus.cropY, width: focus.cropW, height: focus.cropH)
                         .map(FaceImageBox.init)
                 }.value
                 return cropped?.image ?? cover
@@ -1224,12 +1233,24 @@ final class LibraryModel: ObservableObject {
             index.photo(cover: cover, members: members)
         }.value
         guard let photo else { return nil }
-        await thumbs.loadThumb(photo)
-        let source: CGImage?
-        if let cached = thumbs.image(for: photo.id) {
-            source = cached
-        } else {
-            source = await thumbs.fullImage(photo)
+        // The grid preview (about 640 pixels on its short side) is the sharpest
+        // preview already saved. Browser thumbnails can be 120 pixels, which made
+        // small faces only a few pixels wide. Originals are never opened here.
+        var source: CGImage?
+        var fromGridPreview = false
+        if let root {
+            let paths = [photo.id, cover] + Array(members)
+            let preview = await Task.detached(priority: .userInitiated) {
+                GridPreviewReader.image(dataRoot: root, paths: paths).map(FaceImageBox.init)
+            }.value
+            if let preview {
+                source = preview.image
+                fromGridPreview = true
+            }
+        }
+        if source == nil {
+            await thumbs.loadThumb(photo)
+            source = thumbs.image(for: photo.id)
         }
         guard let source else { return nil }
         let box = FaceImageBox(source)
@@ -1238,10 +1259,12 @@ final class LibraryModel: ObservableObject {
         let cropW = focus.cropW
         let cropH = focus.cropH
         let cropped = await Task.detached(priority: .utility) {
-            FaceCrop.crop(box.image, x: cropX, y: cropY, width: cropW, height: cropH).map(FaceImageBox.init)
+            FaceCrop.portrait(box.image, x: cropX, y: cropY, width: cropW, height: cropH).map(FaceImageBox.init)
         }.value
         guard let cropped else { return source }
-        if let root, !libraryPath.isEmpty {
+        // Keep a crop only when it came from the grid preview, so a small
+        // fallback thumbnail is tried again once the preview exists.
+        if fromGridPreview, let root, !libraryPath.isEmpty {
             let clusterID = focus.id
             await Task.detached(priority: .utility) {
                 FaceThumbStore.write(cropped.image, dataRoot: root, libraryPath: libraryPath, clusterID: clusterID)
