@@ -31,7 +31,9 @@ final class AlbumenUITests: XCTestCase {
         app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
         app.launch()
         _ = app.wait(for: .runningForeground, timeout: 20)
-        sleep(7)
+        if !app.navigationBars.buttons["More"].waitForExistence(timeout: 7) {
+            _ = app.buttons.matching(identifier: "tile").firstMatch.waitForExistence(timeout: 2)
+        }
     }
 
     @discardableResult
@@ -253,12 +255,12 @@ final class AlbumenUITests: XCTestCase {
             launch()
             step("devices sheet") {
                 openMore("Devices")
-                sleep(3)
+                _ = app.navigationBars["Devices & Roles"].waitForExistence(timeout: 3)
             }
             if !app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8) {
                 step("devices sheet again") {
                     openMore("Devices")
-                    sleep(3)
+                    _ = app.navigationBars["Devices & Roles"].waitForExistence(timeout: 3)
                 }
             }
             XCTAssertTrue(app.navigationBars["Devices & Roles"].waitForExistence(timeout: 8), "Devices & Roles missing")
@@ -337,12 +339,41 @@ final class AlbumenUITests: XCTestCase {
         XCTAssertLessThanOrEqual(elapsed, budget, "grid thumbnails took \(elapsed) s, budget \(budget) s")
     }
 
+
+    /// Wait until the verification refresh marker reaches at least want, or timeout seconds pass.
+    /// The marker is written by the app after each forced library refresh.
+    func waitForRefresh(atLeast want: Int, timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if refreshCount() >= want { return }
+            usleep(200_000)
+        }
+    }
+
+    func refreshCount() -> Int {
+        #if targetEnvironment(simulator)
+        guard let id = ProcessInfo.processInfo.environment["SIMULATOR_UDID"] else { return 0 }
+        let home = ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? NSHomeDirectory()
+        let root = URL(fileURLWithPath: home).appendingPathComponent("Library/Developer/CoreSimulator/Devices/\(id)/data/Containers/Data/Application")
+        guard let apps = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { return 0 }
+        var best = 0
+        for appDir in apps {
+            let marker = appDir.appendingPathComponent("Library/Application Support/albumen/verification-refresh.txt")
+            guard let text = try? String(contentsOf: marker, encoding: .utf8) else { continue }
+            let n = Int(text.split(separator: " ").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+            best = max(best, n)
+        }
+        return best
+        #else
+        return 0
+        #endif
+    }
+
     func testDayStaysOpenAfterRefresh() {
         app.launchEnvironment["ALBUMEN_STALL_LOG"] = stallLog
         app.launchEnvironment["ALBUMEN_FORCE_REFRESH_AFTER"] = "8"
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
-        sleep(6)
         let tiles = app.buttons.matching(identifier: "tile")
         XCTAssertTrue(tiles.firstMatch.waitForExistence(timeout: 20), "event tiles did not appear")
         var target = tiles.firstMatch
@@ -358,7 +389,8 @@ final class AlbumenUITests: XCTestCase {
         let back = app.buttons["Events"]
         XCTAssertTrue(back.waitForExistence(timeout: 8), "tapping an event did not open the day")
         snap("day-opened")
-        sleep(14)
+        let dayRefresh = refreshCount()
+        waitForRefresh(atLeast: dayRefresh + 1, timeout: 14)
         snap("day-after-refresh")
         print("DAY OPEN after tap=\(back.exists) label=\(label)")
         XCTAssertTrue(app.buttons["Events"].exists, "the day closed after the library refresh")
@@ -368,7 +400,8 @@ final class AlbumenUITests: XCTestCase {
             photos.firstMatch.tap()
             let close = app.buttons["Close"]
             XCTAssertTrue(close.waitForExistence(timeout: 8), "viewer did not open")
-            sleep(10)
+            let viewerRefresh = refreshCount()
+            waitForRefresh(atLeast: viewerRefresh + 1, timeout: 10)
             print("VIEWER OPEN after refresh=\(close.exists)")
             XCTAssertTrue(app.buttons["Close"].exists, "the viewer closed after the library refresh")
             snap("viewer-after-refresh")
@@ -377,9 +410,17 @@ final class AlbumenUITests: XCTestCase {
         if app.buttons["Events"].exists {
             app.buttons["Events"].tap()
         }
-        sleep(2)
         let events = app.buttons.matching(identifier: "tile")
         XCTAssertTrue(events.firstMatch.waitForExistence(timeout: 10), "events did not return")
+        let macEvent = events.matching(NSPredicate(format: "label CONTAINS %@", "2026-11-26")).firstMatch
+        _ = macEvent.waitForExistence(timeout: 10)
+        // Later runs add the phone-local fixture again, which can push the Mac event below the fold.
+        var scrolls = 0
+        while !macEvent.exists && scrolls < 6 {
+            app.swipeUp()
+            scrolls += 1
+            _ = macEvent.waitForExistence(timeout: 2)
+        }
         var mac = events.firstMatch
         var foundMac = false
         for i in 0..<events.count {
@@ -393,7 +434,8 @@ final class AlbumenUITests: XCTestCase {
         XCTAssertTrue(foundMac, "Mac catalog event 2026-11-26 was not on screen")
         mac.tap()
         XCTAssertTrue(app.buttons["Events"].waitForExistence(timeout: 8), "tapping the Mac event did not open the day")
-        sleep(8)
+        let macDayRefresh = refreshCount()
+        waitForRefresh(atLeast: macDayRefresh + 1, timeout: 8)
         print("MAC DAY OPEN after refresh=\(app.buttons["Events"].exists)")
         XCTAssertTrue(app.buttons["Events"].exists, "the Mac day closed after the library refresh")
         snap("mac-day-after-refresh")
@@ -401,7 +443,8 @@ final class AlbumenUITests: XCTestCase {
         if macPhotos.firstMatch.waitForExistence(timeout: 5) {
             macPhotos.firstMatch.tap()
             XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 8), "Mac viewer did not open")
-            sleep(8)
+            let macViewerRefresh = refreshCount()
+            waitForRefresh(atLeast: macViewerRefresh + 1, timeout: 8)
             print("MAC VIEWER OPEN after refresh=\(app.buttons["Close"].exists)")
             XCTAssertTrue(app.buttons["Close"].exists, "the Mac viewer closed after the library refresh")
             snap("mac-viewer-after-refresh")

@@ -19,6 +19,40 @@ fail() { echo "GATE FAIL $1"; FAILED=1; }
 source "$ROOT/scripts/mac-lock.sh"
 albumen_mac_lock "requirements-gate" || exit $?
 
+
+prepare_lane() {
+  # $1 lane name, $2 port. Clone the synthetic library copy-on-write and point the lane simulator at that port.
+  local name="$1" port="$2" sim="$3"
+  local dest="$RUNS/gate-lanes/$name"
+  mkdir -p "$dest"
+  if [[ ! -d "$dest/home" ]]; then
+    cp -c -R "$HOME/albumen/runs/synth/home" "$dest/home" 2>/dev/null || cp -R "$HOME/albumen/runs/synth/home" "$dest/home"
+    cp -c -R "$HOME/albumen/runs/synth/lib" "$dest/lib" 2>/dev/null || cp -R "$HOME/albumen/runs/synth/lib" "$dest/lib"
+  fi
+  python3 - "$sim" "$port" <<'PY'
+import json, sys
+from pathlib import Path
+sim, port = sys.argv[1], sys.argv[2]
+root = Path.home() / "Library/Developer/CoreSimulator/Devices" / sim / "data/Containers/Data/Application"
+if not root.is_dir():
+    raise SystemExit(0)
+for path in root.rglob("*"):
+    if not path.is_file() or path.suffix not in {".json", ".txt"}:
+        continue
+    try:
+        text = path.read_text()
+    except Exception:
+        continue
+    if ":63200" not in text and ":63201" not in text and ":63202" not in text:
+        continue
+    updated = text
+    for old in (":63200", ":63201", ":63202"):
+        updated = updated.replace(old, ":" + port)
+    if updated != text:
+        path.write_text(updated)
+PY
+}
+
 GATE_STARTED=$SECONDS
 STEP_STARTED=$SECONDS
 STEP_NAME=""
@@ -37,17 +71,35 @@ SOAK_PID=""
 SWIFT_PID=""
 SWIFT_LOG="$RUNS/requirements-gate-swift.log"
 SOAK_LOG="$RUNS/requirements-gate-soak.log"
+GATE_APP=""
+GATE_XCTESTRUN=""
 if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1 && [[ "${ALBUMEN_GATE_SERIAL:-0}" != "1" ]]; then
-  bash scripts/ios-same-network-backup-soak.sh --mode "${ALBUMEN_BACKUP_SOAK_MODE:-full}" >"$SOAK_LOG" 2>&1 &
-  SOAK_PID=$!
-  echo "Started the same-network backup soak in the background (pid $SOAK_PID)."
+  echo "== build the simulator app and UI tests once"
+  if xcodebuild build -project mobile/macos/Albumen.xcodeproj -scheme AlbumenIOS -destination "generic/platform=iOS Simulator" -derivedDataPath "$RUNS/roles-build" CODE_SIGNING_ALLOWED=NO >"$RUNS/gate-sim-build.log" 2>&1; then
+    GATE_APP="$RUNS/roles-build/Build/Products/Debug-iphonesimulator/AlbumenIOS.app"
+    export ALBUMEN_GATE_PREBUILT=1
+  else
+    echo "simulator build failed"
+    grep "error:" "$RUNS/gate-sim-build.log" | head -8
+    FAILED=1
+  fi
+  if (cd mobile/macos/UITests && xcodebuild build-for-testing -project AlbumenUITests.xcodeproj -scheme AlbumenUITests -destination "generic/platform=iOS Simulator" -derivedDataPath "$RUNS/uitest-build" CODE_SIGNING_ALLOWED=NO) >"$RUNS/gate-uitest-build.log" 2>&1; then
+    GATE_XCTESTRUN="$(ls -t "$RUNS/uitest-build/Build/Products/"*.xctestrun 2>/dev/null | head -1)"
+    export ALBUMEN_GATE_XCTESTRUN="$GATE_XCTESTRUN"
+    echo "UI tests built once: $GATE_XCTESTRUN"
+  else
+    echo "UI test build failed; checks will build them themselves"
+    grep "error:" "$RUNS/gate-uitest-build.log" | head -8
+  fi
 fi
-# The full SwiftPM suite uses its own scratch path and shares nothing with cargo, so it runs
-# in the background from the start and is collected at its own step below.
-if [[ "${ALBUMEN_GATE_SERIAL:-0}" != "1" ]]; then
-  (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles") >"$SWIFT_LOG" 2>&1 &
-  SWIFT_PID=$!
+if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1 && [[ "${ALBUMEN_GATE_SERIAL:-0}" != "1" ]]; then
+  SOAK_APP_ARGS=()
+  if [[ -n "$GATE_APP" && -d "$GATE_APP" ]]; then SOAK_APP_ARGS=(--app "$GATE_APP"); fi
+  SOAK_PENDING=1
 fi
+# The full SwiftPM suite includes a wall-clock layout limit (200 ms for 300k items).
+# Starting it beside the parallel cargo binaries makes that limit fail, so it starts
+# after cargo finishes and still overlaps the background soak.
 
 
 collect_swift() {
@@ -60,12 +112,26 @@ collect_swift() {
 }
 stop_background_jobs() {
   local pid
-  for pid in "${SOAK_PID:-}" "${SWIFT_PID:-}"; do
+  for pid in "${SOAK_PID:-}" "${SWIFT_PID:-}" "${DAY_PID:-}" "${ROLES_PID:-}"; do
     [[ -n "$pid" ]] || continue
     if kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null || true; fi
   done
 }
-trap stop_background_jobs EXIT
+booted_simulators() {
+  xcrun simctl list devices booted 2>/dev/null | awk -F '[()]' '/Booted/ {print $2}'
+}
+GATE_SIMS_BEFORE=" $(booted_simulators | tr '\n' ' ') "
+shutdown_gate_simulators() {
+  local id
+  command -v xcrun >/dev/null 2>&1 || return 0
+  for id in $(booted_simulators); do
+    case "$GATE_SIMS_BEFORE" in
+      *" $id "*) continue ;;
+    esac
+    xcrun simctl shutdown "$id" >/dev/null 2>&1 || true
+  done
+}
+trap 'stop_background_jobs; shutdown_gate_simulators' EXIT
 echo "== R2: python3 scripts/check-dest-writes.py"
 if python3 scripts/check-dest-writes.py; then pass "R2 check-dest-writes.py"; else fail "R2 check-dest-writes.py"; fi
 
@@ -75,7 +141,11 @@ if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --test fi
 
 step_time "cargo test -p albumen-mcp --locked"
 echo "== cargo test -p albumen-mcp --locked"
-if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo"; then pass "cargo test albumen-mcp"; else fail "cargo test albumen-mcp"; fi
+if [[ "${ALBUMEN_GATE_SERIAL:-0}" == "1" ]]; then
+  if cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo"; then pass "cargo test albumen-mcp"; else fail "cargo test albumen-mcp"; fi
+else
+  if bash scripts/gate-cargo-parallel.sh "$RUNS/wt-cargo"; then pass "cargo test albumen-mcp"; else fail "cargo test albumen-mcp"; fi
+fi
 
 step_time "R2: archive location command"
 echo "== R2: archive location command"
@@ -105,6 +175,14 @@ else
 fi
 if [[ "$SWIFT_RC" -eq 0 ]]; then pass "swift test"; else fail "swift test"; fi
 
+# Start the soak only after the Swift suite, whose layout check has a 200 ms wall-clock limit.
+if [[ "${SOAK_PENDING:-0}" == "1" ]]; then
+  SOAK_PENDING=0
+  bash scripts/ios-same-network-backup-soak.sh --mode "${ALBUMEN_BACKUP_SOAK_MODE:-full}" "${SOAK_APP_ARGS[@]}" >"$SOAK_LOG" 2>&1 &
+  SOAK_PID=$!
+  echo "Started the same-network backup soak in the background (pid $SOAK_PID)."
+fi
+
 step_time "device roles model"
 echo "== device roles model"
 cargo build -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" || fail "build albumen-mcp"
@@ -122,13 +200,33 @@ step_time "R5/R10: grid thumbnails fill from cache, including with the server do
 echo "== R5/R10: grid thumbnails fill from cache, including with the server down"
 if bash scripts/check-grid-thumbnails.sh; then pass "grid thumbnails"; else fail "grid thumbnails"; fi
 
+# The grid check has a 2 s stall limit, so it runs alone. Day refresh stays on the gate simulator and port 63200, because the lane simulator did not show the Mac catalog event. Roles runs beside it on its own simulator and port.
+DAY_PID=""
+ROLES_PID=""
+DAY_LOG="$RUNS/gate-lane-day.log"
+ROLES_LOG="$RUNS/gate-lane-roles.log"
+if [[ "$(uname -s)" == "Darwin" ]] && command -v xcrun >/dev/null 2>&1 && [[ "${ALBUMEN_GATE_SERIAL:-0}" != "1" && "${ALBUMEN_GATE_UI_PARALLEL:-0}" == "1" ]]; then
+    prepare_lane roles 63202 FBA6A270-6181-47EE-BD47-AEE60A099446
+  bash scripts/check-day-refresh.sh >"$DAY_LOG" 2>&1 &
+  DAY_PID=$!
+  ALBUMEN_GATE_SIM=FBA6A270-6181-47EE-BD47-AEE60A099446 ALBUMEN_GATE_PORT=63202 ALBUMEN_GATE_SYNTH="$RUNS/gate-lanes/roles" bash scripts/check-roles-uitest.sh >"$ROLES_LOG" 2>&1 &
+  ROLES_PID=$!
+  echo "Started day-refresh and roles UI lanes in the background, after the grid check."
+fi
+
 step_time "R5/R10: grid tile pixels and viewer screen preview"
 echo "== R5/R10: grid tile pixels and viewer screen preview"
 if cargo test -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib a_grid_preview_is_at_least_a_three_x_tile && cargo test -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib a_screen_preview_is_built_once_at_screen_resolution; then pass "preview sharpness"; else fail "preview sharpness"; fi
 
 step_time "R5/R10: day and viewer stay open after refresh, phone-local tiles are sharp"
 echo "== R5/R10: day and viewer stay open after refresh, phone-local tiles are sharp"
-if bash scripts/check-day-refresh.sh; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
+if [[ -n "$DAY_PID" ]]; then
+  DAY_RC=0
+  wait "$DAY_PID" || DAY_RC=$?
+  DAY_PID=""
+  cat "$DAY_LOG"
+  if [[ "$DAY_RC" -eq 0 ]]; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
+elif bash scripts/check-day-refresh.sh; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
 
 step_time "R5/R9: custom phone preview storage limit, persistence and eviction"
 echo "== R5/R9: custom phone preview storage limit, persistence and eviction"
@@ -148,7 +246,13 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 
 step_time "simulator UITest: Devices & Roles online, offline, online again"
 echo "== simulator UITest: Devices & Roles online, offline, online again"
-if bash scripts/check-roles-uitest.sh; then pass "roles UITest"; else fail "roles UITest"; fi
+if [[ -n "$ROLES_PID" ]]; then
+  ROLES_RC=0
+  wait "$ROLES_PID" || ROLES_RC=$?
+  ROLES_PID=""
+  cat "$ROLES_LOG"
+  if [[ "$ROLES_RC" -eq 0 ]]; then pass "roles UITest"; else fail "roles UITest"; fi
+elif bash scripts/check-roles-uitest.sh; then pass "roles UITest"; else fail "roles UITest"; fi
 
 step_time "R1/R3: phone-only items with automatic backup on drain, or show why not"
 echo "== R1/R3: phone-only items with automatic backup on drain, or show why not"
@@ -218,6 +322,25 @@ if [[ -n "$ORPHAN_DNS" ]]; then
   fail "orphaned Bonjour advertisements"
 else
   pass "orphaned Bonjour advertisements"
+fi
+
+# Collect any lane that has not been collected yet, before the stamp is written.
+if [[ -n "${DAY_PID:-}" ]]; then
+  DAY_RC=0
+  wait "$DAY_PID" || DAY_RC=$?
+  DAY_PID=""
+  cat "$DAY_LOG"
+  if [[ "$DAY_RC" -eq 0 ]]; then pass "day refresh and phone-local tiles"; else fail "day refresh and phone-local tiles"; fi
+fi
+if [[ -n "${ROLES_PID:-}" ]]; then
+  ROLES_RC=0
+  wait "$ROLES_PID" || ROLES_RC=$?
+  ROLES_PID=""
+  cat "$ROLES_LOG"
+  if [[ "$ROLES_RC" -eq 0 ]]; then pass "roles UITest"; else fail "roles UITest"; fi
+fi
+if [[ -n "${SOAK_PID:-}" ]] && kill -0 "$SOAK_PID" 2>/dev/null; then
+  wait "$SOAK_PID" || fail "same-network backup soak"
 fi
 
 step_time ""

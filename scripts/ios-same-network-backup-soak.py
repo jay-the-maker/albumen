@@ -27,6 +27,7 @@ import uuid
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -105,9 +106,42 @@ class Soak:
             print(f"[{row['at']}] {self.scenario}: {event} {extra}".rstrip(), flush=True)
 
     # ---------- fixtures ----------
+    def media_cache_dir(self) -> Path:
+        return self.runs / "backup-soak" / "media-cache" / self.args.mode
+
+    def cached_media_ok(self, cache: Path) -> bool:
+        manifest = cache / "manifest.sha256"
+        if not manifest.is_file():
+            return False
+        for line in manifest.read_text().splitlines():
+            if not line.strip():
+                continue
+            digest, rel = line.split("  ", 1)
+            path = cache / rel
+            if not path.is_file() or sha256_file(path) != digest:
+                return False
+        return True
+
+    def store_media_cache(self, media: Path):
+        cache = self.media_cache_dir()
+        shutil.copytree(media, cache, dirs_exist_ok=True)
+        lines = []
+        for path in sorted(cache.rglob("*")):
+            if path.is_file() and path.name != "manifest.sha256":
+                lines.append(f"{sha256_file(path)}  {path.relative_to(cache)}")
+        (cache / "manifest.sha256").write_text("\n".join(lines) + "\n")
+
     def make_media(self):
         media = self.work / "media"
+        cache = self.media_cache_dir()
+        if self.cached_media_ok(cache):
+            shutil.copytree(cache, media, dirs_exist_ok=True, ignore=shutil.ignore_patterns("manifest.sha256"))
+            self.log("note", text="reused cached soak media", cache=str(cache))
+            self.bind_media(media)
+            return
         media.mkdir(exist_ok=True)
+        self.media = media
+        self.fixtures = {}
         ff = ["ffmpeg", "-loglevel", "error", "-y"]
         made = []
         for i in range(1, 5):
@@ -128,14 +162,33 @@ class Soak:
         if r.returncode != 0 or not (live / "IMG_LIVE.heic").exists() or not (live / "IMG_LIVE.mov").exists():
             raise RuntimeError("synthetic Live Photo could not be generated: " + r.stderr.strip()[-500:])
         made += [live / "IMG_LIVE.heic", live / "IMG_LIVE.mov"]
+        tags = ["during"] + (["restart", "relaunch", "drop"] if self.args.mode == "full" else [])
+        for tag in tags:
+            self.later_media(tag, 2, True)
+        self.store_media_cache(media)
+        self.bind_media(media)
+
+    def bind_media(self, media: Path):
+        made = [media / f"soak_photo_{i}.jpg" for i in range(1, 5)]
+        made += [media / "soak_video_small.mp4", media / "soak_video_large.mov"]
+        made += [media / "live" / "IMG_LIVE.heic", media / "live" / "IMG_LIVE.mov"]
+        missing = [str(p) for p in made if not p.is_file()]
+        if missing:
+            raise RuntimeError("soak media is incomplete: " + ", ".join(missing))
         self.media = media
         self.initial_media = made
         self.fixtures: dict[str, dict] = {}
         self.track_fixtures(made, "initial")
-        # Generate later batches before any clock starts, so they can be added
-        # immediately while an upload is in progress.
         tags = ["during"] + (["restart", "relaunch", "drop"] if self.args.mode == "full" else [])
-        self.batches = {tag: self.later_media(tag, 2, True) for tag in tags}
+        self.batches = {}
+        for tag in tags:
+            out = [media / f"soak_{tag}_photo_{i}.jpg" for i in range(2)]
+            out.append(media / f"soak_{tag}_video.mov")
+            missing = [str(p) for p in out if not p.is_file()]
+            if missing:
+                raise RuntimeError("soak media is incomplete: " + ", ".join(missing))
+            self.track_fixtures(out, tag)
+            self.batches[tag] = out
         self.log("note", text="fixtures", files={p.name: p.stat().st_size for p in made})
 
     def track_fixtures(self, paths: list[Path], label: str):
@@ -191,12 +244,27 @@ class Soak:
             try:
                 with socket.create_connection(("127.0.0.1", self.server_port), timeout=1):
                     # The server registers Bonjour before it serves requests.
-                    if not self.stop_own_bonjour(wait=5):
-                        raise RuntimeError("could not find the soak server's Bonjour advertisement")
+                    # ALBUMEN_LAN_ADVERTISE=none means this server does not publish.
+                    # An advertisement that still appears is stopped so the app
+                    # cannot follow it around the proxy.
+                    self.stop_own_bonjour(wait=1)
+                    self.keep_bonjour_stopped()
                     return
             except OSError:
                 time.sleep(0.2)
         raise RuntimeError("test library server did not start")
+
+    def keep_bonjour_stopped(self):
+        # The server can advertise again after a restart before the next check.
+        # Keep stopping only this soak server's advertisement while the soak runs.
+        if getattr(self, "_bonjour_watch", False):
+            return
+        self._bonjour_watch = True
+        def loop():
+            while not getattr(self, "_bonjour_stop", False):
+                self.stop_own_bonjour(wait=0)
+                time.sleep(0.2)
+        threading.Thread(target=loop, daemon=True).start()
 
     def stop_own_bonjour(self, wait: float = 0) -> bool:
         """Stop only the Bonjour advertisement of this soak's server.
