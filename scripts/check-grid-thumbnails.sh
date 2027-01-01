@@ -16,6 +16,7 @@ if [[ "${ALBUMEN_GATE_PREBUILT:-0}" != "1" ]]; then
 xcodebuild build -project "$MACOS/Albumen.xcodeproj" -scheme AlbumenIOS -destination "id=$SIM" -derivedDataPath "$RUNS/roles-build" CODE_SIGNING_ALLOWED=NO >"$RUNS/grid-thumb-build.log" 2>&1 || { echo "simulator build failed"; grep "error:" "$RUNS/grid-thumb-build.log" | head -8; exit 1; }
 fi
 xcrun simctl install "$SIM" "$RUNS/roles-build/Build/Products/Debug-iphonesimulator/AlbumenIOS.app" || exit 1
+bash "$ROOT/scripts/prepare-gate-simulator.sh" "$SIM" "$PORT" "$SYNTH"
 
 start_synth() {
   if lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then return 0; fi
