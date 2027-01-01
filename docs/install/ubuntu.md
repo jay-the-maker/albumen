@@ -84,8 +84,10 @@ sudo install -d -o albumen -g albumen -m 0750 /srv/albumen/archive
 After that, the `archive set` command above is enough; the service needs no
 systemd drop-in and no restart. System directories remain read-only to the
 service, and Albumen only reads the photo library. The server refuses an
-archive folder that overlaps the photo library, whether it was chosen from the
-command line or in Devices & Roles.
+archive folder inside the photo library or containing it, whether it was chosen
+from the command line or in Devices & Roles. The photo library itself can be
+chosen explicitly as the archive; Albumen then adds fingerprint-verified
+backup copies there and leaves existing photos unchanged.
 
 Choose an archive folder outside `/home`, `/root` and `/run/user`, such as
 `/srv/albumen/archive` or a drive mounted under `/mnt` or `/media`. The

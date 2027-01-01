@@ -1141,7 +1141,18 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     private func waitForArchiveFolder(problem: String, candidates: [PhoneBackupCandidate] = []) {
         let note = BackupDestinationWait.waitingNote(host: BackupDestinationWait.hostName(in: problem))
         record.problem = note
-        for item in candidates { record.items[item.photoID] = .queued(note) }
+        // Only photos that are waiting, or that failed for this same reason, become waiting.
+        // Photos already backed up, and photos that failed for another reason, keep their state.
+        for item in candidates {
+            switch record.items[item.photoID] {
+            case .backedUp:
+                continue
+            case let .failed(reason) where !BackupDestinationWait.isMissingDestination(reason):
+                continue
+            default:
+                record.items[item.photoID] = .queued(note)
+            }
+        }
         for (id, state) in record.items {
             if case .queued = state { record.items[id] = .queued(note) }
         }

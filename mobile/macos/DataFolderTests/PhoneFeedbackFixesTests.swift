@@ -101,6 +101,18 @@ final class PhoneFeedbackFixesTests: XCTestCase {
         XCTAssertTrue(views.contains("upload-queue-waiting-archive"), "the queue shows one waiting message")
     }
 
+    func testUnreadableOriginalCauseFitsTheBanner() {
+        var record = PhoneBackupRecord()
+        record.items = ["phone:a": .failed("The original could not be read from Photos.")]
+        XCTAssertEqual(BackupNotice.make(record: record).text, "1 failed to back up: unreadable")
+    }
+
+    func testArchiveWaitKeepsBackedUpAndOtherFailures() throws {
+        let backup = try source("iOS/PhoneBackup.swift")
+        XCTAssertTrue(backup.contains("case .backedUp:\n                continue"), "backed-up photos are not turned back into waiting")
+        XCTAssertTrue(backup.contains("case let .failed(reason) where !BackupDestinationWait.isMissingDestination(reason):"))
+    }
+
     // MARK: (b) Select button
 
     func testPhoneHasAVisibleSelectButtonAndSelectionTapsToggle() throws {
@@ -114,5 +126,19 @@ final class PhoneFeedbackFixesTests: XCTestCase {
         for id in ["phone-selection-favorite", "phone-selection-add-album", "phone-selection-back-up"] {
             XCTAssertTrue(views.contains(id), "selection toolbar offers \(id)")
         }
+    }
+
+    func testSelectionEndsWhenLeavingTheScreen() throws {
+        let views = try source("Shared/LibraryViews.swift")
+        for key in ["model.section", "model.openDay", "model.showingPlaces", "model.showingPeople", "showAlbumList"] {
+            XCTAssertTrue(views.contains(".onChange(of: \(key)) { _, _ in endPhoneSelection() }"), "selection ends when \(key) changes")
+        }
+    }
+
+    func testFavoriteReportsPhotosItCannotMark() throws {
+        let views = try source("Shared/LibraryViews.swift")
+        XCTAssertTrue(views.contains("phoneSelectionMarkablePhotos"))
+        XCTAssertTrue(views.contains("These photos can't be marked as favorites here."))
+        XCTAssertTrue(views.contains("Still loading this library. Try again in a moment."))
     }
 }

@@ -100,9 +100,13 @@ fn run_with_home(home: &Path, action: Action, library: Option<&Path>) -> Result<
                         library_resolved.display()
                     ));
                 }
-                if is_inside(&library_resolved, &archive_canonical) {
+                // The photo folder itself may hold backups, added as verified copies.
+                let same = library_resolved == archive_canonical
+                    || is_inside(&library_resolved, &archive_canonical)
+                        && is_inside(&archive_canonical, &library_resolved);
+                if !same && is_inside(&library_resolved, &archive_canonical) {
                     return Err(format!(
-                        "archive folder {} cannot be the library or inside the library {}",
+                        "archive folder {} cannot be inside the library {}",
                         archive_canonical.display(),
                         library_resolved.display()
                     ));
@@ -348,11 +352,71 @@ pub(crate) fn check_archive_separate(library: &Path, archive: &Path) -> Result<(
     };
     let lib = resolve_path_lenient(library)?;
     let arc = resolve_path_lenient(archive)?;
-    if is_inside(&lib, &arc) || is_inside(&arc, &lib) {
+    // The photo folder itself may be the archive. Backups are then added
+    // beside the photos as fingerprint-verified copies in year and day
+    // folders, and existing files are never replaced. A folder strictly
+    // inside the library, or one that contains the library, stays refused.
+    let same = lib == arc || is_inside(&lib, &arc) && is_inside(&arc, &lib);
+    if !same && (is_inside(&lib, &arc) || is_inside(&arc, &lib)) {
         return Err(refuse());
     }
     // A dangling symbolic link or a parent component in a path that does not
     // exist yet would make directory creation follow a different location.
+    if archive
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(format!(
+            "The archive folder {} contains '..'. Choose the archive folder by its direct path.",
+            archive.display()
+        ));
+    }
+    for ancestor in archive.ancestors() {
+        if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+            if meta.file_type().is_symlink() && std::fs::metadata(ancestor).is_err() {
+                return Err(format!(
+                    "The archive folder {} goes through a symbolic link that cannot be opened: {}.",
+                    archive.display(),
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check a day folder that a backup is about to be placed in.
+///
+/// When the archive is the photo folder itself, its year and day folders are
+/// inside the library, which is allowed only in that case. The copies are
+/// written through `dest` and never replace an existing file.
+pub(crate) fn check_placement_folder(
+    library: &Path,
+    archive: &Path,
+    folder: &Path,
+) -> Result<(), String> {
+    let lib = resolve_path_lenient(library)?;
+    let arc = resolve_path_lenient(archive)?;
+    let archive_is_library = lib == arc || is_inside(&lib, &arc) && is_inside(&arc, &lib);
+    if archive_is_library {
+        check_direct_path(folder)?;
+        let day = resolve_path_lenient(folder)?;
+        if is_inside(&lib, &day) {
+            return Ok(());
+        }
+        // A year or day folder that is a symbolic link must not send the
+        // backup outside the folder the person chose.
+        return Err(format!(
+            "The backup folder {} leads outside the archive folder {}. This backup was not saved.",
+            folder.display(),
+            archive.display()
+        ));
+    }
+    check_archive_separate(library, folder)
+}
+
+/// Refuse '..' and dangling symbolic links in a folder path.
+fn check_direct_path(archive: &Path) -> Result<(), String> {
     if archive
         .components()
         .any(|component| component == Component::ParentDir)
@@ -615,6 +679,35 @@ mod tests {
     }
 
     #[test]
+    fn day_folders_inside_the_library_are_allowed_only_when_the_archive_is_the_library() {
+        let td = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(td.path()).unwrap();
+        let library = root.join("library");
+        let archive = root.join("archive");
+        std::fs::create_dir_all(library.join("2026/2026-12-31")).unwrap();
+        std::fs::create_dir_all(archive.join("2026/2026-12-31")).unwrap();
+        let day = library.join("2026/2026-12-31");
+        assert!(check_placement_folder(&library, &library, &day).is_ok());
+        assert!(check_placement_folder(&library, &library, &library).is_ok());
+        assert!(
+            check_placement_folder(&library, &archive, &archive.join("2026/2026-12-31")).is_ok()
+        );
+        assert!(check_placement_folder(&library, &archive, &day).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, library.join("2025")).unwrap();
+            assert!(check_placement_folder(&library, &library, &library.join("2025")).is_err());
+            assert!(
+                check_placement_folder(&library, &library, &library.join("2025/2025-01-01"))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn backup_archive_must_be_separate_from_the_library() {
         let td = tempfile::TempDir::new().unwrap();
         let root = std::fs::canonicalize(td.path()).unwrap();
@@ -624,7 +717,8 @@ mod tests {
         std::fs::create_dir_all(&archive).unwrap();
         assert!(check_archive_separate(&library, &archive).is_ok());
         assert!(check_archive_separate(&library, &archive.join("new")).is_ok());
-        for overlapping in [library.clone(), library.join("new"), root.clone()] {
+        assert!(check_archive_separate(&library, &library).is_ok());
+        for overlapping in [library.join("new"), root.clone()] {
             assert!(check_archive_separate(&library, &overlapping).is_err());
         }
         #[cfg(unix)]

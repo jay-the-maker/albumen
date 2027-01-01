@@ -79,6 +79,8 @@ struct LibraryScreen: View {
     var openMac: (() -> Void)? = nil
     var reconnectMac: (() -> Void)? = nil
     var connectMac: (() -> Void)? = nil
+    /// Opens the pairing screen (scanner or paste link) so a paired iPhone can pair again.
+    var pairAgain: (() -> Void)? = nil
     var unpairMac: (() -> Void)? = nil
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
@@ -103,12 +105,33 @@ struct LibraryScreen: View {
     @State private var showSmartEditor = false
     @State private var showAlbumList = false
     @State private var newAlbumName = ""
+    @State private var pairAfterConnectionSheet = false
     @State private var showPhoneSettings = false
     /// iPhone selection mode, entered with the visible Select button.
     @State private var phoneSelecting = false
     @State private var showNewAlbumForSelection = false
     @State private var newAlbumForSelection = ""
     @State private var selectionMessage: String?
+
+    /// One sheet has to finish closing before iOS can present the pairing sheet.
+    private var pairFromConnectionSheet: (() -> Void)? {
+        guard let action = pairAgain ?? connectMac else { return nil }
+        #if os(iOS)
+        return {
+            pairAfterConnectionSheet = true
+            model.showConnectionDetail = false
+            showPhoneSettings = false
+        }
+        #else
+        return action
+        #endif
+    }
+
+    private func openPairingAfterConnectionSheet() {
+        guard pairAfterConnectionSheet else { return }
+        pairAfterConnectionSheet = false
+        (pairAgain ?? connectMac)?()
+    }
 
     private var filterQuery: LibrarySearch.Query {
         LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
@@ -213,11 +236,11 @@ struct LibraryScreen: View {
                 }
             }
         }
-        .sheet(isPresented: $model.showConnectionDetail) {
-            ConnectionDetailSheet(model: model, connectMac: connectMac)
+        .sheet(isPresented: $model.showConnectionDetail, onDismiss: openPairingAfterConnectionSheet) {
+            ConnectionDetailSheet(model: model, connectMac: pairFromConnectionSheet)
         }
-        .sheet(isPresented: $showPhoneSettings) {
-            ConnectionDetailSheet(model: model, connectMac: connectMac)
+        .sheet(isPresented: $showPhoneSettings, onDismiss: openPairingAfterConnectionSheet) {
+            ConnectionDetailSheet(model: model, connectMac: pairFromConnectionSheet)
         }
         .task(id: filterToken) {
             await applyFilter()
@@ -689,10 +712,15 @@ struct LibraryScreen: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if phoneSelecting {
+                if phoneSelecting && phoneSelectionScreenVisible {
                     phoneSelectionBar
                 }
             }
+            .onChange(of: model.section) { _, _ in endPhoneSelection() }
+            .onChange(of: model.openDay) { _, _ in endPhoneSelection() }
+            .onChange(of: model.showingPlaces) { _, _ in endPhoneSelection() }
+            .onChange(of: model.showingPeople) { _, _ in endPhoneSelection() }
+            .onChange(of: showAlbumList) { _, _ in endPhoneSelection() }
             .alert("New Album", isPresented: $showNewAlbumForSelection) {
                 TextField("Album name", text: $newAlbumForSelection)
                 Button("Cancel", role: .cancel) { newAlbumForSelection = "" }
@@ -702,6 +730,10 @@ struct LibraryScreen: View {
                     guard !name.isEmpty else { return }
                     let ids = phoneSelectionPhotoIDs
                     Task {
+                        guard !phoneSelectionIncomplete else {
+                            selectionMessage = "Still loading this library. Try again in a moment."
+                            return
+                        }
                         if let id = await model.createAlbum(named: name) {
                             await model.addToAlbum(id, paths: ids)
                             selectionMessage = "Added \(ids.count) to \(name)"
@@ -1633,15 +1665,52 @@ struct LibraryScreen: View {
         .background(AlbumenTheme.canvas)
     }
 
+    private var phoneSelectionScreenVisible: Bool {
+        !model.showingPlaces && !model.showingPeople && !showAlbumList
+    }
+
+    /// Leaving the screen ends selection mode, so a later action never uses an earlier selection.
+    private func endPhoneSelection() {
+        guard phoneSelecting else { return }
+        phoneSelecting = false
+        selectedPhotos = []
+        selectedEvents = []
+        selectionMessage = nil
+    }
+
     /// Photo ids the current iPhone selection covers: selected photos, plus every photo of a selected event.
     private var phoneSelectionPhotoIDs: [String] {
         var ids = selectedPhotos
         if showsEvents && model.openDay == nil {
             for event in gridEvents where selectedEvents.contains(event.id) {
-                for photo in event.photos { ids.insert(photo.id) }
+                for id in Self.eventPhotoIDs(event, phonePhotos: model.localPhonePhotos) { ids.insert(id) }
             }
         }
         return ids.sorted()
+    }
+
+    /// Photo ids of one event. While the library is still a saved summary, an event holds only its
+    /// cover, so the photos of that day come from this iPhone's own list as well.
+    static func eventPhotoIDs(_ event: LibraryEvent, phonePhotos: [LibraryPhoto]) -> [String] {
+        var ids = event.photos.map(\.id)
+        if let count = event.summaryCount, count > event.photos.count {
+            var seen = Set(ids)
+            for photo in phonePhotos where photo.day == event.day && seen.insert(photo.id).inserted {
+                ids.append(photo.id)
+            }
+        }
+        return ids
+    }
+
+    /// True when a selected event is still a summary and not all of its photos are known yet.
+    private var phoneSelectionIncomplete: Bool {
+        guard showsEvents, model.openDay == nil else { return false }
+        for event in gridEvents where selectedEvents.contains(event.id) {
+            if let count = event.summaryCount, Self.eventPhotoIDs(event, phonePhotos: model.localPhonePhotos).count < count {
+                return true
+            }
+        }
+        return false
     }
 
     private var phoneSelectionCountText: String {
@@ -1657,10 +1726,17 @@ struct LibraryScreen: View {
         let ids = Set(phoneSelectionPhotoIDs)
         var seen = Set<String>()
         var out: [LibraryPhoto] = []
-        for photo in model.photos + gridPhotos where ids.contains(photo.id) && seen.insert(photo.id).inserted {
+        let eventPhotos = gridEvents.flatMap(\.photos)
+        for photo in model.photos + gridPhotos + model.localPhonePhotos + eventPhotos where ids.contains(photo.id) && seen.insert(photo.id).inserted {
             out.append(photo)
         }
         return out
+    }
+
+    /// Photos whose favorite can be changed here. A phone photo shown beside the Mac library
+    /// cannot be marked from this view, the same as in the viewer.
+    private var phoneSelectionMarkablePhotos: [LibraryPhoto] {
+        phoneSelectionPhotos.filter { $0.assetLocalID == nil || model.browsingPhonePhotos }
     }
 
     /// Count and actions while the iPhone is in selection mode.
@@ -1681,10 +1757,22 @@ struct LibraryScreen: View {
             HStack(spacing: 18) {
                 Button {
                     Task {
-                        for photo in phoneSelectionPhotos where model.isFavorite(photo) == allFavorite {
+                        guard !phoneSelectionIncomplete else {
+                            selectionMessage = "Still loading this library. Try again in a moment."
+                            return
+                        }
+                        let markable = phoneSelectionMarkablePhotos
+                        guard !markable.isEmpty else {
+                            selectionMessage = "These photos can't be marked as favorites here."
+                            return
+                        }
+                        for photo in markable where model.isFavorite(photo) == allFavorite {
                             await model.toggleFavorite(photo)
                         }
-                        selectionMessage = allFavorite ? "Removed from Favorites" : "Added to Favorites"
+                        let skipped = phoneSelectionPhotos.count - markable.count
+                        var message = allFavorite ? "Removed from Favorites" : "Added to Favorites"
+                        if skipped > 0 { message += " (\(skipped) could not be changed here)" }
+                        selectionMessage = message
                     }
                 } label: {
                     Label(allFavorite ? "Unfavorite" : "Favorite", systemImage: allFavorite ? "heart.slash" : "heart")
@@ -1699,6 +1787,10 @@ struct LibraryScreen: View {
                     ForEach(model.albumBook.userAlbums) { album in
                         Button(album.name) {
                             Task {
+                                guard !phoneSelectionIncomplete else {
+                                    selectionMessage = "Still loading this library. Try again in a moment."
+                                    return
+                                }
                                 await model.addToAlbum(album.id, paths: ids)
                                 selectionMessage = "Added \(ids.count) to \(album.name)"
                             }
@@ -4352,41 +4444,6 @@ struct DiagnosticsPanel: View {
     }
 }
 
-/// A crisp QR code for the pairing link, with a white quiet zone.
-enum QrCode {
-    static func image(_ text: String, pixelsPerModule: Int = 8) -> CGImage? {
-        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
-        filter.setValue(Data(text.utf8), forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let output = filter.outputImage else { return nil }
-        let extent = output.extent.integral
-        guard !extent.isInfinite, extent.width >= 1, extent.height >= 1 else { return nil }
-        let context = CIContext(options: nil)
-        guard let modules = context.createCGImage(output, from: extent) else { return nil }
-        let scale = max(pixelsPerModule, 1)
-        let quiet = 4 * scale
-        let width = modules.width * scale + quiet * 2
-        let height = modules.height * scale + quiet * 2
-        guard let canvas = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        canvas.interpolationQuality = .none
-        canvas.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        canvas.draw(
-            modules,
-            in: CGRect(x: quiet, y: quiet, width: modules.width * scale, height: modules.height * scale)
-        )
-        return canvas.makeImage()
-    }
-}
-
 struct PairingPanel: View {
     @ObservedObject var model: LibraryModel
     var close: (() -> Void)? = nil
@@ -4607,12 +4664,16 @@ struct PairingPanel: View {
                let minted = LanAdminDecoder.minted(from: text) {
                 guard LanHost.shared.pid.map({ Int($0) }) == status.pid, codeIdentity == identity else { return }
                 let addresses = PairingNetwork.reachable(minted.payload.urls)
-                if !addresses.isEmpty && QrCode.image(minted.link) == nil {
+                if !addresses.isEmpty && QrCode.image(PairingScanLink.make(token: minted.payload.token, urls: minted.payload.urls)) == nil {
                     mintFailure = "Albumen could not draw the pairing QR code."
                     return
                 }
                 codeExpires = Date().addingTimeInterval(TimeInterval(max(minted.expiresIn, 1)))
-                code = PairingState.ReadyCode(link: minted.link, addresses: addresses)
+                code = PairingState.ReadyCode(
+                    link: minted.link,
+                    addresses: addresses,
+                    scanLink: PairingScanLink.make(token: minted.payload.token, urls: minted.payload.urls)
+                )
                 if addresses.isEmpty && network != false {
                     mintAttempts += 1
                     if mintAttempts >= 4 {
@@ -4705,7 +4766,7 @@ struct PairingContent: View {
                         .interpolation(.none)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 260, height: 260)
+                        .frame(maxWidth: 360, maxHeight: 360)
                         .padding(8)
                         .background(Color.white)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -4755,18 +4816,25 @@ struct ConnectionDetailSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                let connected = model.connectionPill.isEmpty && model.previewSync.macTarget > 0
-                Text(connected ? ConnectionCopy.connected(model.libraryHostName) : (model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance(model.libraryHostName) : model.connectionPill))
+                let status = ConnectionSheetStatus.from(linkState: model.linkState, paired: model.pairedDevice != nil, lastRequest: model.lastConnectionRequest)
+                Text(status.title(model.libraryHostName))
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
-                Text(connected ? ConnectionCopy.connectedDetail(model.libraryHostName) : ConnectionCopy.detail(model.libraryHostName))
+                    .accessibilityIdentifier("connection-sheet-status")
+                Text(status == .connected ? ConnectionCopy.connectedDetail(model.libraryHostName) : ConnectionCopy.detail(model.libraryHostName))
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
                 PreviewSettingsSection(sync: model.previewSync)
                 TranscriptionStatusLine(model: model)
-                if let connectMac {
-                    Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
+                if status == .unreachable {
+                    Button("Try again") { model.wakeReach() }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("connection-sheet-retry")
+                }
+                if let connectMac, status.offersPairAgain {
+                    Button(status == .notPaired ? ConnectionCopy.connectAffordance(model.libraryHostName) : "Pair again", action: connectMac)
                         .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("connection-sheet-pair-again")
                 }
                 Button("Close") { dismiss() }
                     .buttonStyle(.bordered)
@@ -4789,7 +4857,11 @@ struct ConnectionDetailSheet: View {
         .presentationDetents(contentHeight > 0 ? [.height(contentHeight)] : [.medium])
         .presentationDragIndicator(.visible)
         #endif
-        .onAppear { model.refreshPreviewCacheSize() }
+        .onAppear {
+            model.refreshPreviewCacheSize()
+            // Ask again now, and let Bonjour find the computer if its port changed.
+            if model.pairedDevice != nil { model.wakeReach() }
+        }
     }
 }
 
@@ -5601,7 +5673,7 @@ struct DevicesRolesSheet: View {
         #if os(macOS)
         if local && model.pairedDevice == nil {
             return {
-                guard let url = MacFolderPanel.chooseURL(message: "Choose a separate folder for backups. Albumen saves backup copies here in year and day folders.") else { return }
+                guard let url = MacFolderPanel.chooseURL(message: "Choose where backups from your devices are saved. You can choose the photo folder itself; backups are added there as verified copies in year and day folders, and your existing photos are never changed.") else { return }
                 chooseMacRoleFolder(url, kind: .archive)
             }
         }

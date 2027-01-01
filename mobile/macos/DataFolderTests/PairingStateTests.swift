@@ -202,14 +202,21 @@ final class MacRoleFolderPersistenceTests: XCTestCase {
     func testRejectedOrFailedChoiceLeavesThePreviousFolderSaved() throws {
         let store = MacRoleFolders()
         _ = try store.save(external, kind: .archive, directory: data, sandboxed: false, library: library)
-        XCTAssertThrowsError(try store.save(library, kind: .archive, directory: data, sandboxed: false, library: library))
+        let inside = library.appendingPathComponent("inside")
+        try FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try store.save(inside, kind: .archive, directory: data, sandboxed: false, library: library))
         XCTAssertThrowsError(try store.save(data, kind: .archive, directory: data, sandboxed: false, library: library))
         XCTAssertEqual(shown().archiveDirectory, external.path)
+
+        // The photo folder itself can be the backup destination.
+        let same = try store.save(library, kind: .archive, directory: data, sandboxed: false, library: library)
+        XCTAssertEqual(same.archiveDirectory, library.path)
+        XCTAssertEqual(shown().archiveDirectory, library.path)
 
         let missing = temp.appendingPathComponent("Disconnected Volume")
         XCTAssertThrowsError(try store.save(missing, kind: .source, directory: data, sandboxed: true, library: library))
         XCTAssertNil(shown().sourceDirectory)
-        XCTAssertEqual(shown().archiveDirectory, external.path)
+        XCTAssertEqual(shown().archiveDirectory, library.path)
 
         let damaged = Data("damaged".utf8)
         try damaged.write(to: data.appendingPathComponent(DeviceRoleStore.fileName))

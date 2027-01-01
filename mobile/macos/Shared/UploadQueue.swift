@@ -638,7 +638,7 @@ extension BackupNotice {
         let lower = reason.lowercased()
         if lower.contains("fingerprint") { return "verification failed" }
         if lower.contains("no longer in the photos library") { return "no longer in Photos" }
-        if lower.contains("could not be read") { return "could not read original" }
+        if lower.contains("could not be read") { return "unreadable" }
         if lower.contains("already uses that name") { return "name already used" }
         if lower.contains("pair again") || lower.contains("pairing") { return "pair again" }
         if lower.contains("not a source") { return "not a Source" }
