@@ -44,6 +44,7 @@ final class LibraryModel: ObservableObject {
     @Published var connectionPill = ""
     @Published var showConnectionDetail = false
     @Published var linkState: LibraryPresence = .starting
+    @Published private(set) var lastConnectionRequest: ConnectionRequestResult = .pending
     /// Summary: every day with its cover and count. Full: every photo.
     @Published private(set) var detail: LibraryDetail = .full
     /// True from launch until a library, saved or from the Mac, has been read or has failed.
@@ -143,6 +144,7 @@ final class LibraryModel: ObservableObject {
     }
 
     func bootReach(paired: Bool, hasCache: Bool) {
+        lastConnectionRequest = .pending
         reach.hostName = libraryHostName
         applyReach(reach.launch(paired: paired, hasCache: hasCache))
     }
@@ -1429,6 +1431,7 @@ final class LibraryModel: ObservableObject {
 
     func connectMac(_ paired: PairedMac) async {
         remoteGeneration += 1
+        if linkState != .online { lastConnectionRequest = .pending }
         let generation = remoteGeneration
         browsingPhonePhotos = false
         onMacShown?()
@@ -1569,6 +1572,7 @@ final class LibraryModel: ObservableObject {
                     await loadRemotePeople(activePaired)
                     await reloadOrganize()
                     await archiveLibrary(activePaired)
+                    lastConnectionRequest = .answered
                     applyReach(reach.reached())
                     refreshPreviewCacheSize()
                     onMacOnline?()
@@ -2751,6 +2755,7 @@ final class LibraryModel: ObservableObject {
         viewingPaused = false
         reach.hostName = libraryHostName
         let step = reach.unreachable()
+        lastConnectionRequest = .unreachable
         applyReach(step)
         if macBase.photos.isEmpty && macBase.events.isEmpty {
             status = ConnectionCopy.looking(libraryHostName)
@@ -2765,6 +2770,7 @@ final class LibraryModel: ObservableObject {
         macNeedsPairing = true
         viewingPaused = false
         reach.hostName = libraryHostName
+        lastConnectionRequest = .rejected
         applyReach(reach.unauthorized())
         status = ConnectionCopy.pairing(libraryHostName)
     }

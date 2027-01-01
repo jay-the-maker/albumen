@@ -5,7 +5,7 @@
 #
 # The Mac build shares the iPhone app record (universal purchase), so it uses
 # the iPhone bundle ID photos.albumen.browse.ios. It is archived with the App
-# Sandbox and Mac/AlbumenMac.entitlements: read-only access to folders the
+# Sandbox and Mac/AlbumenMac.entitlements: access to folders the
 # person chooses, app-scoped bookmarks, and network client/server for the LAN
 # library server. The bundled albumen-mcp helper is copied into the archive
 # and signed before export.
@@ -86,8 +86,12 @@ for key in com.apple.security.app-sandbox com.apple.security.files.user-selected
     exit 1
   fi
 done
-if [[ "$(plutil -extract "com\.apple\.security\.files\.user-selected\.read-write" raw "$ENTITLEMENTS" 2>/dev/null || true)" == "true" ]]; then
-  echo "Mac/AlbumenMac.entitlements must not request read-write access to user-selected folders (R2)." >&2
+# Read-write access to a folder the person chooses is needed so backups from
+# paired devices can be saved in the chosen archive destination. The photo
+# folder is opened for reading, and archive copies are written only through
+# ingest/src/dest.rs after their fingerprint is checked (R2, R3).
+if [[ "$(plutil -extract "com\.apple\.security\.files\.user-selected\.read-write" raw "$ENTITLEMENTS" 2>/dev/null || true)" != "true" ]]; then
+  echo "Mac/AlbumenMac.entitlements must set com.apple.security.files.user-selected.read-write = true so backups can be saved." >&2
   exit 1
 fi
 

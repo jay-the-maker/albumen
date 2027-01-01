@@ -33,6 +33,13 @@ enum PairingState: Equatable {
     struct ReadyCode: Equatable {
         var link: String
         var addresses: [String]
+        /// The short link drawn as the QR code. The full `link` stays for copy and paste.
+        var scanLink: String? = nil
+
+        var qrText: String {
+            if let scanLink, !scanLink.isEmpty { return scanLink }
+            return link
+        }
     }
 
     static func map(_ input: Input) -> PairingState {
@@ -49,12 +56,12 @@ enum PairingState: Equatable {
         if input.localNetworkAvailable == false {
             // A VPN or another reachable address can still pair a phone.
             if codeUsable, let code = input.code {
-                return .ready(code.link)
+                return .ready(code.qrText)
             }
             return .noNetwork
         }
         if codeUsable, let code = input.code {
-            return .ready(code.link)
+            return .ready(code.qrText)
         }
         return .startingServer
     }
@@ -308,6 +315,11 @@ final class MacRoleFolders {
         return next
     }
 
+    /// True when both paths name the same folder, after resolving symbolic links.
+    static func sameFolder(_ a: URL, _ b: URL) -> Bool {
+        a.resolvingSymlinksInPath().standardizedFileURL.path == b.resolvingSymlinksInPath().standardizedFileURL.path
+    }
+
     static func overlap(_ a: URL, _ b: URL) -> Bool {
         AlbumenDataFolder.isInside(library: a, data: b) || AlbumenDataFolder.isInside(library: b, data: a)
     }
@@ -327,15 +339,15 @@ final class MacRoleFolders {
         }
         let folder = URL(fileURLWithPath: path, isDirectory: true)
         if kind == .archive {
-            if let library, Self.overlap(folder, library) {
-                throw Failure(message: "Choose a separate folder for backups. The photo folder stays read-only.")
+            if let library, Self.overlap(folder, library), !Self.sameFolder(folder, library) {
+                throw Failure(message: "Choose the photo folder itself or a folder outside it for backups. A folder inside the photo folder cannot be the backup destination.")
             }
             if Self.overlap(folder, directory) {
                 throw Failure(message: "Choose a backup folder outside Albumen's data folder.")
             }
         }
         let bookmark = sandboxed
-            ? try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+            ? try url.bookmarkData(options: Self.bookmarkOptions(kind), includingResourceValuesForKeys: nil, relativeTo: nil)
             : nil
         let result: DeviceProfile = try withLock(directory) {
             var profile = try readProfile(directory)
@@ -378,6 +390,14 @@ final class MacRoleFolders {
         return saved
     }
 
+    /// Only the Archive directory the person chose is opened for writing.
+    /// A source folder is read, and archiving into it needs its own archive bookmark.
+    static func bookmarkOptions(_ kind: Kind) -> URL.BookmarkCreationOptions {
+        kind == .archive
+            ? [.withSecurityScope]
+            : [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
+    }
+
     /// Save the other local device settings while the library server is off.
     func saveOfflineProfile(_ edited: DeviceProfile, directory: URL) throws -> DeviceProfile {
         try withLock(directory) {
@@ -416,7 +436,7 @@ final class MacRoleFolders {
             }
             scoped[kind]?.stopAccessingSecurityScopedResource()
             scoped[kind] = url
-            if stale, let fresh = try? url.bookmarkData(options: [.withSecurityScope],
+            if stale, let fresh = try? url.bookmarkData(options: Self.bookmarkOptions(kind),
                                                         includingResourceValuesForKeys: nil, relativeTo: nil) {
                 try? fresh.write(to: file, options: .atomic)
             }

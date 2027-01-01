@@ -101,7 +101,7 @@ final class PhonePolishTests: XCTestCase {
 
     func testArchiveCopyMatchesWhetherAnArchiveDirectoryIsSet() {
         let unset = DeviceCardText.archiveHint(directory: nil)
-        XCTAssertTrue(unset.contains("optional, separate folder"))
+        XCTAssertTrue(unset.contains("can be the photo folder itself"))
         let set = DeviceCardText.archiveHint(directory: "/archives/photos")
         XCTAssertFalse(set.contains("until you choose"))
         XCTAssertFalse(set.contains("read-only"))

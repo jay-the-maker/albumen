@@ -368,9 +368,10 @@ extension DeviceCardText {
             return "Originals are saved in year and day folders, YYYY/YYYY-MM-DD, in Albumen's own folder on this device."
         }
         if DirectoryChoice.normalize(directory ?? "") == nil {
-            return "An optional, separate folder for copies sent by your devices. Leave this empty to only browse your photos."
+            return "Where copies sent by your devices are saved. This can be the photo folder itself. Leave this empty to only browse your photos."
         }
-        return "Backups from your devices are saved here in year and day folders, YYYY/YYYY-MM-DD."
+        let folder = DirectoryChoice.normalize(directory ?? "") ?? ""
+        return "Backups from your devices are saved in \(folder), in year and day folders, YYYY/YYYY-MM-DD. Existing photos there are never changed."
     }
 
     /// The line under the Viewer row, matching whether this device keeps an archive.

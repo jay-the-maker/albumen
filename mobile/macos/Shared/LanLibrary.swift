@@ -1018,3 +1018,128 @@ enum RemoteCatalog {
         return String(path[path.index(after: slash)...])
     }
 }
+
+#if canImport(CoreImage) && canImport(CoreGraphics)
+import CoreImage
+import CoreGraphics
+
+/// The link drawn as the pairing QR code.
+///
+/// The full pairing link lists every address of the Mac, including many IPv6
+/// addresses, which made a QR code of about 110 modules across. Shown at
+/// 260 points that is near 2 points per module, too dense for a phone camera
+/// to read off a monitor. The QR code instead carries the same
+/// `albumen://pair?v=1` format with only the addresses a phone is most likely
+/// to reach: one local IPv4 address, plus the Tailscale IPv4 address or the
+/// .ts.net name for pairing away from home. The full link stays available to
+/// copy and paste, and every app version reads both.
+enum PairingScanLink {
+    /// Largest QR code, in modules across, that a phone reads reliably off a screen.
+    static let maxModules = 57
+
+    static func make(token: String, urls: [String]) -> String {
+        var link = "albumen://pair?v=1&t=\(PairingPayload.percentEncode(token))"
+        for url in chosenURLs(urls) {
+            link += "&u=\(PairingPayload.percentEncode(url))"
+        }
+        return link
+    }
+
+    static func chosenURLs(_ urls: [String]) -> [String] {
+        let clean = urls.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        func host(_ url: String) -> String {
+            var rest = Substring(url)
+            if let range = rest.range(of: "://") { rest = rest[range.upperBound...] }
+            if rest.hasPrefix("[") {
+                if let end = rest.firstIndex(of: "]") { return String(rest[rest.index(after: rest.startIndex)..<end]) }
+            }
+            if let colon = rest.lastIndex(of: ":"), !rest.contains("]") { rest = rest[..<colon] }
+            return String(rest)
+        }
+        func ipv4(_ h: String) -> [Int]? {
+            let parts = h.split(separator: ".", omittingEmptySubsequences: false)
+            guard parts.count == 4 else { return nil }
+            let nums = parts.compactMap { Int($0) }
+            guard nums.count == 4, nums.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { return nil }
+            return nums
+        }
+        func isTailscale(_ n: [Int]) -> Bool { n[0] == 100 && n[1] >= 64 && n[1] <= 127 }
+        func isPrivate(_ n: [Int]) -> Bool {
+            n[0] == 10 || (n[0] == 172 && n[1] >= 16 && n[1] <= 31) || (n[0] == 192 && n[1] == 168)
+        }
+        func isLoopback(_ n: [Int]) -> Bool { n[0] == 127 }
+        var lan: String?
+        var other4: String?
+        var tail: String?
+        var tsName: String?
+        var six: String?
+        for url in clean {
+            let h = host(url)
+            if let n = ipv4(h) {
+                if isLoopback(n) || (n[0] == 169 && n[1] == 254) { continue }
+                if isTailscale(n) { if tail == nil { tail = url } }
+                else if isPrivate(n) { if lan == nil { lan = url } }
+                else if other4 == nil { other4 = url }
+            } else if h.lowercased().hasSuffix(".ts.net") {
+                if tsName == nil { tsName = url }
+            } else if h.contains(":") {
+                let lower = h.lowercased()
+                if lower.hasPrefix("fe80") || lower.hasPrefix("fd7a:115c:a1e0") { continue }
+                if six == nil { six = url }
+            } else if !h.isEmpty, h != "localhost" {
+                if other4 == nil { other4 = url }
+            }
+        }
+        var chosen: [String] = []
+        if let lan { chosen.append(lan) } else if let other4 { chosen.append(other4) } else if let six { chosen.append(six) }
+        if let away = tail ?? tsName, !chosen.contains(away) { chosen.append(away) }
+        if chosen.isEmpty, let first = clean.first { chosen.append(first) }
+        return chosen
+    }
+}
+
+/// A crisp QR code for the pairing link, with a white quiet zone.
+enum QrCode {
+    /// Modules across, not counting the quiet zone.
+    static func moduleCount(_ text: String) -> Int? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let width = Int(output.extent.integral.width)
+        return width > 0 ? width : nil
+    }
+
+    static func image(_ text: String, pixelsPerModule: Int = 8) -> CGImage? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let extent = output.extent.integral
+        guard !extent.isInfinite, extent.width >= 1, extent.height >= 1 else { return nil }
+        let context = CIContext(options: nil)
+        guard let modules = context.createCGImage(output, from: extent) else { return nil }
+        let scale = max(pixelsPerModule, 1)
+        let quiet = 4 * scale
+        let width = modules.width * scale + quiet * 2
+        let height = modules.height * scale + quiet * 2
+        guard let canvas = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        canvas.interpolationQuality = .none
+        canvas.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        canvas.draw(
+            modules,
+            in: CGRect(x: quiet, y: quiet, width: modules.width * scale, height: modules.height * scale)
+        )
+        return canvas.makeImage()
+    }
+}
+#endif
