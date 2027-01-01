@@ -99,18 +99,23 @@ pub struct LanOptions {
     pub session_token: String,
     /// Serve the embedded library browser on this listener.
     pub browser: bool,
+    /// `false` when `ALBUMEN_LAN_ADVERTISE=none`: do not publish this server.
+    pub publish_bonjour: bool,
 }
 
 impl LanOptions {
     pub fn from_env(home: &Path) -> Self {
+        let advertise_text = std::env::var("ALBUMEN_LAN_ADVERTISE").unwrap_or_default();
+        let publish_bonjour = !advertise_text.trim().eq_ignore_ascii_case("none");
         let advertise = match std::env::var("ALBUMEN_LAN_ADVERTISE") {
-            Ok(text) if !text.trim().is_empty() => {
+            Ok(text) if !text.trim().is_empty() && publish_bonjour => {
                 let ips = text
                     .split(',')
                     .filter_map(|part| part.trim().parse().ok())
                     .collect();
                 Advertise::Only(ips)
             }
+            _ if !publish_bonjour => Advertise::Only(Vec::new()),
             _ => Advertise::Interfaces,
         };
         let explicit = std::env::var("ALBUMEN_LAN_PORT")
@@ -136,6 +141,7 @@ impl LanOptions {
             loopback: false,
             session_token: String::new(),
             browser: false,
+            publish_bonjour,
         }
     }
 
@@ -154,6 +160,7 @@ impl LanOptions {
             loopback: false,
             session_token: String::new(),
             browser: false,
+            publish_bonjour: true,
         }
     }
 }
@@ -182,6 +189,7 @@ pub fn start_browser(
         loopback: true,
         session_token: session_token.to_string(),
         browser: true,
+        publish_bonjour: true,
     };
     start(library, home, options)
 }
@@ -420,7 +428,7 @@ pub fn start(library: &Path, home: &Path, options: LanOptions) -> Result<Running
         &device_id,
     )?;
     let _ = write_private(&home.join(PORT_FILE), format!("{port}\n").as_bytes());
-    let bonjour = if options.loopback {
+    let bonjour = if options.loopback || !options.publish_bonjour {
         None
     } else {
         start_bonjour(
