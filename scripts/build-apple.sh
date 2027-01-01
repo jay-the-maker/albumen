@@ -35,6 +35,11 @@ DERIVED="${ALBUMEN_DERIVED:-$ROOT/build/apple}"
 PREFIX="${ALBUMEN_BUNDLE_PREFIX:-photos.albumen.browse}"
 ARCH="$(uname -m)"
 CONFIG="${CONFIGURATION:-Debug}"
+# ALBUMEN_BUILD_NUMBER stamps CFBundleVersion (used by dev-install.sh).
+BUILD_NUMBER_ARGS=()
+if [[ -n "${ALBUMEN_BUILD_NUMBER:-}" ]]; then
+  BUILD_NUMBER_ARGS=("CURRENT_PROJECT_VERSION=${ALBUMEN_BUILD_NUMBER}")
+fi
 
 echo "Albumen Apple build"
 echo "  project: $PROJECT"
@@ -73,6 +78,7 @@ xcodebuild \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGNING_ALLOWED=YES \
   PRODUCT_BUNDLE_IDENTIFIER="${PREFIX}.mac" \
+  ${BUILD_NUMBER_ARGS[@]+"${BUILD_NUMBER_ARGS[@]}"} \
   build
 
 MAC_APP=""
@@ -162,6 +168,7 @@ xcodebuild \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   CODE_SIGN_STYLE=Automatic \
   PRODUCT_BUNDLE_IDENTIFIER="${PREFIX}.ios" \
+  ${BUILD_NUMBER_ARGS[@]+"${BUILD_NUMBER_ARGS[@]}"} \
   build
 
 IOS_APP=""

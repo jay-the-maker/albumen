@@ -148,6 +148,14 @@ if [[ -z "${DEVELOPMENT_TEAM:-}" && "$DO_PHONE" == "1" ]]; then
   die "DEVELOPMENT_TEAM is not set. Put DEVELOPMENT_TEAM=<team id> in $CONFIG_FILE or the environment."
 fi
 
+# Stamp a build number above every App Store Connect build, unless one was requested.
+if [[ -z "${ALBUMEN_BUILD_NUMBER:-}" ]]; then
+  # Pass the settings this script already sourced, so the helper sees expanded paths.
+  export APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID
+  ALBUMEN_BUILD_NUMBER="$(bash "$ROOT/scripts/dev-build-number.sh")" || die "could not choose a build number"
+fi
+export ALBUMEN_BUILD_NUMBER
+log "Build number for this install: $ALBUMEN_BUILD_NUMBER"
 T0=$(date +%s)
 log "Building the Mac app (incremental)…"
 (cd "$WORKTREE" && ALBUMEN_NO_OPEN=1 ALBUMEN_BUILD_ONLY=1 CONFIGURATION="${CONFIGURATION:-Release}" ALBUMEN_DERIVED="$DERIVED" bash scripts/build-apple.sh) >"$CACHE/dev-install-mac-build.log" 2>&1 \

@@ -125,6 +125,12 @@ EXPORT="$CACHE/ota/export"
 mkdir -p "$CACHE/ota"
 rm -rf "$ARCHIVE" "$EXPORT"
 
+if [[ -z "${ALBUMEN_BUILD_NUMBER:-}" ]]; then
+  # Pass the settings this script already sourced, so the helper sees expanded paths.
+  export APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID
+  ALBUMEN_BUILD_NUMBER="$(bash "$ROOT/scripts/dev-build-number.sh")" || die "could not choose a build number"
+fi
+echo "Build number for this ad hoc build: $ALBUMEN_BUILD_NUMBER"
 echo "Archiving AlbumenIOS for ad hoc distribution…"
 xcodebuild archive \
   -project "$WORKTREE/mobile/macos/Albumen.xcodeproj" \
@@ -138,6 +144,7 @@ xcodebuild archive \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   CODE_SIGN_STYLE=Automatic \
   PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+  CURRENT_PROJECT_VERSION="$ALBUMEN_BUILD_NUMBER" \
   >"$CACHE/ota/archive.log" 2>&1 || { tail -30 "$CACHE/ota/archive.log"; die "archive failed"; }
 
 PLIST="$CACHE/ota/ExportOptions-adhoc.plist"
