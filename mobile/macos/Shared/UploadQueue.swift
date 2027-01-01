@@ -264,6 +264,10 @@ enum BackupDestinationWait {
             let host = hostName(in: problem) ?? hostFromNote(problem)
             return message(host: host)
         }
+        // A newer stop reason takes precedence over waiting notes left on individual photos.
+        if let problem, !problem.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return nil
+        }
         for note in notes {
             if let note, note.hasPrefix("Waiting for an archive folder") {
                 return message(host: hostFromNote(note))
