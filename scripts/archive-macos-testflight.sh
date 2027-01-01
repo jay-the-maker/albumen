@@ -47,6 +47,11 @@ if [[ -z "${DEVELOPMENT_TEAM:-}" ]]; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# One Mac job at a time: wait in line for the shared lock (scripts/mac-lock.sh).
+# shellcheck source=scripts/mac-lock.sh
+source "$ROOT/scripts/mac-lock.sh"
+albumen_mac_lock "archive-macos-testflight.sh" || exit $?
 PROJECT="$ROOT/mobile/macos/Albumen.xcodeproj"
 DERIVED="${ALBUMEN_DERIVED:-$HOME/albumen/runs/mac-testflight-archive}"
 ARCHIVE_PATH="${ALBUMEN_ARCHIVE_PATH:-$DERIVED/AlbumenMac.xcarchive}"
