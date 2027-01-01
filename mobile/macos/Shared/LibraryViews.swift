@@ -3762,7 +3762,7 @@ struct PersonAvatar: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(AlbumenTheme.line)
                     .overlay(
-                        Image(systemName: "person.fill")
+                        Image(systemName: focus.kind == "pet" ? "pawprint.fill" : "person.fill")
                             .font(.system(size: max(side * 0.34, 12)))
                             .foregroundStyle(AlbumenTheme.mute)
                     )

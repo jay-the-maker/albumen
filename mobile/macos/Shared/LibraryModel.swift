@@ -1239,13 +1239,13 @@ final class LibraryModel: ObservableObject {
         var source: CGImage?
         var fromGridPreview = false
         if let root {
-            let paths = [photo.id, cover] + Array(members)
+            let paths = [photo.id, cover]
             let preview = await Task.detached(priority: .userInitiated) {
                 GridPreviewReader.image(dataRoot: root, paths: paths).map(FaceImageBox.init)
             }.value
             if let preview {
                 source = preview.image
-                fromGridPreview = true
+                fromGridPreview = min(preview.image.width, preview.image.height) >= 400
             }
         }
         if source == nil {
