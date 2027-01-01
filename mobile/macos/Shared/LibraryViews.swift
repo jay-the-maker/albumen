@@ -4419,7 +4419,14 @@ struct PairingPanel: View {
         }
 
         guard code == nil, mintFailure == nil else { return }
-        if currentNetwork == false && PairingNetwork.reachable(status.urls).isEmpty {
+        // A VPN can connect after the library server started. Ask the server
+        // again when another interface now has a usable address.
+        let override = ProcessInfo.processInfo.environment["ALBUMEN_LAN_ADVERTISE"] ?? ""
+        let otherInterface = override.trimmingCharacters(in: .whitespaces).isEmpty
+            && (PairingNetwork.interfaces() ?? []).contains {
+                $0.up && !$0.name.hasPrefix("lo") && PairingNetwork.usableAddress($0.address)
+            }
+        if currentNetwork == false && PairingNetwork.reachable(status.urls).isEmpty && !otherInterface {
             return
         }
         await mint(status, identity: identity)
@@ -5455,6 +5462,9 @@ struct DevicesRolesSheet: View {
             saved.viewerLibrary = host.viewerLibrary
             saved.isLocal = true
             directoryRevision += 1
+            if LibraryBookmark.isSandboxed {
+                LanHost.shared.restartForFolderAccess()
+            }
             host = saved
             directoryError = nil
         } catch {

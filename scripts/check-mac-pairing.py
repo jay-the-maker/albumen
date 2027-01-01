@@ -53,7 +53,7 @@ def problems(src):
     access = section(src["app"], "final class MacFolderAccess", "struct MacLibraryFolderRow")
     need("NSOpenPanel()" in access and "model.openFolder(url)" in access,
          "the shared picker must open the chosen folder")
-    opening = section(src["model"], "func openFolder(_ url: URL) async", "private func unused")
+    opening = section(src["model"], "func openFolder(_ url: URL", "private func unused")
     opening = opening[:opening.find("#else")] if "#else" in opening else opening
     saved = opening.find("try LibraryBookmark.save(url)")
     started = opening.find("LanHost.shared.start(library: url)")

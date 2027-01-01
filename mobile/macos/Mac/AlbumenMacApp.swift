@@ -30,9 +30,9 @@ struct AlbumenMacApp: App {
                 .task {
                     MacBrowseDrive.startIfRequested(model: model)
                     if let chosen = launchLibrary() {
-                        await model.openFolder(chosen)
+                        await model.openFolder(chosen, startup: true)
                     } else if let saved = LibraryBookmark.restore() {
-                        await model.openFolder(saved)
+                        await model.openFolder(saved, startup: true, restoring: true)
                     } else {
                         AgentHost.shared.start(library: nil)
                         if LibraryBookmark.needsReselection {
@@ -530,6 +530,7 @@ final class LanHost {
               FileManager.default.isExecutableFile(atPath: binary.path)
         else {
             recordFailure("The library server (albumen-mcp) is missing from this copy of Albumen. Reinstall Albumen.")
+            HeldProcesses.stopLan()
             return
         }
         let data: URL
@@ -537,6 +538,7 @@ final class LanHost {
             data = try AlbumenDataFolder.root()
         } catch {
             recordFailure(error.localizedDescription)
+            HeldProcesses.stopLan()
             return
         }
         let proc = Process()
@@ -595,6 +597,18 @@ final class LanHost {
             failure = nil
             return
         }
+        restartAttempt = 0
+        failure = nil
+        start(library: library)
+    }
+
+    /// A newly chosen device folder grants access to helpers started after
+    /// the grant. Restart the library server so it receives that access.
+    func restartForFolderAccess() {
+        guard let library else { return }
+        generation += 1
+        process = nil
+        HeldProcesses.stopLan()
         restartAttempt = 0
         failure = nil
         start(library: library)
