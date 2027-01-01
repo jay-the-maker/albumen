@@ -112,6 +112,9 @@ struct LibraryScreen: View {
     @State private var showNewAlbumForSelection = false
     @State private var newAlbumForSelection = ""
     @State private var selectionMessage: String?
+    #if os(macOS)
+    @ObservedObject private var slideshowRequests = SlideshowRequest.shared
+    #endif
 
     /// One sheet has to finish closing before iOS can present the pairing sheet.
     private var pairFromConnectionSheet: (() -> Void)? {
@@ -189,8 +192,11 @@ struct LibraryScreen: View {
         backupNoticeHostContent.backupQueueHost(model: model)
         #else
         backupNoticeHostContent
+        .overlay { MacSlideshowOverlay() }
         .onAppear { noteOpenLibrary() }
         .onChange(of: model.sourceLabel) { _, _ in noteOpenLibrary() }
+        .onChange(of: slideshowRequests.count) { _, _ in startSlideshow() }
+        .onChange(of: model.selectedLibrary) { _, url in MacSlideshow.shared.noteLibrary(url?.path) }
         #endif
     }
 
@@ -1668,6 +1674,26 @@ struct LibraryScreen: View {
     private var phoneSelectionScreenVisible: Bool {
         !model.showingPlaces && !model.showingPeople && !showAlbumList
     }
+
+    #if os(macOS)
+    /// Starts a slideshow from the current selection, an open event or album,
+    /// or the whole current view when nothing is selected.
+    private func startSlideshow() {
+        let albumOpen = model.albumID != nil || model.smartAlbumID != nil
+        let eventsView = showsEvents && model.openDay == nil
+        let picked = SlideshowSource.choose(
+            view: gridPhotos,
+            selectedPhotoIDs: selectedPhotos,
+            eventsView: eventsView,
+            events: gridEvents,
+            selectedEventIDs: selectedEvents,
+            openEvent: model.openDay != nil,
+            albumOpen: albumOpen
+        )
+        MacSlideshow.shared.noteLibrary(model.selectedLibrary?.path)
+        MacSlideshow.shared.start(photos: picked.photos, origin: picked.origin)
+    }
+    #endif
 
     /// Leaving the screen ends selection mode, so a later action never uses an earlier selection.
     private func endPhoneSelection() {
@@ -6738,7 +6764,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
             }
         }
         .task(id: source) {
-            if let previous = jumpSource, previous != source {
+            if let previousImage = jumpSource, previousImage != source {
                 jumpApplied = false
             }
             jumpSource = source
@@ -7180,6 +7206,14 @@ struct MacBrowseBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
+            Button { SlideshowRequest.shared.request() } label: {
+                Label("Play Slideshow", systemImage: "play.rectangle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(AlbumenTheme.mute)
+            }
+            .buttonStyle(.plain)
+            .help("Play a slideshow of the selection, or of everything shown")
+            .accessibilityIdentifier("play-slideshow")
             Spacer()
             Image(systemName: "photo")
                 .font(.system(size: 9))
@@ -7235,6 +7269,381 @@ struct MacFirstRunView: View {
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(AlbumenTheme.canvas)
+    }
+}
+#endif
+
+#if os(macOS)
+/// A request to start a slideshow, raised by the Play Slideshow button or the View menu.
+@MainActor
+final class SlideshowRequest: ObservableObject {
+    static let shared = SlideshowRequest()
+    @Published private(set) var count = 0
+    func request() { count += 1 }
+}
+
+/// The running slideshow on the Mac. It reads only previews and thumbnails
+/// already saved in Albumen's data folder, and never opens an original.
+@MainActor
+final class MacSlideshow: ObservableObject {
+    static let shared = MacSlideshow()
+    @Published private(set) var playback = SlideshowPlayback()
+    @Published private(set) var origin: SlideshowOrigin = .view
+    @Published private(set) var currentImage: CGImage?
+    @Published private(set) var previousImage: CGImage?
+    @Published private(set) var currentIsVideo = false
+    @Published private(set) var controlsVisible = true
+    @Published private(set) var interval: Double = SlideshowTiming.standard
+    @Published private(set) var note: String?
+
+    private var videos: Set<String> = []
+    private var cache: [String: CGImage] = [:]
+    private var timer: Task<Void, Never>?
+    private var hideTask: Task<Void, Never>?
+    private var noteTask: Task<Void, Never>?
+    private var monitors: [Any] = []
+    private var loadedInterval = false
+    private var libraryPath: String?
+    private var generation = 0
+    private var screenWindow: NSWindow?
+
+    var isActive: Bool { !playback.ended }
+
+    func noteLibrary(_ path: String?) { libraryPath = path }
+
+    func start(photos: [LibraryPhoto], origin: SlideshowOrigin) {
+        loadIntervalIfNeeded()
+        let list = SlideshowSource.unique(photos)
+        videos = Set(list.filter { MediaKind.kind(of: $0) == "video" || MediaPlayback.isVideo(name: $0.name) }.map(\.id))
+        cache = [:]
+        previousImage = nil
+        currentImage = nil
+        self.origin = origin
+        generation += 1
+        var next = SlideshowPlayback()
+        next.start(list.map(\.id))
+        playback = next
+        guard isActive else {
+            showNote("Nothing to play here yet.")
+            return
+        }
+        enterFullScreen()
+        installMonitors()
+        showControls()
+        Task { await self.showCurrent() }
+    }
+
+    func togglePause() {
+        playback.togglePause()
+        showControls()
+        scheduleTimer()
+    }
+
+    func next() {
+        playback.next()
+        showControls()
+        Task { await self.showCurrent() }
+    }
+
+    func previous() {
+        playback.previous()
+        showControls()
+        Task { await self.showCurrent() }
+    }
+
+    func exit() {
+        guard isActive else { return }
+        playback.exit()
+        generation += 1
+        timer?.cancel()
+        hideTask?.cancel()
+        removeMonitors()
+        leaveFullScreen()
+        currentImage = nil
+        previousImage = nil
+        cache = [:]
+    }
+
+    func setInterval(_ value: Double) {
+        let v = SlideshowTiming.clamp(value)
+        loadedInterval = true
+        guard v != interval else { return }
+        interval = v
+        if let root = try? AlbumenDataFolder.root() {
+            SlideshowTiming.save(v, dataRoot: root, libraryPath: libraryPath)
+        }
+        scheduleTimer()
+    }
+
+    func handle(_ key: SlideshowKey) {
+        switch key {
+        case .togglePause: togglePause()
+        case .next: next()
+        case .previous: previous()
+        case .exit: exit()
+        }
+    }
+
+    private func loadIntervalIfNeeded() {
+        guard !loadedInterval else { return }
+        loadedInterval = true
+        if let root = try? AlbumenDataFolder.root() {
+            interval = SlideshowTiming.load(dataRoot: root)
+        }
+    }
+
+    private func showNote(_ text: String) {
+        note = text
+        noteTask?.cancel()
+        noteTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if !Task.isCancelled { self.note = nil }
+        }
+    }
+
+    /// Shows the current photo from its saved image, passing over items that have none.
+    private func showCurrent() async {
+        let token = generation
+        while isActive, let id = playback.currentID {
+            let image: CGImage?
+            if let hit = cache[id] {
+                image = hit
+            } else {
+                image = await Task.detached(priority: .userInitiated) { MacSlideshow.savedImage(id: id) }.value
+            }
+            guard token == generation, playback.currentID == id else { return }
+            guard let image else {
+                playback.markCurrentUnavailable()
+                continue
+            }
+            cache[id] = image
+            if currentImage !== image {
+                previousImage = currentImage
+                currentImage = image
+            }
+            currentIsVideo = videos.contains(id)
+            scheduleTimer()
+            prefetchNext()
+            return
+        }
+        if !isActive && token == generation {
+            let none = playback.count > 0
+            exit()
+            if none { showNote("No saved previews to play yet.") }
+        }
+    }
+
+    private func prefetchNext() {
+        guard playback.count > 1 else { return }
+        var probe = playback
+        probe.next()
+        guard let id = probe.currentID, cache[id] == nil else { return }
+        let token = generation
+        Task { @MainActor in
+            let image = await Task.detached(priority: .utility) { MacSlideshow.savedImage(id: id) }.value
+            if let image, token == self.generation { self.cache[id] = image }
+        }
+    }
+
+    /// The saved preview first, then the saved thumbnail. Both live in the data folder.
+    nonisolated static func savedImage(id: String) -> CGImage? {
+        if let store = PreviewStore.standard(),
+           let data = store.data(space: PreviewStore.photoSpace, key: id),
+           let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let image = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            return image
+        }
+        guard let root = try? AlbumenDataFolder.root() else { return nil }
+        return ThumbDiskCache.read(dataRoot: root, id: id)
+    }
+
+    private func scheduleTimer() {
+        timer?.cancel()
+        guard isActive, playback.playing else { return }
+        let wait = interval
+        timer = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard !Task.isCancelled, self.isActive, self.playback.playing else { return }
+            self.playback.tick()
+            await self.showCurrent()
+        }
+    }
+
+    func showControls() {
+        controlsVisible = true
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if !Task.isCancelled {
+                self.controlsVisible = false
+                if self.screenWindow != nil { NSCursor.setHiddenUntilMouseMoves(true) }
+            }
+        }
+    }
+
+    private func installMonitors() {
+        guard monitors.isEmpty else { return }
+        if let keys = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
+            let code = event.keyCode
+            let handled = MainActor.assumeIsolated { () -> Bool in
+                let show = MacSlideshow.shared
+                guard show.isActive, let key = SlideshowKey.from(keyCode: code) else { return false }
+                show.handle(key)
+                return true
+            }
+            return handled ? nil : event
+        }) {
+            monitors.append(keys)
+        }
+        if let mouse = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown], handler: { event in
+            MainActor.assumeIsolated {
+                if MacSlideshow.shared.isActive { MacSlideshow.shared.showControls() }
+            }
+            return event
+        }) {
+            monitors.append(mouse)
+        }
+        NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil })?.acceptsMouseMovedEvents = true
+    }
+
+    private func removeMonitors() {
+        for m in monitors { NSEvent.removeMonitor(m) }
+        monitors = []
+    }
+
+    /// The screen the library window is on, or the main screen.
+    private func targetScreen() -> NSScreen? {
+        NSApp.windows.first { $0.isVisible && $0.frame.width > 400 && !($0 is NSPanel) }?.screen ?? NSScreen.main
+    }
+
+    /// Covers the whole screen, menu bar included, with its own black window.
+    /// A separate window works the same whether or not the library window is
+    /// already in full screen, and Esc closes only the slideshow.
+    private func enterFullScreen() {
+        guard screenWindow == nil, let screen = targetScreen() else { return }
+        let window = SlideshowWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.backgroundColor = .black
+        window.level = .screenSaver
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        window.acceptsMouseMovedEvents = true
+        window.contentView = NSHostingView(rootView: MacSlideshowOverlay())
+        window.setFrame(screen.frame, display: true)
+        window.makeKeyAndOrderFront(nil)
+        screenWindow = window
+    }
+
+    private func leaveFullScreen() {
+        screenWindow?.orderOut(nil)
+        screenWindow = nil
+        NSCursor.unhide()
+    }
+}
+
+/// The slideshow window takes key events, so Space, arrows and Esc reach it.
+private final class SlideshowWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+/// The full-window slideshow: black backdrop, crossfades, and controls that hide when idle.
+struct MacSlideshowOverlay: View {
+    @ObservedObject private var show = MacSlideshow.shared
+
+    var body: some View {
+        ZStack {
+            if show.isActive {
+                Color.black.ignoresSafeArea()
+                if let previousImage = show.previousImage {
+                    picture(previousImage).id(ObjectIdentifier(previousImage))
+                }
+                if let current = show.currentImage {
+                    picture(current)
+                        .id(ObjectIdentifier(current))
+                        .transition(.opacity)
+                }
+                if show.currentIsVideo {
+                    VStack {
+                        HStack {
+                            Label("Video", systemImage: "video.fill")
+                                .font(.caption)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.black.opacity(0.55), in: Capsule())
+                                .foregroundStyle(.white)
+                                .padding(18)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                }
+                if show.controlsVisible {
+                    controls.transition(.opacity)
+                }
+            } else if let note = show.note {
+                VStack {
+                    Spacer()
+                    Text(note)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(.bottom, 60)
+                }
+                .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.8), value: show.currentImage.map(ObjectIdentifier.init))
+        .animation(.easeInOut(duration: 0.3), value: show.controlsVisible)
+        .accessibilityIdentifier("slideshow")
+    }
+
+    private func picture(_ image: CGImage) -> some View {
+        Image(decorative: image, scale: 1)
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var controls: some View {
+        VStack {
+            Spacer()
+            HStack(spacing: 18) {
+                Button { show.previous() } label: { Image(systemName: "backward.fill") }
+                    .accessibilityLabel("Previous")
+                Button { show.togglePause() } label: {
+                    Image(systemName: show.playback.playing ? "pause.fill" : "play.fill")
+                }
+                .accessibilityLabel(show.playback.playing ? "Pause" : "Play")
+                Button { show.next() } label: { Image(systemName: "forward.fill") }
+                    .accessibilityLabel("Next")
+                Text("\(show.playback.position) of \(show.playback.count)")
+                    .monospacedDigit()
+                    .desktopMinSize(width: 64)
+                HStack(spacing: 6) {
+                    Image(systemName: "timer")
+                    Slider(
+                        value: Binding(get: { show.interval }, set: { show.setInterval($0) }),
+                        in: SlideshowTiming.minimum...SlideshowTiming.maximum,
+                        step: 0.5
+                    )
+                    .frame(width: 110)
+                    .accessibilityLabel("Seconds per photo")
+                    Text(String(format: "%.1f s", show.interval))
+                        .monospacedDigit()
+                        .frame(width: 44, alignment: .leading)
+                }
+                Button { show.exit() } label: { Image(systemName: "xmark") }
+                    .accessibilityLabel("End Slideshow")
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(Color.black.opacity(0.6), in: Capsule())
+            .overlay(Capsule().stroke(Color.white.opacity(0.15)))
+            .padding(.bottom, 36)
+        }
     }
 }
 #endif

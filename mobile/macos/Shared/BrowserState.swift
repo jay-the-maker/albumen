@@ -490,3 +490,198 @@ enum EventSkimPlan {
         return min(count - 1, Int(f * Double(count)))
     }
 }
+
+
+/// Slideshow timing. The interval is remembered in Albumen's data folder.
+enum SlideshowTiming {
+    static let standard: Double = 3
+    static let minimum: Double = 1
+    static let maximum: Double = 10
+    static let fileName = "slideshow-interval.txt"
+
+    static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return standard }
+        return min(maximum, max(minimum, value))
+    }
+
+    static func file(in dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent("browser", isDirectory: true).appendingPathComponent(fileName)
+    }
+
+    static func load(dataRoot: URL) -> Double {
+        guard let text = try? String(contentsOf: file(in: dataRoot), encoding: .utf8),
+              let value = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              value.isFinite
+        else { return standard }
+        return clamp(value)
+    }
+
+    /// Writes the interval under the data folder. Nothing is written when the
+    /// data folder is the photo library or sits inside it.
+    @discardableResult
+    static func save(_ value: Double, dataRoot: URL, libraryPath: String?) -> Bool {
+        if let libraryPath, !libraryPath.isEmpty,
+           AlbumenDataFolder.isInside(library: URL(fileURLWithPath: libraryPath, isDirectory: true), data: dataRoot) {
+            return false
+        }
+        let url = file(in: dataRoot)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try String(format: "%.1f\n", clamp(value)).write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Where a slideshow starts from.
+enum SlideshowOrigin: Equatable {
+    case selection
+    case event
+    case album
+    case view
+}
+
+/// Picks the photos a slideshow plays, in the order the library shows them.
+enum SlideshowSource {
+    /// Selected photos win. On the Events grid, selected events play their
+    /// photos in event order. With nothing selected, an open event or album
+    /// plays, otherwise the whole current view.
+    static func choose(
+        view: [LibraryPhoto],
+        selectedPhotoIDs: Set<String>,
+        eventsView: Bool,
+        events: [LibraryEvent],
+        selectedEventIDs: Set<String>,
+        openEvent: Bool,
+        albumOpen: Bool
+    ) -> (origin: SlideshowOrigin, photos: [LibraryPhoto]) {
+        if !selectedPhotoIDs.isEmpty {
+            let picked = view.filter { selectedPhotoIDs.contains($0.id) }
+            if !picked.isEmpty { return (.selection, picked) }
+        }
+        if eventsView && !selectedEventIDs.isEmpty {
+            let picked = events.filter { selectedEventIDs.contains($0.id) }.flatMap(\.photos)
+            if !picked.isEmpty { return (.selection, picked) }
+        }
+        if openEvent { return (.event, view) }
+        if albumOpen { return (.album, view) }
+        if eventsView { return (.view, events.flatMap(\.photos)) }
+        return (.view, view)
+    }
+
+    /// Drops repeats, keeping the first place of each photo.
+    static func unique(_ photos: [LibraryPhoto]) -> [LibraryPhoto] {
+        var seen = Set<String>()
+        return photos.filter { seen.insert($0.id).inserted }
+    }
+}
+
+/// One running slideshow: which photo is showing, whether it plays, and
+/// whether it has ended. Items with no saved image are passed over.
+struct SlideshowPlayback: Equatable {
+    private(set) var ids: [String] = []
+    private(set) var index = 0
+    private(set) var playing = false
+    private(set) var ended = true
+    private(set) var skipped: Set<String> = []
+
+    var currentID: String? {
+        guard !ended, ids.indices.contains(index) else { return nil }
+        return ids[index]
+    }
+
+    var position: Int { ended ? 0 : index + 1 }
+    var count: Int { ids.count }
+
+    mutating func start(_ ids: [String]) {
+        self.ids = ids
+        skipped = []
+        index = 0
+        ended = ids.isEmpty
+        playing = !ids.isEmpty
+        if !ended { settleForward() }
+    }
+
+    mutating func togglePause() {
+        guard !ended else { return }
+        playing.toggle()
+    }
+
+    mutating func pause() {
+        if !ended { playing = false }
+    }
+
+    /// Moves to the next photo. Moving by hand keeps the paused or playing state.
+    mutating func next() {
+        guard !ended else { return }
+        index = (index + 1) % ids.count
+        settleForward()
+    }
+
+    mutating func previous() {
+        guard !ended else { return }
+        index = (index - 1 + ids.count) % ids.count
+        settleBackward()
+    }
+
+    /// The timer fired. A paused slideshow stays where it is.
+    mutating func tick() {
+        guard playing else { return }
+        next()
+    }
+
+    mutating func exit() {
+        ended = true
+        playing = false
+    }
+
+    /// The photo at the current place has no saved preview or thumbnail.
+    /// It is passed over from now on. When nothing is left, the slideshow ends.
+    mutating func markCurrentUnavailable() {
+        guard let id = currentID else { return }
+        skipped.insert(id)
+        if skipped.count >= Set(ids).count {
+            exit()
+            return
+        }
+        index = (index + 1) % ids.count
+        settleForward()
+    }
+
+    private mutating func settleForward() {
+        var steps = 0
+        while let id = currentID, skipped.contains(id), steps < ids.count {
+            index = (index + 1) % ids.count
+            steps += 1
+        }
+    }
+
+    private mutating func settleBackward() {
+        var steps = 0
+        while let id = currentID, skipped.contains(id), steps < ids.count {
+            index = (index - 1 + ids.count) % ids.count
+            steps += 1
+        }
+    }
+}
+
+/// Keys a slideshow answers to.
+enum SlideshowKey: Equatable {
+    case togglePause
+    case next
+    case previous
+    case exit
+
+    /// macOS virtual key codes: space 49, left 123, right 124, escape 53.
+    static func from(keyCode: UInt16) -> SlideshowKey? {
+        switch keyCode {
+        case 49: return .togglePause
+        case 124: return .next
+        case 123: return .previous
+        case 53: return .exit
+        default: return nil
+        }
+    }
+}

@@ -55,6 +55,8 @@ struct AlbumenMacApp: App {
                     .keyboardShortcut("=", modifiers: .command)
                 Button("Smaller Thumbnails") { MacThumbnailSize.shared.smaller() }
                     .keyboardShortcut("-", modifiers: .command)
+                Button("Play Slideshow") { SlideshowRequest.shared.request() }
+                    .keyboardShortcut("s", modifiers: [.command, .option])
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { SettingsRequest.shared.open() }
@@ -910,6 +912,40 @@ enum MacBrowseDrive {
             model.openDay = nil
 
         }
+        // Open the largest event so its photos have saved thumbnails, then play that event.
+        if let event = model.events.max(by: { $0.photos.count < $1.photos.count }) {
+            model.openDay = event.id
+            await pause(2.5)
+        }
+        // Slideshow: the open event, keys through the same handler the keyboard uses.
+        let show = MacSlideshow.shared
+        SlideshowRequest.shared.request()
+        await pause(2.5)
+        note("slideshow active=\(show.isActive) origin=\(show.origin) count=\(show.playback.count) at=\(show.playback.currentID ?? "none") playing=\(show.playback.playing) image=\(show.currentImage != nil) slideshowWindow=\(NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver }.map { "\($0.frame.width)x\($0.frame.height)" }) windows=\(NSApp.windows.filter { $0.contentView != nil }.map { "\($0.frame.width)x\($0.frame.height) fsPrimary=\($0.collectionBehavior.contains(.fullScreenPrimary)) fsNone=\($0.collectionBehavior.contains(.fullScreenNone)) visible=\($0.isVisible)" }) screen=\(NSScreen.main?.frame.size ?? .zero)")
+        capture("10-slideshow-start", out: out)
+        show.handle(.togglePause)
+        await pause(0.6)
+        let pausedAt = show.playback.currentID
+        await pause(show.interval + 1)
+        note("slideshow paused playing=\(show.playback.playing) stayed=\(show.playback.currentID == pausedAt)")
+        show.handle(.next)
+        await pause(1.5)
+        note("slideshow next at=\(show.playback.position) id=\(show.playback.currentID ?? "none")")
+        capture("11-slideshow-next", out: out)
+        show.handle(.previous)
+        await pause(1.2)
+        note("slideshow previous at=\(show.playback.position) id=\(show.playback.currentID ?? "none")")
+        show.handle(.togglePause)
+        await pause(show.interval + 1.2)
+        note("slideshow playing=\(show.playback.playing) advanced to=\(show.playback.position)")
+        await pause(3)
+        note("slideshow controls hidden=\(!show.controlsVisible)")
+        capture("12-slideshow-controls-hidden", out: out)
+        show.handle(.exit)
+        await pause(2)
+        note("slideshow exited active=\(show.isActive) slideshowWindow=\(NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver }.map { "\($0.frame.width)x\($0.frame.height)" })")
+        capture("13-slideshow-exited", out: out)
+
         MacThumbnailSize.shared.set(240)
         await pause(1)
         note("saved size=\(MacThumbnailSize.shared.size)")
@@ -919,7 +955,8 @@ enum MacBrowseDrive {
     }
 
     private static func capture(_ name: String, out: URL) {
-        let windows = NSApp.windows.filter { $0.contentView != nil && $0.frame.width > 400 && !($0 is NSPanel) }
+        let slide = NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver && $0.contentView != nil }
+        let windows = slide.isEmpty ? NSApp.windows.filter { $0.contentView != nil && $0.frame.width > 400 && !($0 is NSPanel) } : slide
         guard let window = windows.first(where: { $0.isVisible }) ?? windows.first,
               let view = window.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
