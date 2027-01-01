@@ -38,6 +38,7 @@ jobs:
           python3 scripts/check-agent-gates.py
           bash scripts/test-install-exiftool.sh
           python3 scripts/test-fetch-fixtures.py
+          python3 -B scripts/check-mac-pairing.py --self-test
 
   ingest:
     name: ingest round-trip (${{ matrix.label }})

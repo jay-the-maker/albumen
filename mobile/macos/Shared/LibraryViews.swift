@@ -83,6 +83,7 @@ struct LibraryScreen: View {
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
     @State private var showSettings = false
+    @ObservedObject private var folderAccess = MacFolderAccess.shared
     #endif
     @State private var showDevices = false
     @State private var showUploadQueueCheck = false
@@ -249,6 +250,10 @@ struct LibraryScreen: View {
             // Verification only: open one sheet when a launch asks for it.
             switch ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] {
             case "devices": showDevices = true
+            case "pairing":
+                #if os(macOS)
+                sidebarSelection.select(.pair)
+                #endif
             case "upload-queue":
                 // Verification only: the real queue, opened directly.
                 showUploadQueueCheck = true
@@ -1173,17 +1178,22 @@ struct LibraryScreen: View {
         Group {
             switch sidebarSelection.item {
             case .events, .photos, .favorites, .flagged, .albums:
-                VStack(alignment: .leading, spacing: 0) {
-                    titleBar
-                    grid
-                    MacBrowseBar()
+                if folderAccess.initialized && model.pairedDevice == nil
+                    && model.selectedLibrary == nil && LanHost.shared.library == nil {
+                    MacFirstRunView(model: model, chooseFolder: chooseFolder)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        titleBar
+                        grid
+                        MacBrowseBar()
+                    }
                 }
             case .places:
                 placesScreen
             case .people:
                 PeopleScreen(model: model)
             case .pair:
-                PairingPanel()
+                PairingPanel(model: model, close: { sidebarSelection.select(.events) })
             case .agents:
                 AgentsPanel()
             case .diagnostics:
@@ -4217,134 +4227,248 @@ enum QrCode {
 }
 
 struct PairingPanel: View {
-    @State private var link = ""
-    @State private var urls: [String] = []
+    @ObservedObject var model: LibraryModel
+    var close: (() -> Void)? = nil
+    @ObservedObject private var folderAccess = MacFolderAccess.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var code: PairingState.ReadyCode?
+    @State private var codeIdentity = ""
+    @State private var codeExpires = Date.distantPast
     @State private var devices: [KnownDevice] = []
-    @State private var note = "Preparing a pairing code…"
-    @State private var copied = false
+    @State private var devicesIdentity = ""
+    @State private var network: Bool? = PairingNetwork.current()
+    @State private var networkSignature = ""
+    @State private var mintFailure: String?
+    @State private var mintAttempts = 0
+    @State private var waitingSince = Date()
+    @State private var waitingLibrary = ""
+    @State private var showMore = false
+    @State private var refreshing = false
+
+    var previewState: PairingState? = nil
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Pair iPhone")
-                    .font(.headline)
-                    .foregroundStyle(AlbumenTheme.ink)
-                Text("Open Albumen on your iPhone and scan this code. You stay on the same Wi-Fi.")
-                    .foregroundStyle(AlbumenTheme.mute)
-                Text("This Mac keeps the archive and browses the library. A new iPhone sends new photos and videos, and browses with thumbnails and sidecars.")
-                    .foregroundStyle(AlbumenTheme.ink)
-                Text(note)
-                    .foregroundStyle(AlbumenTheme.mute)
-                if !link.isEmpty, !urls.isEmpty, let image = QrCode.image(link) {
-                    Image(nsImage: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
-                        .interpolation(.none)
-                        .fixedSize()
-                        .padding(8)
-                        .background(Color.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-                if !link.isEmpty {
-                    Text(link)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .foregroundStyle(AlbumenTheme.ink)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button(copied ? "Copied" : "Copy pairing link") { copy() }
-                        .buttonStyle(.bordered)
-                }
-                Button("New code") { Task { await reload() } }
-                    .buttonStyle(.bordered)
-                if urls.isEmpty {
-                    Text("Albumen is waiting for a local network address. Your iPhone can pair when this Mac is on Wi-Fi.")
-                        .foregroundStyle(AlbumenTheme.mute)
-                } else {
-                    Text("Your iPhone reaches this Mac on your Wi-Fi.")
-                        .foregroundStyle(AlbumenTheme.ink)
-                    ForEach(urls, id: \.self) { url in
-                        Text(url)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(AlbumenTheme.mute)
-                            .textSelection(.enabled)
-                    }
-                }
-                Text("Paired devices")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(AlbumenTheme.ink)
-                if devices.isEmpty {
-                    Text("No iPhone is paired yet.")
-                        .foregroundStyle(AlbumenTheme.mute)
-                } else {
-                    ForEach(devices, id: \.id) { device in
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(device.name)
-                                    .foregroundStyle(AlbumenTheme.ink)
-                                Text(device.created)
-                                    .font(.caption)
-                                    .foregroundStyle(AlbumenTheme.mute)
-                            }
-                            Spacer()
-                            Button("Remove") { Task { await revoke(device.id) } }
-                                .buttonStyle(.bordered)
-                        }
-                    }
-                }
-                Text("Pairing stays on this Mac. Albumen reads your photos and does not change them.")
-                    .font(.caption)
-                    .foregroundStyle(AlbumenTheme.mute)
+        PairingContent(
+            state: previewState ?? state,
+            deviceDetails: AnyView(moreDetails),
+            hasDetails: previewState == nil && isReady,
+            showMore: $showMore,
+            perform: perform
+        )
+        .task {
+            guard previewState == nil else { return }
+            while !Task.isCancelled {
+                await refresh()
+                try? await Task.sleep(nanoseconds: 500_000_000)
             }
-            .padding(20)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .background(AlbumenTheme.canvas)
-        .task { await reload() }
     }
 
-    private func reload() async {
-        copied = false
-        var found: LanServerStatus?
-        for _ in 0..<20 {
-            if let status = loadStatus() {
-                found = status
-                break
+    private var library: URL? {
+        LanHost.shared.library ?? model.selectedLibrary
+    }
+
+    private var state: PairingState {
+        var input = PairingState.Input()
+        input.hasLibrary = library != nil
+        input.selectionFailure = folderAccess.selectionFailure
+        input.serverFailure = LanHost.shared.failure ?? mintFailure
+        input.localNetworkAvailable = network
+        input.code = code
+        return PairingState.map(input)
+    }
+
+    private var isReady: Bool {
+        if case .ready = state { return true }
+        return false
+    }
+
+    private var moreDetails: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let code {
+                Text(code.link)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .foregroundStyle(AlbumenTheme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            try? await Task.sleep(nanoseconds: 100_000_000)
+            HStack {
+                Button("Copy pairing link") { copy() }
+                    .buttonStyle(.bordered)
+                Button("New code") {
+                    Task {
+                        code = nil
+                        await refresh()
+                    }
+                }
+                .buttonStyle(.bordered)
+            }
+            Text("Paired devices")
+                .font(.subheadline.weight(.semibold))
+            if devices.isEmpty {
+                Text("No iPhone is paired yet.")
+                    .foregroundStyle(AlbumenTheme.mute)
+            } else {
+                ForEach(devices, id: \.id) { device in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(device.name)
+                            Text(device.created).font(.caption).foregroundStyle(AlbumenTheme.mute)
+                        }
+                        Spacer()
+                        Button("Remove") { Task { await revoke(device.id) } }
+                            .buttonStyle(.bordered)
+                    }
+                }
+            }
         }
-        guard let status = found else {
-            note = "Albumen is opening your library on the local network. Choose your photo folder, then pair."
-            link = ""
-            urls = []
-            devices = []
+    }
+
+    private func perform() {
+        if folderAccess.selectionFailure != nil {
+            chooseFolder()
             return
         }
-        urls = status.urls
-        await mint(status)
-        await loadDevices(status)
+        switch state {
+        case .noLibrary:
+            chooseFolder()
+        case .startingServer, .ready:
+            if let close { close() } else { dismiss() }
+        case .noNetwork:
+            Task { await refresh() }
+        case .serverFailed:
+            mintFailure = nil
+            mintAttempts = 0
+            waitingSince = Date()
+            code = nil
+            if let url = library ?? restoredLibrary() {
+                LanHost.shared.retry(library: url)
+            }
+            Task { await refresh() }
+        }
     }
 
-    private func mint(_ status: LanServerStatus) async {
-        for _ in 0..<10 {
-            if await mintOnce(status) { return }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-        note = "Albumen could not prepare a pairing code yet."
+    private func restoredLibrary() -> URL? {
+        LibraryBookmark.restore()
     }
 
-    private func mintOnce(_ status: LanServerStatus) async -> Bool {
-        guard let request = RemoteLibraryRequest.adminMint(base: status.loopbackBase, adminToken: status.adminToken),
-              let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let text = String(data: data, encoding: .utf8),
-              let minted = LanAdminDecoder.minted(from: text)
-        else { return false }
-        link = minted.link
-        if minted.payload.urls.isEmpty {
-            note = "This code is ready once \(ConnectionCopy.host(LibraryHostName.paired())) has a Wi-Fi address."
-        } else {
-            let minutes = max(minted.expiresIn / 60, 1)
-            note = "This code works for \(minutes) minutes and is used once."
+    private func chooseFolder() {
+        folderAccess.choose(model: model)
+    }
+
+    private func refresh() async {
+        guard !refreshing else { return }
+        refreshing = true
+        defer { refreshing = false }
+
+        let currentNetwork = PairingNetwork.current()
+        network = currentNetwork
+        let signature = (PairingNetwork.interfaces() ?? [])
+            .filter { $0.up && PairingNetwork.usableAddress($0.address) }
+            .map { $0.name + "=" + $0.address }
+            .sorted()
+            .joined(separator: ",")
+        if signature != networkSignature {
+            if !networkSignature.isEmpty || code != nil { code = nil }
+            networkSignature = signature
         }
-        return true
+
+        let path = library?.path ?? ""
+        if path != waitingLibrary {
+            waitingLibrary = path
+            waitingSince = Date()
+            code = nil
+            mintFailure = nil
+            mintAttempts = 0
+            devices = []
+            devicesIdentity = ""
+        }
+        guard !path.isEmpty else {
+            code = nil
+            return
+        }
+
+        guard let status = loadStatus(),
+              let pid = LanHost.shared.pid,
+              status.pid == Int(pid)
+        else {
+            code = nil
+            if LanHost.shared.failure == nil, LanHost.shared.pid == nil,
+               Date().timeIntervalSince(waitingSince) > 30 {
+                mintFailure = "The library server is not running."
+            }
+            return
+        }
+        LanHost.shared.confirmRunning()
+        if mintFailure == "The library server is not running." {
+            mintFailure = nil
+        }
+
+        let identity = "\(status.pid):\(status.port)"
+        if identity != codeIdentity {
+            code = nil
+            codeIdentity = identity
+        }
+         if code != nil, Date() >= codeExpires {
+            code = nil
+        }
+
+        if devicesIdentity != identity {
+            devicesIdentity = identity
+            await loadDevices(status)
+        }
+
+        guard code == nil, mintFailure == nil else { return }
+        if currentNetwork == false && PairingNetwork.reachable(status.urls).isEmpty {
+            return
+        }
+        await mint(status, identity: identity)
+    }
+
+    private func mint(_ status: LanServerStatus, identity: String) async {
+        var reason = "The library server returned an invalid pairing code."
+        do {
+            guard let request = RemoteLibraryRequest.adminMint(base: status.loopbackBase, adminToken: status.adminToken) else {
+                mintFailure = "Albumen could not connect to its library server."
+                return
+            }
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled else { return }
+            if let http = response as? HTTPURLResponse, http.statusCode == 200,
+               let text = String(data: data, encoding: .utf8),
+               let minted = LanAdminDecoder.minted(from: text) {
+                guard LanHost.shared.pid.map({ Int($0) }) == status.pid, codeIdentity == identity else { return }
+                let addresses = PairingNetwork.reachable(minted.payload.urls)
+                if !addresses.isEmpty && QrCode.image(minted.link) == nil {
+                    mintFailure = "Albumen could not draw the pairing QR code."
+                    return
+                }
+                codeExpires = Date().addingTimeInterval(TimeInterval(max(minted.expiresIn, 1)))
+                code = PairingState.ReadyCode(link: minted.link, addresses: addresses)
+                if addresses.isEmpty && network != false {
+                    mintAttempts += 1
+                    if mintAttempts >= 4 {
+                        mintFailure = "The library server did not provide a network address for this Mac."
+                    } else {
+                        code = nil
+                    }
+                    return
+                }
+                mintAttempts = 0
+                return
+            }
+            if let http = response as? HTTPURLResponse {
+                let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                reason = (object?["error"] as? String) ?? "The library server answered HTTP \(http.statusCode)."
+            }
+        } catch {
+            if Task.isCancelled { return }
+            reason = error.localizedDescription
+        }
+        mintAttempts += 1
+        if mintAttempts >= 4 {
+            mintFailure = reason
+        }
     }
 
     private func loadDevices(_ status: LanServerStatus) async {
@@ -4370,10 +4494,9 @@ struct PairingPanel: View {
     }
 
     private func copy() {
-        guard !link.isEmpty else { return }
+        guard let link = code?.link, !link.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(link, forType: .string)
-        copied = true
     }
 
     private func loadStatus() -> LanServerStatus? {
@@ -4387,6 +4510,62 @@ struct PairingPanel: View {
             }
         }
         return status
+    }
+}
+
+struct PairingContent: View {
+    let state: PairingState
+    var deviceDetails = AnyView(EmptyView())
+    var hasDetails = false
+    @Binding var showMore: Bool
+    let perform: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Text("Pair iPhone")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+            Text(state.message)
+                .foregroundStyle(AlbumenTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("pairing-message")
+            switch state {
+            case .ready(let link):
+                if let image = QrCode.image(link) {
+                    Image(nsImage: NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)))
+                        .interpolation(.none)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 260, height: 260)
+                        .padding(8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("pairing-qr")
+                }
+            case .startingServer:
+                ProgressView()
+                    .controlSize(.small)
+                    .accessibilityHidden(true)
+            case .noLibrary, .noNetwork, .serverFailed:
+                EmptyView()
+            }
+            Button(state.actionTitle, action: perform)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("pairing-primary-action")
+            if hasDetails {
+                DisclosureGroup("Pairing link and devices", isExpanded: $showMore) {
+                    deviceDetails.padding(.top, 8)
+                }
+                .foregroundStyle(AlbumenTheme.mute)
+            }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(AlbumenTheme.canvas)
     }
 }
 #endif
@@ -4761,7 +4940,11 @@ struct LibrarySettingsSheet: View {
         .desktopMinSize(width: 720, height: 640)
         .background(AlbumenTheme.canvas)
         .sheet(isPresented: $showPairing) {
-            PairingPanel()
+            ScrollView {
+                PairingPanel(model: model, close: { showPairing = false })
+            }
+            .desktopMinSize(width: 440, height: 320)
+            .background(AlbumenTheme.canvas)
         }
     }
 
@@ -4777,6 +4960,9 @@ struct LibrarySettingsSheet: View {
             }
         case .library:
                 VStack(alignment: .leading, spacing: 12) {
+                    Text("Photo folder")
+                        .font(.headline)
+                        .foregroundStyle(AlbumenTheme.ink)
                     Text(model.sourceLabel.isEmpty ? "No folder chosen yet" : model.sourceLabel)
                         .font(.body.monospaced())
                         .foregroundStyle(AlbumenTheme.ink)
@@ -4792,7 +4978,7 @@ struct LibrarySettingsSheet: View {
                     TranscriptionStatusLine(model: model)
                     LanStayAvailableToggle()
                     HStack {
-                        Button("Choose folder…", action: chooseFolder)
+                        Button(model.sourceLabel.isEmpty ? "Choose photo folder…" : "Change photo folder…", action: chooseFolder)
                             .buttonStyle(.bordered)
                         Button("Rescan") { Task { await model.rescan() } }
                             .buttonStyle(.bordered)
@@ -4822,14 +5008,22 @@ struct LibrarySettingsSheet: View {
 enum MacFolderPanel {
     /// A folder the person picked. The panel is app-modal, so Open reaches this caller.
     static func choose(message: String) -> String? {
+        chooseURL(message: message).flatMap { DirectoryChoice.normalize($0.path) }
+    }
+
+    /// The original URL carries the permission granted by the panel.
+    static func chooseURL(message: String) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.prompt = "Open"
         panel.message = message
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return DirectoryChoice.normalize(url.path)
+        if let initial = ProcessInfo.processInfo.environment["ALBUMEN_PICKER_DIRECTORY"], !initial.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initial, isDirectory: true)
+        }
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
     }
 }
 #endif
@@ -4946,6 +5140,7 @@ struct DevicesRolesSheet: View {
     @State private var backedUp = false
     @State private var nameDrafts: [String: String] = [:]
     @State private var directoryError: String?
+    @State private var directoryRevision = 0
 
     var body: some View {
         #if os(iOS)
@@ -5026,6 +5221,12 @@ struct DevicesRolesSheet: View {
     private var directoryList: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
+                #if os(macOS)
+                if model.pairedDevice == nil {
+                    MacLibraryFolderRow(model: model)
+                    Divider()
+                }
+                #endif
                 if let own = ownPhone {
                     if macCardIsArchive {
                         macCard
@@ -5177,7 +5378,7 @@ struct DevicesRolesSheet: View {
                 .disabled(readOnly)
             if profile.roles.archive {
                 directoryRow(
-                    title: "Archive directory",
+                    title: "Backup destination (optional)",
                     value: ownPhone?.id == profile.id
                         ? "Albumen's own folder on this iPhone, archive"
                         : DeviceCardText.archiveDirectoryLabel(
@@ -5232,24 +5433,43 @@ struct DevicesRolesSheet: View {
         #if os(macOS)
         if local && model.pairedDevice == nil {
             return {
-                guard let path = MacFolderPanel.choose(message: "Originals are saved here in year and day folders.") else { return }
-                host.archiveDirectory = path
-                directoryError = nil
-                Task { await save(host) }
+                guard let url = MacFolderPanel.chooseURL(message: "Choose a separate folder for backups. Albumen saves backup copies here in year and day folders.") else { return }
+                chooseMacRoleFolder(url, kind: .archive)
             }
         }
         #endif
         return nil
     }
 
+    #if os(macOS)
+    private func chooseMacRoleFolder(_ url: URL, kind: MacRoleFolders.Kind) {
+        do {
+            let directory = try AlbumenDataFolder.root()
+            var saved = try MacRoleFolders.shared.save(
+                url,
+                kind: kind,
+                directory: directory,
+                sandboxed: LibraryBookmark.isSandboxed,
+                library: LanHost.shared.library ?? model.selectedLibrary
+            )
+            saved.viewerLibrary = host.viewerLibrary
+            saved.isLocal = true
+            directoryRevision += 1
+            host = saved
+            directoryError = nil
+        } catch {
+            directoryError = error.localizedDescription
+            ActivityLog.append(level: "error", message: "could not save a device folder: " + error.localizedDescription)
+        }
+    }
+    #endif
+
     private func sourceChooser(local: Bool, type: String) -> (() -> Void)? {
         #if os(macOS)
         if local && model.pairedDevice == nil && type == "mac" {
             return {
-                guard let path = MacFolderPanel.choose(message: "New photos and videos come from this folder.") else { return }
-                host.sourceDirectory = path
-                directoryError = nil
-                Task { await save(host) }
+                guard let url = MacFolderPanel.chooseURL(message: "New photos and videos come from this folder.") else { return }
+                chooseMacRoleFolder(url, kind: .source)
             }
         }
         #endif
@@ -5358,6 +5578,7 @@ struct DevicesRolesSheet: View {
     }
 
     private func reload() async {
+        let revision = directoryRevision
         if let paired = model.pairedDevice, let directory = try? AlbumenDataFolder.root() {
             // Until the server answers, show the last record it returned for this phone.
             if var cached = PairedPhoneCache.load(directory: directory), cached.id == paired.deviceID {
@@ -5397,6 +5618,7 @@ struct DevicesRolesSheet: View {
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let directory = DeviceDirectory.parse(data)
         else { return }
+        guard revision == directoryRevision else { return }
         host = directory.host
         paired = directory.paired
         if let pairedDevice = model.pairedDevice {
@@ -5462,6 +5684,21 @@ struct DevicesRolesSheet: View {
     /// the card was showing, so a stale edit cannot overwrite a newer one.
     private func save(_ profile: DeviceProfile) async {
         var profile = profile
+        #if os(macOS)
+        if model.pairedDevice == nil && profile.isLocal && credentials() == nil {
+            do {
+                var saved = try MacRoleFolders.shared.saveOfflineProfile(profile, directory: AlbumenDataFolder.root())
+                saved.viewerLibrary = profile.viewerLibrary
+                directoryRevision += 1
+                host = saved
+                directoryError = nil
+            } catch {
+                directoryError = error.localizedDescription
+                await reload()
+            }
+            return
+        }
+        #endif
         guard DeviceRoleTarget.isReal(profile.id) else {
             directoryError = "This device has no stable id yet, so its roles were not changed."
             return
@@ -5492,6 +5729,8 @@ struct DevicesRolesSheet: View {
             try? PendingRoleEdits.enqueue(edit, directory: directory)
             syncNote = "Saved on this device. It will sync when \(ConnectionCopy.host(model.libraryHostName)) is available."
         }
+        directoryRevision += 1
+        let savingRevision = directoryRevision
         guard let (base, token) = credentials(),
               let request = RemoteLibraryRequest.updateDevice(
                 base: base,
@@ -5528,7 +5767,11 @@ struct DevicesRolesSheet: View {
             }
             directoryError = nil
             syncNote = nil
-            applyDirectory(answer)
+            if savingRevision == directoryRevision {
+                applyDirectory(answer)
+            } else {
+                await reload()
+            }
             if isOwnPhone, let directory {
                 var own = profile
                 if let remote = answer.paired.first(where: { $0.id == profile.id }) {
@@ -5645,6 +5888,11 @@ struct DevicesRolesSheet: View {
             return (paired.baseURL, paired.token)
         }
         if let status = LanServerStatus.current() {
+            #if os(macOS)
+            if status.pid > 1 && kill(pid_t(status.pid), 0) != 0 && errno != EPERM {
+                return nil
+            }
+            #endif
             return (status.loopbackBase, status.adminToken)
         }
         return nil
@@ -6633,6 +6881,36 @@ struct MacBrowseBar: View {
             Rectangle().fill(AlbumenTheme.line).frame(height: 1)
         }
         .onAppear { sizes.loadIfNeeded() }
+    }
+}
+#endif
+
+#if os(macOS)
+struct MacFirstRunView: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject private var access = MacFolderAccess.shared
+    let chooseFolder: () -> Void
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 48))
+                .foregroundStyle(AlbumenTheme.mute)
+            Text("Choose your photo folder")
+                .font(.title2.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+            Text(access.selectionFailure ?? "Albumen shows the photos and videos in this folder and shares them with your paired devices. It only reads your files.")
+                .foregroundStyle(AlbumenTheme.mute)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Choose photo folder…", action: chooseFolder)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .accessibilityIdentifier("first-run-choose-photo-folder")
+        }
+        .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(AlbumenTheme.canvas)
     }
 }
 #endif

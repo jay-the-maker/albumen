@@ -70,18 +70,7 @@ struct AlbumenMacApp: App {
     }
 
     private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.canCreateDirectories = false
-        panel.prompt = "Choose"
-        panel.message = "Albumen only reads this folder."
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        Task {
-            await model.openFolder(url)
-            folderAccess.refresh()
-        }
+        MacFolderAccess.shared.choose(model: model)
     }
 
     /// `--library <path>` from launch or from an agent. An empty value is ignored.
@@ -194,6 +183,12 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.current = self
         LoginItem.enableByDefaultIfNeeded()
+        if let data = try? AlbumenDataFolder.root() {
+            let missing = MacRoleFolders.shared.restore(directory: data, sandboxed: LibraryBookmark.isSandboxed)
+            for kind in missing {
+                ActivityLog.append(level: "warning", message: "saved " + kind.rawValue + " folder needs to be chosen again")
+            }
+        }
         let library = AlbumenMacApp.libraryURL(arguments: CommandLine.arguments, saved: LibraryBookmark.restore())
         let stay = (try? AlbumenDataFolder.root()).map { LanAvailability.stayAvailable(in: $0) } ?? true
         let dismissed = stay && !LibraryBookmark.needsReselection && ((try? AlbumenDataFolder.root()).map { WindowDismissal.isDismissed(in: $0) } ?? false)
@@ -279,9 +274,77 @@ final class AlbumenAppDelegate: NSObject, NSApplicationDelegate {
 final class MacFolderAccess: ObservableObject {
     static let shared = MacFolderAccess()
     @Published var needsReselection = false
+    @Published var selectionFailure: String?
+    @Published var initialized = false
 
     func refresh() {
         needsReselection = LibraryBookmark.needsReselection
+        initialized = true
+    }
+
+    /// The one folder picker for the library Albumen reads.
+    static func pickLibrary() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the folder that holds your photos. Albumen only reads this folder."
+        // Verification starts the panel in a synthetic folder. The person or
+        // the UI test still grants access through the real Open panel.
+        if let initial = ProcessInfo.processInfo.environment["ALBUMEN_PICKER_DIRECTORY"], !initial.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: initial, isDirectory: true)
+        }
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    func choose(model: LibraryModel) {
+        guard let url = Self.pickLibrary() else { return }
+        selectionFailure = nil
+        Task {
+            await model.openFolder(url)
+            refresh()
+        }
+    }
+}
+
+struct MacLibraryFolderRow: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject private var access = MacFolderAccess.shared
+
+    init(model: LibraryModel) {
+        self.model = model
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Photo folder")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(AlbumenTheme.ink)
+            if let library = LanHost.shared.library ?? model.selectedLibrary {
+                Text(library.path)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Albumen reads this folder and shares it with your paired devices.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                Button("Change photo folder…") { access.choose(model: model) }
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("settings-choose-photo-folder")
+            } else {
+                Text("Choose the photos to browse here and on your iPhone. Albumen only reads this folder.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                Button("Choose photo folder…") { access.choose(model: model) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("settings-choose-photo-folder")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -435,24 +498,47 @@ final class AgentHost {
 @MainActor
 final class LanHost {
     static let shared = LanHost()
-    private var current = ""
-    private var starting = false
+    private(set) var current = ""
+    private(set) var failure: String?
+    private var process: Process?
+
+    var pid: Int32? {
+        guard let process, process.isRunning else { return nil }
+        return process.processIdentifier
+    }
+
+    var library: URL? {
+        current.isEmpty ? nil : URL(fileURLWithPath: current, isDirectory: true)
+    }
 
     func start(library: URL) {
         // A window that opens after launch calls this again. The server
         // already running for this folder stays the one process.
-        if library.path == current && (starting || HeldProcesses.lanIsRunning()) {
+        if library.path == current && HeldProcesses.lanIsRunning() {
             return
         }
-        guard let binary = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp"),
-              FileManager.default.isExecutableFile(atPath: binary.path),
-              let data = try? AlbumenDataFolder.root()
-        else {
-            ActivityLog.append(level: "error", message: "lan server did not start")
-            return
+        if current != library.path {
+            restartAttempt = 0
+            failure = nil
         }
-        starting = true
         current = library.path
+        generation += 1
+        let attempt = generation
+        process = nil
+
+        guard let binary = Bundle.main.url(forAuxiliaryExecutable: "albumen-mcp"),
+              FileManager.default.isExecutableFile(atPath: binary.path)
+        else {
+            recordFailure("The library server (albumen-mcp) is missing from this copy of Albumen. Reinstall Albumen.")
+            return
+        }
+        let data: URL
+        do {
+            data = try AlbumenDataFolder.root()
+        } catch {
+            recordFailure(error.localizedDescription)
+            return
+        }
         let proc = Process()
         proc.executableURL = binary
         proc.arguments = McpArguments.serveLan(library: library.path)
@@ -461,35 +547,67 @@ final class LanHost {
         env["ALBUMEN_GEO_BACKFILL"] = "1"
         proc.environment = env
         let input = Pipe()
+        let errors = Pipe()
+        let log = ServerErrorLog()
         proc.standardInput = input
         proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        proc.standardError = errors
+        proc.terminationHandler = { ended in
+            let code = ended.terminationStatus
+            let signal = ended.terminationReason == .uncaughtSignal
+            DispatchQueue.global(qos: .utility).async {
+                let output = log.finish()
+                let reason = PairingState.serverExitReason(output: output, exitCode: code, signal: signal)
+                Task { @MainActor in
+                    LanHost.shared.lanStopped(library: library, attempt: attempt, reason: reason)
+                }
+            }
+        }
+        log.read(from: errors)
         do {
             try proc.run()
         } catch {
-            ActivityLog.append(level: "error", message: "lan server did not start")
-            starting = false
-            if current == library.path {
-                HeldProcesses.stopLan()
-                current = ""
-            }
+            try? errors.fileHandleForWriting.close()
+            recordFailure(error.localizedDescription)
+            HeldProcesses.stopLan()
             return
         }
+        process = proc
         HeldProcesses.trackLan(proc, input: input)
-        starting = false
         startedAt = Date()
         ActivityLog.append(level: "info", message: "lan server started")
-        let libraryURL = library
-        proc.terminationHandler = { _ in
-            Task { @MainActor in
-                LanHost.shared.lanStopped(library: libraryURL)
-            }
-        }
     }
 
     private var restartAttempt = 0
     private var stopping = false
     private var startedAt = Date.distantPast
+    private var generation = 0
+
+    private func recordFailure(_ reason: String) {
+        failure = reason
+        ActivityLog.append(level: "error", message: "lan server did not start: \(reason)")
+    }
+
+    /// The person asked to try again. A server already running stays running.
+    func retry(library: URL) {
+        selectionReset()
+        if current == library.path, let process, process.isRunning {
+            failure = nil
+            return
+        }
+        restartAttempt = 0
+        failure = nil
+        start(library: library)
+    }
+
+    private func selectionReset() {
+        MacFolderAccess.shared.selectionFailure = nil
+    }
+
+    /// Called when the current server has published its status.
+    func confirmRunning() {
+        failure = nil
+    }
 
     /// Quitting stops the library server on purpose, so it is not started again.
     func noteAppStopping() {
@@ -498,8 +616,11 @@ final class LanHost {
 
     /// Called when the library server process ends. While this Mac is the
     /// archive, start it again unless the app stopped it on purpose.
-    func lanStopped(library: URL) {
-        guard !stopping, current == library.path, !HeldProcesses.lanIsRunning() else { return }
+    func lanStopped(library: URL, attempt: Int, reason: String) {
+        guard !stopping, attempt == generation, current == library.path else { return }
+        process = nil
+        failure = reason
+        ActivityLog.append(level: "error", message: "lan server stopped: \(reason)")
         // A server that ran for a while and then stopped starts the backoff over.
         if Date().timeIntervalSince(startedAt) > 60 { restartAttempt = 0 }
         let roles = (try? AlbumenDataFolder.root()).map {
@@ -511,8 +632,7 @@ final class LanHost {
         ActivityLog.append(level: "info", message: "lan server stopped; starting it again")
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            guard !self.stopping, !HeldProcesses.lanIsRunning() else { return }
-            self.current = ""
+            guard !self.stopping, attempt == self.generation, !HeldProcesses.lanIsRunning() else { return }
             self.start(library: library)
         }
     }
@@ -536,9 +656,74 @@ final class AgentConfig: ObservableObject {
 /// It changes the thumbnail size through the same state the slider uses,
 /// skims an event through the same handler hover uses, opens a photo and
 /// returns, and writes PNGs of the real window's content.
+
+@MainActor
+enum MacPairingDrive {
+    static func startIfRequested(model: LibraryModel) {
+        guard let dir = ProcessInfo.processInfo.environment["ALBUMEN_PAIRING_CAPTURE"], !dir.isEmpty else { return }
+        let out = URL(fileURLWithPath: dir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        Task { @MainActor in
+            let request = out.appendingPathComponent("request")
+            while !Task.isCancelled {
+                if let name = try? String(contentsOf: request, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                    try? FileManager.default.removeItem(at: request)
+                    if name == "settings" {
+                        SettingsRequest.shared.open()
+                    } else if name.hasPrefix("open-") {
+                        // Keep the same settings state as the menu command.
+                        SettingsRequest.shared.open()
+                    } else {
+                        let windows = NSApp.windows.filter {
+                            $0.isVisible && $0.contentView != nil && $0.frame.width > 300
+                        }
+                        for (index, window) in windows.enumerated() {
+                            guard let view = window.contentView,
+                                  let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+                            else { continue }
+                            view.cacheDisplay(in: view.bounds, to: rep)
+                            if let png = rep.representation(using: .png, properties: [:]) {
+                                try? png.write(to: out.appendingPathComponent(name + "-" + String(index) + ".png"))
+                            }
+                        }
+                        let sheetWindows = NSApp.windows.compactMap { $0.attachedSheet }
+                        var index = windows.count
+                        for window in sheetWindows where !windows.contains(where: { $0 === window }) {
+                            if let view = window.contentView,
+                               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                                view.cacheDisplay(in: view.bounds, to: rep)
+                                if let png = rep.representation(using: .png, properties: [:]) {
+                                    try? png.write(to: out.appendingPathComponent(name + "-" + String(index) + ".png"))
+                                }
+                            }
+                            index += 1
+                        }
+                        let info: [String: Any] = [
+                            "library": model.selectedLibrary?.path ?? "",
+                            "served": LanHost.shared.current,
+                            "serverPID": Int(LanHost.shared.pid ?? 0),
+                            "failure": LanHost.shared.failure ?? "",
+                            "selectionFailure": MacFolderAccess.shared.selectionFailure ?? "",
+                            "photos": model.photos.count,
+                            "windows": windows.map { "\($0.windowNumber):\($0.title)" },
+                        ]
+                        if let data = try? JSONSerialization.data(withJSONObject: info, options: [.prettyPrinted, .sortedKeys]) {
+                            try? data.write(to: out.appendingPathComponent(name + ".json"), options: .atomic)
+                        }
+                    }
+                }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+        }
+    }
+}
+
+
 @MainActor
 enum MacBrowseDrive {
     static func startIfRequested(model: LibraryModel) {
+        MacPairingDrive.startIfRequested(model: model)
         guard let dir = ProcessInfo.processInfo.environment["ALBUMEN_MAC_DRIVE"], !dir.isEmpty else { return }
         let out = URL(fileURLWithPath: dir, isDirectory: true)
         try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)

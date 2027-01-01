@@ -502,7 +502,9 @@ final class LibraryModel: ObservableObject {
             return true
         } catch {
             status = error.localizedDescription
+            #if os(iOS)
             sourceLabel = url.path
+            #endif
             #if os(macOS)
             ActivityLog.append(level: "error", message: "could not save the library folder")
             #endif
@@ -523,9 +525,21 @@ final class LibraryModel: ObservableObject {
                 status = LibraryBookmark.reselectionMessage
                 LibraryBookmark.markReselectionNeeded()
                 MacFolderAccess.shared.needsReselection = true
+                MacFolderAccess.shared.selectionFailure = LibraryBookmark.reselectionMessage
                 ActivityLog.append(level: "error", message: "could not read the library folder")
                 return
             }
+        }
+        // Keep the previous library if the new choice cannot be remembered.
+        do {
+            try LibraryBookmark.save(url)
+            MacFolderAccess.shared.needsReselection = false
+            MacFolderAccess.shared.selectionFailure = nil
+        } catch {
+            status = error.localizedDescription
+            MacFolderAccess.shared.selectionFailure = error.localizedDescription
+            ActivityLog.append(level: "error", message: "could not save the library folder: " + error.localizedDescription)
+            return
         }
         #endif
         let switched = url.path != session.libraryPath
@@ -543,7 +557,9 @@ final class LibraryModel: ObservableObject {
         }
         pairedMac = nil
         browsingPhonePhotos = true
+        #if os(iOS)
         _ = remember(url)
+        #endif
         sourceLabel = url.path
         remoteGeneration += 1
         thumbs.clearRemote()
@@ -675,6 +691,7 @@ final class LibraryModel: ObservableObject {
 
     #if os(macOS)
     private var libraryURL: URL?
+    var selectedLibrary: URL? { libraryURL }
     private var scanGeneration = 0
     private var scanProcess: Process?
     private var peopleCatalog: PeopleCatalog?
