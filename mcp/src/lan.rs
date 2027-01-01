@@ -1836,9 +1836,991 @@ fn media_pass_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
         return;
     }
     let scanned = crate::library_scan::scan(&library, None);
-    if shutdown.load(Ordering
-… 33044 bytes dropped …
-;
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let enriched = crate::media_kind::enrich(&library, &catalog, &shutdown);
+    periodic_rescan(
+        &library,
+        &catalog,
+        &shutdown,
+        secs,
+        scanned.is_err() || enriched.is_err(),
+        false,
+    );
+}
+
+fn media_types_get(state: &State) -> Out {
+    match crate::media_kind::counts(&catalog_path(&state.home, &state.library)) {
+        Ok(value) => json_out(200, value),
+        Err(err) => fail(500, &err),
+    }
+}
+
+fn photos_get(query: &str, state: &State) -> Out {
+    let pairs = match parse_query(query) {
+        Ok(pairs) => pairs,
+        Err(()) => return fail(400, "photos need a media_type"),
+    };
+    let slug = query_param(&pairs, "media_type").unwrap_or_default();
+    let cursor = query_usize(&pairs, "cursor").unwrap_or(0);
+    let limit = query_usize(&pairs, "limit").unwrap_or(200);
+    if !slug.is_empty() {
+        return match crate::media_kind::collection(
+            &catalog_path(&state.home, &state.library),
+            &slug,
+            cursor,
+            limit,
+        ) {
+            Ok(value) => json_out(200, value),
+            Err(err) => fail(400, &err),
+        };
+    }
+    if let Some(event) = query_param(&pairs, "event").filter(|id| !id.is_empty()) {
+        return event_page(state, &event, cursor, limit);
+    }
+    let scope = query_param(&pairs, "scope").unwrap_or_default();
+    let day = query_param(&pairs, "day").unwrap_or_default();
+    if scope == "all" || !day.is_empty() {
+        let catalog = catalog_path(&state.home, &state.library);
+        return match crate::media_kind::catalog_page(&catalog, cursor, limit, |row| {
+            day.is_empty() || row.get("day").and_then(Value::as_str).unwrap_or("") == day
+        }) {
+            Ok(value) => json_out(200, value),
+            Err(err) => fail(400, &err),
+        };
+    }
+    fail(400, "photos need a media_type")
+}
+
+fn query_param(pairs: &[(String, String)], key: &str) -> Option<String> {
+    pairs
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+fn query_usize(pairs: &[(String, String)], key: &str) -> Option<usize> {
+    query_param(pairs, key).and_then(|value| value.parse().ok())
+}
+
+fn browser_asset(
+    method: &str,
+    route: &str,
+    headers: &[(String, String)],
+    state: &State,
+) -> Option<Out> {
+    if method != "GET" && method != "HEAD" {
+        return None;
+    }
+    if route == "/browse/status" {
+        if require_device(headers, state).is_err() {
+            return Some(unauthorized());
+        }
+        return Some(json_out(
+            200,
+            json!({
+                "ready": true,
+                "name": state.library_name,
+            }),
+        ));
+    }
+    if route == "/favicon.ico" {
+        return Some(Out {
+            status: 204,
+            content_type: "image/x-icon",
+            extra: Vec::new(),
+            omit_body: true,
+            body: OutBody::Bytes(Vec::new()),
+        });
+    }
+    let (content_type, body, cookie) = match route {
+        "/" | "/index.html" => (
+            "text/html; charset=utf-8",
+            crate::browser::page(&state.session_token),
+            true,
+        ),
+        "/browse.css" => (
+            "text/css; charset=utf-8",
+            crate::browser::STYLES.as_bytes().to_vec(),
+            false,
+        ),
+        "/browse.js" => (
+            "text/javascript; charset=utf-8",
+            crate::browser::SCRIPT.as_bytes().to_vec(),
+            false,
+        ),
+        _ => return None,
+    };
+    let mut extra = Vec::new();
+    if cookie && crate::browser::cookie_safe(&state.session_token) {
+        extra.push(crate::browser::cookie_header(&state.session_token));
+    }
+    Some(Out {
+        status: 200,
+        content_type,
+        extra,
+        omit_body: method == "HEAD",
+        body: OutBody::Bytes(body),
+    })
+}
+
+fn inject_access_token(headers: &[(String, String)], query: &str) -> Vec<(String, String)> {
+    if bearer_token(headers).is_some() || cookie_token(headers).is_some() {
+        return headers.to_vec();
+    }
+    let Ok(pairs) = parse_query(query) else {
+        return headers.to_vec();
+    };
+    let Some(token) = query_param(&pairs, "access_token") else {
+        return headers.to_vec();
+    };
+    if token.is_empty() || token.len() > TOKEN_LIMIT {
+        return headers.to_vec();
+    }
+    let mut headers = headers.to_vec();
+    headers.push(("authorization".to_string(), format!("Bearer {token}")));
+    headers
+}
+
+fn browser_catalog_loop(library: PathBuf, shutdown: Arc<AtomicBool>) {
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let secs = rescan_secs();
+    let scanned = crate::library_scan::scan(&library, None);
+    if shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let catalog = crate::library_scan::catalog_file(&library);
+    let enriched = crate::media_kind::enrich(&library, &catalog, &shutdown);
+    periodic_rescan(
+        &library,
+        &catalog,
+        &shutdown,
+        secs,
+        scanned.is_err() || enriched.is_err(),
+        false,
+    );
+}
+
+fn events_layout(state: &State) -> Out {
+    let key = browse_cache_key(state);
+    {
+        let cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if cache.events_key == key && !cache.events_body.is_empty() {
+            return plain(200, "application/json", cache.events_body.clone());
+        }
+    }
+    let body = build_events_body(state);
+    {
+        let mut cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cache.events_key = key;
+        cache.events_body = body.clone();
+    }
+    plain(200, "application/json", body)
+}
+
+fn event_page(state: &State, id: &str, cursor: usize, limit: usize) -> Out {
+    let paths = match event_member_paths(state, id) {
+        Ok(Some(paths)) => paths,
+        Ok(None) => return fail(404, "unknown event"),
+        Err(err) => return fail(400, &err),
+    };
+    let limit = limit.clamp(1, 2000);
+    let start = cursor.min(paths.len());
+    let end = start.saturating_add(limit).min(paths.len());
+    let photos: Vec<Value> = paths[start..end]
+        .iter()
+        .map(|path| {
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path.as_str());
+            json!({
+                "path": path,
+                "name": name,
+                "day": "",
+                "mtime": 0,
+                "kind": crate::media_kind::kind_for(name),
+                "media_types": [],
+            })
+        })
+        .collect();
+    json_out(
+        200,
+        json!({
+            "count": paths.len(),
+            "cursor": cursor,
+            "photos": photos,
+        }),
+    )
+}
+
+fn event_member_paths(state: &State, id: &str) -> Result<Option<Arc<Vec<String>>>, String> {
+    let key = browse_cache_key(state);
+    {
+        let cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if cache.member_key == key && cache.member_id == id {
+            return Ok(Some(Arc::clone(&cache.member_paths)));
+        }
+    }
+    let Some(paths) = laid_member_paths(state, id)? else {
+        return Ok(None);
+    };
+    let paths = Arc::new(paths);
+    {
+        let mut cache = state
+            .browse_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        cache.member_key = key;
+        cache.member_id = id.to_string();
+        cache.member_paths = Arc::clone(&paths);
+    }
+    Ok(Some(paths))
+}
+
+fn laid_member_paths(state: &State, id: &str) -> Result<Option<Vec<String>>, String> {
+    let (rows, laid) = lay_events(state)?;
+    let Some(event) = laid.into_iter().find(|event| event.id == id) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        event
+            .photos
+            .iter()
+            .filter_map(|index| rows.get(*index as usize).map(|row| row.path.clone()))
+            .collect(),
+    ))
+}
+
+fn build_events_body(state: &State) -> Vec<u8> {
+    let Ok((rows, laid)) = lay_events(state) else {
+        return b"{\"events\":[]}".to_vec();
+    };
+    let events: Vec<Value> = laid
+        .iter()
+        .map(|event| {
+            let cover = event
+                .photos
+                .first()
+                .and_then(|index| rows.get(*index as usize))
+                .map(|row| row.path.clone())
+                .unwrap_or_default();
+            json!({
+                "id": event.id,
+                "day": event.day,
+                "title": event.title,
+                "count": event.photos.len(),
+                "cover": cover,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&json!({"events": events})).unwrap_or_else(|_| b"{\"events\":[]}".to_vec())
+}
+
+struct CatalogRow {
+    path: String,
+    day: String,
+    mtime: i64,
+}
+
+fn lay_events(state: &State) -> Result<(Vec<CatalogRow>, Vec<crate::organize::LaidEvent>), String> {
+    let doc = crate::organize::load_events(&state.home, &state.library)?;
+    let catalog = catalog_path(&state.home, &state.library);
+    let mut rows = Vec::new();
+    crate::media_kind::visit_catalog(&catalog, |value| {
+        let Some(path) = value.get("path").and_then(Value::as_str) else {
+            return;
+        };
+        if path.is_empty() {
+            return;
+        }
+        rows.push(CatalogRow {
+            path: path.to_string(),
+            day: value
+                .get("day")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            mtime: value.get("mtime").and_then(Value::as_i64).unwrap_or(0),
+        });
+    })?;
+    let seeds: Vec<crate::organize::PhotoSeed<'_>> = rows
+        .iter()
+        .map(|row| crate::organize::PhotoSeed {
+            id: &row.path,
+            day: &row.day,
+            sort_key: row.mtime,
+        })
+        .collect();
+    let laid = crate::organize::layout_events(&seeds, &doc);
+    Ok((rows, laid))
+}
+
+fn browse_cache_key(state: &State) -> String {
+    let catalog = catalog_path(&state.home, &state.library);
+    let events = crate::organize::events_path(&state.home, &state.library)
+        .unwrap_or_else(|_| PathBuf::new());
+    format!("{}|{}", stamp_token(&catalog), stamp_token(&events))
+}
+
+fn stamp_token(path: &Path) -> String {
+    let stamp = crate::organize::file_stamp(path);
+    let modified = stamp
+        .modified
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{modified}:{}", stamp.len, stamp.file_id)
+}
+
+fn geo_backfill_loop(library: PathBuf, home: PathBuf, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::Relaxed) {
+        let batch = crate::geo::background_batch();
+        match crate::geo::backfill(&home, &library, batch) {
+            Ok(report) if report.checked == 0 => break,
+            Ok(_) => thread::sleep(crate::geo::background_pause()),
+            Err(_) => break,
+        }
+    }
+}
+
+fn people_get(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that people request is not valid");
+    };
+    if let Some(id) = query_param(&pairs, "id") {
+        return match crate::vision_album::one(&state.home, &state.library, &id) {
+            Some(value) => json_out(200, value),
+            None => fail(404, "that person is not in the library"),
+        };
+    }
+    if query_param(&pairs, "summary").is_some_and(|value| value == "1") {
+        let stamp = crate::vision_album::file_stamp(&state.home, &state.library);
+        let cached = {
+            let cache = state
+                .people_summary
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            match cache.as_ref() {
+                Some((cached_stamp, bytes)) if *cached_stamp == stamp => Some(Arc::clone(bytes)),
+                _ => None,
+            }
+        };
+        if let Some(bytes) = cached {
+            return plain(200, "application/json", bytes.as_ref().clone());
+        }
+        let value = crate::vision_album::summary(&state.home, &state.library);
+        let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        *state
+            .people_summary
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some((stamp, Arc::new(bytes.clone())));
+        return plain(200, "application/json", bytes);
+    }
+    json_out(200, crate::vision_album::view(&state.home, &state.library))
+}
+
+/// The face picture the Mac already saved for one person or pet. It is read
+/// from the data folder and nothing is made or written here.
+fn people_thumb(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that people request is not valid");
+    };
+    let Some(id) = query_param(&pairs, "id") else {
+        return fail(400, "a face thumbnail needs an id");
+    };
+    match crate::vision_album::face_thumb(&state.home, &state.library, &id) {
+        Some(bytes) => plain(200, "image/jpeg", bytes),
+        None => fail(404, "no face picture is saved for that person yet"),
+    }
+}
+
+fn people_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "people need JSON"),
+    };
+    match crate::vision_album::apply(&state.home, &state.library, &value) {
+        Ok(view) => json_out(200, view),
+        Err(err) => {
+            let status =
+                if err.contains("required") || err.contains("choose") || err.contains("stays") {
+                    400
+                } else if err.contains("not in the library") {
+                    404
+                } else {
+                    500
+                };
+            fail(status, &err)
+        }
+    }
+}
+
+const EMPTY_EVENTS: &[u8] = b"{\"version\":1,\"next\":1,\"ops\":[]}\n";
+const EMPTY_ALBUMS: &[u8] = b"{\"version\":1,\"next\":1,\"albums\":[]}\n";
+const EMPTY_SMART: &[u8] = b"{\"version\":1,\"next\":1,\"albums\":[]}\n";
+
+fn events_get(query: &str, state: &State) -> Out {
+    let layout = parse_query(query)
+        .ok()
+        .and_then(|pairs| query_param(&pairs, "layout"))
+        .is_some_and(|value| value == "1");
+    if layout {
+        return events_layout(state);
+    }
+    let Ok(path) = crate::organize::events_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps events in its data folder, outside the photo folder",
+        );
+    };
+    let bytes = cached_overlay(&state.events_cache, &path, EMPTY_EVENTS);
+    plain(200, "application/json", bytes)
+}
+
+fn events_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "events need JSON"),
+    };
+    let _guard = lock_organize(&state.organize);
+    let mut doc = match crate::organize::load_events(&state.home, &state.library) {
+        Ok(doc) => doc,
+        Err(err) if err.contains("data folder") => return fail(400, &err),
+        Err(_) => return fail(500, "events could not be read"),
+    };
+    if let Err(err) = crate::organize::apply_event_action(&mut doc, &value) {
+        return fail(400, &err);
+    }
+    if let Err(err) = crate::organize::save_events(&state.home, &state.library, &doc) {
+        if err.contains("data folder") {
+            return fail(400, &err);
+        }
+        return fail(500, "events could not be saved");
+    }
+    json_out(200, crate::organize::events_value(&doc))
+}
+
+fn albums_get(state: &State) -> Out {
+    let Ok(path) = crate::organize::albums_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps albums in its data folder, outside the photo folder",
+        );
+    };
+    let bytes = cached_overlay(&state.albums_cache, &path, EMPTY_ALBUMS);
+    plain(200, "application/json", bytes)
+}
+
+fn albums_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "albums need JSON"),
+    };
+    let _guard = lock_organize(&state.organize);
+    let mut book = match crate::organize::load_albums(&state.home, &state.library) {
+        Ok(book) => book,
+        Err(err) if err.contains("data folder") => return fail(400, &err),
+        Err(_) => return fail(500, "albums could not be read"),
+    };
+    let outcome = match crate::organize::apply_album_action(&mut book, &value, &state.library) {
+        Ok(outcome) => outcome,
+        Err(err) => return fail(400, &err),
+    };
+    if let Err(err) = crate::organize::save_albums(&state.home, &state.library, &book) {
+        if err.contains("data folder") {
+            return fail(400, &err);
+        }
+        return fail(500, "albums could not be saved");
+    }
+    let mut saved = crate::organize::albums_value(&book);
+    if let Some(map) = saved.as_object_mut() {
+        map.insert("skipped".to_string(), json!(outcome.skipped));
+        map.insert("reason".to_string(), json!(outcome.reason));
+        map.insert("imported".to_string(), json!(outcome.albums.len()));
+    }
+    json_out(200, saved)
+}
+
+fn smart_get(state: &State) -> Out {
+    let Ok(path) = crate::organize::smart_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps smart albums in its data folder, outside the photo folder",
+        );
+    };
+    let bytes = cached_overlay(&state.smart_cache, &path, EMPTY_SMART);
+    plain(200, "application/json", bytes)
+}
+
+fn smart_post(body: &[u8], state: &State) -> Out {
+    let value: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return fail(400, "smart albums need JSON"),
+    };
+    let _guard = lock_organize(&state.organize);
+    let mut book = match crate::organize::load_smart(&state.home, &state.library) {
+        Ok(book) => book,
+        Err(err) if err.contains("data folder") => return fail(400, &err),
+        Err(_) => return fail(500, "smart albums could not be read"),
+    };
+    if let Err(err) = crate::organize::apply_smart_action(&mut book, &value) {
+        return fail(400, &err);
+    }
+    if let Err(err) = crate::organize::save_smart(&state.home, &state.library, &book) {
+        if err.contains("data folder") {
+            return fail(400, &err);
+        }
+        return fail(500, "smart albums could not be saved");
+    }
+    json_out(200, crate::organize::smart_value(&book))
+}
+
+fn smart_matches(query: &str, state: &State) -> Out {
+    let pairs = match parse_query(query) {
+        Ok(pairs) => pairs,
+        Err(()) => return fail(400, "smart album matches need an id"),
+    };
+    let id = pairs
+        .iter()
+        .find(|(key, _)| key == "id")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    if id.is_empty() {
+        return fail(400, "smart album matches need an id");
+    }
+    let Ok(smart_file) = crate::organize::smart_path(&state.home, &state.library) else {
+        return fail(
+            400,
+            "Albumen keeps smart albums in its data folder, outside the photo folder",
+        );
+    };
+    let catalog = catalog_store(&state.home, &state.library);
+    let annotations = state.home.join("annotations").join(format!(
+        "{}.json",
+        crate::library_scan::library_key(&state.library)
+    ));
+    let people = crate::vision_album::file(&state.home, &state.library);
+    let key = SmartMatchKey {
+        id: id.clone(),
+        catalog: crate::organize::file_stamp(&catalog),
+        annotations: crate::organize::file_stamp(&annotations),
+        people: crate::organize::file_stamp(&people),
+        smart: crate::organize::file_stamp(&smart_file),
+        semantic: crate::semantic::stamp(&state.home, &state.library),
+    };
+    {
+        let cache = state
+            .smart_match_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((cached, bytes)) = cache.as_ref() {
+            if *cached == key {
+                return plain(200, "application/json", bytes.as_ref().clone());
+            }
+        }
+    }
+    let book = match crate::organize::load_smart(&state.home, &state.library) {
+        Ok(book) => book,
+        Err(_) => return fail(500, "smart albums could not be read"),
+    };
+    let Some(album) = book.albums.into_iter().find(|album| album.id == id) else {
+        return fail(404, "unknown smart album");
+    };
+    let matches = evaluate_smart_album(state, &album);
+    let value = json!({
+        "id": album.id,
+        "matches": matches,
+    });
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = state
+            .smart_match_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *cache = Some((key, shared));
+    }
+    plain(200, "application/json", bytes)
+}
+
+type OverlayCache = Mutex<Option<(crate::organize::OrganizeStamp, Arc<Vec<u8>>)>>;
+
+fn cached_overlay(slot: &OverlayCache, path: &Path, empty: &[u8]) -> Vec<u8> {
+    let stamp = crate::organize::file_stamp(path);
+    {
+        let cache = slot.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((cached, bytes)) = cache.as_ref() {
+            if *cached == stamp {
+                return bytes.as_ref().clone();
+            }
+        }
+    }
+    let bytes = if stamp.len == 0 {
+        empty.to_vec()
+    } else {
+        fs::read(path).unwrap_or_else(|_| empty.to_vec())
+    };
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = slot.lock().unwrap_or_else(|err| err.into_inner());
+        *cache = Some((stamp, shared));
+    }
+    bytes
+}
+
+fn lock_organize(organize: &Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    organize.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+fn catalog_store(home: &Path, library: &Path) -> PathBuf {
+    home.join("catalog")
+        .join(crate::library_scan::library_key(library))
+        .join("photos.jsonl")
+}
+
+fn evaluate_smart_album(state: &State, album: &crate::organize::SmartAlbum) -> Vec<String> {
+    let specs: Vec<(String, String)> = album
+        .rules
+        .iter()
+        .filter(|rule| rule.field == "semantic")
+        .map(|rule| (rule.value.clone(), rule.from.clone()))
+        .collect();
+    let mut semantic = HashMap::new();
+    for group in crate::semantic::groups_at(&state.library, &state.home, &specs) {
+        semantic.insert(
+            crate::organize::semantic_key(&group.query, &group.threshold),
+            group.paths.into_iter().collect::<HashSet<_>>(),
+        );
+    }
+    let marks = annotation_marks(&state.home, &state.library);
+    let people = people_names(&state.home, &state.library);
+    let path = catalog_store(&state.home, &state.library);
+    let Ok(file) = File::open(path) else {
+        return Vec::new();
+    };
+    let mut matches = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(photo) = value.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        if crate::library_file::relative_rejected(photo) {
+            continue;
+        }
+        let name = value.get("name").and_then(Value::as_str).unwrap_or(photo);
+        let day = value.get("day").and_then(Value::as_str).unwrap_or("");
+        let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+        let media = media_list(value.get("media_types"));
+        let place = value
+            .get("place")
+            .and_then(Value::as_str)
+            .or_else(|| value.get("place_name").and_then(Value::as_str))
+            .unwrap_or("");
+        let keywords = keyword_text(value.get("keywords"));
+        let text = format!("{name} {keywords}");
+        let (favorite, rating, flagged) = marks.get(photo).copied().unwrap_or((false, 0, false));
+        let people_line = people.get(photo).map(String::as_str).unwrap_or("");
+        let item = crate::organize::SmartItem {
+            path: photo,
+            kind,
+            media: &media,
+            day,
+            place,
+            people: people_line,
+            text: &text,
+            rating,
+            favorite,
+            flagged,
+        };
+        if !crate::organize::eval_smart_with(std::slice::from_ref(&item), album, &semantic)
+            .is_empty()
+        {
+            matches.push(photo.to_string());
+        }
+    }
+    matches
+}
+
+fn media_list(value: Option<&Value>) -> String {
+    let Some(rows) = value.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut text = String::new();
+    for row in rows {
+        let Some(token) = row.as_str() else { continue };
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(token);
+    }
+    text
+}
+
+fn keyword_text(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(rows)) => rows
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn annotation_marks(home: &Path, library: &Path) -> HashMap<String, (bool, u8, bool)> {
+    let mut marks = HashMap::new();
+    let Ok(value) = crate::annotations::list(home, library) else {
+        return marks;
+    };
+    let Some(items) = value.get("items").and_then(Value::as_object) else {
+        return marks;
+    };
+    for (path, record) in items {
+        let favorite = record
+            .get("favorite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let rating = record
+            .get("rating")
+            .and_then(Value::as_u64)
+            .and_then(|number| u8::try_from(number).ok())
+            .unwrap_or(0);
+        let flagged = record
+            .get("flagged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        marks.insert(path.clone(), (favorite, rating, flagged));
+    }
+    marks
+}
+
+fn people_names(home: &Path, library: &Path) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let doc = crate::vision_album::load(home, library);
+    let Some(clusters) = doc.get("clusters").and_then(Value::as_array) else {
+        return names;
+    };
+    for cluster in clusters {
+        let name = cluster.get("name").and_then(Value::as_str).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let Some(members) = cluster.get("members").and_then(Value::as_array) else {
+            continue;
+        };
+        for member in members {
+            let Some(path) = member.as_str() else {
+                continue;
+            };
+            let entry = names.entry(path.to_string()).or_default();
+            if !entry.is_empty() {
+                entry.push('\n');
+            }
+            entry.push_str(name);
+        }
+    }
+    names
+}
+
+fn semantic_search(query: &str, state: &State) -> Out {
+    let pairs = match parse_query(query) {
+        Ok(pairs) => pairs,
+        Err(()) => return fail(400, "a visual search needs a query"),
+    };
+    let text = pairs
+        .iter()
+        .find(|(key, _)| key == "q")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    if text.is_empty() {
+        return fail(400, "a visual search needs a query");
+    }
+    let limit = pairs
+        .iter()
+        .find(|(key, _)| key == "limit")
+        .and_then(|(_, value)| value.parse::<u64>().ok())
+        .unwrap_or(20);
+    let threshold = pairs
+        .iter()
+        .find(|(key, _)| key == "threshold")
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    let threshold_value = if threshold.is_empty() {
+        None
+    } else {
+        match crate::semantic::parse_threshold(&threshold) {
+            Ok(value) => Some(value),
+            Err(err) => return fail(400, &err),
+        }
+    };
+    let key = SemanticQueryKey {
+        stamp: crate::semantic::stamp(&state.home, &state.library),
+        query: text.clone(),
+        limit,
+        threshold: threshold.clone(),
+    };
+    {
+        let cache = state
+            .semantic_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((cached, bytes)) = cache.as_ref() {
+            if *cached == key {
+                return plain(200, "application/json", bytes.as_ref().clone());
+            }
+        }
+    }
+    let value = match crate::semantic::search_at(
+        &state.library,
+        &state.home,
+        &text,
+        usize::try_from(limit).unwrap_or(usize::MAX),
+        threshold_value,
+    ) {
+        Ok(value) => value,
+        Err(err) => return fail(400, &err),
+    };
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = state
+            .semantic_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *cache = Some((key, shared));
+    }
+    plain(200, "application/json", bytes)
+}
+
+fn semantic_index(body: &[u8], state: &State) -> Out {
+    let value: Value = if body.is_empty() {
+        Value::Null
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(value) => value,
+            Err(_) => return fail(400, "a visual index needs JSON"),
+        }
+    };
+    let download = value
+        .get("download")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = value
+        .get("limit")
+        .and_then(Value::as_u64)
+        .and_then(|number| usize::try_from(number).ok());
+    match crate::semantic::index_at(&state.library, &state.home, download, limit, true) {
+        Ok(report) => json_out(200, report),
+        Err(err) => fail(400, &err),
+    }
+}
+
+fn places_get(state: &State) -> Out {
+    let stamp = crate::geo::places_stamp(&state.home, &state.library);
+    let cached = {
+        let cache = state
+            .places_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match cache.as_ref() {
+            Some((cached_stamp, bytes)) if *cached_stamp == stamp => Some(Arc::clone(bytes)),
+            _ => None,
+        }
+    };
+    if let Some(bytes) = cached {
+        return plain(200, "application/json", bytes.as_ref().clone());
+    }
+    let hits = crate::geo::places(&state.home, &state.library);
+    let places: Vec<Value> = hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "path": hit.path,
+                "name": hit.name,
+                "latitude": hit.latitude,
+                "longitude": hit.longitude,
+            })
+        })
+        .collect();
+    let value = json!({
+        "count": places.len(),
+        "places": places,
+    });
+    let bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let shared = Arc::new(bytes.clone());
+    {
+        let mut cache = state
+            .places_cache
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *cache = Some((stamp, shared));
+    }
+    plain(200, "application/json", bytes)
+}
+
+fn place_points(state: &State) -> Arc<Vec<crate::places_view::Point>> {
+    let stamp = crate::geo::places_stamp(&state.home, &state.library);
+    {
+        let cache = state
+            .place_points
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some((cached_stamp, points)) = cache.as_ref() {
+            if *cached_stamp == stamp {
+                return Arc::clone(points);
+            }
+        }
+    }
+    let points: Vec<crate::places_view::Point> = crate::geo::places(&state.home, &state.library)
+        .into_iter()
+        .filter(|hit| hit.latitude != 0.0 || hit.longitude != 0.0)
+        .map(|hit| crate::places_view::Point {
+            path: hit.path,
+            latitude: hit.latitude,
+            longitude: hit.longitude,
+        })
+        .collect();
+    let shared = Arc::new(points);
+    *state
+        .place_points
+        .lock()
+        .unwrap_or_else(|err| err.into_inner()) = Some((stamp, Arc::clone(&shared)));
+    shared
+}
+
+fn place_bounds(pairs: &[(String, String)]) -> crate::places_view::Bounds {
+    let read = |key: &str, fallback: f64| {
+        query_param(pairs, key)
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(fallback)
+    };
+    let world = crate::places_view::WORLD;
+    crate::places_view::Bounds {
+        min_lat: read("min_lat", world.min_lat),
+        max_lat: read("max_lat", world.max_lat),
+        min_lon: read("min_lon", world.min_lon),
+        max_lon: read("max_lon", world.max_lon),
+    }
+}
+
+fn places_clusters(query: &str, state: &State) -> Out {
+    let Ok(pairs) = parse_query(query) else {
+        return fail(400, "that places request is not valid");
+    };
     let columns = query_usize(&pairs, "columns").unwrap_or(crate::places_view::DEFAULT_COLUMNS);
     let points = place_points(state);
     json_out(
