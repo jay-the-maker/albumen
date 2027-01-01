@@ -28,7 +28,7 @@ To build only the Mac app, omit `DEVELOPMENT_TEAM`. To use another bundle id pre
 ALBUMEN_BUNDLE_PREFIX=photos.example.albumen DEVELOPMENT_TEAM=YOURTEAMID scripts/build-apple.sh
 ```
 
-The Mac id is `<prefix>.mac`. The iPhone id is `<prefix>.ios`. The default prefix is `photos.albumen.browse`.
+The Mac and iPhone apps share the id `<prefix>.ios` for universal purchase. The default Mac id comes from the AlbumenMac Release configuration in the Xcode project. The default prefix is `photos.albumen.browse`. `ALBUMEN_MAC_BUNDLE_ID` can set an exact Mac id.
 
 `ALBUMEN_NO_OPEN=1` skips opening the Mac app. `DEVICE_UDID` picks one iPhone when more than one is connected.
 

@@ -10,15 +10,22 @@
 #   scripts/dev-install.sh --check-only    only run the single-copy checks
 #
 # The requirements gate must have passed for exactly this commit, otherwise nothing is installed.
-# The Mac app is replaced in place at /Applications/AlbumenMac.app with the same bundle id, so the
-# app's container and settings stay. No second copy is left behind. Afterwards exactly one
-# AlbumenMac and one library server (albumen-mcp --serve-lan) must be running, and there must be
-# only one installed AlbumenMac app. Otherwise the script fails loudly.
+# The Mac app is found by its bundle id in /Applications and ~/Applications, and that one copy is
+# replaced in place, keeping its path and name. If more than one copy is installed, the script
+# refuses and lists them; it never removes another copy to choose between them.
+# Installing over a TestFlight copy replaces it until the next TestFlight build arrives.
+# A sandboxed installation stays sandboxed, so it keeps using the same container and settings.
+# Afterwards exactly one AlbumenMac and one library server (albumen-mcp --serve-lan) must be
+# running, and there must be only one installed AlbumenMac app. Otherwise the script fails loudly.
 #
 # Optional local settings (never committed):
 #   DEVELOPMENT_TEAM          Apple team for iPhone signing; otherwise read from local config
 #   ALBUMEN_DEV_CONFIG        local config file (default: $HOME/albumen/dev-install.conf)
-#   ALBUMEN_MAC_INSTALL_PATH  where the Mac app lives (default: /Applications/AlbumenMac.app)
+#   ALBUMEN_BUNDLE_PREFIX     custom bundle id prefix
+#   ALBUMEN_MAC_BUNDLE_ID     exact Mac bundle id (default: AlbumenMac Release in the Xcode project)
+#   ALBUMEN_MAC_INSTALL_PATH  optional check: the app found by bundle id must be at this path
+#   ALBUMEN_MAC_APPLICATION_DIRS  colon-separated application folders
+#                             (default: /Applications and $HOME/Applications)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,7 +51,7 @@ if [[ -f "$CONFIG_FILE" ]]; then
   source "$CONFIG_FILE"
 fi
 
-MAC_APP="${ALBUMEN_MAC_INSTALL_PATH:-/Applications/AlbumenMac.app}"
+MAC_APP=""
 PREFIX="${ALBUMEN_BUNDLE_PREFIX:-photos.albumen.browse}"
 # The stamp is keyed by the commit being installed, so another commit's gate cannot overwrite it.
 GATE_STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/gate-stamps/$(git -C "$ROOT" rev-parse HEAD)}"
@@ -57,7 +64,7 @@ for arg in "$@"; do
     --mac-if-idle) MAC_IF_IDLE=1 ;;
     --ota) DO_OTA=1 ;;
     --check-only) CHECK_ONLY=1 ;;
-    -h|--help) sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,/^set -euo pipefail$/p' "$0" | sed '/^set -euo pipefail$/d;s/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -65,32 +72,179 @@ done
 log() { printf '%s %s\n' "$(date '+%H:%M:%S')" "$*"; }
 die() { printf 'DEV-INSTALL FAILED: %s\n' "$*" >&2; exit 1; }
 
+MAC_STAGE_DIR=""
+MAC_BUNDLE_ID="$(ALBUMEN_MAC_BUNDLE_ID="${ALBUMEN_MAC_BUNDLE_ID:-}" ALBUMEN_BUNDLE_PREFIX="${ALBUMEN_BUNDLE_PREFIX:-}" bash "$ROOT/scripts/mac-bundle-id.sh")" \
+  || die "could not determine the Mac app's bundle id."
+
+mac_application_roots() {
+  if [[ -n "${ALBUMEN_MAC_APPLICATION_DIRS:-}" ]]; then
+    local rest="$ALBUMEN_MAC_APPLICATION_DIRS" part
+    while :; do
+      part="${rest%%:*}"
+      [[ -z "$part" ]] || printf '%s\n' "$part"
+      [[ "$rest" == *:* ]] || break
+      rest="${rest#*:}"
+    done
+  else
+    printf '%s\n' /Applications "$HOME/Applications"
+  fi
+}
+
+# Match the whole executable path, including application names that contain spaces.
+mac_app_processes() {
+  ps -axo pid=,comm= | awk '{
+    cmd=$0
+    sub(/^[[:space:]]*[0-9]+[[:space:]]+/, "", cmd)
+    suffix="/AlbumenMac"
+    if (length(cmd) >= length(suffix) && substr(cmd, length(cmd)-length(suffix)+1) == suffix) print
+  }'
+}
+all_mac_app_pids() {
+  # Any AlbumenMac GUI process, wherever it was launched from.
+  mac_app_processes | awk '{print $1}'
+}
+
 plist_get() { /usr/libexec/PlistBuddy -c "Print $2" "$1/Contents/Info.plist" 2>/dev/null || true; }
 
 # ---------- single-copy checks ----------
-all_mac_app_pids() {
-  # Any AlbumenMac GUI process, wherever it was launched from.
-  ps -axo pid=,comm= | awk '$2 ~ /\/AlbumenMac$/ {print $1}'
-}
 lan_server_pids() {
   ps -axo pid=,command= | awk '/\/albumen-mcp / && /--serve-lan/ && !/awk/ && !/tail -f/ {print $1}'
 }
 installed_mac_apps() {
-  local d
-  for d in /Applications "$HOME/Applications"; do
-    [[ -d "$d" ]] || continue
-    # Include hidden copies such as swap leftovers, which may not end in .app.
-    find "$d" -maxdepth 1 -type d -print 2>/dev/null
-  done | while IFS= read -r app; do
-    local bid; bid="$(plist_get "$app" CFBundleIdentifier)"
-    case "$bid" in
-      "$PREFIX".*) ;;
-      *) continue ;;
-    esac
+  local roots root bid
+  roots="$(mac_application_roots)"
+  {
+    while IFS= read -r root; do
+      [[ -n "$root" && -d "$root" ]] || continue
+      root="$(cd -P "$root" && pwd -P)" || return 1
+      if [[ ! -r "$root" || ! -x "$root" ]]; then
+        echo "Cannot read applications folder: $root" >&2
+        return 1
+      fi
+      if command -v mdfind >/dev/null 2>&1; then
+        for bid in "$MAC_BUNDLE_ID" "$PREFIX.mac"; do
+          mdfind -onlyin "$root" "kMDItemCFBundleIdentifier == '$bid'" 2>/dev/null || true
+        done
+      fi
+      # Include hidden copies such as swap leftovers, which may not end in .app.
+      # Spotlight may be disabled or out of date, so always scan the folders too.
+      find "$root" -maxdepth 3 -name Contents -prune -o \( -type d -o -type l \) -print 2>/dev/null || true
+    done < <(printf '%s\n' "$roots")
+  } | ALBUMEN_ACTIVE_STAGE="${MAC_STAGE_DIR:-}" ALBUMEN_SCAN_ROOTS="$roots" python3 -c '
+import os, plistlib, sys
+
+expected, prefix = sys.argv[1:]
+roots = []
+raw_roots = [r for r in os.environ["ALBUMEN_SCAN_ROOTS"].splitlines() if r]
+for r in raw_roots:
+    real = os.path.realpath(r)
+    if real not in roots:
+        roots.append(real)
+
+found = {}
+for line in sys.stdin:
+    candidate = line.rstrip("\n")
+    if not candidate.startswith("/"):
+        continue
+    candidate = os.path.normpath(candidate)
+    # Normalize aliases of the application folders, such as /var and /private/var.
+    normalized = None
+    for raw in raw_roots:
+        raw = os.path.normpath(raw)
+        for base in (raw, os.path.realpath(raw)):
+            if candidate.startswith(base.rstrip("/") + "/"):
+                normalized = os.path.join(os.path.realpath(raw), candidate[len(base.rstrip("/")) + 1:])
+                break
+        if normalized:
+            break
+    if not normalized:
+        continue
+    parent = os.path.realpath(os.path.dirname(normalized))
+    app = os.path.join(parent, os.path.basename(normalized))
+    owner = next((r for r in roots if app.startswith(r.rstrip("/") + "/")), None)
+    if owner is None:
+        continue
+    active_stage = os.environ.get("ALBUMEN_ACTIVE_STAGE", "")
+    if active_stage and (app == active_stage or app.startswith(active_stage + "/")):
+        continue
+    relative = os.path.relpath(app, owner).split(os.sep)
+    if any(part.endswith(".app") or part == "Contents" for part in relative[:-1]):
+        continue
+    info_path = os.path.join(app, "Contents", "Info.plist")
+    try:
+        with open(info_path, "rb") as f:
+            info = plistlib.load(f)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        continue
+    if not isinstance(info, dict):
+        continue
     # Only Mac apps count; an iPhone app bundle has a different layout.
-    [[ -x "$app/Contents/MacOS/AlbumenMac" ]] || continue
-    echo "$app"
-  done
+    exe = os.path.join(app, "Contents", "MacOS", "AlbumenMac")
+    if not (os.path.isfile(exe) or info.get("CFBundleExecutable") == "AlbumenMac"):
+        continue
+    bid = info.get("CFBundleIdentifier", "")
+    if not isinstance(bid, str):
+        continue
+    if bid == expected or bid.startswith(prefix + "."):
+        found[app] = bid
+
+for app in sorted(found):
+    print(app)
+' "$MAC_BUNDLE_ID" "$PREFIX"
+}
+
+select_mac_app() {
+  local apps count app
+  apps="$(installed_mac_apps)" || die "could not scan the applications folders; nothing was changed."
+  count="$(printf '%s\n' "$apps" | sed '/^$/d' | wc -l | tr -d ' ')"
+  if (( count > 1 )); then
+    {
+      echo "DEV-INSTALL FAILED: found $count installed Albumen Mac apps. Keep one copy and run the install again."
+      while IFS= read -r app; do
+        echo "  $app ($(plist_get "$app" CFBundleIdentifier))"
+      done < <(printf '%s\n' "$apps")
+      echo "No apps were removed or replaced."
+    } >&2
+    exit 1
+  fi
+  [[ "$count" == "1" ]] || die "no installed Albumen Mac app with bundle id $MAC_BUNDLE_ID was found in $(mac_application_roots | paste -sd, -). Install it once before using dev-install."
+
+  if [[ -n "${ALBUMEN_MAC_INSTALL_PATH:-}" ]]; then
+    local requested
+    requested="$(cd -P "$(dirname "$ALBUMEN_MAC_INSTALL_PATH")" 2>/dev/null && pwd -P)/$(basename "$ALBUMEN_MAC_INSTALL_PATH")"
+    [[ "$requested" == "$apps" ]] || die "ALBUMEN_MAC_INSTALL_PATH is $ALBUMEN_MAC_INSTALL_PATH, but bundle id $MAC_BUNDLE_ID is installed at $apps. Unset ALBUMEN_MAC_INSTALL_PATH to update the app found by bundle id."
+  fi
+  [[ ! -L "$apps" ]] || die "$apps is a symbolic link to an application; refusing to replace the link."
+  local old_bid
+  old_bid="$(plist_get "$apps" CFBundleIdentifier)"
+  if [[ "$old_bid" != "$MAC_BUNDLE_ID" && "$old_bid" != "$PREFIX.mac" ]]; then
+    die "bundle id mismatch: installed $old_bid, built $MAC_BUNDLE_ID. Refusing to install a second app."
+  fi
+  MAC_APP="$apps"
+}
+
+check_mac_replaceable() {
+  python3 - "$1" <<'PY'
+import os, pwd, sys
+
+app = sys.argv[1]
+parent = os.path.dirname(app)
+if not os.access(parent, os.W_OK | os.X_OK):
+    sys.exit("DEV-INSTALL FAILED: " + parent + " is not writable by this user; not using sudo.")
+for folder, dirs, files in os.walk(app, followlinks=False):
+    if not os.access(folder, os.W_OK | os.X_OK):
+        try:
+            owner = pwd.getpwuid(os.stat(folder).st_uid).pw_name
+        except KeyError:
+            owner = str(os.stat(folder).st_uid)
+        sys.exit(
+            "DEV-INSTALL FAILED: " + app + " cannot be fully replaced by this user: "
+            + folder + " is owned by " + owner + " and is not writable. "
+            + "The installer will not use sudo or leave another copy behind. "
+            + "Make this installation writable through your administrator account, "
+            + "or reinstall the app as this user, then run the installer again."
+        )
+PY
 }
 
 check_single_copy() {
@@ -107,7 +261,7 @@ check_single_copy() {
   local gui; gui="$(all_mac_app_pids | sed '/^$/d' | wc -l | tr -d ' ')"
   if [[ "$gui" != "1" ]]; then
     echo "SINGLE-COPY CHECK FAILED: $gui AlbumenMac processes running (expected 1):" >&2
-    ps -axo pid=,comm= | awk '$2 ~ /\/AlbumenMac$/ {print "  " $0}' >&2
+    mac_app_processes | sed 's/^ */  /' >&2
     rc=1
   else
     echo "single-copy: one AlbumenMac process running"
@@ -131,6 +285,12 @@ fi
 [[ "$(uname -s)" == "Darwin" ]] || die "dev-install.sh needs macOS and Xcode."
 
 albumen_mac_lock "dev-install" || exit $?
+
+if [[ "$DO_MAC" == "1" ]]; then
+  select_mac_app
+  check_mac_replaceable "$MAC_APP" || exit 1
+  log "Mac app found by bundle id: $MAC_APP"
+fi
 
 START=$(date +%s)
 cd "$ROOT"
@@ -170,7 +330,7 @@ export ALBUMEN_BUILD_NUMBER
 log "Build number for this install: $ALBUMEN_BUILD_NUMBER"
 T0=$(date +%s)
 log "Building the Mac app (incremental)…"
-(cd "$WORKTREE" && ALBUMEN_NO_OPEN=1 ALBUMEN_BUILD_ONLY=1 CONFIGURATION="${CONFIGURATION:-Release}" ALBUMEN_DERIVED="$DERIVED" bash scripts/build-apple.sh) >"$CACHE/dev-install-mac-build.log" 2>&1 \
+(cd "$WORKTREE" && ALBUMEN_NO_OPEN=1 ALBUMEN_BUILD_ONLY=1 CONFIGURATION="${CONFIGURATION:-Release}" ALBUMEN_DERIVED="$DERIVED" ALBUMEN_MAC_BUNDLE_ID="$MAC_BUNDLE_ID" bash scripts/build-apple.sh) >"$CACHE/dev-install-mac-build.log" 2>&1 \
   || { tail -30 "$CACHE/dev-install-mac-build.log"; die "Mac build failed (log $CACHE/dev-install-mac-build.log)"; }
 BUILT_MAC="$(find "$DERIVED/Build/Products" -maxdepth 2 -type d -name 'AlbumenMac.app' | head -1)"
 [[ -n "$BUILT_MAC" ]] || die "AlbumenMac.app was not produced under $DERIVED"
@@ -180,7 +340,7 @@ log "Mac build: $(( T1 - T0 ))s"
 BUILT_IOS=""
 if [[ "$DO_PHONE" == "1" || "$DO_OTA" == "1" ]]; then
   log "Building the iPhone app (incremental)…"
-  (cd "$WORKTREE" && ALBUMEN_NO_OPEN=1 ALBUMEN_BUILD_ONLY=1 CONFIGURATION="${CONFIGURATION:-Release}" DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" ALBUMEN_DERIVED="$DERIVED" bash scripts/build-apple.sh) >"$CACHE/dev-install-ios-build.log" 2>&1 \
+  (cd "$WORKTREE" && ALBUMEN_NO_OPEN=1 ALBUMEN_BUILD_ONLY=1 CONFIGURATION="${CONFIGURATION:-Release}" DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" ALBUMEN_DERIVED="$DERIVED" ALBUMEN_MAC_BUNDLE_ID="$MAC_BUNDLE_ID" bash scripts/build-apple.sh) >"$CACHE/dev-install-ios-build.log" 2>&1 \
     || { tail -30 "$CACHE/dev-install-ios-build.log"; die "iPhone build failed (log $CACHE/dev-install-ios-build.log)"; }
   BUILT_IOS="$(find "$DERIVED/Build/Products" -maxdepth 2 -type d -name 'AlbumenIOS.app' -path '*iphoneos*' | head -1)"
   [[ -n "$BUILT_IOS" ]] || die "AlbumenIOS.app for a device was not produced under $DERIVED"
@@ -263,6 +423,253 @@ server_answers() {
   return 1
 }
 
+mac_app_is_sandboxed() {
+  codesign -d --entitlements :- --xml "$1" 2>/dev/null | python3 -c '
+import plistlib, sys
+data = sys.stdin.buffer.read()
+try:
+    info = plistlib.loads(data) if data.strip() else {}
+except Exception:
+    sys.exit(2)
+sys.exit(0 if info.get("com.apple.security.app-sandbox") is True else 1)
+'
+}
+
+# Preserve the sandbox and signing team of an existing sandboxed installation,
+# so the replacement opens the same container, settings and folder permissions.
+prepare_mac_signing() {
+  local installed="$1" staged="$2" rc=0 team identity helper
+  mac_app_is_sandboxed "$installed" || rc=$?
+  if [[ "$rc" != "1" && "$rc" != "0" ]]; then
+    echo "Could not read the entitlements of $installed." >&2
+    return 1
+  fi
+  if [[ "$rc" == "1" ]]; then
+    return 0
+  fi
+  local old_bid
+  old_bid="$(plist_get "$installed" CFBundleIdentifier)"
+  if [[ "$old_bid" != "$MAC_BUNDLE_ID" ]]; then
+    echo "$installed is a sandboxed app with bundle id $old_bid; changing it to $MAC_BUNDLE_ID would open a different container." >&2
+    return 1
+  fi
+
+  team="$(codesign -dv "$installed" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  if [[ -z "$team" || "$team" == "not set" ]]; then
+    identity="-"
+  else
+    identity="$(python3 - "$team" <<'PY'
+import re, subprocess, sys
+
+team = sys.argv[1]
+identities = subprocess.run(
+    ["security", "find-identity", "-v", "-p", "codesigning"],
+    capture_output=True, text=True, check=False
+).stdout
+valid = {
+    m.group(1).upper(): m.group(2)
+    for m in re.finditer(r'^\s*\d+\)\s+([A-Fa-f0-9]{40})\s+"([^"]+)"', identities, re.M)
+}
+certs = subprocess.run(
+    ["security", "find-certificate", "-a", "-Z", "-p"],
+    capture_output=True, text=True, check=False
+).stdout
+matches = []
+for block in re.split(r"(?=SHA-256 hash:)", certs):
+    h = re.search(r"SHA-1 hash:\s*([A-Fa-f0-9]+)", block)
+    pem = re.search(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", block, re.S)
+    if not h or not pem:
+        continue
+    fingerprint = h.group(1).upper()
+    if fingerprint not in valid:
+        continue
+    subject = subprocess.run(
+        ["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"],
+        input=pem.group(0), capture_output=True, text=True, check=False
+    ).stdout.strip()
+    if re.search(r"(?:^|[=,/])\s*OU=" + re.escape(team) + r"(?:,|/|$)", subject):
+        name = valid[fingerprint]
+        priority = 0 if name.startswith(("Apple Development:", "Mac Developer:")) else 1
+        matches.append((priority, fingerprint))
+if matches:
+    print(sorted(matches)[0][1])
+PY
+)"
+    [[ -n "$identity" ]] || {
+      echo "DEV-INSTALL FAILED: $installed is sandboxed and signed by team $team. A signing identity for that team is needed to keep its container and folder permissions. Nothing was replaced." >&2
+      return 1
+    }
+  fi
+
+  helper="$MAC_STAGE_DIR/helper-entitlements.plist"
+  cat >"$helper" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.app-sandbox</key><true/>
+  <key>com.apple.security.inherit</key><true/>
+</dict>
+</plist>
+PLIST
+  codesign --force --timestamp=none --options runtime --entitlements "$helper" --sign "$identity" "$staged/Contents/MacOS/albumen-mcp" || return 1
+  codesign --force --timestamp=none --options runtime --entitlements "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" --sign "$identity" "$staged" || return 1
+  mac_app_is_sandboxed "$staged" || return 1
+}
+
+# Move whole bundles so the installed name and path never change.
+# The previous bundle is kept in the development cache, outside Applications.
+swap_mac_bundles() {
+  python3 - "$MAC_APP" "$1" "$MAC_BACKUP_DIR/$(basename "$MAC_APP")" <<'PY'
+import os, shutil, sys
+
+target, staged, backup = sys.argv[1:]
+
+def move(src, dst):
+    if os.path.lexists(dst):
+        raise FileExistsError("destination already exists: " + dst)
+    os.rename(src, dst)
+
+# If the cache is on another volume, keep the working backup beside the app
+# during the swap. The caller copies it to the cache afterwards.
+saved = backup
+if os.stat(os.path.dirname(target)).st_dev != os.stat(os.path.dirname(backup)).st_dev:
+    saved = os.path.join(os.path.dirname(staged), "previous-bundle")
+
+move(target, saved)
+try:
+    move(staged, target)
+except OSError:
+    move(saved, target)
+    raise
+if saved != backup:
+    # Keep a record of where the previous bundle is for verification rollback.
+    with open(os.path.join(os.path.dirname(backup), "location"), "w") as f:
+        f.write(saved)
+PY
+}
+
+rollback_mac_bundles() {
+  python3 - "$MAC_APP" "$1" "$MAC_BACKUP_DIR" <<'PY'
+import os, sys
+target, staged, backup_dir = sys.argv[1:]
+record = os.path.join(backup_dir, "location")
+if os.path.exists(record):
+    backup = open(record).read()
+else:
+    backup = os.path.join(backup_dir, os.path.basename(target))
+os.rename(target, staged)
+os.rename(backup, target)
+PY
+}
+
+install_mac_build() {
+  local new_bid selected stage backup_parent old
+  new_bid="$(plist_get "$BUILT_MAC" CFBundleIdentifier)"
+  [[ -n "$new_bid" && "$new_bid" == "$MAC_BUNDLE_ID" ]] || die "built Mac app has bundle id '$new_bid', expected '$MAC_BUNDLE_ID'."
+
+  select_mac_app
+  selected="$MAC_APP"
+  check_mac_replaceable "$MAC_APP" || exit 1
+
+  mkdir -p "$CACHE"
+  MAC_STAGE_DIR="$(mktemp -d "$(dirname "$MAC_APP")/.AlbumenMac-dev-install.XXXXXX")" || die "could not create a staging folder."
+  MAC_BACKUP_DIR="$(mktemp -d "$CACHE/previous-AlbumenMac-new.XXXXXX")" || die "could not create a backup folder."
+  stage="$MAC_STAGE_DIR/$(basename "$MAC_APP")"
+
+  if ! ditto "$BUILT_MAC" "$stage"; then
+    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    die "could not copy the new Mac app; nothing was replaced."
+  fi
+  if ! prepare_mac_signing "$MAC_APP" "$stage"; then
+    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    die "could not preserve the installed Mac app's sandbox signing; nothing was replaced."
+  fi
+  if ! codesign --verify --deep --strict "$stage"; then
+    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    die "the new Mac app's signature did not validate"
+  fi
+
+  # The application folders may have changed while the new app was being prepared.
+  local current
+  current="$(installed_mac_apps)" || current=""
+  if [[ "$current" != "$selected" ]]; then
+    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    select_mac_app
+    die "the installed Mac app changed during preparation; nothing was replaced."
+  fi
+
+  log "Quitting AlbumenMac…"
+  if ! quit_mac_app; then
+    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    die "AlbumenMac or its library server did not quit; nothing was replaced."
+  fi
+
+  current="$(installed_mac_apps)" || current=""
+  if [[ "$current" != "$selected" ]] || ! check_mac_replaceable "$MAC_APP"; then
+    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    [[ -d "$selected" ]] && open "$selected" || true
+    die "the installed Mac app changed or cannot be replaced; nothing was replaced."
+  fi
+
+  if ! swap_mac_bundles "$stage"; then
+    if [[ -e "$MAC_STAGE_DIR/previous-bundle" ]]; then
+      die "replacing $MAC_APP failed; the previous app is kept at $MAC_STAGE_DIR/previous-bundle."
+    fi
+    rm -rf "$MAC_STAGE_DIR"
+    [[ -d "$selected" ]] && open "$selected" || true
+    die "replacing $MAC_APP failed; the previous app was kept."
+  fi
+
+  if ! codesign --verify --deep --strict "$MAC_APP" || [[ "$(plist_get "$MAC_APP" CFBundleIdentifier)" != "$MAC_BUNDLE_ID" ]]; then
+    if rollback_mac_bundles "$stage"; then
+      rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+      open "$MAC_APP" || true
+      die "the installed Mac app did not validate; restored the previous app."
+    fi
+    die "the installed Mac app did not validate, and restoring it failed. Previous app is in $MAC_BACKUP_DIR or $MAC_STAGE_DIR."
+  fi
+
+  if [[ -f "$MAC_BACKUP_DIR/location" ]]; then
+    local previous
+    previous="$(cat "$MAC_BACKUP_DIR/location")"
+    if ditto "$previous" "$MAC_BACKUP_DIR/$(basename "$MAC_APP")"; then
+      if rm -rf "$previous"; then
+        rm -f "$MAC_BACKUP_DIR/location"
+      else
+        die "installed $MAC_APP, but the previous app remains at $previous."
+      fi
+    else
+      # Restore the original rather than leave two installed copies.
+      if rollback_mac_bundles "$stage"; then
+        rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+        open "$MAC_APP" || true
+        die "could not save the previous app to the cache; restored the previous app."
+      fi
+      die "could not save the previous app; it remains at $previous."
+    fi
+  fi
+
+  rm -rf "$MAC_STAGE_DIR"
+  MAC_STAGE_DIR=""
+
+  # Retain one previous version, as before.
+  backup_parent="$CACHE/previous-AlbumenMac"
+  for old in "$backup_parent" "$CACHE"/previous-AlbumenMac-new.*; do
+    [[ -e "$old" ]] || continue
+    [[ "$old" != "$MAC_BACKUP_DIR" ]] || continue
+    rm -rf "$old" 2>/dev/null || log "Could not remove the older backup $old."
+  done
+  if ! mv "$MAC_BACKUP_DIR/$(basename "$MAC_APP")" "$backup_parent"; then
+    log "Previous app kept at $MAC_BACKUP_DIR."
+  else
+    rmdir "$MAC_BACKUP_DIR" 2>/dev/null || true
+  fi
+
+  log "Installed build $(plist_get "$MAC_APP" CFBundleVersion) at $MAC_APP"
+  open "$MAC_APP"
+}
+
 MAC_RESULT="not requested"
 if [[ "$DO_MAC" == "1" ]]; then
   IDLE="$(mac_idle_seconds)"
@@ -271,34 +678,7 @@ if [[ "$DO_MAC" == "1" ]]; then
     log "Skipping the Mac install because the Mac was used $IDLE s ago (needs 600 s idle)."
   else
     TM=$(date +%s)
-    [[ -d "$MAC_APP" ]] || die "$MAC_APP is not installed. Install it once before using dev-install."
-    OLD_BID="$(plist_get "$MAC_APP" CFBundleIdentifier)"
-    NEW_BID="$(plist_get "$BUILT_MAC" CFBundleIdentifier)"
-    [[ "$OLD_BID" == "$NEW_BID" ]] || die "bundle id mismatch: installed $OLD_BID, built $NEW_BID. Refusing to install a second app."
-    [[ -w "$MAC_APP" && -w "$(dirname "$MAC_APP")" ]] || die "$MAC_APP is not writable by this user; not using sudo."
-
-    STAGE="$(dirname "$MAC_APP")/.AlbumenMac-dev-install-new.app"
-    PREV="$CACHE/previous-AlbumenMac"
-    rm -rf "$STAGE"
-    ditto "$BUILT_MAC" "$STAGE"
-    codesign --verify --deep --strict "$STAGE" || die "the new Mac app's signature did not validate"
-
-    log "Quitting AlbumenMac…"
-    quit_mac_app || die "AlbumenMac or its library server did not quit; nothing was replaced."
-
-    rm -rf "$PREV"
-    ditto "$MAC_APP" "$PREV"
-    # Replace the contents in place so the path and bundle id stay the same.
-    if ! { rm -rf "$MAC_APP/Contents" && ditto "$STAGE/Contents" "$MAC_APP/Contents"; }; then
-      rm -rf "$MAC_APP/Contents"; ditto "$PREV/Contents" "$MAC_APP/Contents"
-      rm -rf "$STAGE"
-      open "$MAC_APP" || true
-      die "replacing $MAC_APP failed; restored the previous app."
-    fi
-    rm -rf "$STAGE"
-    codesign --verify --deep --strict "$MAC_APP" || die "the installed Mac app's signature did not validate"
-    log "Installed build $(plist_get "$MAC_APP" CFBundleVersion) at $MAC_APP"
-    open "$MAC_APP"
+    install_mac_build
 
     ANSWER=""
     for _ in $(seq 1 60); do
