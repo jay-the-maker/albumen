@@ -231,7 +231,8 @@ fi
 
 # ---------- Mac ----------
 mac_idle_seconds() {
-  ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {printf "%d", $NF/1000000000; exit}'
+  # Read all of ioreg output: stopping early sends ioreg a SIGPIPE, which pipefail turns into exit 141.
+  ioreg -c IOHIDSystem | awk '/HIDIdleTime/ && !seen {printf "%d", $NF/1000000000; seen=1}'
 }
 
 quit_mac_app() {
