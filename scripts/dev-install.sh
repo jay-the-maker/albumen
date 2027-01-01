@@ -22,6 +22,17 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# Noninteractive shells may omit the usual Rust and Homebrew locations.
+# Append missing directories so tools already chosen by PATH keep precedence.
+for tool_dir in "$HOME/.cargo/bin" /opt/homebrew/bin; do
+  case ":${PATH:-}:" in
+    *":$tool_dir:"*) ;;
+    *) PATH="${PATH:+$PATH:}$tool_dir" ;;
+  esac
+done
+unset tool_dir
+export PATH
+
 RUNS="${ALBUMEN_RUNS:-$HOME/albumen/runs}"
 # shellcheck source=scripts/mac-lock.sh
 source "$ROOT/scripts/mac-lock.sh"
