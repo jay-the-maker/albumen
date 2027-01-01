@@ -1133,7 +1133,9 @@ fn mint_code(state: &State) -> Out {
         records.codes.pop();
         return fail(500, &err);
     }
-    let urls = read_urls(&state.home);
+    // Use the addresses this computer has now. The network may have changed
+    // since the library server started.
+    let urls = current_pairing_urls(state);
     let link = pairing_link(&state.library_name, &token, &urls);
     json_out(
         200,
@@ -3566,23 +3568,22 @@ fn catalog_path(home: &Path, library: &Path) -> PathBuf {
         .join("photos.jsonl")
 }
 
-fn read_urls(home: &Path) -> Vec<String> {
-    let Ok(text) = fs::read_to_string(home.join(STATUS_FILE)) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
-        return Vec::new();
-    };
-    value
-        .get("urls")
-        .and_then(Value::as_array)
-        .map(|urls| {
-            urls.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
+fn current_pairing_urls(state: &State) -> Vec<String> {
+    let urls = advertised_urls(state);
+    let path = state.home.join(STATUS_FILE);
+    if let Some(mut value) = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    {
+        let ours = value["pid"].as_u64() == Some(u64::from(std::process::id()));
+        if ours && value.get("urls") != Some(&json!(urls)) {
+            value["urls"] = json!(urls);
+            if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
+                let _ = write_private(&path, &bytes);
+            }
+        }
+    }
+    urls
 }
 
 fn prune_codes(codes: &mut Vec<PairCode>, now: u64, max_kept: usize) {

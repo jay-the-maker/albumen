@@ -502,7 +502,9 @@ final class LibraryModel: ObservableObject {
             return true
         } catch {
             status = error.localizedDescription
+            #if os(iOS)
             sourceLabel = url.path
+            #endif
             #if os(macOS)
             ActivityLog.append(level: "error", message: "could not save the library folder")
             #endif
@@ -510,7 +512,7 @@ final class LibraryModel: ObservableObject {
         }
     }
 
-    func openFolder(_ url: URL) async {
+    func openFolder(_ url: URL, startup: Bool = false, restoring: Bool = false) async {
         if url.path.isEmpty {
             status = "Choose a folder first."
             return
@@ -523,9 +525,27 @@ final class LibraryModel: ObservableObject {
                 status = LibraryBookmark.reselectionMessage
                 LibraryBookmark.markReselectionNeeded()
                 MacFolderAccess.shared.needsReselection = true
+                MacFolderAccess.shared.selectionFailure = LibraryBookmark.reselectionMessage
                 ActivityLog.append(level: "error", message: "could not read the library folder")
                 return
             }
+        }
+        // Keep the previous library if the new choice cannot be remembered.
+        do {
+            // Restoring already read a valid bookmark; keep that saved grant.
+            if !restoring {
+                try LibraryBookmark.save(url)
+            }
+            MacFolderAccess.shared.needsReselection = false
+            MacFolderAccess.shared.selectionFailure = nil
+        } catch {
+            ActivityLog.append(level: "error", message: "could not save the library folder: " + error.localizedDescription)
+            if !startup {
+                status = error.localizedDescription
+                MacFolderAccess.shared.selectionFailure = error.localizedDescription
+                return
+            }
+            // A folder named at launch can still be read for this session.
         }
         #endif
         let switched = url.path != session.libraryPath
@@ -543,7 +563,9 @@ final class LibraryModel: ObservableObject {
         }
         pairedMac = nil
         browsingPhonePhotos = true
+        #if os(iOS)
         _ = remember(url)
+        #endif
         sourceLabel = url.path
         remoteGeneration += 1
         thumbs.clearRemote()
@@ -675,6 +697,7 @@ final class LibraryModel: ObservableObject {
 
     #if os(macOS)
     private var libraryURL: URL?
+    var selectedLibrary: URL? { libraryURL }
     private var scanGeneration = 0
     private var scanProcess: Process?
     private var peopleCatalog: PeopleCatalog?

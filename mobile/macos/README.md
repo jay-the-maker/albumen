@@ -48,7 +48,7 @@ A Linux checkout has no Xcode. `scripts/build-apple.sh` exits there before it co
 
 ## TestFlight and Mac App Store builds
 
-scripts/archive-macos-testflight.sh builds a sandboxed Albumen Mac app. Choose the photo folder with File > Choose Folder…. Albumen saves a read-only, security-scoped bookmark in its sandbox container. If that bookmark is missing or can no longer restore access, Albumen leaves the library closed and asks you to choose the folder again. Local builds made with scripts/build-apple.sh are unsandboxed and remember a plain folder path.
+scripts/archive-macos-testflight.sh builds a sandboxed Albumen Mac app. On first run, choose the photo folder in the main window. The same choice is available in the Pair iPhone sheet, Settings, and File > Choose Folder…. Albumen saves a read-only, security-scoped bookmark in its sandbox container. If that bookmark is missing or can no longer restore access, Albumen leaves the library closed and asks you to choose the folder again. Local builds made with scripts/build-apple.sh are unsandboxed and remember a plain folder path.
 
 Every Xcode build of AlbumenMac generates its app icon with scripts/generate-macos-appicon.py, including builds from a clean checkout.
 

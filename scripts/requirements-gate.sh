@@ -54,6 +54,9 @@ if bash scripts/check-day-refresh.sh; then pass "day refresh and phone-local til
 echo "== R5/R9: custom phone preview storage limit, persistence and eviction"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter PreviewCapTests); then pass "custom preview storage limit"; else fail "custom preview storage limit"; fi
 
+echo "== R7: Mac pairing states and persistent folder choices"
+if python3 -B scripts/check-mac-pairing.py --self-test && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter 'PairingStateTests|MacRoleFolderPersistenceTests'); then pass "R7 Mac pairing and folder choices"; else fail "R7 Mac pairing and folder choices"; fi
+
 echo "== R5: pairing follows a port change only for the same device id"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testPairingFollowsAPortChangeOnlyForTheSameDeviceId && swift test --scratch-path "$RUNS/swifttest-roles" --filter testSavedThumbnailsAreReadableWithNoServer); then pass "pairing id and offline thumbnail cache"; else fail "pairing id and offline thumbnail cache"; fi
 

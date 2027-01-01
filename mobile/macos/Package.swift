@@ -39,6 +39,7 @@ let package = Package(
                 "PhoneCaptureTime.swift",
                 "UploadQueue.swift",
                 "RemoteSync.swift",
+                "PairingState.swift",
                 "PeoplePetsIndexer.swift",
                 "PlaceCluster.swift",
                 "PreviewStore.swift",
