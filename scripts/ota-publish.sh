@@ -3,6 +3,7 @@
 # Publish the current iPhone build for ad hoc over-the-air install on this user's tailnet.
 #
 #   scripts/ota-publish.sh              export the ad hoc .ipa, write the manifest, serve it over HTTPS
+#   scripts/ota-publish.sh --export-only export the ad hoc .ipa and write the manifest, without serving
 #   scripts/ota-publish.sh --serve-only re-serve an already published build
 #   scripts/ota-publish.sh --status     show what is published and whether it is served
 #
@@ -12,6 +13,12 @@
 # Serving uses "tailscale serve" without sudo. If that needs sudo or a Tailscale admin change,
 # the script stops and says so.
 #
+# Optional local settings (environment or ALBUMEN_DEV_CONFIG, default $HOME/albumen/dev-install.conf; never committed):
+#   DEVELOPMENT_TEAM, APP_STORE_CONNECT_API_KEY_PATH, APP_STORE_CONNECT_API_KEY_ID,
+#   APP_STORE_CONNECT_API_ISSUER_ID
+# The App Store Connect API key lets xcodebuild create and use the ad hoc profile unattended.
+# Without it, the script uses the account signed in to Xcode.
+
 # The requirements gate must have passed for this commit before publishing.
 set -euo pipefail
 
@@ -79,8 +86,8 @@ MODE="${1:-publish}"
 case "$MODE" in
   --status) status; exit 0 ;;
   --serve-only) serve_ota; exit 0 ;;
-  publish) ;;
-  *) echo "usage: $0 [--serve-only|--status]" >&2; exit 2 ;;
+  publish|--export-only) ;;
+  *) echo "usage: $0 [--export-only|--serve-only|--status]" >&2; exit 2 ;;
 esac
 
 [[ "$(uname -s)" == "Darwin" ]] || die "ota-publish.sh needs macOS and Xcode."
@@ -93,6 +100,22 @@ if [[ ! -f "$GATE_STAMP" ]] || [[ "$(tr -d '[:space:]' < "$GATE_STAMP")" != "$HE
   die "scripts/requirements-gate.sh has not passed for $HEAD_SHA."
 fi
 [[ -n "${DEVELOPMENT_TEAM:-}" ]] || die "DEVELOPMENT_TEAM is not set (environment or $CONFIG_FILE)."
+
+AUTH_ARGS=()
+if [[ -n "${APP_STORE_CONNECT_API_KEY_PATH:-}${APP_STORE_CONNECT_API_KEY_ID:-}${APP_STORE_CONNECT_API_ISSUER_ID:-}" ]]; then
+  if [[ -z "${APP_STORE_CONNECT_API_KEY_PATH:-}" || -z "${APP_STORE_CONNECT_API_KEY_ID:-}" || -z "${APP_STORE_CONNECT_API_ISSUER_ID:-}" ]]; then
+    die "Set all three of APP_STORE_CONNECT_API_KEY_PATH, APP_STORE_CONNECT_API_KEY_ID, and APP_STORE_CONNECT_API_ISSUER_ID (environment or $CONFIG_FILE)."
+  fi
+  case "$APP_STORE_CONNECT_API_KEY_PATH" in
+    '~/'*) APP_STORE_CONNECT_API_KEY_PATH="$HOME/${APP_STORE_CONNECT_API_KEY_PATH:2}" ;;
+  esac
+  [[ -f "$APP_STORE_CONNECT_API_KEY_PATH" && -r "$APP_STORE_CONNECT_API_KEY_PATH" ]] || die "The App Store Connect API key file is missing or not readable."
+  AUTH_ARGS=(
+    -authenticationKeyPath "$APP_STORE_CONNECT_API_KEY_PATH"
+    -authenticationKeyID "$APP_STORE_CONNECT_API_KEY_ID"
+    -authenticationKeyIssuerID "$APP_STORE_CONNECT_API_ISSUER_ID"
+  )
+fi
 
 WORKTREE="$CACHE/worktree"
 DERIVED="$CACHE/DerivedData"
@@ -111,6 +134,7 @@ xcodebuild archive \
   -archivePath "$ARCHIVE" \
   -derivedDataPath "$DERIVED" \
   -allowProvisioningUpdates \
+  ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
   DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
   CODE_SIGN_STYLE=Automatic \
   PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
@@ -137,10 +161,10 @@ cat >"$PLIST" <<PL
 PL
 
 echo "Exporting the ad hoc .ipa…"
-if ! xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" -exportOptionsPlist "$PLIST" -allowProvisioningUpdates >"$CACHE/ota/export.log" 2>&1; then
+if ! xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" -exportOptionsPlist "$PLIST" -allowProvisioningUpdates ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} >"$CACHE/ota/export.log" 2>&1; then
   # Older Xcode versions call the ad hoc method "ad-hoc".
   sed -i '' 's/release-testing/ad-hoc/' "$PLIST"
-  if ! xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" -exportOptionsPlist "$PLIST" -allowProvisioningUpdates >>"$CACHE/ota/export.log" 2>&1; then
+  if ! xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" -exportOptionsPlist "$PLIST" -allowProvisioningUpdates ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} >>"$CACHE/ota/export.log" 2>&1; then
     tail -30 "$CACHE/ota/export.log"
     die "ad hoc export failed (log $CACHE/ota/export.log)"
   fi
@@ -204,4 +228,8 @@ PROF="$EXPORT/DistributionSummary.plist"
 if [[ -f "$PROF" ]]; then
   echo "Distribution summary written: $PROF"
 fi
-serve_ota
+if [[ "$MODE" == "--export-only" ]]; then
+  echo "Exported without serving. Run scripts/ota-publish.sh --serve-only to serve this build."
+else
+  serve_ota
+fi
