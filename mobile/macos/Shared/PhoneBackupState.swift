@@ -2,6 +2,94 @@
 
 import Foundation
 
+/// How the phone reads the archive's answer to one original upload.
+enum PhoneBackupUploadReply: Equatable {
+    /// The archive answered 200 (already present) or 201 (stored) and named
+    /// the SHA-256 it verified. The caller still compares it with the SHA-256
+    /// of the file it sent before the photo counts as backed up.
+    case stored(serverSha: String)
+    /// The archive answered 200 or 201 but the reply carried no fingerprint,
+    /// for example when a background transfer delivers the status without the
+    /// body. That is not a failure: the phone asks the archive whether it
+    /// holds this fingerprint before deciding.
+    case storedWithoutFingerprint
+    case rejected
+
+    static let fingerprintHeader = "X-Albumen-Sha256"
+
+    static func isStoredStatus(_ code: Int) -> Bool {
+        code == 200 || code == 201
+    }
+
+    static func read(code: Int, body: Data, headerSha: String?) -> PhoneBackupUploadReply {
+        guard isStoredStatus(code) else { return .rejected }
+        if let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let sha = object["sha256"] as? String,
+           isFingerprint(sha) {
+            return .stored(serverSha: sha.lowercased())
+        }
+        if let headerSha, isFingerprint(headerSha.trimmingCharacters(in: .whitespaces)) {
+            return .stored(serverSha: headerSha.trimmingCharacters(in: .whitespaces).lowercased())
+        }
+        return .storedWithoutFingerprint
+    }
+
+    static func isFingerprint(_ text: String) -> Bool {
+        text.count == 64 && text.allSatisfy { $0.isHexDigit }
+    }
+
+    /// A failure reason written for a 2xx answer, such as
+    /// "Jay's Mac mini answered 201.", from a build that treated a stored
+    /// upload as failed. Such an item is checked against the archive again.
+    static func failureReasonIsStoredStatus(_ reason: String) -> Bool {
+        guard let range = reason.range(of: " answered ") else { return false }
+        let digits = reason[range.upperBound...].prefix { $0.isNumber }
+        guard let code = Int(digits) else { return false }
+        return isStoredStatus(code)
+    }
+}
+
+/// Keeps the note on each queued photo in step with the current network.
+enum BackupQueueNetworkNotes {
+    static func isNetworkNote(_ note: String) -> Bool {
+        note == BackupNetworkPolicy.waitingNoNetwork
+            || note == BackupNetworkPolicy.waitingCellularOff
+            || note == BackupNetworkPolicy.waitingLowDataMode
+    }
+
+    /// The note a queued photo should carry now.
+    ///
+    /// While the network holds backup back, every queued photo says why.
+    /// Once backup may run again, a note that only described the network is
+    /// cleared, so no photo keeps saying "Waiting for Wi-Fi" on Wi-Fi.
+    /// Other notes, such as a missing archive folder or a retry delay, stay.
+    static func note(current: String?, decision: BackupNetworkDecision) -> String? {
+        switch decision {
+        case let .waiting(reason):
+            if let current, !current.isEmpty, !isNetworkNote(current) { return current }
+            return reason
+        case .allowed:
+            if let current, isNetworkNote(current) { return nil }
+            return current
+        }
+    }
+
+    /// Applies `note(current:decision:)` to every queued photo. Returns how many changed.
+    @discardableResult
+    static func refresh(_ record: inout PhoneBackupRecord, decision: BackupNetworkDecision) -> Int {
+        var changed = 0
+        for (id, state) in record.items {
+            guard case let .queued(current) = state else { continue }
+            let next = note(current: current, decision: decision)
+            if next != current {
+                record.items[id] = .queued(next)
+                changed += 1
+            }
+        }
+        return changed
+    }
+}
+
 /// Where one phone-only photo stands in the backup to the paired archive.
 enum PhoneBackupItemState: Equatable, Sendable {
     /// Waiting for its turn. The note says what it waits for, when it waits for something.

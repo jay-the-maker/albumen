@@ -147,11 +147,13 @@ final class PhoneBackupUploadSession: NSObject, URLSessionDelegate, URLSessionTa
             }
         } else {
             let code = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200 || code == 201,
-               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let server = object["sha256"] as? String {
+            let headerSha = (task.response as? HTTPURLResponse)?.value(forHTTPHeaderField: PhoneBackupUploadReply.fingerprintHeader)
+            switch PhoneBackupUploadReply.read(code: code, body: data, headerSha: headerSha) {
+            case let .stored(server):
                 outcome = .stored(server)
-            } else {
+            case .storedWithoutFingerprint:
+                outcome = .storedWithoutFingerprint(code)
+            case .rejected:
                 let server = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["error"] as? String
                 let stops = PhoneBackupRules.uploadStopsAll(code: code, serverError: server)
                 outcome = .failed(reason: PhoneBackupRunner.reason(code: code, data: data), stopsAll: stops, code: code)
@@ -303,19 +305,21 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 let changed = !self.pathKnown || snapshot != previous
                 self.pathKnown = true
                 self.currentPath = snapshot
-                guard changed else { return }
                 let decision = BackupNetworkPolicy.evaluate(
                     path: snapshot,
                     allowCellular: self.record.allowCellular,
                     manual: false
                 )
+                // Every path report re-evaluates the queued notes, so a photo
+                // never keeps "Waiting for Wi-Fi" after the phone is on Wi-Fi.
+                self.refreshQueuedNotes(decision)
+                guard changed else { return }
                 switch decision {
                 case .allowed:
                     self.schedule(reason: "network", delay: 1)
-                case let .waiting(reason):
+                case .waiting:
                     self.retryTimer?.cancel()
                     self.retryTimer = nil
-                    self.markWaiting(reason)
                 }
             }
         }
@@ -328,7 +332,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { _ in
-            Task { @MainActor in PhoneBackupRunner.shared.schedule(reason: "foreground", delay: 2) }
+            Task { @MainActor in
+                PhoneBackupRunner.shared.refreshQueuedNotesForCurrentPath()
+                PhoneBackupRunner.shared.schedule(reason: "foreground", delay: 2)
+            }
         }
         publish()
         Task { @MainActor in
@@ -554,6 +561,13 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             }
         case .cancelled, .detachedInBackground:
             record.items[entry.photoID] = .queued(nil)
+        case let .storedWithoutFingerprint(code):
+            // The archive said it stored the file but the reply named no
+            // fingerprint. Queue it: the next pass asks the archive which
+            // fingerprints it holds before sending anything, and marks it
+            // backed up only when the archive confirms this one (R3).
+            record.items[entry.photoID] = .queued(nil)
+            PhoneBackupRecordStore.log("item-awaiting-confirmation", directory: directory, fields: ["sha256": entry.sha, "code": code, "detached": true])
         case let .failed(reason, stopsAll, code):
             if code == 0 {
                 let failures = (retryBackoff[entry.photoID]?.failures ?? 0) + 1
@@ -804,6 +818,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 allowCellular: record.allowCellular,
                 manual: manual
             )
+            refreshQueuedNotes(decision)
             if case let .waiting(reason) = decision {
                 markWaiting(reason)
                 PhoneBackupRecordStore.log("waiting-network", directory: directory, fields: ["reason": reason])
@@ -818,7 +833,13 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         let now = nowMs()
         for (photoID, print) in prints {
             guard print.originalOnPhone, let sha = print.sha256?.lowercased(), sha.count == 64 else { continue }
-            if ledger.present.contains(sha), !record.incompleteCompanions.contains(photoID) { continue }
+            if ledger.present.contains(sha), !record.incompleteCompanions.contains(photoID) {
+                // The ledger says the archive holds it, but the photo is not
+                // marked backed up (for example it was wrongly marked failed
+                // after a 201). Keep it, so the archive is asked and the photo
+                // is shown as backed up once the archive confirms it.
+                if record.items[photoID] == .backedUp { continue }
+            }
             if activeInflightPhotoIDs.contains(photoID) { continue }
             guard let localID = PhoneAssetInfo.localID(fromPhotoID: photoID) else { continue }
             if PhoneBackupRules.retryDeferred(
@@ -933,6 +954,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             var cancelled = false
             var detached = false
             var detachedFileURL: URL?
+            var unconfirmed = false
             var detachedTaskID: String?
             var storedCount = 0
             var permanentCompanionFailure = false
@@ -986,6 +1008,15 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 case .detachedInBackground:
                     detached = true
                     detachedFileURL = file.url
+                case let .storedWithoutFingerprint(code):
+                    let held = await archiveHolds(sha: file.sha, base: activeBase, token: paired.token)
+                    if held == true {
+                        storedCount += 1
+                        PhoneBackupRecordStore.log("item-confirmed-by-check", directory: directory, fields: ["sha256": file.sha, "code": code])
+                    } else {
+                        unconfirmed = true
+                        PhoneBackupRecordStore.log("item-awaiting-confirmation", directory: directory, fields: ["sha256": file.sha, "code": code])
+                    }
                 case let .failed(reason, stopsAll, code):
                     itemFailure = reason
                     lastFailure = .failed(reason: reason, stopsAll: stopsAll, code: code)
@@ -994,7 +1025,7 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                         permanentCompanionFailure = true
                     }
                 }
-                if itemFailure != nil || cancelled || detached { break }
+                if itemFailure != nil || cancelled || detached || unconfirmed { break }
             }
             // Every exported original leaves the temporary folder, including the
             // ones not sent because an earlier upload failed or was cancelled.
@@ -1059,6 +1090,14 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 publish()
                 rerun = true
                 break
+            }
+            if unconfirmed, itemFailure == nil {
+                // Stored answer without a fingerprint, and the archive could not
+                // confirm it yet. Keep it queued; the next pass checks again.
+                record.items[item.photoID] = .queued(nil)
+                save()
+                publish()
+                continue
             }
             if let itemFailure {
                 if case let .failed(_, _, code)? = lastFailure, code == 0 {
@@ -1164,6 +1203,19 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
         publish()
     }
 
+    /// Rewrites queued notes to match a network decision.
+    private func refreshQueuedNotes(_ decision: BackupNetworkDecision) {
+        if BackupQueueNetworkNotes.refresh(&record, decision: decision) > 0 {
+            save()
+            publish()
+        }
+    }
+
+    private func refreshQueuedNotesForCurrentPath() {
+        guard pathKnown else { return }
+        refreshQueuedNotes(BackupNetworkPolicy.evaluate(path: currentPath, allowCellular: record.allowCellular, manual: false))
+    }
+
     private func markWaiting(_ note: String) {
         var changed = false
         for (id, state) in record.items {
@@ -1199,6 +1251,8 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
 
     enum UploadOutcome: Sendable {
         case stored(String)
+        /// 200 or 201 whose reply named no fingerprint. Confirmed with the archive before deciding.
+        case storedWithoutFingerprint(Int)
         case cancelled
         case detachedInBackground
         case failed(reason: String, stopsAll: Bool, code: Int)
@@ -1207,6 +1261,8 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             switch self {
             case let .stored(sha):
                 return PhoneBackupStoredOutcome(kind: "stored", serverSha: sha, reason: nil, stopsAll: false, code: 200)
+            case let .storedWithoutFingerprint(code):
+                return PhoneBackupStoredOutcome(kind: "stored-unconfirmed", serverSha: nil, reason: nil, stopsAll: false, code: code)
             case .cancelled:
                 return PhoneBackupStoredOutcome(kind: "cancelled", serverSha: nil, reason: nil, stopsAll: false, code: 0)
             case .detachedInBackground:
@@ -1214,6 +1270,15 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             case let .failed(reason, stopsAll, code):
                 return PhoneBackupStoredOutcome(kind: "failed", serverSha: nil, reason: reason, stopsAll: stopsAll, code: code)
             }
+        }
+    }
+
+    /// Asks the archive whether it holds one fingerprint. Nil when the archive
+    /// could not be asked, so an unanswered check never counts as a verdict.
+    private func archiveHolds(sha: String, base: String, token: String) async -> Bool? {
+        switch await check(base: base, token: token, hashes: [sha.lowercased()], manual: false) {
+        case let .present(held): return held.contains(sha.lowercased())
+        case .cancelled, .failed: return nil
         }
     }
 
@@ -1391,6 +1456,8 @@ extension PhoneBackupStoredOutcome {
         switch kind {
         case "stored":
             return .stored(serverSha ?? "")
+        case "stored-unconfirmed":
+            return .storedWithoutFingerprint(code)
         case "cancelled":
             return .cancelled
         case "detached":

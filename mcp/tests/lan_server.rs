@@ -1410,6 +1410,7 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
     let stored_json = stored.json();
     assert_eq!(stored_json["status"], "stored");
     assert_eq!(stored_json["sha256"], sha);
+    assert_eq!(stored.header("X-Albumen-Sha256"), Some(sha.as_str()));
     assert_eq!(stored_json["stored_path"], "2018/2018-05-06/IMG_0001.jpg");
     assert_eq!(
         fs::read(archive.join("2018/2018-05-06/IMG_0001.jpg")).unwrap(),
@@ -1422,6 +1423,15 @@ fn originals_land_in_the_chosen_archive_and_keep_their_fingerprint() {
     let again = post_original(&fix, &token, "IMG_0001.jpg", &sha, &jpeg);
     assert_eq!(again.status, 200, "{}", again.text());
     assert_eq!(again.json()["status"], "already_present");
+    assert_eq!(again.json()["sha256"], sha);
+    assert_eq!(again.header("X-Albumen-Sha256"), Some(sha.as_str()));
+    // Sending the same original again keeps one copy.
+    assert_eq!(
+        fs::read_dir(archive.join("2018/2018-05-06"))
+            .unwrap()
+            .count(),
+        1
+    );
 
     let mut other = jpeg.clone();
     let last = other.len() - 1;
