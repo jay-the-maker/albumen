@@ -79,6 +79,8 @@ struct LibraryScreen: View {
     var openMac: (() -> Void)? = nil
     var reconnectMac: (() -> Void)? = nil
     var connectMac: (() -> Void)? = nil
+    /// Opens the pairing screen (scanner or paste link) so a paired iPhone can pair again.
+    var pairAgain: (() -> Void)? = nil
     var unpairMac: (() -> Void)? = nil
     #if os(macOS)
     @State private var sidebarSelection = SidebarSelection()
@@ -209,10 +211,10 @@ struct LibraryScreen: View {
             }
         }
         .sheet(isPresented: $model.showConnectionDetail) {
-            ConnectionDetailSheet(model: model, connectMac: connectMac)
+            ConnectionDetailSheet(model: model, connectMac: pairAgain ?? connectMac)
         }
         .sheet(isPresented: $showPhoneSettings) {
-            ConnectionDetailSheet(model: model, connectMac: connectMac)
+            ConnectionDetailSheet(model: model, connectMac: pairAgain ?? connectMac)
         }
         .task(id: filterToken) {
             await applyFilter()
@@ -4191,41 +4193,6 @@ struct DiagnosticsPanel: View {
     }
 }
 
-/// A crisp QR code for the pairing link, with a white quiet zone.
-enum QrCode {
-    static func image(_ text: String, pixelsPerModule: Int = 8) -> CGImage? {
-        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
-        filter.setValue(Data(text.utf8), forKey: "inputMessage")
-        filter.setValue("M", forKey: "inputCorrectionLevel")
-        guard let output = filter.outputImage else { return nil }
-        let extent = output.extent.integral
-        guard !extent.isInfinite, extent.width >= 1, extent.height >= 1 else { return nil }
-        let context = CIContext(options: nil)
-        guard let modules = context.createCGImage(output, from: extent) else { return nil }
-        let scale = max(pixelsPerModule, 1)
-        let quiet = 4 * scale
-        let width = modules.width * scale + quiet * 2
-        let height = modules.height * scale + quiet * 2
-        guard let canvas = CGContext(
-            data: nil,
-            width: width,
-            height: height,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-        canvas.interpolationQuality = .none
-        canvas.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        canvas.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        canvas.draw(
-            modules,
-            in: CGRect(x: quiet, y: quiet, width: modules.width * scale, height: modules.height * scale)
-        )
-        return canvas.makeImage()
-    }
-}
-
 struct PairingPanel: View {
     @ObservedObject var model: LibraryModel
     var close: (() -> Void)? = nil
@@ -4446,12 +4413,16 @@ struct PairingPanel: View {
                let minted = LanAdminDecoder.minted(from: text) {
                 guard LanHost.shared.pid.map({ Int($0) }) == status.pid, codeIdentity == identity else { return }
                 let addresses = PairingNetwork.reachable(minted.payload.urls)
-                if !addresses.isEmpty && QrCode.image(minted.link) == nil {
+                if !addresses.isEmpty && QrCode.image(PairingScanLink.make(token: minted.payload.token, urls: minted.payload.urls)) == nil {
                     mintFailure = "Albumen could not draw the pairing QR code."
                     return
                 }
                 codeExpires = Date().addingTimeInterval(TimeInterval(max(minted.expiresIn, 1)))
-                code = PairingState.ReadyCode(link: minted.link, addresses: addresses)
+                code = PairingState.ReadyCode(
+                    link: minted.link,
+                    addresses: addresses,
+                    scanLink: PairingScanLink.make(token: minted.payload.token, urls: minted.payload.urls)
+                )
                 if addresses.isEmpty && network != false {
                     mintAttempts += 1
                     if mintAttempts >= 4 {
@@ -4544,7 +4515,7 @@ struct PairingContent: View {
                         .interpolation(.none)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 260, height: 260)
+                        .frame(maxWidth: 360, maxHeight: 360)
                         .padding(8)
                         .background(Color.white)
                         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -4594,18 +4565,25 @@ struct ConnectionDetailSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                let connected = model.connectionPill.isEmpty && model.previewSync.macTarget > 0
-                Text(connected ? ConnectionCopy.connected(model.libraryHostName) : (model.connectionPill.isEmpty ? ConnectionCopy.connectAffordance(model.libraryHostName) : model.connectionPill))
+                let status = ConnectionSheetStatus.from(linkState: model.linkState, paired: model.pairedDevice != nil)
+                Text(status.title(model.libraryHostName))
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
-                Text(connected ? ConnectionCopy.connectedDetail(model.libraryHostName) : ConnectionCopy.detail(model.libraryHostName))
+                    .accessibilityIdentifier("connection-sheet-status")
+                Text(status == .connected ? ConnectionCopy.connectedDetail(model.libraryHostName) : ConnectionCopy.detail(model.libraryHostName))
                     .foregroundStyle(AlbumenTheme.mute)
                     .fixedSize(horizontal: false, vertical: true)
                 PreviewSettingsSection(sync: model.previewSync)
                 TranscriptionStatusLine(model: model)
-                if let connectMac {
-                    Button(ConnectionCopy.connectAffordance(model.libraryHostName), action: connectMac)
+                if status == .unreachable {
+                    Button("Try again") { model.wakeReach() }
+                        .buttonStyle(.bordered)
+                        .accessibilityIdentifier("connection-sheet-retry")
+                }
+                if let connectMac, status.offersPairAgain {
+                    Button(status == .notPaired ? ConnectionCopy.connectAffordance(model.libraryHostName) : "Pair again", action: connectMac)
                         .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("connection-sheet-pair-again")
                 }
                 Button("Close") { dismiss() }
                     .buttonStyle(.bordered)
@@ -4628,7 +4606,11 @@ struct ConnectionDetailSheet: View {
         .presentationDetents(contentHeight > 0 ? [.height(contentHeight)] : [.medium])
         .presentationDragIndicator(.visible)
         #endif
-        .onAppear { model.refreshPreviewCacheSize() }
+        .onAppear {
+            model.refreshPreviewCacheSize()
+            // Ask again now, and let Bonjour find the computer if its port changed.
+            if model.pairedDevice != nil, model.linkState != .online { model.wakeReach() }
+        }
     }
 }
 
@@ -5440,7 +5422,7 @@ struct DevicesRolesSheet: View {
         #if os(macOS)
         if local && model.pairedDevice == nil {
             return {
-                guard let url = MacFolderPanel.chooseURL(message: "Choose a separate folder for backups. Albumen saves backup copies here in year and day folders.") else { return }
+                guard let url = MacFolderPanel.chooseURL(message: "Choose where backups from your devices are saved. You can choose the photo folder itself; backups are added there as verified copies in year and day folders, and your existing photos are never changed.") else { return }
                 chooseMacRoleFolder(url, kind: .archive)
             }
         }

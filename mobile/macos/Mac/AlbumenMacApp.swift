@@ -335,6 +335,7 @@ struct MacLibraryFolderRow: View {
                 Button("Change photo folder…") { access.choose(model: model) }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("settings-choose-photo-folder")
+                PreviousDataImportRow()
             } else {
                 Text("Choose the photos to browse here and on your iPhone. Albumen only reads this folder.")
                     .font(.caption)
@@ -345,6 +346,83 @@ struct MacLibraryFolderRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Offers to reuse previews and pairings from an earlier Albumen data folder.
+struct PreviousDataImportRow: View {
+    @State private var imported = (try? AlbumenDataFolder.root()).map { PreviousDataImport.alreadyImported(into: $0) } ?? false
+    @State private var note: String?
+    @State private var working = false
+
+    var body: some View {
+        if LibraryBookmark.isSandboxed && !imported {
+            VStack(alignment: .leading, spacing: 4) {
+                Button(working ? "Bringing in earlier previews…" : "Bring in earlier previews…") { choose() }
+                    .buttonStyle(.bordered)
+                    .disabled(working)
+                    .accessibilityIdentifier("settings-import-earlier-previews")
+                Text("If an earlier copy of Albumen already built previews, choose its data folder (usually Library/Application Support/albumen) to reuse them and its pairings. That folder is only read.")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(AlbumenTheme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("settings-import-earlier-previews-note")
+                }
+            }
+            .padding(.top, 6)
+        } else if let note {
+            Text(note)
+                .font(.caption)
+                .foregroundStyle(AlbumenTheme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func choose() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.prompt = "Bring In"
+        panel.message = "Choose the earlier Albumen data folder, usually Library/Application Support/albumen in your home folder. Albumen only reads it."
+        // Inside the sandbox, Foundation's home is the container.
+        let realHome: URL
+        if let entry = getpwuid(getuid()), let dir = entry.pointee.pw_dir {
+            realHome = URL(fileURLWithPath: String(cString: dir), isDirectory: true)
+        } else {
+            realHome = FileManager.default.homeDirectoryForCurrentUser
+        }
+        panel.directoryURL = realHome.appendingPathComponent("Library/Application Support", isDirectory: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        working = true
+        note = nil
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let data = try AlbumenDataFolder.root()
+            let library = LanHost.shared.library
+            if library != nil { HeldProcesses.stopLan() }
+            defer {
+                if let library {
+                    LanHost.shared.restartForFolderAccess()
+                    _ = library
+                }
+            }
+            let summary = try PreviousDataImport.run(from: url, into: data)
+            imported = true
+            note = "Brought in \(summary.previewRows) earlier previews and \(summary.pairedDevices) paired devices."
+            ActivityLog.append(level: "info", message: "brought in earlier previews: \(summary.previewRows) rows, \(summary.pairedDevices) paired devices")
+        } catch {
+            note = error.localizedDescription
+            ActivityLog.append(level: "error", message: "could not bring in earlier previews: " + error.localizedDescription)
+        }
+        working = false
     }
 }
 

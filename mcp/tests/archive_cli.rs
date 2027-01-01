@@ -196,7 +196,8 @@ fn rejects_library_data_and_their_children_but_allows_shared_prefix_siblings() {
     fs::create_dir_all(&lib_sibling).unwrap();
     fs::create_dir_all(&data_sibling).unwrap();
 
-    for forbidden in [&lib, &lib_child, &home, &home_child] {
+    // The library itself can be the archive; folders inside it cannot.
+    for forbidden in [&lib_child, &home, &home_child] {
         let out = cmd(&home)
             .env("ALBUMEN_LIBRARY", &lib)
             .args(["archive", "set"])
@@ -497,7 +498,8 @@ fn rejects_symlinks_pointing_into_library_or_data() {
     symlink(&home, &link_to_home).unwrap();
     symlink(&external, &link_to_external).unwrap();
 
-    for forbidden in [&link_to_lib, &link_to_lib_sub, &link_to_home] {
+    // A symlink to the library itself names the library, which can be the archive.
+    for forbidden in [&link_to_lib_sub, &link_to_home] {
         let out = cmd(&home)
             .env("ALBUMEN_LIBRARY", &lib)
             .args(["archive", "set"])
@@ -706,7 +708,8 @@ fn running_server_shows_cli_changes_and_serializes_app_changes() {
         .arg(&lib)
         .output()
         .unwrap();
-    assert!(!refused.status.success());
+    // The served library itself is allowed as the archive.
+    assert!(refused.status.success(), "{}", String::from_utf8_lossy(&refused.stderr));
     assert!(fs::read_dir(&archive).unwrap().next().is_none());
     assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
 }

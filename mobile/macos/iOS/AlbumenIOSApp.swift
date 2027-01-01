@@ -128,6 +128,10 @@ struct IOSRoot: View {
                     pairingMessage = ""
                     showConnect = true
                 } : nil,
+                pairAgain: paired == nil ? nil : {
+                    pairingMessage = ""
+                    showConnect = true
+                },
                 unpairMac: paired == nil ? nil : unpair
             )
         }
@@ -573,7 +577,7 @@ final class QRCaptureController: UIViewController, AVCaptureMetadataOutputObject
     private func configure() {
         session.beginConfiguration()
         session.sessionPreset = .high
-        guard let device = AVCaptureDevice.default(for: .video),
+        guard let device = Self.screenScanningDevice(),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input)
         else {
@@ -621,6 +625,31 @@ final class QRCaptureController: UIViewController, AVCaptureMetadataOutputObject
             }
         }
         onCode?(text)
+    }
+
+    /// A QR code on a monitor is often read from 15 to 40 cm away. Keep focus
+    /// continuous, prefer near subjects, and use the virtual camera that can
+    /// switch to the ultra-wide lens for close subjects when the phone has one.
+    private static func screenScanningDevice() -> AVCaptureDevice? {
+        let device = AVCaptureDevice.default(.builtInTripleCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+            ?? AVCaptureDevice.default(for: .video)
+        if let device { prepareForScreenScanning(device) }
+        return device
+    }
+
+    private static func prepareForScreenScanning(_ device: AVCaptureDevice) {
+        guard (try? device.lockForConfiguration()) != nil else { return }
+        defer { device.unlockForConfiguration() }
+        if device.isFocusModeSupported(.continuousAutoFocus) {
+            device.focusMode = .continuousAutoFocus
+        }
+        if device.isAutoFocusRangeRestrictionSupported {
+            device.autoFocusRangeRestriction = .near
+        }
+        if device.isSmoothAutoFocusSupported {
+            device.isSmoothAutoFocusEnabled = true
+        }
     }
 
     /// Pairing can fail after the camera already read a code, including when

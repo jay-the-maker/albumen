@@ -610,6 +610,21 @@ fn start_bonjour(
     }
 }
 
+/// A one-time pairing code short enough to keep the QR code sparse.
+///
+/// Eight characters from an alphabet of 32 give 40 bits. The code works once
+/// and expires after the pairing time (10 minutes by default), so guessing it
+/// over the local network is not practical. Letters that look alike (I, L, O,
+/// U) are left out, and the code is upper case.
+fn short_pairing_code() -> Result<String, String> {
+    const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let bytes = random_bytes(8)?;
+    Ok(bytes
+        .iter()
+        .map(|b| ALPHABET[(b & 31) as usize] as char)
+        .collect())
+}
+
 /// `albumen://pair?v=1&n=...&t=...&u=...` with one `u` per base URL.
 pub fn pairing_link(name: &str, token: &str, urls: &[String]) -> String {
     let mut link = format!(
@@ -1111,8 +1126,8 @@ fn dispatch_library(
 }
 
 fn mint_code(state: &State) -> Out {
-    let token = match random_bytes(32) {
-        Ok(bytes) => base64url(&bytes),
+    let token = match short_pairing_code() {
+        Ok(code) => code,
         Err(err) => return fail(500, &err),
     };
     let now = now_secs();
@@ -3075,7 +3090,7 @@ fn receive_original(
     };
     let refused_folder = std::cell::RefCell::new(None::<String>);
     let check_folder = |folder: &Path| {
-        let result = crate::archive_cli::check_archive_separate(&state.library, folder);
+        let result = crate::archive_cli::check_placement_folder(&state.library, &archive, folder);
         if let Err(reason) = &result {
             *refused_folder.borrow_mut() = Some(reason.clone());
         }
@@ -4612,6 +4627,22 @@ fn env_usize(name: &str, default: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_pairing_codes_are_eight_unambiguous_characters() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let code = short_pairing_code().unwrap();
+            assert_eq!(code.len(), 8, "{code}");
+            assert!(
+                code.bytes()
+                    .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b)),
+                "{code}"
+            );
+            seen.insert(code);
+        }
+        assert!(seen.len() > 190);
+    }
 
     #[test]
     fn pairing_link_is_the_compact_form() {

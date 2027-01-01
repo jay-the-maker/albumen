@@ -57,6 +57,9 @@ if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filte
 echo "== R7: Mac pairing states and persistent folder choices"
 if python3 -B scripts/check-mac-pairing.py --self-test && (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter 'PairingStateTests|MacRoleFolderPersistenceTests'); then pass "R7 Mac pairing and folder choices"; else fail "R7 Mac pairing and folder choices"; fi
 
+echo "== R5/R7: pairing QR code stays sparse and decodes, earlier previews can be brought in"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter 'PairingQRTests|PreviousDataImportTests') && cargo test -q -p albumen-mcp --locked --target-dir "$RUNS/wt-cargo" --lib lan::tests::short_pairing_codes_are_eight_unambiguous_characters; then pass "pairing QR density and earlier preview import"; else fail "pairing QR density and earlier preview import"; fi
+
 echo "== R5: pairing follows a port change only for the same device id"
 if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter testPairingFollowsAPortChangeOnlyForTheSameDeviceId && swift test --scratch-path "$RUNS/swifttest-roles" --filter testSavedThumbnailsAreReadableWithNoServer); then pass "pairing id and offline thumbnail cache"; else fail "pairing id and offline thumbnail cache"; fi
 

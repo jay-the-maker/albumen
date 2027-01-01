@@ -913,6 +913,49 @@ enum ConnectionCopy {
     static let cacheSizeTitle = "Saved previews"
 }
 
+/// What the iPhone connection sheet says, based on the latest authenticated
+/// request to the paired library computer (tracked by `linkState`), never on
+/// how many previews were saved earlier.
+enum ConnectionSheetStatus: Equatable {
+    case connected
+    case connecting
+    case unreachable
+    case needsPairing
+    case notPaired
+
+    static func from(linkState: LibraryPresence, paired: Bool) -> ConnectionSheetStatus {
+        guard paired else { return .notPaired }
+        switch linkState {
+        case .online:
+            return .connected
+        case .needsPairing:
+            return .needsPairing
+        case .showingCache:
+            return .unreachable
+        case .connecting, .starting:
+            return .connecting
+        case .localPhotos:
+            return .connecting
+        }
+    }
+
+    func title(_ host: String?) -> String {
+        switch self {
+        case .connected: return ConnectionCopy.connected(host)
+        case .connecting: return ConnectionCopy.connecting(host)
+        case .unreachable: return "Can't reach \(ConnectionCopy.host(host))"
+        case .needsPairing: return "\(ConnectionCopy.hostAtStart(host)) needs this iPhone to pair again"
+        case .notPaired: return ConnectionCopy.connectAffordance(host)
+        }
+    }
+
+    /// Offer pairing again when the pairing was rejected, or when the saved
+    /// address no longer answers and Bonjour has not found the computer.
+    var offersPairAgain: Bool {
+        self == .needsPairing || self == .unreachable || self == .notPaired
+    }
+}
+
 enum ByteCountText {
     static func line(_ bytes: Int) -> String {
         if bytes < 1024 { return "\(max(bytes, 0)) B" }
