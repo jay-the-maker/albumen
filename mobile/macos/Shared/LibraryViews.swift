@@ -728,12 +728,12 @@ struct LibraryScreen: View {
                     let name = newAlbumForSelection.trimmingCharacters(in: .whitespacesAndNewlines)
                     newAlbumForSelection = ""
                     guard !name.isEmpty else { return }
-                    let ids = phoneSelectionPhotoIDs
                     Task {
                         guard !phoneSelectionIncomplete else {
                             selectionMessage = "Still loading this library. Try again in a moment."
                             return
                         }
+                        let ids = phoneSelectionPhotoIDs
                         if let id = await model.createAlbum(named: name) {
                             await model.addToAlbum(id, paths: ids)
                             selectionMessage = "Added \(ids.count) to \(name)"
@@ -1683,34 +1683,19 @@ struct LibraryScreen: View {
         var ids = selectedPhotos
         if showsEvents && model.openDay == nil {
             for event in gridEvents where selectedEvents.contains(event.id) {
-                for id in Self.eventPhotoIDs(event, phonePhotos: model.localPhonePhotos) { ids.insert(id) }
+                for photo in event.photos { ids.insert(photo.id) }
             }
         }
         return ids.sorted()
     }
 
-    /// Photo ids of one event. While the library is still a saved summary, an event holds only its
-    /// cover, so the photos of that day come from this iPhone's own list as well.
-    static func eventPhotoIDs(_ event: LibraryEvent, phonePhotos: [LibraryPhoto]) -> [String] {
-        var ids = event.photos.map(\.id)
-        if let count = event.summaryCount, count > event.photos.count {
-            var seen = Set(ids)
-            for photo in phonePhotos where photo.day == event.day && seen.insert(photo.id).inserted {
-                ids.append(photo.id)
-            }
-        }
-        return ids
-    }
-
-    /// True when a selected event is still a summary and not all of its photos are known yet.
+    /// True when a selected event is still a saved summary, which holds only its cover,
+    /// so the event's other photos are not known yet.
     private var phoneSelectionIncomplete: Bool {
         guard showsEvents, model.openDay == nil else { return false }
-        for event in gridEvents where selectedEvents.contains(event.id) {
-            if let count = event.summaryCount, Self.eventPhotoIDs(event, phonePhotos: model.localPhonePhotos).count < count {
-                return true
-            }
+        return gridEvents.contains { event in
+            selectedEvents.contains(event.id) && (event.summaryCount ?? event.photos.count) > event.photos.count
         }
-        return false
     }
 
     private var phoneSelectionCountText: String {
@@ -1742,7 +1727,8 @@ struct LibraryScreen: View {
     /// Count and actions while the iPhone is in selection mode.
     private var phoneSelectionBar: some View {
         let ids = phoneSelectionPhotoIDs
-        let allFavorite = !phoneSelectionPhotos.isEmpty && phoneSelectionPhotos.allSatisfy { model.isFavorite($0) }
+        let markableNow = phoneSelectionMarkablePhotos
+        let allFavorite = !markableNow.isEmpty && markableNow.allSatisfy { model.isFavorite($0) }
         return VStack(spacing: 6) {
             Text(phoneSelectionCountText)
                 .font(.subheadline.weight(.semibold))
@@ -1791,8 +1777,9 @@ struct LibraryScreen: View {
                                     selectionMessage = "Still loading this library. Try again in a moment."
                                     return
                                 }
-                                await model.addToAlbum(album.id, paths: ids)
-                                selectionMessage = "Added \(ids.count) to \(album.name)"
+                                let current = phoneSelectionPhotoIDs
+                                await model.addToAlbum(album.id, paths: current)
+                                selectionMessage = "Added \(current.count) to \(album.name)"
                             }
                         }
                     }
