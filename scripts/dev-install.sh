@@ -150,6 +150,8 @@ fi
 
 # Stamp a build number above every App Store Connect build, unless one was requested.
 if [[ -z "${ALBUMEN_BUILD_NUMBER:-}" ]]; then
+  # Pass the settings this script already sourced, so the helper sees expanded paths.
+  export APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID
   ALBUMEN_BUILD_NUMBER="$(bash "$ROOT/scripts/dev-build-number.sh")" || die "could not choose a build number"
 fi
 export ALBUMEN_BUILD_NUMBER

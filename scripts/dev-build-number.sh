@@ -22,6 +22,10 @@ if [[ -f "$CONFIG_FILE" ]]; then
   for key in APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
     if [[ -z "${!key:-}" ]]; then
       value="$(sed -n "s/^[[:space:]]*${key}=//p" "$CONFIG_FILE" | tail -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+      # The callers source this file, so honor the same expansions for $HOME and ~.
+      value="${value//\$\{HOME\}/$HOME}"
+      value="${value//\$HOME/$HOME}"
+      case "$value" in '~/'*) value="$HOME/${value:2}" ;; esac
       [[ -n "$value" ]] && export "$key=$value"
     fi
   done
