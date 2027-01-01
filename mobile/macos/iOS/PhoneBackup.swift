@@ -347,6 +347,12 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             return
         }
         applyStoredCompletions()
+        // Photos marked failed only because the Mac had no archive folder are waiting, not failed.
+        if BackupDestinationWait.requeueMissingDestination(&record) > 0 || (record.problem ?? "").hasPrefix("Waiting for an archive folder") {
+            save()
+            publish()
+            PhoneBackupRecordStore.log("missing-archive-requeued", directory: directory)
+        }
         let activeIDs = await uploadSession.activeTaskIDs()
         // Keep every inflight row. A task that already finished may still have
         // a stored result that has not been applied, and dropping the row here
@@ -555,6 +561,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                 retryBackoff[entry.photoID] = (failures, nowMs() + Int64(delay * 1000))
                 record.items[entry.photoID] = .queued(PhoneBackupRules.retryingNote(delaySeconds: delay))
                 PhoneBackupRecordStore.log("item-retry-deferred", directory: directory, fields: ["sha256": entry.sha, "delay_s": Int(delay), "reason": reason, "detached": true])
+            } else if BackupDestinationWait.isMissingDestination(reason) {
+                record.items[entry.photoID] = .queued(BackupDestinationWait.waitingNote(host: BackupDestinationWait.hostName(in: reason)))
+                record.problem = BackupDestinationWait.waitingNote(host: BackupDestinationWait.hostName(in: reason))
+                PhoneBackupRecordStore.log("item-waiting-archive-folder", directory: directory, fields: ["sha256": entry.sha, "detached": true])
             } else {
                 if !stopsAll, PhoneBackupRules.uploadFailureIsRepeatable4xx(code: code) {
                     let failures = (retryBackoff[entry.photoID]?.failures ?? 0) + 1
@@ -1058,6 +1068,9 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
                     record.items[item.photoID] = .queued(PhoneBackupRules.retryingNote(delaySeconds: delay))
                     failed += 1
                     PhoneBackupRecordStore.log("item-retry-deferred", directory: directory, fields: ["sha256": item.sha, "delay_s": Int(delay), "reason": itemFailure])
+                } else if BackupDestinationWait.isMissingDestination(itemFailure) {
+                    record.items[item.photoID] = .queued(BackupDestinationWait.waitingNote(host: BackupDestinationWait.hostName(in: itemFailure)))
+                    PhoneBackupRecordStore.log("item-waiting-archive-folder", directory: directory, fields: ["sha256": item.sha])
                 } else {
                     record.items[item.photoID] = .failed(itemFailure)
                     failed += 1
@@ -1071,6 +1084,10 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
             }
             save()
             publish()
+            if let stopReason, BackupDestinationWait.isMissingDestination(stopReason) {
+                waitForArchiveFolder(problem: stopReason, candidates: candidates)
+                break
+            }
             if let stopReason {
                 record.problem = stopReason
                 for other in candidates where PhoneBackupRules.isQueued(record.items[other.photoID]) {
@@ -1106,10 +1123,31 @@ final class PhoneBackupRunner: NSObject, @unchecked Sendable, PHPhotoLibraryChan
     }
 
     private func stopAll(problem: String, candidates: [PhoneBackupCandidate] = []) {
+        if BackupDestinationWait.isMissingDestination(problem) {
+            waitForArchiveFolder(problem: problem, candidates: candidates)
+            return
+        }
         record.problem = problem
         for item in candidates { record.items[item.photoID] = .failed(problem) }
         if let directory {
             PhoneBackupRecordStore.log("pass-stopped", directory: directory, fields: ["reason": problem])
+        }
+        save()
+        publish()
+    }
+
+    /// No archive folder is chosen on the library computer. The photos wait, queued,
+    /// and the next pass tries again, so they back up once a folder is chosen.
+    private func waitForArchiveFolder(problem: String, candidates: [PhoneBackupCandidate] = []) {
+        let note = BackupDestinationWait.waitingNote(host: BackupDestinationWait.hostName(in: problem))
+        record.problem = note
+        for item in candidates { record.items[item.photoID] = .queued(note) }
+        for (id, state) in record.items {
+            if case .queued = state { record.items[id] = .queued(note) }
+        }
+        BackupDestinationWait.requeueMissingDestination(&record)
+        if let directory {
+            PhoneBackupRecordStore.log("pass-waiting-archive-folder", directory: directory, fields: ["reason": problem])
         }
         save()
         publish()

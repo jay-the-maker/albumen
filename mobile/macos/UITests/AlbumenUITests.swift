@@ -519,3 +519,174 @@ final class AlbumenUITests: XCTestCase {
         verify("viewer-backup-notice", "viewer")
     }
 }
+// SPDX-License-Identifier: Apache-2.0
+
+import XCTest
+
+/// Drives the iPhone app on a synthetic simulator for the TestFlight feedback fixes.
+final class AlbumenFeedbackUITests: XCTestCase {
+    let app = XCUIApplication(bundleIdentifier: "photos.albumen.browse.ios")
+    var shots: String { (ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? NSHomeDirectory()) + "/albumen/runs/alb96-iphone-fixes/shots/" }
+
+    func snap(_ name: String) {
+        try? FileManager.default.createDirectory(atPath: shots, withIntermediateDirectories: true)
+        try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: shots + name + ".png"))
+    }
+
+    func appData() throws -> URL {
+        let id = ProcessInfo.processInfo.environment["SIMULATOR_UDID"] ?? ""
+        let home = ProcessInfo.processInfo.environment["SIMULATOR_HOST_HOME"] ?? NSHomeDirectory()
+        let root = URL(fileURLWithPath: home).appendingPathComponent("Library/Developer/CoreSimulator/Devices/\(id)/data/Containers/Data/Application")
+        for dir in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            let meta = dir.appendingPathComponent(".com.apple.mobile_container_manager.metadata.plist")
+            if let data = try? Data(contentsOf: meta),
+               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+               plist["MCMMetadataIdentifier"] as? String == "photos.albumen.browse.ios" {
+                return dir.appendingPathComponent("Library/Application Support/albumen")
+            }
+        }
+        throw XCTSkip("no app data")
+    }
+
+    func phoneIDs(_ data: URL) throws -> [String] {
+        let fp = try JSONSerialization.jsonObject(with: Data(contentsOf: data.appendingPathComponent("phone-fingerprints.json"))) as? [String: Any]
+        return ((fp?["items"] as? [String: Any]) ?? [:]).keys.sorted()
+    }
+
+    func seed(_ data: URL, items: [String: String], problem: String?) throws {
+        var backup = (try? JSONSerialization.jsonObject(with: Data(contentsOf: data.appendingPathComponent("phone-backup-state.json"))) as? [String: Any]) ?? ["v": 1]
+        backup["automatic"] = false
+        backup["items"] = items
+        backup["problem"] = problem ?? NSNull()
+        try JSONSerialization.data(withJSONObject: backup).write(to: data.appendingPathComponent("phone-backup-state.json"))
+    }
+
+    func start(_ env: [String: String] = [:]) {
+        app.terminate()
+        app.launchEnvironment = env
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 20))
+        sleep(7)
+    }
+
+    func testFeedbackFixes() throws {
+        continueAfterFailure = true
+        let data = try appData()
+        let ids = try phoneIDs(data)
+        XCTAssertGreaterThan(ids.count, 5)
+
+        // (b) Select button in Events, inside an event, and in Photos.
+        try seed(data, items: [:], problem: nil)
+        start()
+        let select = app.buttons["phone-select"]
+        XCTAssertTrue(select.waitForExistence(timeout: 10), "Select button is visible in Events")
+        snap("b1-events-select-button")
+        select.tap()
+        sleep(1)
+        let tiles = app.buttons.matching(identifier: "tile")
+        XCTAssertGreaterThan(tiles.count, 1)
+        tiles.element(boundBy: 0).tap()
+        tiles.element(boundBy: 1).tap()
+        sleep(1)
+        XCTAssertTrue(app.staticTexts["phone-selection-count"].waitForExistence(timeout: 5), "selection count shows")
+        print("EVENTS COUNT \(app.staticTexts["phone-selection-count"].label)")
+        XCTAssertFalse(app.buttons["Events"].exists && app.navigationBars.buttons["Events"].exists, "tap in selection mode does not open the event")
+        snap("b2-events-selection")
+        app.buttons["phone-selection-favorite"].tap()
+        sleep(2)
+        snap("b3-events-favorite")
+        app.buttons["phone-select"].tap()
+        sleep(1)
+
+        // Photos
+        app.buttons["Photos"].firstMatch.tap()
+        sleep(3)
+        XCTAssertTrue(select.waitForExistence(timeout: 5), "Select button is visible in Photos")
+        select.tap()
+        sleep(1)
+        let photos = app.buttons.matching(identifier: "tile")
+        photos.element(boundBy: 0).tap()
+        photos.element(boundBy: 2).tap()
+        photos.element(boundBy: 4).tap()
+        sleep(1)
+        print("PHOTOS COUNT \(app.staticTexts["phone-selection-count"].label)")
+        XCTAssertTrue(app.buttons["Close"].waitForExistence(timeout: 1) == false, "tap in selection mode does not open the viewer")
+        snap("b4-photos-selection")
+        app.buttons["phone-selection-add-album"].tap()
+        sleep(2)
+        snap("b5-photos-add-to-album")
+        app.tap()
+        sleep(1)
+        app.buttons["phone-select"].tap()
+        sleep(1)
+
+        // Inside an event
+        app.buttons["Events"].firstMatch.tap()
+        sleep(2)
+        app.buttons.matching(identifier: "tile").element(boundBy: 0).tap()
+        sleep(3)
+        XCTAssertTrue(select.waitForExistence(timeout: 5), "Select button is visible inside an event")
+        snap("b6-event-select-button")
+        select.tap()
+        sleep(1)
+        let inside = app.buttons.matching(identifier: "tile")
+        inside.element(boundBy: 0).tap()
+        if inside.count > 1 { inside.element(boundBy: 1).tap() }
+        sleep(1)
+        print("EVENT COUNT \(app.staticTexts["phone-selection-count"].label)")
+        snap("b7-event-selection")
+        // Grid share of the screen while selecting.
+        let win = app.windows.firstMatch.frame
+        let bar = app.otherElements["phone-selection-bar"].firstMatch
+        if bar.exists { print("R6 window=\(win.height) barHeight=\(bar.frame.height) gridShare=\((win.height - bar.frame.height) / win.height)") }
+        app.buttons["phone-select"].tap()
+
+        // (a) failed backup with one shared cause.
+        var failed: [String: String] = [:]
+        for id in ids.prefix(3) { failed[id] = "failed: The archive returned a different fingerprint, so the copy was not accepted." }
+        try seed(data, items: failed, problem: nil)
+        start()
+        let notice = app.buttons["library-backup-notice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 10), "failure banner shows")
+        print("BANNER \(notice.label)")
+        snap("a1-banner-shared-cause")
+        notice.tap()
+        XCTAssertTrue(app.navigationBars["Upload Queue"].waitForExistence(timeout: 8), "banner opens the queue")
+        sleep(2)
+        snap("a2-queue-failed-rows")
+        let row = app.otherElements["upload-queue-row"].firstMatch.exists ? app.otherElements["upload-queue-row"].firstMatch : app.cells.firstMatch
+        row.press(forDuration: 1.2)
+        sleep(2)
+        snap("a3-row-copy-details")
+        let copyButton = app.buttons["Copy details"].firstMatch
+        XCTAssertTrue(copyButton.waitForExistence(timeout: 3), "failed row shows Copy details")
+        if copyButton.exists { copyButton.tap(); sleep(1); print("COPY BUTTON label now: \(copyButton.label)") }
+        snap("a5-copy-details-button")
+        row.press(forDuration: 1.2)
+        sleep(2)
+        let copy = app.buttons["Copy details"].firstMatch
+        if copy.waitForExistence(timeout: 3) { copy.tap(); print("COPY DETAILS tapped") } else { print("COPY DETAILS not found\n\(app.debugDescription)") }
+        sleep(1)
+        snap("a4-after-copy")
+
+        // (c) missing archive folder: old failures move back to queued on launch.
+        var old: [String: String] = [:]
+        for id in ids { old[id] = "failed: Choose an archive directory on Jay’s Mac mini first." }
+        try seed(data, items: old, problem: "Choose an archive directory on Jay’s Mac mini first.")
+        start()
+        let n2 = app.buttons["library-backup-notice"].firstMatch
+        if n2.waitForExistence(timeout: 10) { print("WAITING BANNER \(n2.label)") }
+        snap("c1-events-waiting-banner")
+        if n2.exists { n2.tap() }
+        XCTAssertTrue(app.navigationBars["Upload Queue"].waitForExistence(timeout: 8))
+        sleep(2)
+        print("QUEUE COUNTS \(app.staticTexts["upload-queue-counts"].label)")
+        snap("c2-queue-waiting-archive")
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: data.appendingPathComponent("phone-backup-state.json"))) as? [String: Any]
+        let states = (saved?["items"] as? [String: String]) ?? [:]
+        let stillFailed = states.values.filter { $0.hasPrefix("failed") }.count
+        print("AFTER LAUNCH failed=\(stillFailed) queued=\(states.values.filter { $0.hasPrefix("queued") }.count) problem=\(saved?["problem"] ?? "nil")")
+        XCTAssertEqual(stillFailed, 0, "missing-archive failures moved back to queued")
+        app.terminate()
+    }
+}

@@ -28,6 +28,11 @@ struct UploadQueueEntry: Identifiable, Equatable, Sendable {
     /// Why it failed, or what a queued item is waiting for.
     let note: String?
     let date: Date?
+
+    /// The file name, capture time and error, for "Copy details".
+    var copyDetails: String {
+        UploadQueue.copyDetails(fileName: photo?.name ?? title, time: photo?.stamp ?? detail, error: note)
+    }
 }
 
 /// The upload queue grouped for the Upload Queue screen.
@@ -191,6 +196,87 @@ enum UploadQueue {
     static func headerCounts(_ snapshot: UploadQueueSnapshot) -> String {
         "Backing up \(snapshot.backingUpCount) · Queued \(snapshot.queuedCount) · Failed \(snapshot.failedCount)"
     }
+
+    /// The details a person can copy from a queue row: file name, time and error, one per line.
+    static func copyDetails(fileName: String, time: String, error: String?) -> String {
+        var lines = ["File: \(fileName)", "Time: \(time)"]
+        if let error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append("Error: \(error.trimmingCharacters(in: .whitespacesAndNewlines))")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// A missing archive folder on the library computer is a waiting state, not a failure:
+/// nothing is wrong with the photos, and they back up on their own once a folder is chosen.
+enum BackupDestinationWait {
+    /// The archive's own words when no archive folder is chosen (HTTP 409).
+    static let serverPhrase = "Choose an archive directory"
+
+    static func isMissingDestination(_ text: String?) -> Bool {
+        guard let text else { return false }
+        return text.range(of: serverPhrase, options: .caseInsensitive) != nil
+    }
+
+    /// The name of the library computer in "Choose an archive directory on <name> first".
+    static func hostName(in text: String?) -> String? {
+        guard let text, let start = text.range(of: serverPhrase + " on ", options: .caseInsensitive) else { return nil }
+        let rest = text[start.upperBound...]
+        guard let end = rest.range(of: " first", options: .caseInsensitive) else { return nil }
+        let name = rest[..<end.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? nil : name
+    }
+
+    /// The note stored on each waiting photo.
+    static func waitingNote(host: String?) -> String {
+        let name = host ?? "your library computer"
+        return "Waiting for an archive folder on \(name)."
+    }
+
+    /// The one message that says what to do.
+    static func message(host: String?) -> String {
+        let name = host ?? "your library computer"
+        return "Backup is waiting for an archive folder. On \(name), open Albumen and choose an archive folder in Settings > Devices & Roles. These photos back up on their own once it is chosen."
+    }
+
+    /// Moves photos that were marked failed only because no archive folder was chosen
+    /// back to queued, and turns that problem into a waiting note. Returns how many photos moved.
+    @discardableResult
+    static func requeueMissingDestination(_ record: inout PhoneBackupRecord) -> Int {
+        var moved = 0
+        var host: String?
+        for (id, state) in record.items {
+            if case let .failed(reason) = state, isMissingDestination(reason) {
+                host = host ?? hostName(in: reason)
+                record.items[id] = .queued(waitingNote(host: hostName(in: reason)))
+                moved += 1
+            }
+        }
+        if isMissingDestination(record.problem) {
+            record.problem = waitingNote(host: hostName(in: record.problem) ?? host)
+        }
+        return moved
+    }
+
+    /// The waiting note to show once for the whole queue, when the backup waits for an archive folder.
+    static func queueMessage(problem: String?, notes: [String?]) -> String? {
+        if let problem, problem.hasPrefix("Waiting for an archive folder") || isMissingDestination(problem) {
+            let host = hostName(in: problem) ?? hostFromNote(problem)
+            return message(host: host)
+        }
+        for note in notes {
+            if let note, note.hasPrefix("Waiting for an archive folder") {
+                return message(host: hostFromNote(note))
+            }
+        }
+        return nil
+    }
+
+    private static func hostFromNote(_ note: String) -> String? {
+        guard let start = note.range(of: "archive folder on ") else { return nil }
+        let name = note[start.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        return name.isEmpty || name == "your library computer" ? nil : name
+    }
 }
 
 /// A compact, single-line backup status notice (at most 40 characters) for headers and captions.
@@ -249,13 +335,15 @@ extension BackupNotice {
         var queued = 0
         var backedUp = 0
         var queuedNotes: [String] = []
+        var failedReasons: [String] = []
 
         for state in record.items.values {
             switch state {
             case .backingUp:
                 sending += 1
-            case .failed:
+            case let .failed(reason):
                 failed += 1
+                failedReasons.append(reason)
             case let .queued(note):
                 queued += 1
                 if let note {
@@ -274,7 +362,8 @@ extension BackupNotice {
             failed: failed,
             queued: queued,
             queuedNotes: queuedNotes,
-            backedUp: backedUp
+            backedUp: backedUp,
+            failedReasons: failedReasons
         )
     }
 
@@ -399,7 +488,8 @@ extension BackupNotice {
         failed: Int,
         queued: Int,
         queuedNotes: [String],
-        backedUp: Int
+        backedUp: Int,
+        failedReasons: [String] = []
     ) -> BackupNotice {
         if let problem {
             let trimmed = problem.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -414,8 +504,16 @@ extension BackupNotice {
             return BackupNotice(text: text, isWarning: false, symbol: "arrow.up.circle")
         }
         if failed > 0 {
+            let text = countPhrase(failed) { "\($0) failed to back up" }
+            if let cause = sharedFailureCause(failedReasons, failed: failed), text.count + 2 + cause.count <= maxLength {
+                return BackupNotice(
+                    text: text + ": " + cause,
+                    isWarning: true,
+                    symbol: "exclamationmark.triangle"
+                )
+            }
             return BackupNotice(
-                text: countPhrase(failed) { "\($0) failed to back up" },
+                text: text,
                 isWarning: true,
                 symbol: "exclamationmark.triangle"
             )
@@ -459,6 +557,13 @@ extension BackupNotice {
     }
 
     private static func shortProblem(_ raw: String) -> BackupNotice {
+        if raw.hasPrefix("Waiting for an archive folder") {
+            return BackupNotice(
+                text: "Backup waiting: choose archive",
+                isWarning: true,
+                symbol: "clock"
+            )
+        }
         if raw.localizedCaseInsensitiveContains("not a Source") {
             return BackupNotice(
                 text: "Backup off: not a Source",
@@ -517,6 +622,37 @@ extension BackupNotice {
             isWarning: true,
             symbol: "exclamationmark.triangle"
         )
+    }
+
+    /// A short cause for the banner when every failed photo failed for the same reason.
+    /// Nil when the reasons differ, are unknown, or there are none.
+    static func sharedFailureCause(_ reasons: [String], failed: Int) -> String? {
+        let cleaned = reasons.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard failed > 0, cleaned.count == failed, let first = cleaned.first else { return nil }
+        guard cleaned.allSatisfy({ $0 == first }) else { return nil }
+        return shortCause(first)
+    }
+
+    /// The reason in a few words for the banner. The full text stays on the queue row.
+    static func shortCause(_ reason: String) -> String {
+        let lower = reason.lowercased()
+        if lower.contains("fingerprint") { return "verification failed" }
+        if lower.contains("no longer in the photos library") { return "no longer in Photos" }
+        if lower.contains("could not be read") { return "could not read original" }
+        if lower.contains("already uses that name") { return "name already used" }
+        if lower.contains("pair again") || lower.contains("pairing") { return "pair again" }
+        if lower.contains("not a source") { return "not a Source" }
+        var text = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasSuffix(".") { text.removeLast() }
+        if text.count > 28 {
+            let cut = text.prefix(28)
+            if let space = cut.lastIndex(of: " ") {
+                text = String(cut[..<space]) + "…"
+            } else {
+                text = String(cut) + "…"
+            }
+        }
+        return text
     }
 
     private static func dominantWaitingReason(in notes: [String]) -> WaitingReason? {
