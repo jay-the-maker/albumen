@@ -430,7 +430,11 @@ enum PreviousDataImport {
                 height INTEGER NOT NULL,
                 built_short INTEGER NOT NULL DEFAULT 200);
             """)
-        let uri = "file:" + source.path.replacingOccurrences(of: "?", with: "%3F") + "?mode=ro"
+        let encoded = source.path
+            .replacingOccurrences(of: "%", with: "%25")
+            .replacingOccurrences(of: "?", with: "%3F")
+            .replacingOccurrences(of: "#", with: "%23")
+        let uri = "file:" + encoded + "?mode=ro"
         var attach: OpaquePointer?
         guard sqlite3_prepare_v2(db, "ATTACH DATABASE ? AS earlier", -1, &attach, nil) == SQLITE_OK else {
             throw Failure(message: "Albumen could not read the earlier preview index.")

@@ -395,17 +395,22 @@ pub(crate) fn check_placement_folder(
     archive: &Path,
     folder: &Path,
 ) -> Result<(), String> {
-    if check_archive_separate(library, folder).is_ok() {
-        return Ok(());
-    }
     let lib = resolve_path_lenient(library)?;
     let arc = resolve_path_lenient(archive)?;
     let archive_is_library = lib == arc || is_inside(&lib, &arc) && is_inside(&arc, &lib);
     if archive_is_library {
+        check_direct_path(folder)?;
         let day = resolve_path_lenient(folder)?;
         if is_inside(&lib, &day) {
-            return check_direct_path(folder);
+            return Ok(());
         }
+        // A year or day folder that is a symbolic link must not send the
+        // backup outside the folder the person chose.
+        return Err(format!(
+            "The backup folder {} leads outside the archive folder {}. This backup was not saved.",
+            folder.display(),
+            archive.display()
+        ));
     }
     check_archive_separate(library, folder)
 }
@@ -688,6 +693,18 @@ mod tests {
             check_placement_folder(&library, &archive, &archive.join("2026/2026-12-31")).is_ok()
         );
         assert!(check_placement_folder(&library, &archive, &day).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, library.join("2025")).unwrap();
+            assert!(check_placement_folder(&library, &library, &library.join("2025")).is_err());
+            assert!(
+                check_placement_folder(&library, &library, &library.join("2025/2025-01-01"))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

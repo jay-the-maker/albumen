@@ -105,7 +105,28 @@ struct LibraryScreen: View {
     @State private var showSmartEditor = false
     @State private var showAlbumList = false
     @State private var newAlbumName = ""
+    @State private var pairAfterConnectionSheet = false
     @State private var showPhoneSettings = false
+
+    /// One sheet has to finish closing before iOS can present the pairing sheet.
+    private var pairFromConnectionSheet: (() -> Void)? {
+        guard let action = pairAgain ?? connectMac else { return nil }
+        #if os(iOS)
+        return {
+            pairAfterConnectionSheet = true
+            model.showConnectionDetail = false
+            showPhoneSettings = false
+        }
+        #else
+        return action
+        #endif
+    }
+
+    private func openPairingAfterConnectionSheet() {
+        guard pairAfterConnectionSheet else { return }
+        pairAfterConnectionSheet = false
+        (pairAgain ?? connectMac)?()
+    }
 
     private var filterQuery: LibrarySearch.Query {
         LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
@@ -210,11 +231,11 @@ struct LibraryScreen: View {
                 }
             }
         }
-        .sheet(isPresented: $model.showConnectionDetail) {
-            ConnectionDetailSheet(model: model, connectMac: pairAgain ?? connectMac)
+        .sheet(isPresented: $model.showConnectionDetail, onDismiss: openPairingAfterConnectionSheet) {
+            ConnectionDetailSheet(model: model, connectMac: pairFromConnectionSheet)
         }
-        .sheet(isPresented: $showPhoneSettings) {
-            ConnectionDetailSheet(model: model, connectMac: pairAgain ?? connectMac)
+        .sheet(isPresented: $showPhoneSettings, onDismiss: openPairingAfterConnectionSheet) {
+            ConnectionDetailSheet(model: model, connectMac: pairFromConnectionSheet)
         }
         .task(id: filterToken) {
             await applyFilter()
@@ -4565,7 +4586,7 @@ struct ConnectionDetailSheet: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                let status = ConnectionSheetStatus.from(linkState: model.linkState, paired: model.pairedDevice != nil)
+                let status = ConnectionSheetStatus.from(linkState: model.linkState, paired: model.pairedDevice != nil, lastRequest: model.lastConnectionRequest)
                 Text(status.title(model.libraryHostName))
                     .font(.headline)
                     .foregroundStyle(AlbumenTheme.ink)
@@ -4609,7 +4630,7 @@ struct ConnectionDetailSheet: View {
         .onAppear {
             model.refreshPreviewCacheSize()
             // Ask again now, and let Bonjour find the computer if its port changed.
-            if model.pairedDevice != nil, model.linkState != .online { model.wakeReach() }
+            if model.pairedDevice != nil { model.wakeReach() }
         }
     }
 }

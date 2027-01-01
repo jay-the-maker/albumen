@@ -210,7 +210,16 @@ import urllib.error
 host_id = Path("/var/lib/albumen/device-id").read_text().strip()
 library = Path("/srv/photos")
 auth = {"Authorization": f"Bearer {paired['token']}", "Content-Type": "application/json"}
-for overlapping in [library, library / "new-archive", library.parent]:
+post("/v1/devices/roles", json.dumps({
+    "device_id": host_id, "archive_directory": str(library)
+}).encode(), auth)
+saved_roles = json.loads(Path("/var/lib/albumen/device-roles.json").read_text())
+assert saved_roles.get("archive_directory") == str(library), saved_roles
+post("/v1/devices/roles", json.dumps({
+    "device_id": host_id, "archive_directory": "/srv/albumen/archive"
+}).encode(), auth)
+
+for overlapping in [library / "new-archive", library.parent]:
     try:
         post("/v1/devices/roles", json.dumps({
             "device_id": host_id, "archive_directory": str(overlapping)
@@ -221,12 +230,12 @@ for overlapping in [library, library / "new-archive", library.parent]:
     else:
         raise SystemExit(f"FAIL: server accepted overlapping archive folder {overlapping}")
 
-# A saved overlapping setting, for example from an earlier version, is also refused.
+# A saved setting inside the photo library is also refused.
 profile_path = Path("/var/lib/albumen/device-roles.json")
 profile_before = profile_path.read_bytes()
 try:
     profile = json.loads(profile_before)
-    profile["archive_directory"] = str(library)
+    profile["archive_directory"] = str(library / "new-archive")
     profile_path.write_text(json.dumps(profile))
     try:
         post("/v1/originals", data, {

@@ -99,6 +99,19 @@ final class PreviousDataImportTests: XCTestCase {
         return out
     }
 
+    func testImportReadsAnIndexFromAFolderWithURICharacters() throws {
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory.appendingPathComponent("albumen-import-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: temp) }
+        let earlier = temp.appendingPathComponent("earlier #1 100%20 ?")
+        let current = temp.appendingPathComponent("container")
+        try makeIndex(earlier.appendingPathComponent("previews/grid.sqlite"), paths: ["a.jpg"])
+        try makeIndex(current.appendingPathComponent("previews/grid.sqlite"), paths: ["b.jpg"])
+        let summary = try PreviousDataImport.run(from: earlier, into: current)
+        XCTAssertEqual(summary.previewRows, 1)
+        XCTAssertEqual(rows(current.appendingPathComponent("previews/grid.sqlite")), ["a.jpg", "b.jpg"])
+    }
+
     func testImportReusesEarlierPreviewsAndPairingsWithoutChangingTheEarlierFolder() throws {
         let fm = FileManager.default
         let temp = fm.temporaryDirectory.appendingPathComponent("albumen-import-\(UUID().uuidString)")
@@ -133,18 +146,31 @@ final class PreviousDataImportTests: XCTestCase {
 
 final class ConnectionSheetStatusTests: XCTestCase {
     func testConnectionSheetFollowsTheLatestAuthenticatedRequest() {
-        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .online, paired: true), .connected)
-        // Saved previews alone never mean connected: an unreachable Mac says so.
-        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .showingCache, paired: true), .unreachable)
-        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .needsPairing, paired: true), .needsPairing)
-        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .connecting, paired: true), .connecting)
-        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .online, paired: false), .notPaired)
+        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .online, paired: true, lastRequest: .answered), .connected)
+        // Saved previews alone never mean connected.
+        let initial = ConnectionSheetStatus.from(linkState: .showingCache, paired: true, lastRequest: .pending)
+        XCTAssertEqual(initial, .connecting)
+        XCTAssertFalse(initial.offersPairAgain)
+        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .connecting, paired: true, lastRequest: .pending), .connecting)
+
+        // A failed request is unreachable and offers pairing again, with or without saved previews.
+        for presence in [LibraryPresence.showingCache, .connecting] {
+            let failed = ConnectionSheetStatus.from(linkState: presence, paired: true, lastRequest: .unreachable)
+            XCTAssertEqual(failed, .unreachable)
+            XCTAssertTrue(failed.offersPairAgain)
+        }
+        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .needsPairing, paired: true, lastRequest: .rejected), .needsPairing)
+        XCTAssertEqual(ConnectionSheetStatus.from(linkState: .online, paired: false, lastRequest: .answered), .notPaired)
 
         XCTAssertEqual(ConnectionSheetStatus.unreachable.title("Studio Mac"), "Can't reach Studio Mac")
         XCTAssertEqual(ConnectionSheetStatus.connected.title("Studio Mac"), "Connected to Studio Mac")
         XCTAssertTrue(ConnectionSheetStatus.needsPairing.offersPairAgain)
-        XCTAssertTrue(ConnectionSheetStatus.unreachable.offersPairAgain)
         XCTAssertFalse(ConnectionSheetStatus.connected.offersPairAgain)
+    }
+
+    func testOnlyTheArchiveFolderIsSavedForWriting() {
+        XCTAssertTrue(MacRoleFolders.bookmarkOptions(.source).contains(.securityScopeAllowOnlyReadAccess))
+        XCTAssertFalse(MacRoleFolders.bookmarkOptions(.archive).contains(.securityScopeAllowOnlyReadAccess))
     }
 
     func testArchiveHintNamesTheFolderThatReceivesBackups() {

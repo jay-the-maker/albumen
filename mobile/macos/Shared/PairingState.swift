@@ -347,7 +347,7 @@ final class MacRoleFolders {
             }
         }
         let bookmark = sandboxed
-            ? try url.bookmarkData(options: [.withSecurityScope], includingResourceValuesForKeys: nil, relativeTo: nil)
+            ? try url.bookmarkData(options: Self.bookmarkOptions(kind), includingResourceValuesForKeys: nil, relativeTo: nil)
             : nil
         let result: DeviceProfile = try withLock(directory) {
             var profile = try readProfile(directory)
@@ -390,6 +390,14 @@ final class MacRoleFolders {
         return saved
     }
 
+    /// Only the Archive directory the person chose is opened for writing.
+    /// A source folder is read, and archiving into it needs its own archive bookmark.
+    static func bookmarkOptions(_ kind: Kind) -> URL.BookmarkCreationOptions {
+        kind == .archive
+            ? [.withSecurityScope]
+            : [.withSecurityScope, .securityScopeAllowOnlyReadAccess]
+    }
+
     /// Save the other local device settings while the library server is off.
     func saveOfflineProfile(_ edited: DeviceProfile, directory: URL) throws -> DeviceProfile {
         try withLock(directory) {
@@ -428,7 +436,7 @@ final class MacRoleFolders {
             }
             scoped[kind]?.stopAccessingSecurityScopedResource()
             scoped[kind] = url
-            if stale, let fresh = try? url.bookmarkData(options: [.withSecurityScope],
+            if stale, let fresh = try? url.bookmarkData(options: Self.bookmarkOptions(kind),
                                                         includingResourceValuesForKeys: nil, relativeTo: nil) {
                 try? fresh.write(to: file, options: .atomic)
             }

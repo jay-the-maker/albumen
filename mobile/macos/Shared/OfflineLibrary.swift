@@ -916,6 +916,14 @@ enum ConnectionCopy {
 /// What the iPhone connection sheet says, based on the latest authenticated
 /// request to the paired library computer (tracked by `linkState`), never on
 /// how many previews were saved earlier.
+/// The result of the latest authenticated request to the paired library computer.
+enum ConnectionRequestResult: Equatable {
+    case pending
+    case answered
+    case unreachable
+    case rejected
+}
+
 enum ConnectionSheetStatus: Equatable {
     case connected
     case connecting
@@ -923,19 +931,20 @@ enum ConnectionSheetStatus: Equatable {
     case needsPairing
     case notPaired
 
-    static func from(linkState: LibraryPresence, paired: Bool) -> ConnectionSheetStatus {
+    static func from(
+        linkState: LibraryPresence,
+        paired: Bool,
+        lastRequest: ConnectionRequestResult
+    ) -> ConnectionSheetStatus {
         guard paired else { return .notPaired }
-        switch linkState {
-        case .online:
-            return .connected
-        case .needsPairing:
-            return .needsPairing
-        case .showingCache:
-            return .unreachable
-        case .connecting, .starting:
-            return .connecting
-        case .localPhotos:
-            return .connecting
+        if linkState == .needsPairing { return .needsPairing }
+        if linkState == .online { return .connected }
+        // Saved previews can be shown both before the first request and after
+        // a failed one, so only the latest request decides between them.
+        switch lastRequest {
+        case .unreachable: return .unreachable
+        case .rejected: return .needsPairing
+        case .pending, .answered: return .connecting
         }
     }
 
