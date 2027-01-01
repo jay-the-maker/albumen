@@ -684,7 +684,9 @@ mod tests {
         let day = library.join("2026/2026-12-31");
         assert!(check_placement_folder(&library, &library, &day).is_ok());
         assert!(check_placement_folder(&library, &library, &library).is_ok());
-        assert!(check_placement_folder(&library, &archive, &archive.join("2026/2026-12-31")).is_ok());
+        assert!(
+            check_placement_folder(&library, &archive, &archive.join("2026/2026-12-31")).is_ok()
+        );
         assert!(check_placement_folder(&library, &archive, &day).is_err());
     }
 

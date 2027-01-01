@@ -709,7 +709,11 @@ fn running_server_shows_cli_changes_and_serializes_app_changes() {
         .output()
         .unwrap();
     // The served library itself is allowed as the archive.
-    assert!(refused.status.success(), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(
+        refused.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
     assert!(fs::read_dir(&archive).unwrap().next().is_none());
     assert_eq!(fs::read_dir(&lib).unwrap().count(), 1);
 }
