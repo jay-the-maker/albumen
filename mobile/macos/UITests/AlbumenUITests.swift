@@ -735,3 +735,137 @@ final class AlbumenFeedbackUITests: XCTestCase {
         app.terminate()
     }
 }
+
+extension AlbumenFeedbackUITests {
+    private func tapScreen(_ x: CGFloat, _ y: CGFloat) {
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: y)).tap()
+    }
+
+    private func tapTestStart() throws {
+        continueAfterFailure = false
+        addTeardownBlock { self.app.terminate() }
+        let data = try appData()
+        let ids = try phoneIDs(data)
+        XCTAssertFalse(ids.isEmpty)
+        var items: [String: String] = [:]
+        for id in ids { items[id] = "queued: Waiting for an archive folder on Studio Mac." }
+        try seed(data, items: items, problem: "Waiting for an archive folder on Studio Mac.")
+        start()
+    }
+
+    private func eventDate(_ tile: XCUIElement) -> String? {
+        let label = tile.label
+        return label.range(of: #"\d{4}-\d{2}-\d{2}"#, options: .regularExpression).map { String(label[$0]) }
+    }
+
+    private func closeQueue() {
+        let done = app.buttons["upload-queue-done"].firstMatch
+        if done.exists { done.tap() } else { app.navigationBars["Upload Queue"].buttons["Done"].tap() }
+        XCTAssertTrue(waitGone(app.navigationBars["Upload Queue"]))
+    }
+
+    private func waitGone(_ e: XCUIElement, timeout: TimeInterval = 5) -> Bool {
+        let p = NSPredicate(format: "exists == false")
+        return XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: p, object: e)], timeout: timeout) == .completed
+    }
+
+    func testBackupBannerTapsOpenUploadQueueOnEventsAndPhotos() throws {
+        try tapTestStart()
+        let notice = app.buttons["library-backup-notice"].firstMatch
+        for section in ["Events", "Photos"] {
+            app.buttons[section].firstMatch.tap()
+            sleep(2)
+            XCTAssertTrue(notice.waitForExistence(timeout: 10))
+            let tiles = app.buttons.matching(identifier: "tile")
+            XCTAssertGreaterThanOrEqual(tiles.count, 2)
+            // Tap above each tile of the first row, where a cropped image can extend.
+            var points: [CGPoint] = []
+            let banner = notice.frame
+            print("TAPTEST \(section) banner=\(banner) first=\(tiles.element(boundBy: 0).frame) label=\(tiles.element(boundBy: 0).label) second=\(tiles.element(boundBy: 1).frame)")
+            for i in 0..<min(tiles.count, section == "Events" ? 2 : 3) {
+                let f = tiles.element(boundBy: i).frame
+                points.append(CGPoint(x: f.midX, y: banner.minY + banner.height * 0.5))
+                points.append(CGPoint(x: f.midX, y: banner.maxY - 3))
+            }
+            points.append(CGPoint(x: banner.minX + 4, y: banner.midY))
+            points.append(CGPoint(x: banner.maxX - 4, y: banner.midY))
+            for p in points {
+                tapScreen(p.x, p.y)
+                let queue = app.navigationBars["Upload Queue"]
+                let opened = queue.waitForExistence(timeout: 4)
+                if !opened {
+                    let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                    a.name = "banner-tap-failed"
+                    a.lifetime = .keepAlways
+                    add(a)
+                }
+                XCTAssertTrue(opened, "\(section): tapping the backup banner at \(p) should open Upload Queue; navigation bars: \(app.navigationBars.allElementsBoundByIndex.map(\.identifier))")
+                closeQueue()
+            }
+
+            // The connection line above the banner has its own destination.
+            let connection = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ OR label CONTAINS %@ OR label CONTAINS %@", "offline", "Looking for", "Connecting to")).firstMatch
+            XCTAssertTrue(connection.exists, "the offline simulator shows a connection line")
+            let f = connection.frame
+            tapScreen(f.maxX - 8, f.midY)
+            let details = app.descendants(matching: .any)["connection-sheet-status"].firstMatch
+            XCTAssertTrue(details.waitForExistence(timeout: 5), "the connection line opens connection details")
+            app.buttons["Close"].firstMatch.tap()
+            XCTAssertTrue(waitGone(details))
+        }
+    }
+
+    func testEventAndPhotoTilesOpenAtCenterAndEdges() throws {
+        try tapTestStart()
+        let tiles = app.buttons.matching(identifier: "tile")
+        XCTAssertGreaterThanOrEqual(tiles.count, 3)
+        let window = app.windows.firstMatch.frame
+        for index in 0..<3 {
+            let f = tiles.element(boundBy: index).frame
+            let expected = tiles.element(boundBy: 0).frame.width
+            print("TAPTEST event \(index) frame=\(f)")
+            XCTAssertEqual(f.height, expected + 44, accuracy: 2, "event tile frame is its visible image and caption: \(f)")
+            XCTAssertLessThan(f.width, window.width / 2)
+        }
+        for index in [0, 1, 2] {
+            let fractions: [(String, CGFloat, CGFloat)] = [
+                ("center", 0.5, 0.4), ("top", 0.5, 0.025), ("left", 0.03, 0.4),
+                ("right", 0.97, 0.4), ("caption", 0.96, 0.97), ("bottom", 0.5, 0.985)
+            ]
+            for (name, fx, fy) in fractions {
+                if index > 0 && !["center", "top", "left", "caption"].contains(name) { continue }
+                let tile = tiles.element(boundBy: index)
+                XCTAssertTrue(tile.waitForExistence(timeout: 8))
+                let date = try XCTUnwrap(eventDate(tile), "event tile names its day: \(tile.label)")
+                let f = tile.frame
+                tapScreen(f.minX + f.width * fx, f.minY + f.height * fy)
+                let back = app.navigationBars.buttons["Events"].firstMatch
+                XCTAssertTrue(back.waitForExistence(timeout: 5), "event \(index) \(name) should open the event")
+                XCTAssertTrue(app.navigationBars[date].waitForExistence(timeout: 5),
+                              "event \(index) \(name) should open \(date); got \(app.navigationBars.allElementsBoundByIndex.map(\.identifier))")
+                back.tap()
+                XCTAssertTrue(waitGone(back))
+                sleep(1)
+            }
+        }
+
+        app.buttons["Photos"].firstMatch.tap()
+        sleep(2)
+        app.buttons["phone-select"].tap()
+        let count = app.staticTexts["phone-selection-count"]
+        XCTAssertTrue(count.waitForExistence(timeout: 5))
+        XCTAssertEqual(count.label, "Select Photos")
+        for index in [0, 1, 3] {
+            for (fx, fy) in [(0.5, 0.5), (0.5, 0.05), (0.05, 0.5), (0.95, 0.5), (0.5, 0.95)] {
+                let f = tiles.element(boundBy: index).frame
+                XCTAssertLessThan(abs(f.width - f.height), 2, "photo tile frame is the visible square: \(f)")
+                tapScreen(f.minX + f.width * fx, f.minY + f.height * fy)
+                XCTAssertEqual(count.label, "1 Photo Selected", "photo \(index) at \(fx),\(fy)")
+                // Tapping the center must deselect the same photo the edge selected.
+                tapScreen(f.midX, f.midY)
+                XCTAssertEqual(count.label, "Select Photos", "photo \(index): edge and center select the same photo")
+            }
+        }
+        app.buttons["phone-select"].tap()
+    }
+}
