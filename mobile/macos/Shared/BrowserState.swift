@@ -347,6 +347,75 @@ struct ViewerZoom: Equatable {
 }
 
 
+/// Position of the open photo in the viewer's list.
+enum ViewerPosition {
+    /// Match the whole photo first, then by id. A refreshed copy of the same
+    /// photo can differ in other fields; that must not read as position 0.
+    static func index(of currentID: String, exactMatch: Int?, ids: [String]) -> Int {
+        if let exactMatch { return exactMatch }
+        return ids.firstIndex(of: currentID) ?? 0
+    }
+}
+
+/// Where a tap lands in the iPhone photo viewer, and what it does.
+///
+/// The outer part of each side is a navigation zone: the outer 22% of the
+/// width, and never narrower than 44 pt. A tap there moves to the previous or
+/// next photo at once, so a quick second tap moves again and never zooms.
+/// Double tap zooms only in the middle. While the photo is zoomed in, a tap
+/// never changes photo, so a pan is never interrupted; a double tap anywhere
+/// returns to the fitted photo, and a drag pans.
+enum ViewerTapZones {
+    static let sideFraction: CGFloat = 0.22
+    static let minimumSide: CGFloat = 44
+
+    enum Zone: Equatable {
+        case previous
+        case center
+        case next
+    }
+
+    enum Action: Equatable {
+        case previous
+        case next
+        case zoom
+        case none
+    }
+
+    /// Width of one side zone for a viewer of this width.
+    static func sideWidth(for width: CGFloat) -> CGFloat {
+        guard width > 0 else { return 0 }
+        // Keep a middle area even on a very narrow view.
+        return min(max(minimumSide, width * sideFraction), width * 0.4)
+    }
+
+    static func zone(x: CGFloat, width: CGFloat) -> Zone {
+        let side = sideWidth(for: width)
+        if x < side { return .previous }
+        if x > width - side { return .next }
+        return .center
+    }
+
+    /// `tapCount` is 1 for a single tap and 2 for a double tap.
+    /// A double tap on a side is delivered as two single taps by the viewer,
+    /// and this also answers `.previous` or `.next` if it arrives as a double tap
+    /// while the photo is fitted, so an edge double tap never zooms.
+    static func action(x: CGFloat, width: CGFloat, tapCount: Int, zoomed: Bool) -> Action {
+        let place = zone(x: x, width: width)
+        if zoomed {
+            return tapCount >= 2 ? .zoom : .none
+        }
+        switch place {
+        case .previous:
+            return .previous
+        case .next:
+            return .next
+        case .center:
+            return tapCount >= 2 ? .zoom : .none
+        }
+    }
+}
+
 /// Sizes for the iPhone browsing screens. The views lay themselves out with these exact numbers,
 /// so a test can prove that tiles never overlap and rows never run past the screen.
 enum PhoneGridLayout {

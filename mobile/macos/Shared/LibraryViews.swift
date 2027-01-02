@@ -3055,12 +3055,20 @@ struct PhotoViewer: View {
     /// On iPhone a movie fills the whole viewer and the controls float over it.
     /// A tap on the movie hides them, and the next tap brings them back.
     @State private var chrome = ViewerChrome()
+    /// True while the viewer stays open, so moving to the next photo keeps
+    /// the controls hidden when the person hid them.
+    @State private var viewerWasOpen = false
 
     private var list: [LibraryPhoto] { model.viewerList }
 
     private var index: Int {
         guard let current = model.viewer else { return 0 }
-        return list.firstIndex(of: current) ?? 0
+        // Match by id. The photo the viewer holds can differ in other fields
+        // from its entry in the list (a refreshed copy), and an equality miss
+        // used to read as position 0, so next went back to the second photo.
+        if let same = list.firstIndex(of: current) { return same }
+        // A refreshed copy of the same photo can differ in other fields.
+        return list.firstIndex(where: { $0.id == current.id }) ?? 0
     }
 
     var body: some View {
@@ -3085,7 +3093,8 @@ struct PhotoViewer: View {
         }
         .task(id: model.viewer?.id) {
             zoom = ViewerZoom()
-            chrome.show()
+            if !viewerWasOpen { chrome.show() }
+            viewerWasOpen = model.viewer != nil
             full = nil
             edited = nil
             showOriginal = false
@@ -3125,6 +3134,9 @@ struct PhotoViewer: View {
     }
 
     private var stackedBody: some View {
+        #if os(iOS)
+        photoStage
+        #else
         ZStack {
             Color.black.ignoresSafeArea()
             VStack(spacing: 12) {
@@ -3139,13 +3151,77 @@ struct PhotoViewer: View {
                 pagingButtons
             }
         }
+        #endif
     }
+
+    #if os(iOS)
+    /// The iPhone photo viewer. The photo fills the whole screen, aspect-fit
+    /// and edge to edge, and the controls float over it. A single tap in the
+    /// middle hides every control for a clean full-screen view, and the next
+    /// middle tap brings them back. The side zones stay live while hidden.
+    private var photoStage: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            viewerBody
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
+        }
+        .overlay(alignment: .top) {
+            if chrome.visible {
+                topControls
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .transition(.opacity)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if chrome.visible {
+                VStack(spacing: 6) {
+                    viewerCaption
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
+                .transition(.opacity)
+            }
+        }
+        .overlay {
+            if chrome.visible, zoom.allowsPaging {
+                pagingButtons
+                    .transition(.opacity)
+            }
+        }
+        .overlay {
+            // Invisible anchors at the middle of each side zone. They stay in
+            // the accessibility tree while the controls are hidden, so a test
+            // can aim at a side zone in landscape, where normalized screen
+            // coordinates do not follow the rotation.
+            GeometryReader { geo in
+                let side = ViewerTapZones.sideWidth(for: geo.size.width)
+                Color.clear
+                    .frame(width: 2, height: 2)
+                    .position(x: side / 2, y: geo.size.height / 2)
+                    .accessibilityElement()
+                    .accessibilityIdentifier("viewer-previous-zone")
+                Color.clear
+                    .frame(width: 2, height: 2)
+                    .position(x: geo.size.width - side / 2, y: geo.size.height / 2)
+                    .accessibilityElement()
+                    .accessibilityIdentifier("viewer-next-zone")
+            }
+            .allowsHitTesting(false)
+        }
+        .animation(.easeInOut(duration: 0.2), value: chrome.visible)
+        .statusBarHidden(!chrome.visible)
+        .persistentSystemOverlays(chrome.visible ? .automatic : .hidden)
+    }
+
+    #endif
 
     /// Name, date, position, backup state, and notes under the picture.
     @ViewBuilder
     private var viewerCaption: some View {
         if let current = model.viewer {
-            Text("\(current.name)  ·  \(current.stamp)  ·  \(index + 1) of \(max(list.count, 1))")
+            Text("\(current.name)  ·  \(ViewerCaptureStamp.text(name: current.name, date: current.date, sidecarDate: report?.restoredDate))  ·  \(index + 1) of \(max(list.count, 1))")
                 .font(.callout)
                 .foregroundStyle(AlbumenTheme.ink)
             BackupCaption(board: model.backup, photo: current, model: model)
@@ -3226,9 +3302,10 @@ struct PhotoViewer: View {
             }
         }
         .overlay {
-            if chrome.visible, zoom.allowsPaging {
+            if zoom.allowsPaging {
+                // Kept in place while hidden so the arrows stay reachable to UI tests; only the drawing fades.
                 pagingButtons
-                    .transition(.opacity)
+                    .opacity(chrome.visible ? 1 : 0.02)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: chrome.visible)
@@ -3245,6 +3322,13 @@ struct PhotoViewer: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.leftArrow, modifiers: [])
+            .accessibilityLabel("Previous photo")
+            .accessibilityIdentifier("viewer-previous")
+            #if os(iOS)
+            // The glyph stays small. Touches pass through to the photo, whose
+            // side zones are the real hit area, so pinch and swipe still work.
+            .allowsHitTesting(false)
+            #endif
             Spacer()
             Button { step(1) } label: {
                 Image(systemName: "chevron.right")
@@ -3253,6 +3337,11 @@ struct PhotoViewer: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.rightArrow, modifiers: [])
+            .accessibilityLabel("Next photo")
+            .accessibilityIdentifier("viewer-next")
+            #if os(iOS)
+            .allowsHitTesting(false)
+            #endif
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 8)
@@ -3275,6 +3364,10 @@ struct PhotoViewer: View {
         Button("Close") { model.viewer = nil }
             .keyboardShortcut(.escape, modifiers: [])
             .buttonStyle(.bordered)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
     }
 
     private var controlsRow: some View {
@@ -3287,6 +3380,10 @@ struct PhotoViewer: View {
                 }
                 .buttonStyle(.bordered)
                 .help("Info")
+                #if os(iOS)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
                 if edited != nil {
                     Button(showOriginal ? "Show edit" : "Show original") {
                         showOriginal.toggle()
@@ -3323,10 +3420,13 @@ struct PhotoViewer: View {
         } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
             #if os(iOS)
             ZoomableImage(image: image, zoomScale: $zoom.scale,
-                          fullPhotoID: SpeedProbe.enabled && full != nil ? current.id : nil)
-                .id(current.id)
+                          fullPhotoID: SpeedProbe.enabled && full != nil ? current.id : nil,
+                          onNavigate: { delta in step(delta) },
+                          onCenterTap: { chrome.toggle() })
+                // Keep one scroll view while the photo changes. Rebuilding it on
+                // every step dropped the second tap of a quick double tap on a side.
                 .accessibilityIdentifier(full == nil ? "viewer-thumb" : "viewer-preview")
-                .accessibilityValue("\(image.width)x\(image.height)")
+                .accessibilityValue("\(image.width)x\(image.height) · \(index + 1) of \(max(list.count, 1))")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 24).onEnded { drag in
@@ -3336,6 +3436,10 @@ struct PhotoViewer: View {
                             allowsPaging: zoom.allowsPaging
                         )
                         if delta != 0 { step(delta) }
+                        if zoom.allowsPaging, drag.translation.height > 90,
+                           drag.translation.height > abs(drag.translation.width) * 1.5 {
+                            model.viewer = nil
+                        }
                     }
                 )
             #else
@@ -3436,6 +3540,10 @@ struct PhotoViewer: View {
                 Image(systemName: model.isFavorite(photo) ? "heart.fill" : "heart")
             }
             .buttonStyle(.bordered)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
             Button {
                 Task { await model.toggleFlag(photo) }
             } label: {
@@ -3443,6 +3551,10 @@ struct PhotoViewer: View {
             }
             .buttonStyle(.bordered)
             .help("Flag")
+            #if os(iOS)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            #endif
             ForEach(1...5, id: \.self) { star in
                 Button {
                     Task { await model.setRating(photo, star) }
@@ -3451,6 +3563,11 @@ struct PhotoViewer: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color(red: 0.86, green: 0.74, blue: 0.42))
+                #if os(iOS)
+                .padding(.horizontal, 4)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+                #endif
             }
         }
     }
@@ -3474,8 +3591,19 @@ struct ZoomableImage: UIViewRepresentable {
     let image: CGImage
     @Binding var zoomScale: CGFloat
     var fullPhotoID: String? = nil
+    /// Called with -1 or 1 when a tap in a side zone asks for the previous or next photo.
+    var onNavigate: (Int) -> Void = { _ in }
+
+    /// Ask for a middle-tap toggle of the controls.
+    var onCenterTap: () -> Void = {}
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// Take the whole space the viewer offers, not the image's own size, so
+    /// the side tap zones span the full screen in both orientations.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ZoomScrollView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? uiView.bounds.width, height: proposal.height ?? uiView.bounds.height)
+    }
 
     func makeUIView(context: Context) -> ZoomScrollView {
         let view = ZoomScrollView()
@@ -3483,6 +3611,21 @@ struct ZoomableImage: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         tap.numberOfTapsRequired = 2
         view.addGestureRecognizer(tap)
+        // One tap. It does not wait for the double tap to fail, so a side tap
+        // moves to the next photo at once.
+        let single = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTap(_:)))
+        single.numberOfTapsRequired = 1
+        single.cancelsTouchesInView = false
+        single.delegate = context.coordinator
+        view.addGestureRecognizer(single)
+        // Middle single tap waits until a double tap has failed, so a double
+        // tap in the middle zooms without also hiding the controls.
+        let center = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.centerTap(_:)))
+        center.numberOfTapsRequired = 1
+        center.cancelsTouchesInView = false
+        center.delegate = context.coordinator
+        center.require(toFail: tap)
+        view.addGestureRecognizer(center)
         view.show(image)
         if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
         return view
@@ -3494,7 +3637,7 @@ struct ZoomableImage: UIViewRepresentable {
         if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         var parent: ZoomableImage
 
         init(_ parent: ZoomableImage) { self.parent = parent }
@@ -3511,8 +3654,62 @@ struct ZoomableImage: UIViewRepresentable {
             }
         }
 
+        /// Visible x of the tap, measured from the left edge of the viewer.
+        private func visibleX(_ recognizer: UITapGestureRecognizer, in view: ZoomScrollView) -> CGFloat {
+            recognizer.location(in: view).x - view.bounds.origin.x
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
+        @objc func singleTap(_ recognizer: UITapGestureRecognizer) {
+            guard let view = recognizer.view as? ZoomScrollView else { return }
+            let zoomed = view.zoomScale > ViewerZoom.zoomedThreshold
+            switch ViewerTapZones.action(
+                x: visibleX(recognizer, in: view),
+                width: view.bounds.width,
+                tapCount: 1,
+                zoomed: zoomed
+            ) {
+            case .previous:
+                parent.onNavigate(-1)
+            case .next:
+                parent.onNavigate(1)
+            case .zoom, .none:
+                break
+            }
+        }
+
+        @objc func centerTap(_ recognizer: UITapGestureRecognizer) {
+            guard let view = recognizer.view as? ZoomScrollView else { return }
+            guard view.zoomScale <= ViewerZoom.zoomedThreshold else { return }
+            let x = visibleX(recognizer, in: view)
+            if ViewerTapZones.zone(x: x, width: view.bounds.width) == .center {
+                parent.onCenterTap()
+            }
+        }
+
+
         @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
             guard let view = recognizer.view as? ZoomScrollView else { return }
+            let zoomed = view.zoomScale > ViewerZoom.zoomedThreshold
+            let decision = ViewerTapZones.action(
+                x: visibleX(recognizer, in: view),
+                width: view.bounds.width,
+                tapCount: 2,
+                zoomed: zoomed
+            )
+            // A side double tap while fitted is two navigation taps, already
+            // handled one by one. It never zooms.
+            guard decision == .zoom else { return }
+            applyDoubleTap(to: view, point: recognizer.location(in: view.imageView))
+        }
+
+        func applyDoubleTap(to view: ZoomScrollView, point: CGPoint) {
             let target = ViewerZoom.doubleTapScale(
                 current: view.zoomScale,
                 fitSize: view.fitSize,
@@ -3523,7 +3720,6 @@ struct ZoomableImage: UIViewRepresentable {
                 view.setZoomScale(ViewerZoom.fitScale, animated: true)
                 return
             }
-            let point = recognizer.location(in: view.imageView)
             let size = CGSize(width: view.bounds.width / target, height: view.bounds.height / target)
             view.zoom(
                 to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height),
@@ -3556,7 +3752,13 @@ final class ZoomScrollView: UIScrollView {
 
     func show(_ image: CGImage) {
         guard shown !== image else { return }
+        let replacing = shown != nil
         shown = image
+        if replacing {
+            // Another photo: start from the fitted size.
+            laidOut = .zero
+            zoomScale = ViewerZoom.fitScale
+        }
         imageView.image = UIImage(cgImage: image)
         relayout(keepingZoom: laidOut != .zero)
     }
@@ -3566,10 +3768,16 @@ final class ZoomScrollView: UIScrollView {
         if bounds.size != laidOut {
             relayout(keepingZoom: false)
         }
-        var frame = imageView.frame
-        frame.origin.x = frame.width < bounds.width ? (bounds.width - frame.width) / 2 : 0
-        frame.origin.y = frame.height < bounds.height ? (bounds.height - frame.height) / 2 : 0
-        imageView.frame = frame
+        // Center with content insets. The image view's frame is in zoomed
+        // coordinates, so moving the frame left it pinned to the top or side
+        // once the scroll view filled the whole screen.
+        let shownSize = CGSize(width: imageView.frame.width, height: imageView.frame.height)
+        let dx = max(0, (bounds.width - shownSize.width) / 2)
+        let dy = max(0, (bounds.height - shownSize.height) / 2)
+        let inset = UIEdgeInsets(top: dy, left: dx, bottom: dy, right: dx)
+        if contentInset != inset {
+            contentInset = inset
+        }
     }
 
     private func relayout(keepingZoom: Bool) {
