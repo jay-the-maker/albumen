@@ -304,6 +304,9 @@ step_time "R7/R9: Mac development install replaces one app in place"
 echo "== R7/R9: Mac development install replaces one app in place"
 if bash scripts/test-dev-install-oneapp.sh; then pass "R7/R9 Mac development install replaces one app"; else fail "R7/R9 Mac development install replaces one app"; fi
 
+step_time "R7: TestFlight publishing requires the gate pass for this commit"
+if bash scripts/test-ota-gate-stamp.sh; then pass "R7 TestFlight publishing requires the gate pass for this commit"; else fail "R7 TestFlight publishing requires the gate pass for this commit"; fi
+
 step_time "R10: iPhone speed measurement analysis (the full measurement is a separate nightly check)"
 echo "== R10: iPhone speed measurement analysis (the full measurement is a separate nightly check)"
 if python3 -B scripts/measure-ios-speed.py --self-test; then pass "R10 speed measurement analysis"; else fail "R10 speed measurement analysis"; fi

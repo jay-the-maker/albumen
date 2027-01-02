@@ -6,7 +6,7 @@
 #   scripts/dev-install.sh --phone-only    install only on the connected iPhone
 #   scripts/dev-install.sh --mac-only      install only on this Mac
 #   scripts/dev-install.sh --mac-if-idle   install on the Mac only if nobody used it for 10 minutes
-#   scripts/dev-install.sh --ota           also publish an ad hoc over-the-air install (scripts/ota-publish.sh)
+#   scripts/dev-install.sh --ota           also upload iPhone and Mac builds to internal TestFlight (scripts/ota-publish.sh)
 #   scripts/dev-install.sh --check-only    only run the single-copy checks
 #
 # The requirements gate must have passed for exactly this commit, otherwise nothing is installed.

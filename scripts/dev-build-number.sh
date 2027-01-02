@@ -77,6 +77,22 @@ RB
 )"
 fi
 
+if [[ ! "$HIGHEST" =~ ^[0-9]+$ && "${ALBUMEN_REQUIRE_STORE_QUERY:-0}" == "1" && -n "${APP_STORE_CONNECT_API_KEY_PATH:-}${APP_STORE_CONNECT_API_KEY_ID:-}${APP_STORE_CONNECT_API_ISSUER_ID:-}" ]]; then
+  echo "dev-build-number: could not read the latest App Store Connect build; nothing was published." >&2
+  exit 1
+fi
+
+# An upload can take time to appear in App Store Connect. Include the build
+# number reserved by the latest TestFlight publishing run on this Mac.
+LOCAL_RECORD="${ALBUMEN_RUNS:-$HOME/albumen/runs}/testflight-last-build"
+if [[ -e "$LOCAL_RECORD" ]]; then
+  LOCAL_BUILD="$(tr -d '[:space:]' < "$LOCAL_RECORD")"
+  [[ "$LOCAL_BUILD" =~ ^[0-9]+$ ]] || { echo "dev-build-number: invalid build number in $LOCAL_RECORD" >&2; exit 1; }
+  if [[ ! "$HIGHEST" =~ ^[0-9]+$ ]] || (( LOCAL_BUILD > HIGHEST )); then
+    HIGHEST="$LOCAL_BUILD"
+  fi
+fi
+
 if [[ "$HIGHEST" =~ ^[0-9]+$ ]]; then
   if (( WANT <= HIGHEST )); then
     if [[ -n "${ALBUMEN_DEV_BUILD_NUMBER:-}" ]]; then
