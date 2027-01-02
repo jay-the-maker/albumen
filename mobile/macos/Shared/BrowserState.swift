@@ -805,6 +805,67 @@ enum SlideshowImages {
 
 /// The full photo list read from Albumen's data folder while the library on
 /// screen is still a summary. It never opens the photo folder.
+/// The one precedence rule for the photo grid and for a slideshow started
+/// while the library is still a summary. Closures keep the grid's reading
+/// cheap: the grid hands over lists it already computed in the background.
+enum LibraryGridPhotos {
+    static func base(
+        searchActive: Bool,
+        searched: () -> [LibraryPhoto],
+        openDay: String?,
+        onDay: (String) -> [LibraryPhoto],
+        all: () -> [LibraryPhoto]
+    ) -> [LibraryPhoto] {
+        if searchActive { return searched() }
+        if let day = openDay { return onDay(day) }
+        return all()
+    }
+
+    /// Backup filter first, then a person, a place, a media type, and finally
+    /// an album, smart album or flagged filter.
+    static func choose(
+        backup: () -> [LibraryPhoto]?,
+        base: () -> [LibraryPhoto],
+        people: Set<String>?,
+        places: Set<String>?,
+        mediaSlug: String?,
+        media: ([LibraryPhoto], String) -> [LibraryPhoto],
+        collectionActive: Bool,
+        collection: () -> [LibraryPhoto]
+    ) -> [LibraryPhoto] {
+        if let photos = backup() { return photos }
+        if let people { return base().filter { people.contains($0.id) } }
+        if let places { return base().filter { places.contains($0.id) } }
+        if let mediaSlug { return media(base(), mediaSlug) }
+        if collectionActive { return collection() }
+        return base()
+    }
+
+    /// Applies a search together with an album, smart album or flagged filter.
+    static func filtered(
+        _ photos: [LibraryPhoto],
+        query: LibrarySearch.Query,
+        collection: CollectionQuery,
+        marks: [String: PhotoMark],
+        albums: [NamedAlbum],
+        transcripts: [String: VideoTranscriptSummary]
+    ) -> [LibraryPhoto] {
+        var result = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums, transcripts: transcripts)
+        if collection.flaggedOnly {
+            result = result.filter { marks[$0.id]?.flagged == true }
+        }
+        if !collection.albumMembers.isEmpty || collection.albumFilter {
+            let match = AlbumMatch(members: collection.albumMembers)
+            result = result.filter { match.contains(id: $0.id, name: $0.name) }
+        }
+        if collection.smartFilter {
+            let ids = Set(collection.smartIDs)
+            result = result.filter { ids.contains($0.id) }
+        }
+        return result
+    }
+}
+
 struct SlideshowIndex: Sendable {
     var catalog: LibraryCatalogSnapshot
     var document: EventDocument
@@ -876,42 +937,42 @@ struct SlideshowIndex: Sendable {
         var collection = request.collection
         collection.albumMembers = albumMembers
 
-        let named = request.query.isActive ? VisionClusterer.albums(from: people) : []
-        func filtered(_ photos: [LibraryPhoto]) -> [LibraryPhoto] {
-            var result = photos
-            if request.query.isActive {
-                result = LibrarySearch.photos(result, marks: marks, query: request.query, albums: named, transcripts: transcripts)
-            }
-            if collection.flaggedOnly {
-                result = result.filter { marks[$0.id]?.flagged == true }
-            }
-            if !collection.albumMembers.isEmpty || collection.albumFilter {
-                let match = AlbumMatch(members: collection.albumMembers)
-                result = result.filter { match.contains(id: $0.id, name: $0.name) }
-            }
-            if collection.smartFilter {
-                let ids = Set(collection.smartIDs)
-                result = result.filter { ids.contains($0.id) }
-            }
+        let named = VisionClusterer.albums(from: request.query.isActive ? people : [])
+        // Computed once, because the precedence rule may ask for the same list again.
+        var filteredCache: [LibraryPhoto]?
+        func filtered() -> [LibraryPhoto] {
+            if let filteredCache { return filteredCache }
+            let base = request.openDay.map { eventPhotos($0, in: events) } ?? catalog.photos
+            let result = LibraryGridPhotos.filtered(
+                base, query: request.query, collection: collection,
+                marks: marks, albums: named, transcripts: transcripts
+            )
+            filteredCache = result
             return result
         }
 
-        var view: [LibraryPhoto]
-        if let backup = request.backupFilter {
-            view = backup == .onMacOnly ? catalog.photos.filter { $0.assetLocalID == nil } : request.backupPhotos
-        } else {
-            if request.query.isActive || collection.isActive {
-                let base = request.openDay.map { eventPhotos($0, in: events) } ?? catalog.photos
-                view = filtered(base)
-            } else if let day = request.openDay {
-                view = eventPhotos(day, in: events)
-            } else {
-                view = catalog.photos
-            }
-            if let people = request.people { view = view.filter { people.contains($0.id) } }
-            if let places = request.places { view = view.filter { places.contains($0.id) } }
-            if let slug = request.mediaSlug { view = MediaKind.filter(view, slug: slug) }
-        }
+        let view = LibraryGridPhotos.choose(
+            backup: {
+                request.backupFilter.map { backup in
+                    backup == .onMacOnly ? catalog.photos.filter { $0.assetLocalID == nil } : request.backupPhotos
+                }
+            },
+            base: {
+                LibraryGridPhotos.base(
+                    searchActive: request.query.isActive,
+                    searched: { filtered() },
+                    openDay: request.openDay,
+                    onDay: { eventPhotos($0, in: events) },
+                    all: { catalog.photos }
+                )
+            },
+            people: request.people,
+            places: request.places,
+            mediaSlug: request.mediaSlug,
+            media: { MediaKind.filter($0, slug: $1) },
+            collectionActive: collection.isActive,
+            collection: { filtered() }
+        )
 
         var shownEvents = events
         if request.query.isActive {

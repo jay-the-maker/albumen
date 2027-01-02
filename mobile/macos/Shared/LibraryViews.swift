@@ -140,33 +140,31 @@ struct LibraryScreen: View {
         LibrarySearch.Query(text: model.searchText, favoritesOnly: model.favoritesOnly)
     }
 
+    private var gridBasePhotos: [LibraryPhoto] {
+        LibraryGridPhotos.base(
+            searchActive: filterQuery.isActive,
+            searched: { shownPhotos },
+            openDay: model.openDay,
+            onDay: { model.photos(on: $0) },
+            all: { model.photos }
+        )
+    }
+
     private var gridPhotos: [LibraryPhoto] {
-        if let status = model.backupFilter {
-            return model.photos(withStatus: status)
-        }
-        let base: [LibraryPhoto]
-        if filterQuery.isActive {
-            base = shownPhotos
-        } else if let day = model.openDay {
-            base = model.photos(on: day)
-        } else {
-            base = model.photos
-        }
-        if let focus = model.peopleFilter {
-            return base.filter { focus.members.contains($0.id) }
-        }
-        if let ids = model.placeIDs {
-            return base.filter { ids.contains($0.id) }
-        }
-        if let mediaSlug {
-            // Filtered on a background task. The grid never walks the library.
-            guard let shown = mediaShown, shown.slug == mediaSlug else { return [] }
-            return shown.photos
-        }
-        if collectionQuery.isActive {
-            return shownPhotos
-        }
-        return base
+        LibraryGridPhotos.choose(
+            backup: { model.backupFilter.map { model.photos(withStatus: $0) } },
+            base: { gridBasePhotos },
+            people: model.peopleFilter?.members,
+            places: model.placeIDs,
+            mediaSlug: mediaSlug,
+            media: { _, slug in
+                // Filtered on a background task. The grid never walks the library.
+                guard let shown = mediaShown, shown.slug == slug else { return [] }
+                return shown.photos
+            },
+            collectionActive: collectionQuery.isActive,
+            collection: { shownPhotos }
+        )
     }
 
     private var collectionQuery: CollectionQuery {
@@ -1967,14 +1965,7 @@ struct LibraryScreen: View {
             mediaShown = nil
             return
         }
-        let base: [LibraryPhoto]
-        if filterQuery.isActive {
-            base = shownPhotos
-        } else if let day = model.openDay {
-            base = model.photos(on: day)
-        } else {
-            base = model.photos
-        }
+        let base = gridBasePhotos
         let found = await Task.detached(priority: .userInitiated) {
             MediaKind.filter(base, slug: slug)
         }.value
@@ -1998,19 +1989,12 @@ struct LibraryScreen: View {
         let albums = VisionClusterer.albums(from: model.peopleClusters)
         let transcripts = model.transcripts
         let filtered = await Task.detached(priority: .userInitiated) {
-            var photos = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums, transcripts: transcripts)
+            let unfiltered = photos
             let events = LibrarySearch.events(events, marks: marks, query: query, albums: albums, transcripts: transcripts)
-            if collection.flaggedOnly {
-                photos = photos.filter { marks[$0.id]?.flagged == true }
-            }
-            if !collection.albumMembers.isEmpty || collection.albumFilter {
-                let match = AlbumMatch(members: collection.albumMembers)
-                photos = photos.filter { match.contains(id: $0.id, name: $0.name) }
-            }
-            if collection.smartFilter {
-                let ids = Set(collection.smartIDs)
-                photos = photos.filter { ids.contains($0.id) }
-            }
+            let photos = LibraryGridPhotos.filtered(
+                unfiltered, query: query, collection: collection,
+                marks: marks, albums: albums, transcripts: transcripts
+            )
             var snippets: [String: TranscriptMatchSnippet] = [:]
             if query.isActive, !transcripts.isEmpty {
                 for photo in photos {
