@@ -82,6 +82,60 @@ fn checkpoint(home: &Path, library: &Path) -> PathBuf {
     library_scan::checkpoint_file(home, library)
 }
 
+/// Keep each photo in the library, but make it unreadable on every OS.
+/// A later scan still lists the file, so its catalog row stays.
+struct UnreadablePhotos {
+    paths: Vec<PathBuf>,
+    #[cfg(windows)]
+    _locks: Vec<fs::File>,
+}
+
+impl UnreadablePhotos {
+    fn hold(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let paths: Vec<PathBuf> = paths.into_iter().collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &paths {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o0)).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        let locks = {
+            use std::os::windows::fs::OpenOptionsExt;
+            paths
+                .iter()
+                .map(|path| {
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(0)
+                        .open(path)
+                        .unwrap()
+                })
+                .collect()
+        };
+        Self {
+            paths,
+            #[cfg(windows)]
+            _locks: locks,
+        }
+    }
+}
+
+impl Drop for UnreadablePhotos {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in &self.paths {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = &self.paths;
+    }
+}
+
 /// Turn a catalog and checkpoint back into the old day-only shape.
 fn strip_times(path: &Path) {
     let mut out = String::new();
@@ -340,20 +394,7 @@ fn missing_photos_use_only_exact_provenance_and_old_rows_are_repaired() {
         index.commit().unwrap();
     }
 
-    for (i, name) in names.iter().take(4).enumerate() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = i;
-            fs::set_permissions(library.join(name), fs::Permissions::from_mode(0o0)).unwrap();
-        }
-        #[cfg(not(unix))]
-        fs::rename(
-            library.join(name),
-            dir.path().join(format!("moved-away-{i}")),
-        )
-        .unwrap();
-    }
+    let _unreadable = UnreadablePhotos::hold(names.iter().take(4).map(|name| library.join(name)));
     strip_times(&catalog);
     strip_times(&check);
     library_scan::backfill_capture_times(&library, &home, None).unwrap();
@@ -445,14 +486,133 @@ fn missing_photos_use_only_exact_provenance_and_old_rows_are_repaired() {
         .unwrap();
     assert_eq!(saved_wrong["time_known"], false, "{saved_wrong}");
     assert!(marker.is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for name in names.iter().take(4) {
-            fs::set_permissions(library.join(name), fs::Permissions::from_mode(0o644)).unwrap();
-        }
-    }
     std::env::remove_var("ALBUMEN_HOME");
+}
+
+fn write_repair_rows(catalog: &Path, check: &Path, path: &str, captured: &str, day: &str) {
+    for file in [catalog, check] {
+        let mut values = rows(file);
+        for value in &mut values {
+            if value.get("path").and_then(Value::as_str) == Some(path) {
+                value["captured"] = serde_json::json!(captured);
+                value["time_known"] = serde_json::json!(true);
+                value["day"] = serde_json::json!(day);
+            }
+            if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) {
+                for row in files {
+                    let name = path.rsplit('/').next().unwrap_or(path);
+                    if row["name"].as_str() == Some(name) {
+                        row["captured"] = serde_json::json!(captured);
+                        row["time_known"] = serde_json::json!(true);
+                        row["day"] = serde_json::json!(day);
+                    }
+                }
+            }
+        }
+        fs::write(
+            file,
+            values
+                .iter()
+                .map(|value| value.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+}
+
+fn reset_repair_marker(catalog: &Path, stash: &Path) {
+    let marker = catalog.with_file_name("capture-time-repair-v2");
+    if marker.exists() {
+        fs::rename(&marker, stash).unwrap();
+    }
+}
+
+#[test]
+fn repair_keeps_a_correct_time_that_matches_another_basename() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    fs::write(
+        library.join("a/keep.jpg"),
+        exif_jpeg("2027:01:01 09:34:51", None),
+    )
+    .unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+    let provenance = [
+        serde_json::json!({"stored_path":"a/keep.jpg","original_path":"a/keep.jpg","sha256":"aa".repeat(32),"capture":{"from":"exif","resolved":"2027-01-01T09:34:51"}}),
+        serde_json::json!({"stored_path":"a/keep.jpg","original_path":"a/keep.jpg","sha256":"aa".repeat(32)}),
+        serde_json::json!({"stored_path":"other/keep.jpg","original_path":"other/keep.jpg","sha256":"bb".repeat(32),"capture":{"from":"exif","resolved":"2027-01-01T09:34:51"}}),
+    ];
+    fs::write(
+        home.join("provenance.jsonl"),
+        provenance
+            .iter()
+            .map(|value| value.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let _unreadable = UnreadablePhotos::hold([library.join("a/keep.jpg")]);
+    write_repair_rows(
+        &catalog,
+        &check,
+        "a/keep.jpg",
+        "2027-01-01T09:34:51",
+        "2027-01-01",
+    );
+    reset_repair_marker(&catalog, &dir.path().join("previous-repair-marker"));
+    library_scan::backfill_capture_times(&library, &home, None).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+    let kept = rows(&catalog)
+        .into_iter()
+        .find(|row| row["path"].as_str() == Some("a/keep.jpg"))
+        .unwrap();
+    assert_eq!(kept["captured"], "2027-01-01T09:34:51", "{kept}");
+    assert_eq!(kept["time_known"], true, "{kept}");
+    assert_eq!(kept["day"], "2027-01-01", "{kept}");
+}
+
+#[test]
+fn a_missing_provenance_time_does_not_block_an_agreed_match() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    fs::write(library.join("a/agreed.jpg"), b"no metadata").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+    let provenance = [
+        serde_json::json!({"stored_path":"a/agreed.jpg","original_path":"a/agreed.jpg","sha256":"cc".repeat(32),"capture":{"from":"exif","resolved":"2024-05-06T07:08:09"}}),
+        serde_json::json!({"stored_path":"a/agreed.jpg","original_path":"a/agreed.jpg","sha256":"cc".repeat(32)}),
+    ];
+    fs::write(
+        home.join("provenance.jsonl"),
+        provenance
+            .iter()
+            .map(|value| value.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let _unreadable = UnreadablePhotos::hold([library.join("a/agreed.jpg")]);
+    strip_times(&catalog);
+    strip_times(&check);
+    library_scan::backfill_capture_times(&library, &home, None).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+    let filled = rows(&catalog)
+        .into_iter()
+        .find(|row| row["path"].as_str() == Some("a/agreed.jpg"))
+        .unwrap();
+    assert_eq!(filled["captured"], "2024-05-06T07:08:09", "{filled}");
+    assert_eq!(filled["time_known"], true, "{filled}");
 }
 
 #[test]

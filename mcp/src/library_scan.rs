@@ -1641,7 +1641,13 @@ struct Provenance {
     by_hash: HashMap<String, Vec<ProvenanceEntry>>,
     /// Old basename index, used only to recognize rows an earlier fill may
     /// have given another photo's time.
-    legacy_names: HashMap<String, Vec<String>>,
+    legacy_names: HashMap<String, Vec<LegacyName>>,
+}
+
+#[derive(Clone)]
+struct LegacyName {
+    path: String,
+    resolved: String,
 }
 
 #[derive(Clone)]
@@ -1655,7 +1661,10 @@ fn unique_capture<'a>(
 ) -> Option<import::CaptureStamp> {
     let mut found: Option<&import::CaptureStamp> = None;
     for entry in entries {
-        let stamp = entry.stamp.as_ref()?;
+        // A provenance row with no capture time does not contradict a recorded time.
+        let Some(stamp) = entry.stamp.as_ref() else {
+            continue;
+        };
         match found {
             Some(previous) if previous != stamp => return None,
             _ => found = Some(stamp),
@@ -1712,7 +1721,10 @@ fn load_provenance(library: &Path, data: &Path) -> Provenance {
                     map.legacy_names
                         .entry(name.to_string())
                         .or_default()
-                        .push(captured.to_string());
+                        .push(LegacyName {
+                            path: relative.to_string(),
+                            resolved: captured.to_string(),
+                        });
                 }
             }
         }
@@ -1801,6 +1813,45 @@ fn stamp_for(
     stamp
 }
 
+fn same_capture_text(saved: &str, other: &str) -> bool {
+    if saved == other {
+        return true;
+    }
+    let saved_clock = saved
+        .strip_suffix("+00:00")
+        .or_else(|| saved.strip_suffix('Z'))
+        .unwrap_or(saved);
+    let other_clock = other
+        .strip_suffix("+00:00")
+        .or_else(|| other.strip_suffix('Z'))
+        .unwrap_or(other);
+    saved_clock == other_clock && saved_clock.len() >= 19
+}
+
+/// True when the saved time matches a provenance row for a different path that
+/// only shares this file name. A time that also matches this photo's own path
+/// is an exact match, not a basename fill.
+fn basename_only_fill(provenance: &Provenance, relative: &str, captured: &str) -> bool {
+    let Some(name) = Path::new(relative)
+        .file_name()
+        .and_then(|name| name.to_str())
+    else {
+        return false;
+    };
+    let Some(entries) = provenance.legacy_names.get(name) else {
+        return false;
+    };
+    let own_path = entries
+        .iter()
+        .any(|entry| entry.path == relative && same_capture_text(captured, &entry.resolved));
+    if own_path {
+        return false;
+    }
+    entries
+        .iter()
+        .any(|entry| entry.path != relative && same_capture_text(captured, &entry.resolved))
+}
+
 /// Repair a row written before catalog capture times distinguished EXIF UTC
 /// offsets and matched provenance only by full path or fingerprint.
 fn repaired_capture(
@@ -1815,45 +1866,67 @@ fn repaired_capture(
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())?;
     let path = library.join(relative);
-    let legacy_candidate = {
-        let provenance = lookup
-            .provenance
-            .get_or_insert_with(|| load_provenance(library, data));
-        Path::new(relative)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| provenance.legacy_names.get(name))
-            .is_some_and(|times| times.iter().any(|time| time == captured))
-    };
-    let utc = captured.ends_with('Z');
-    if !legacy_candidate && !utc {
-        return None;
-    }
     let unavailable = photo_unavailable(&path);
     let actual = if unavailable {
         import::CaptureStamp::default()
     } else {
         import::capture_stamp(&path)
     };
+    let exact = provenance_stamp(library, data, relative, row, lookup);
+    let file_confirms = actual
+        .captured
+        .as_deref()
+        .is_some_and(|time| same_capture_text(captured, time));
+    let exact_confirms = exact
+        .as_ref()
+        .and_then(|stamp| stamp.captured.as_deref())
+        .is_some_and(|time| same_capture_text(captured, time));
+    let basename_only = {
+        let provenance = lookup
+            .provenance
+            .get_or_insert_with(|| load_provenance(library, data));
+        basename_only_fill(provenance, relative, captured)
+    };
+    let utc = captured.ends_with('Z');
+
+    // A time the photo or an exact provenance match still confirms stays.
+    // The only rewrite allowed here is the EXIF UTC spelling.
+    if file_confirms || exact_confirms {
+        if !utc {
+            return None;
+        }
+        let confirmed = if file_confirms { actual } else { exact? };
+        let new_captured = confirmed.captured.as_deref()?;
+        let same_clock = captured
+            .strip_suffix('Z')
+            .is_some_and(|clock| new_captured == format!("{clock}+00:00"));
+        if !same_clock || new_captured == captured {
+            return None;
+        }
+        return rewrite_capture(row, &confirmed);
+    }
+
+    if !basename_only && !utc {
+        return None;
+    }
     let replacement = if !unavailable && (actual.captured.is_some() || !actual.day.is_empty()) {
-        Some(actual)
-    } else if legacy_candidate {
-        Some(provenance_stamp(library, data, relative, row, lookup).unwrap_or_default())
+        actual
+    } else if basename_only {
+        exact.unwrap_or_default()
     } else if utc {
         // The original is unavailable. Exact provenance can still tell whether
         // this Z came from EXIF or from a UTC sidecar.
-        provenance_stamp(library, data, relative, row, lookup)
+        exact?
     } else {
-        None
+        return None;
     };
-    let replacement = replacement?;
     let new_captured = replacement.captured.as_deref().unwrap_or("");
     if new_captured == captured {
         return None;
     }
     // An available photo whose metadata changed is the scan's concern. Only
     // correct the UTC spelling or a legacy provenance result here.
-    if !unavailable && !legacy_candidate {
+    if !unavailable && !basename_only {
         let same_clock = captured
             .strip_suffix('Z')
             .is_some_and(|clock| new_captured == format!("{clock}+00:00"));
@@ -1861,6 +1934,10 @@ fn repaired_capture(
             return None;
         }
     }
+    rewrite_capture(row, &replacement)
+}
+
+fn rewrite_capture(row: &Value, replacement: &import::CaptureStamp) -> Option<Value> {
     let mut result = row.clone();
     let object = result.as_object_mut()?;
     object.remove("captured");
