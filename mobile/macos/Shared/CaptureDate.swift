@@ -42,6 +42,25 @@ enum CaptureDate {
             parts.minute ?? 0
         )
     }
+
+    /// A catalog capture time: `YYYY-MM-DDTHH:MM:SS`, optionally followed by
+    /// `Z` or `+HH:MM`.
+    ///
+    /// The clock digits are kept as written, the way EXIF digits are, so the
+    /// caption shows the time on the camera. A UTC sidecar time (`Z`) is shown
+    /// in the device's zone. The offset only matters for ordering, and photos
+    /// are grouped by the catalog day.
+    static func parseCatalog(_ raw: String) -> Date? {
+        let text = raw.trimmingCharacters(in: .whitespaces)
+        guard text.count >= 19 else { return parseExif(text) }
+        let suffix = String(text.dropFirst(19))
+        if suffix == "Z" {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            return iso.date(from: text)
+        }
+        return parseExif(String(text.prefix(19)))
+    }
 }
 
 /// The capture time the viewer caption shows.
