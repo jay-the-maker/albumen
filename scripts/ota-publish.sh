@@ -9,7 +9,8 @@
 # The requirements gate must have passed for exactly this commit.
 #
 # Optional local settings (environment or ALBUMEN_DEV_CONFIG, default $HOME/albumen/dev-install.conf; never committed):
-#   DEVELOPMENT_TEAM, APP_STORE_CONNECT_API_KEY_PATH, APP_STORE_CONNECT_API_KEY_ID,
+#   DEVELOPMENT_TEAM, ALBUMEN_BUNDLE_PREFIX, ALBUMEN_MAC_BUNDLE_ID,
+#   APP_STORE_CONNECT_API_KEY_PATH, APP_STORE_CONNECT_API_KEY_ID,
 #   APP_STORE_CONNECT_API_ISSUER_ID
 set -euo pipefail
 
@@ -22,7 +23,7 @@ die() { printf 'OTA PUBLISH FAILED: %s\n' "$*" >&2; exit 1; }
 if [[ $# -gt 0 ]]; then
   case "$1" in
     -h|--help)
-      sed -n '3,13p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '3,14p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "usage: $0" >&2; exit 2 ;;
   esac
@@ -57,7 +58,6 @@ if [[ -f "$CONFIG_FILE" ]]; then
   source "$CONFIG_FILE"
 fi
 [[ -n "${DEVELOPMENT_TEAM:-}" ]] || die "DEVELOPMENT_TEAM is not set (environment or $CONFIG_FILE)."
-export DEVELOPMENT_TEAM
 
 AUTH_COUNT=0
 for key in APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
@@ -71,8 +71,15 @@ case "${APP_STORE_CONNECT_API_KEY_PATH:-}" in
 esac
 if [[ "$AUTH_COUNT" -eq 3 ]]; then
   [[ -f "$APP_STORE_CONNECT_API_KEY_PATH" && -r "$APP_STORE_CONNECT_API_KEY_PATH" ]] || die "The App Store Connect API key file is missing or not readable."
-  export APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID
 fi
+
+# Child scripts read these from the environment. Values loaded from the local
+# config stay in this shell unless they are exported.
+for key in DEVELOPMENT_TEAM ALBUMEN_BUNDLE_PREFIX ALBUMEN_MAC_BUNDLE_ID \
+  MARKETING_VERSION CONFIGURATION ALBUMEN_DEV_BUILD_NUMBER \
+  APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
+  [[ -n "${!key:-}" ]] && export "$key"
+done
 
 # shellcheck source=scripts/mac-lock.sh
 source "$ROOT/scripts/mac-lock.sh"

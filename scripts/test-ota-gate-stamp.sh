@@ -10,6 +10,13 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP" 2>/dev/null || true' EXIT
 mkdir -p "$TMP/repo/scripts" "$TMP/runs/apple-build/gate-stamps" "$TMP/bin" "$TMP/home"
 cp "$ROOT/scripts/ota-publish.sh" "$ROOT/scripts/mac-lock.sh" "$ROOT/scripts/dev-build-number.sh" "$TMP/repo/scripts/"
+mv "$TMP/repo/scripts/dev-build-number.sh" "$TMP/repo/scripts/dev-build-number.real.sh"
+cat > "$TMP/repo/scripts/dev-build-number.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'prefix=%s team=%s\n' "${ALBUMEN_BUNDLE_PREFIX:-}" "${DEVELOPMENT_TEAM:-}" >> "$TEST_LOG/build-number-env"
+exec bash "$(dirname "$0")/dev-build-number.real.sh" "$@"
+STUB
 for platform in ios macos; do
   cat > "$TMP/repo/scripts/archive-$platform-testflight.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -18,12 +25,14 @@ platform="$(basename "$0")"
 platform="${platform#archive-}"
 platform="${platform%-testflight.sh}"
 printf '%s %s %s %s %s %s\n' "$platform" "${ALBUMEN_UPLOAD:-}" "${CURRENT_PROJECT_VERSION:-}" "${ALBUMEN_BUILD_NUMBER:-}" "${ALBUMEN_SKIP_GATE:-}" "${DEVELOPMENT_TEAM:-}" >> "$TEST_LOG/uploads"
+printf '%s prefix=%s mac=%s team=%s\n' "$platform" "${ALBUMEN_BUNDLE_PREFIX:-}" "${ALBUMEN_MAC_BUNDLE_ID:-}" "${DEVELOPMENT_TEAM:-}" >> "$TEST_LOG/child-env"
 [[ "${MOCK_FAIL_UPLOAD:-}" != "$platform" ]] || exit 1
 if [[ "${MOCK_DIRTY_AFTER:-}" == "$platform" ]]; then
   echo changed >> "$TEST_LOG/repo/scripts/mac-lock.sh"
 fi
 STUB
 done
+chmod +x "$TMP/repo/scripts/dev-build-number.sh" "$TMP/repo/scripts/dev-build-number.real.sh"
 cat > "$TMP/bin/uname" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "-s" && -n "${MOCK_PLATFORM:-}" ]]; then echo "$MOCK_PLATFORM"
@@ -53,13 +62,14 @@ second="$(git rev-parse HEAD)"
 
 for key in ALBUMEN_GATE_STAMP DEVELOPMENT_TEAM ALBUMEN_MAC_LOCK_HELD ALBUMEN_BUILD_NUMBER \
   CURRENT_PROJECT_VERSION ALBUMEN_DEV_BUILD_NUMBER ALBUMEN_DERIVED ALBUMEN_ARCHIVE_PATH \
+  ALBUMEN_BUNDLE_PREFIX ALBUMEN_MAC_BUNDLE_ID MARKETING_VERSION CONFIGURATION \
   APP_STORE_CONNECT_API_KEY_PATH APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID \
   MOCK_PLATFORM MOCK_FAIL_UPLOAD MOCK_DIRTY_AFTER MOCK_STORE_FAIL; do unset "$key"; done
 
 ARGS=()
 run_mode() {
   local mode="$1"; shift
-  rm -f "$TMP/uploads"
+  rm -f "$TMP/uploads" "$TMP/child-env" "$TMP/build-number-env"
   local team=()
   if [[ "$mode" == "upload" ]]; then team=(DEVELOPMENT_TEAM=TESTTEAM01); fi
   set +e
@@ -156,3 +166,18 @@ run_mode upload MOCK_STORE_FAIL=1 APP_STORE_CONNECT_API_KEY_PATH="$TMP/key.p8" A
 
 [[ ! -e "$TMP/unexpected" ]] || fail "unexpected publishing command: $(cat "$TMP/unexpected")"
 echo "PASS ota-publish uploads both platforms to TestFlight with one increasing build number"
+
+cat > "$TMP/config" <<'EOF'
+DEVELOPMENT_TEAM=CONFIGTEAM
+ALBUMEN_BUNDLE_PREFIX=org.example.photos
+ALBUMEN_MAC_BUNDLE_ID=org.example.photos.mac
+MARKETING_VERSION=0.2.0
+CONFIGURATION=Release
+EOF
+run_mode config
+want_child="ios prefix=org.example.photos mac=org.example.photos.mac team=CONFIGTEAM
+macos prefix=org.example.photos mac=org.example.photos.mac team=CONFIGTEAM"
+[[ $code -eq 0 && "$(cat "$TMP/child-env" 2>/dev/null)" == "$want_child" ]] || fail "config values did not reach the archive scripts: $output $(cat "$TMP/child-env" 2>/dev/null)"
+[[ "$(cat "$TMP/build-number-env" 2>/dev/null)" == "prefix=org.example.photos team=CONFIGTEAM" ]] || fail "config values did not reach the build-number helper: $output $(cat "$TMP/build-number-env" 2>/dev/null)"
+: > "$TMP/config"
+echo "PASS ota-publish exports config bundle and team settings to the child scripts"
