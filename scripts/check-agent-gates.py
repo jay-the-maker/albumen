@@ -12,6 +12,7 @@ import importlib.util
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -335,6 +336,46 @@ def tracked_files(root: Path) -> list[str]:
     return [item for item in result.stdout.decode().split("\0") if item]
 
 
+def check_script_executables(root: Path) -> list[str]:
+    result = subprocess.run(
+        ["git", "ls-files", "-s", "-z", "--", "scripts/"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    entries: list[tuple[str, str, str]] = []
+    for item in result.stdout.decode().split("\0"):
+        if not item:
+            continue
+        metadata, path = item.split("\t", 1)
+        mode, object_id, _stage = metadata.split()
+        # Submodules are commits rather than script files.
+        if mode not in ("100755", "160000"):
+            entries.append((path, mode, object_id))
+    if not entries:
+        return []
+    blobs = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        input="".join(f"{object_id}\n" for _path, _mode, object_id in entries).encode(),
+        cwd=root,
+        check=True,
+        capture_output=True,
+    ).stdout
+    errors: list[str] = []
+    offset = 0
+    for path, mode, _object_id in entries:
+        end = blobs.index(b"\n", offset)
+        size = int(blobs[offset:end].split()[2])
+        start = end + 1
+        if blobs[start : start + 2] == b"#!":
+            errors.append(
+                f"{path}: script starts with #! and has git mode {mode}. "
+                f"Fix: run git update-index --chmod=+x {path}."
+            )
+        offset = start + size + 1
+    return errors
+
+
 def rule_path_tokens(text: str) -> list[str]:
     found: list[str] = []
     for token in re.findall(r"`([^`\n]+)`", text):
@@ -626,6 +667,7 @@ def collect(root: Path) -> list[str]:
     errors.extend(check_face_sources(rust_texts(root)))
     errors.extend(check_vendored(vendor_dirs(root)))
     errors.extend(check_media(tracked_files(root), sums_text))
+    errors.extend(check_script_executables(root))
     errors.extend(library_scale().scale_tree_errors(root))
     errors.extend(macos_pr_jobs().errors(root / ".github" / "workflows"))
     errors.extend(check_rule_paths(root))
@@ -937,6 +979,30 @@ def self_test() -> None:
         [("docs/plans/note.md", "There is no cursor/mac-app-shell-ff9d branch.\n")]
     ):
         raise SystemExit("self-test: a historical branch name was treated as a checkout")
+
+    with tempfile.TemporaryDirectory() as directory:
+        fixture = Path(directory)
+
+        def fixture_git(*args: str) -> None:
+            subprocess.run(
+                ["git", *args], cwd=fixture, check=True, capture_output=True
+            )
+
+        fixture_git("init", "-q")
+        (fixture / "scripts").mkdir()
+        (fixture / "scripts" / "example.sh").write_bytes(b"#!/bin/sh\n")
+        (fixture / "scripts" / "data.json").write_bytes(b"{}\n")
+        fixture_git("add", "scripts")
+        fixture_git("update-index", "--chmod=-x", "scripts/example.sh", "scripts/data.json")
+        script_errors = check_script_executables(fixture)
+        require(script_errors, "non-executable shebang script")
+        if len(script_errors) != 1 or "git update-index --chmod=+x scripts/example.sh" not in script_errors[0]:
+            raise SystemExit(
+                f"self-test: non-executable shebang script did not name its fix: {script_errors}"
+            )
+        fixture_git("update-index", "--chmod=+x", "scripts/example.sh")
+        if check_script_executables(fixture):
+            raise SystemExit("self-test: an executable shebang script was rejected")
 
     library_scale().self_test()
     subprocess.run(
