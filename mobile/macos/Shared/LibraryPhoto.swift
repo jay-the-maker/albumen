@@ -64,7 +64,8 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
         if !timeKnown {
             return day.isEmpty ? CaptureDate.isoDay(date) : day
         }
-        return CaptureDate.isoStamp(date)
+        let stamp = CaptureDate.isoStamp(date)
+        return day.isEmpty ? stamp : day + " " + String(stamp.suffix(5))
     }
 }
 

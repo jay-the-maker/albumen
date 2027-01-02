@@ -46,14 +46,45 @@ final class CaptureTimeCatalogTests: XCTestCase {
         XCTAssertEqual(snap.photos.first?.stamp, "2027-01-01")
     }
 
-    func testAUTCSidecarTimeIsShownInTheLocalZone() {
+    func testAUTCSidecarTimeKeepsTheCatalogClock() {
         let date = try! XCTUnwrap(CaptureDate.parseCatalog("2026-01-02T00:00:00Z"))
-        let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
-        let expected = Calendar.current.dateComponents(
-            [.hour, .minute],
-            from: Date(timeIntervalSince1970: 1_767_312_000)
-        )
-        XCTAssertEqual(parts.hour, expected.hour)
-        XCTAssertEqual(parts.minute, expected.minute)
+        XCTAssertEqual(CaptureDate.isoStamp(date), "2026-01-02 00:00")
+    }
+
+    func testViewerShowsAKnownMidnightCapture() throws {
+        let snap = snapshot([
+            #"{"path":"2027-01-01-09-34-51-midnight.jpg","name":"2027-01-01-09-34-51-midnight.jpg","day":"2027-01-01","time_known":true,"captured":"2027-01-01T00:00:00"}"#,
+            #"{"path":"unknown.jpg","name":"unknown.jpg","day":"2027-01-01","time_known":false,"captured":"2027-01-01T08:00:00"}"#,
+        ])
+        let photos = Dictionary(uniqueKeysWithValues: snap.photos.map { ($0.name, $0) })
+        let midnight = try XCTUnwrap(photos["2027-01-01-09-34-51-midnight.jpg"])
+        XCTAssertEqual(ViewerCaptureStamp.text(photo: midnight, sidecarDate: nil), "2027-01-01 00:00")
+        let unknown = try XCTUnwrap(photos["unknown.jpg"])
+        XCTAssertFalse(unknown.timeKnown)
+        XCTAssertEqual(ViewerCaptureStamp.text(photo: unknown, sidecarDate: nil), "2027-01-01")
+    }
+
+    func testViewerKeepsRecordedClockAndCatalogDayForEveryOffset() throws {
+        let values = [
+            "2027-01-01T00:15:02+00:00",
+            "2027-01-01T00:15:02",
+            "2027-01-01T00:15:02Z",
+            "2027-01-01T00:15:02-08:00",
+            "2027-01-02T00:15:02+14:00",
+        ]
+        var lines: [String] = []
+        for (i, value) in values.enumerated() {
+            lines.append("{\"path\":\"p\(i).jpg\",\"name\":\"p\(i).jpg\",\"day\":\"\(value.prefix(10))\",\"time_known\":true,\"captured\":\"\(value)\"}")
+        }
+        let snap = snapshot(lines)
+        for (i, value) in values.enumerated() {
+            let photo = try XCTUnwrap(snap.photos.first { $0.name == "p\(i).jpg" })
+            XCTAssertEqual(
+                ViewerCaptureStamp.text(photo: photo, sidecarDate: nil),
+                String(value.prefix(10)) + " 00:15",
+                value
+            )
+            XCTAssertTrue(photo.stamp.hasPrefix(photo.day))
+        }
     }
 }

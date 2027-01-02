@@ -134,6 +134,8 @@ shutdown_gate_simulators() {
   done
 }
 trap 'stop_background_jobs; shutdown_gate_simulators' EXIT
+echo "== Rust formatting: cargo fmt --all -- --check"
+if cargo fmt --all -- --check; then pass "cargo fmt --all -- --check"; else fail "cargo fmt --all -- --check"; fi
 echo "== R2: python3 scripts/check-dest-writes.py"
 if python3 scripts/check-dest-writes.py; then pass "R2 check-dest-writes.py"; else fail "R2 check-dest-writes.py"; fi
 

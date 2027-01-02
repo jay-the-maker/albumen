@@ -43,22 +43,15 @@ enum CaptureDate {
         )
     }
 
-    /// A catalog capture time: `YYYY-MM-DDTHH:MM:SS`, optionally followed by
-    /// `Z` or `+HH:MM`.
+    /// A catalog capture time: YYYY-MM-DDTHH:MM:SS, optionally followed by
+    /// Z or +HH:MM.
     ///
-    /// The clock digits are kept as written, the way EXIF digits are, so the
-    /// caption shows the time on the camera. A UTC sidecar time (`Z`) is shown
-    /// in the device's zone. The offset only matters for ordering, and photos
-    /// are grouped by the catalog day.
+    /// The recorded clock digits are kept as written, including times with no
+    /// offset and UTC times. The catalog day is the first ten characters of the
+    /// same value, so the displayed day matches the catalog day.
     static func parseCatalog(_ raw: String) -> Date? {
         let text = raw.trimmingCharacters(in: .whitespaces)
         guard text.count >= 19 else { return parseExif(text) }
-        let suffix = String(text.dropFirst(19))
-        if suffix == "Z" {
-            let iso = ISO8601DateFormatter()
-            iso.formatOptions = [.withInternetDateTime]
-            return iso.date(from: text)
-        }
         return parseExif(String(text.prefix(19)))
     }
 }
@@ -86,6 +79,23 @@ enum ViewerCaptureStamp {
             let parts = calendar.dateComponents([.year, .month, .day], from: date)
             return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
         }
+        return "No date"
+    }
+
+    /// The caption for a library photo. Only the saved time-known flag decides
+    /// whether the photo's own date includes a time; a known midnight is 00:00.
+    static func text(photo: LibraryPhoto, sidecarDate: String?) -> String {
+        if photo.timeKnown {
+            return photo.stamp
+        }
+        if let sidecarDate, let parsed = parseSidecar(sidecarDate) {
+            return CaptureDate.isoStamp(parsed)
+        }
+        if let fromName = fromFileName(photo.name) {
+            return fromName
+        }
+        if !photo.day.isEmpty { return photo.day }
+        if let date = photo.date { return CaptureDate.isoDay(date) }
         return "No date"
     }
 

@@ -762,7 +762,10 @@ pub(crate) fn capture_stamp(path: &Path) -> CaptureStamp {
     if let Some(resolved) = value.get("resolved").and_then(Value::as_str) {
         if let Some(day) = day_prefix(resolved) {
             let captured = if has_clock(resolved) {
-                Some(resolved.to_string())
+                Some(catalog_time(
+                    resolved,
+                    value.get("from").and_then(Value::as_str) == Some("exif"),
+                ))
             } else {
                 None
             };
@@ -781,6 +784,21 @@ pub(crate) fn capture_stamp(path: &Path) -> CaptureStamp {
         };
     }
     CaptureStamp::default()
+}
+
+/// Catalog spelling of a capture time. An EXIF camera clock keeps an explicit
+/// offset, including +00:00. A time without an offset remains floating.
+pub(crate) fn catalog_time(text: &str, exif: bool) -> String {
+    if exif {
+        for suffix in ["Z", "-00:00"] {
+            if let Some(clock) = text.strip_suffix(suffix) {
+                if clock.len() >= 19 {
+                    return format!("{clock}+00:00");
+                }
+            }
+        }
+    }
+    text.to_string()
 }
 
 fn day_prefix(text: &str) -> Option<String> {
