@@ -2756,6 +2756,7 @@ struct BackupNoticeButton: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(notice.text)
+            .viewerControl()
             if centered { Spacer(minLength: 0) }
         }
         .foregroundStyle(foreground)
@@ -3083,10 +3084,24 @@ struct SpatialStage: View {
                     #else
                     Button("Open in Default App") { UIApplication.shared.open(fileURL) }
                         .buttonStyle(.bordered)
+                        .viewerControl()
                     #endif
                 }
             }
         }
+    }
+}
+
+extension View {
+    /// Marks an interactive viewer control so the iPhone viewer's tap layer
+    /// leaves touches on it to the control itself.
+    @ViewBuilder
+    func viewerControl() -> some View {
+        #if os(iOS)
+        background { ViewerControlFrame().allowsHitTesting(false).accessibilityHidden(true) }
+        #else
+        self
+        #endif
     }
 }
 
@@ -3454,6 +3469,7 @@ struct PhotoViewer: View {
             #if os(iOS)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
+            .viewerControl()
             #endif
     }
 
@@ -3467,9 +3483,11 @@ struct PhotoViewer: View {
                 }
                 .buttonStyle(.bordered)
                 .help("Info")
+                .accessibilityIdentifier("viewer-info")
                 #if os(iOS)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
+                .viewerControl()
                 #endif
                 if edited != nil {
                     Button(showOriginal ? "Show edit" : "Show original") {
@@ -3479,6 +3497,7 @@ struct PhotoViewer: View {
                     .help(showOriginal
                         ? "Show the crop and rotation from the sidecar"
                         : "Show the untouched original")
+                    .viewerControl()
                 }
                 if current.mediaTypes.contains("live_photos"),
                    model.thumbs.liveMovieSource(for: current, in: model.photos) != nil {
@@ -3568,6 +3587,7 @@ struct PhotoViewer: View {
         }
         .buttonStyle(.bordered)
         .accessibilityLabel(playLive ? "Show still" : "Play Live Photo")
+        .viewerControl()
     }
 
     @ViewBuilder
@@ -3630,6 +3650,7 @@ struct PhotoViewer: View {
             #if os(iOS)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
+            .viewerControl()
             #endif
             Button {
                 Task { await model.toggleFlag(photo) }
@@ -3641,6 +3662,7 @@ struct PhotoViewer: View {
             #if os(iOS)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
+            .viewerControl()
             #endif
             ForEach(1...5, id: \.self) { star in
                 Button {
@@ -3650,10 +3672,12 @@ struct PhotoViewer: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color(red: 0.86, green: 0.74, blue: 0.42))
+                .accessibilityIdentifier("viewer-rating-\(star)")
                 #if os(iOS)
                 .padding(.horizontal, 4)
                 .frame(minHeight: 44)
                 .contentShape(Rectangle())
+                .viewerControl()
                 #endif
             }
         }
@@ -3868,6 +3892,50 @@ final class ZoomScrollView: UIScrollView {
 /// until a double tap has failed, then hides or shows the controls, so a
 /// double tap in the middle only zooms. While a photo is zoomed in, taps do
 /// not change item.
+/// Every interactive viewer control puts one of these noninteractive views
+/// behind itself. The router reads the control's current frame at touch time,
+/// including after rotation, and leaves touches inside it to the control.
+final class ViewerControlMarker: UIView {
+    private static let markers = NSHashTable<ViewerControlMarker>.weakObjects()
+    static let slop: CGFloat = 4
+
+    init() {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        isAccessibilityElement = false
+        accessibilityElementsHidden = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            Self.markers.add(self)
+        } else {
+            Self.markers.remove(self)
+        }
+    }
+
+    static func contains(_ point: CGPoint, in window: UIWindow) -> Bool {
+        for marker in markers.allObjects {
+            guard marker.window === window, !marker.bounds.isEmpty else { continue }
+            let frame = marker.convert(marker.bounds, to: window)
+            if frame.insetBy(dx: -slop, dy: -slop).contains(point) { return true }
+        }
+        return false
+    }
+}
+
+private struct ViewerControlFrame: UIViewRepresentable {
+    func makeUIView(context: Context) -> ViewerControlMarker { ViewerControlMarker() }
+    func updateUIView(_ uiView: ViewerControlMarker, context: Context) {}
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: ViewerControlMarker, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+}
+
 /// Reports every quick, still touch as its own tap, including each tap of a
 /// quick double tap. A single-tap recognizer can drop the first tap of a quick
 /// pair while it waits to see whether a second tap follows, which made a quick
@@ -4025,21 +4093,7 @@ final class EachTap: UIGestureRecognizer {
                point.y > router.bounds.height - router.safeAreaInsets.bottom - ViewerTapRouter.playerBarBand {
                 return false
             }
-            return !Self.landsOnControl(touch.view, stopAt: window)
-        }
-
-
-        /// True when the touched view, or a view around it, is a control.
-        static func landsOnControl(_ view: UIView?, stopAt window: UIWindow) -> Bool {
-            var current = view
-            while let v = current, v !== window {
-                if v is UIControl { return true }
-                let name = String(describing: type(of: v))
-                if name.contains("Button") || name.contains("Slider") { return true }
-                if v.accessibilityIdentifier == "viewer-play-glyph" { return true }
-                current = v.superview
-            }
-            return false
+            return !ViewerControlMarker.contains(touch.location(in: window), in: window)
         }
 
         private func tappedX(_ recognizer: UITapGestureRecognizer) -> (CGFloat, CGFloat)? {
@@ -7230,6 +7284,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
                         .shadow(radius: 6)
                         .contentShape(Circle())
                         .onTapGesture { controller.togglePlay() }
+                        .viewerControl()
                         .accessibilityIdentifier("viewer-play-glyph")
                         .accessibilityHidden(true)
                 }
@@ -7348,6 +7403,7 @@ struct PhoneVideoView<BottomAccessory: View>: View {
                 .foregroundStyle(AlbumenTheme.mute)
         }
         .padding(.horizontal, 16)
+        .viewerControl()
     }
 }
 #endif

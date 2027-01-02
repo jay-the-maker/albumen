@@ -1064,6 +1064,37 @@ final class AlbumenViewerTapUITests: XCTestCase {
         print("POSITION movie left edge tap: \(viewerPosition())")
         snap("movie-3-left-edge")
         XCTAssertEqual(viewerPosition(), start, "left edge tap did not return to the movie")
+        // Movies and library photos show the rating stars in the toolbar.
+        for star in [1, 2, 5] {
+            let button = app.buttons["viewer-rating-\(star)"]
+            XCTAssertTrue(button.waitForExistence(timeout: 5), "rating star \(star) missing")
+            print("FRAME controls star \(star) \(button.frame)")
+            button.tap()
+            sleep(1)
+            XCTAssertEqual(viewerPosition(), start, "rating star \(star) changed photo")
+            XCTAssertTrue(controlsShown, "rating star \(star) hid the controls")
+        }
+        snap("controls-2-rating")
+
+
+        // Pause from the player bar, which shows the centered play glyph.
+        let pause = app.buttons["Pause"]
+        let play = app.buttons["Play"]
+        if pause.waitForExistence(timeout: 15) {
+            pause.tap()
+        }
+        XCTAssertTrue(play.waitForExistence(timeout: 5), "Pause did not pause the movie")
+        sleep(1)
+        XCTAssertEqual(viewerPosition(), start, "player bar changed photo")
+        XCTAssertTrue(controlsShown, "player bar hid the controls")
+        snap("movie-3b-paused")
+        tap(0.5, 0.5)
+        sleep(1)
+        snap("movie-3c-play-glyph")
+        XCTAssertTrue(pause.waitForExistence(timeout: 5), "center play glyph did not start playback")
+        XCTAssertEqual(viewerPosition(), start, "play glyph changed photo")
+        XCTAssertTrue(controlsShown, "play glyph hid the controls")
+
         tap(0.5, 0.35)
         sleep(1)
         print("CONTROLS movie after center tap: shown=\(controlsShown)")
@@ -1088,6 +1119,34 @@ final class AlbumenViewerTapUITests: XCTestCase {
         XCTAssertEqual(viewerPosition(), start + 1, "right edge tap while loading did not go to the next photo")
         sideTap(right: false, dy: 0.7)
         XCTAssertEqual(viewerPosition(), start, "left edge tap while loading did not go to the previous photo")
+        app.terminate()
+    }
+
+    func testInfoTapKeepsPhotoAndControls() {
+        XCUIDevice.shared.orientation = .portrait
+        landscape = false
+        openViewer("controls")
+        let start = viewerPosition()
+        XCTAssertGreaterThan(start, 0)
+
+        let info = app.buttons["viewer-info"]
+        XCTAssertTrue(info.waitForExistence(timeout: 5), "Info button missing")
+        print("FRAME controls info \(info.frame)")
+        info.tap()
+        let sheet = app.navigationBars["Info"]
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5), "Info tap did not open the Info sheet")
+        snap("controls-1-info")
+        if sheet.exists { sheet.buttons["Done"].tap() }
+        sleep(1)
+        XCTAssertEqual(viewerPosition(), start, "Info tap changed photo")
+        XCTAssertTrue(controlsShown, "Info tap hid the controls")
+
+
+        // A side tap away from the controls still moves to the next photo.
+        sideTap(right: true, dy: 0.4)
+        XCTAssertEqual(viewerPosition(), start + 1, "side tap stopped working after using the controls")
+        if controlsShown { app.buttons["Close"].tap() }
+        XCTAssertFalse(app.buttons["Close"].waitForExistence(timeout: 1), "Close did not close the viewer")
         app.terminate()
     }
 
