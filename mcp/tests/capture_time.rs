@@ -290,6 +290,220 @@ fn a_fill_stopped_halfway_is_finished_by_the_next_scan() {
     assert_eq!(catalog_rows[0]["capture_time"], 1);
 }
 
+#[test]
+fn missing_photos_use_only_exact_provenance_and_old_rows_are_repaired() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    let names = [
+        "a/IMG_0001.JPG",
+        "a/exact.jpg",
+        "a/moved.jpg",
+        "a/ambiguous.jpg",
+        "a/utc.jpg",
+    ];
+    for name in names {
+        fs::write(library.join(name), b"no metadata").unwrap();
+    }
+    fs::write(
+        library.join("a/utc.jpg"),
+        exif_jpeg("2027:01:01 00:15:02", Some("+00:00")),
+    )
+    .unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+
+    let provenance = [
+        serde_json::json!({"stored_path":"other/IMG_0001.JPG","original_path":"other/IMG_0001.JPG","sha256":"11".repeat(32),"capture":{"from":"exif","resolved":"2020-02-02T02:02:02"}}),
+        serde_json::json!({"stored_path":"a/exact.jpg","original_path":"a/exact.jpg","sha256":"22".repeat(32),"capture":{"from":"exif","resolved":"2021-03-04T05:06:07Z"}}),
+        serde_json::json!({"stored_path":"archive/original.jpg","original_path":"archive/original.jpg","sha256":"ab".repeat(32),"capture":{"from":"exif","resolved":"2022-04-05T06:07:08"}}),
+        serde_json::json!({"stored_path":"a/ambiguous.jpg","sha256":"33".repeat(32),"capture":{"from":"exif","resolved":"2023-01-01T01:01:01"}}),
+        serde_json::json!({"stored_path":"a/ambiguous.jpg","sha256":"44".repeat(32),"capture":{"from":"exif","resolved":"2023-01-01T03:03:03"}}),
+    ];
+    fs::write(
+        home.join("provenance.jsonl"),
+        provenance
+            .iter()
+            .map(|v| v.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    {
+        let db = albumen_mcp::fingerprint::db_path(&home, &library);
+        let mut index = albumen_mcp::fingerprint::Index::open(&db, &library).unwrap();
+        index.put("a/moved.jpg", 11, 1, &[0xab; 32]).unwrap();
+        index.commit().unwrap();
+    }
+
+    for (i, name) in names.iter().take(4).enumerate() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = i;
+            fs::set_permissions(library.join(name), fs::Permissions::from_mode(0o0)).unwrap();
+        }
+        #[cfg(not(unix))]
+        fs::rename(
+            library.join(name),
+            dir.path().join(format!("moved-away-{i}")),
+        )
+        .unwrap();
+    }
+    strip_times(&catalog);
+    strip_times(&check);
+    library_scan::backfill_capture_times(&library, &home, None).unwrap();
+
+    let by_path = |values: &[Value], path: &str| -> Value {
+        values
+            .iter()
+            .find(|v| v["path"].as_str() == Some(path))
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {path}: {values:?}"))
+    };
+    let first = rows(&catalog);
+    let missing = by_path(&first, "a/IMG_0001.JPG");
+    assert_eq!(missing["time_known"], false, "{missing}");
+    assert!(missing.get("captured").is_none(), "{missing}");
+    assert_eq!(
+        by_path(&first, "a/exact.jpg")["captured"],
+        "2021-03-04T05:06:07+00:00"
+    );
+    assert_eq!(
+        by_path(&first, "a/moved.jpg")["captured"],
+        "2022-04-05T06:07:08"
+    );
+    assert_eq!(by_path(&first, "a/ambiguous.jpg")["time_known"], false);
+    assert_eq!(
+        by_path(&first, "a/utc.jpg")["captured"],
+        "2027-01-01T00:15:02+00:00"
+    );
+
+    // Simulate rows saved by the previous fill.
+    for path in [&catalog, &check] {
+        let mut values = rows(path);
+        let update = |row: &mut Value, name: &str| {
+            if name.ends_with("IMG_0001.JPG") {
+                row["day"] = serde_json::json!("2020-02-02");
+                row["captured"] = serde_json::json!("2020-02-02T02:02:02");
+                row["time_known"] = serde_json::json!(true);
+            } else if name.ends_with("utc.jpg") {
+                row["captured"] = serde_json::json!("2027-01-01T00:15:02Z");
+                row["time_known"] = serde_json::json!(true);
+            }
+        };
+        for value in &mut values {
+            if let Some(name) = value
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                update(value, &name);
+            }
+            if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) {
+                for file in files {
+                    let name = file["name"].as_str().unwrap_or("").to_string();
+                    update(file, &name);
+                }
+            }
+        }
+        fs::write(
+            path,
+            values
+                .iter()
+                .map(|v| v.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+    let marker = catalog.with_file_name("capture-time-repair-v2");
+    if marker.exists() {
+        fs::rename(&marker, dir.path().join("previous-repair-marker")).unwrap();
+    }
+
+    library_scan::scan(&library, None).unwrap();
+    let repaired = rows(&catalog);
+    let wrong = by_path(&repaired, "a/IMG_0001.JPG");
+    assert_eq!(wrong["time_known"], false, "{wrong}");
+    assert!(wrong.get("captured").is_none(), "{wrong}");
+    assert_eq!(
+        by_path(&repaired, "a/utc.jpg")["captured"],
+        "2027-01-01T00:15:02+00:00"
+    );
+    let saved: Vec<Value> = rows(&check)
+        .into_iter()
+        .flat_map(|d| d["files"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let saved_wrong = saved
+        .iter()
+        .rev()
+        .find(|v| v["name"].as_str() == Some("IMG_0001.JPG"))
+        .unwrap();
+    assert_eq!(saved_wrong["time_known"], false, "{saved_wrong}");
+    assert!(marker.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in names.iter().take(4) {
+            fs::set_permissions(library.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+    std::env::remove_var("ALBUMEN_HOME");
+}
+
+#[test]
+fn exif_utc_offset_is_stored_as_an_offset_and_no_offset_stays_floating() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&library).unwrap();
+    fs::write(
+        library.join("plus.jpg"),
+        exif_jpeg("2027:01:01 00:15:02", Some("+00:00")),
+    )
+    .unwrap();
+    fs::write(
+        library.join("minus.jpg"),
+        exif_jpeg("2027:01:01 23:55:02", Some("-00:00")),
+    )
+    .unwrap();
+    fs::write(
+        library.join("floating.jpg"),
+        exif_jpeg("2027:01:01 00:00:00", None),
+    )
+    .unwrap();
+    fs::write(library.join("sidecar.jpg"), b"no exif").unwrap();
+    fs::write(
+        library.join("sidecar.jpg.albumen.json"),
+        br#"{"photoTakenTimeUtc":"2027-01-01T00:15:02Z"}"#,
+    )
+    .unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = rows(&library_scan::catalog_file(&library));
+    std::env::remove_var("ALBUMEN_HOME");
+    for (name, expected) in [
+        ("plus.jpg", "2027-01-01T00:15:02+00:00"),
+        ("minus.jpg", "2027-01-01T23:55:02+00:00"),
+        ("floating.jpg", "2027-01-01T00:00:00"),
+        ("sidecar.jpg", "2027-01-01T00:15:02Z"),
+    ] {
+        let found = catalog
+            .iter()
+            .find(|v| v["name"].as_str() == Some(name))
+            .unwrap();
+        assert_eq!(found["captured"], expected, "{name}");
+        assert_eq!(found["day"], "2027-01-01", "{name}");
+        assert_eq!(found["time_known"], true, "{name}");
+    }
+}
+
 fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();

@@ -576,7 +576,7 @@ struct CatalogDates {
     /// The full time wins when the catalog has one. A catalog written before
     /// the full time was kept gives local midnight, as before.
     mutating func captureDate(day: String, captured: String, timeKnown: Bool?) -> Date? {
-        if !captured.isEmpty, let full = CaptureDate.parseCatalog(captured) {
+        if timeKnown != false, !captured.isEmpty, let full = CaptureDate.parseCatalog(captured) {
             return full
         }
         return date(for: day)
@@ -586,7 +586,7 @@ struct CatalogDates {
     /// the day alone. An older catalog has no marker; there a missing full
     /// time means the time is unknown.
     static func timeKnown(day: String, captured: String, timeKnown: Bool?) -> Bool {
-        if let timeKnown { return timeKnown && !captured.isEmpty }
+        if let timeKnown { return timeKnown }
         return !captured.isEmpty
     }
 

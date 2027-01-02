@@ -1432,6 +1432,9 @@ pub fn backfill_capture_times_limited(
 ) -> Result<usize, String> {
     let checkpoint = checkpoint_file(data, library);
     let catalog = catalog_file(library);
+    if !repair_capture_times(library, data, shutdown)? {
+        return Ok(0);
+    }
     let (checkpoint_needs, _) = saved_file_needs_capture_time(&checkpoint, true)?;
     let (catalog_needs, catalog_flagged) = saved_file_needs_capture_time(&catalog, false)?;
     if !checkpoint_needs && !catalog_needs && catalog_flagged {
@@ -1482,7 +1485,7 @@ pub fn backfill_capture_times_limited(
     let mut filled = 0usize;
     let mut looked_up = 0usize;
     let mut stopped = false;
-    let mut provenance: Option<HashMap<String, import::CaptureStamp>> = None;
+    let mut provenance = CaptureLookup::default();
     let mut fill = |row: &mut Value, relative: &str, known: &mut HashMap<String, Value>| -> bool {
         if let Some(saved) = known.get(relative) {
             let same_file = match (saved.get("mtime"), row.get("mtime")) {
@@ -1499,7 +1502,7 @@ pub fn backfill_capture_times_limited(
         {
             return false;
         }
-        let stamp = stamp_for(library, data, relative, &mut provenance);
+        let stamp = stamp_for(library, data, relative, row, &mut provenance);
         apply_stamp(row, &stamp);
         known.insert(relative.to_string(), saved_capture(row));
         looked_up += 1;
@@ -1632,62 +1635,329 @@ pub fn backfill_capture_times_limited(
     Ok(filled)
 }
 
+#[derive(Default)]
+struct Provenance {
+    by_path: HashMap<String, Vec<ProvenanceEntry>>,
+    by_hash: HashMap<String, Vec<ProvenanceEntry>>,
+    /// Old basename index, used only to recognize rows an earlier fill may
+    /// have given another photo's time.
+    legacy_names: HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone)]
+struct ProvenanceEntry {
+    hash: Option<String>,
+    stamp: Option<import::CaptureStamp>,
+}
+
+fn unique_capture<'a>(
+    entries: impl IntoIterator<Item = &'a ProvenanceEntry>,
+) -> Option<import::CaptureStamp> {
+    let mut found: Option<&import::CaptureStamp> = None;
+    for entry in entries {
+        let stamp = entry.stamp.as_ref()?;
+        match found {
+            Some(previous) if previous != stamp => return None,
+            _ => found = Some(stamp),
+        }
+    }
+    found.cloned()
+}
+
+fn load_provenance(library: &Path, data: &Path) -> Provenance {
+    let mut map = Provenance::default();
+    let Ok(rows) = import::load_rows(&data.join(import::PROVENANCE)) else {
+        return map;
+    };
+    for row in rows {
+        let stamp = row["capture"]["resolved"].as_str().and_then(|resolved| {
+            let day = resolved.get(..10).filter(|day| day.len() == 10)?;
+            let captured = if resolved.len() >= 19 {
+                Some(import::catalog_time(
+                    resolved,
+                    row["capture"]["from"].as_str() == Some("exif"),
+                ))
+            } else {
+                None
+            };
+            Some(import::CaptureStamp {
+                day: day.to_string(),
+                captured,
+            })
+        });
+        let hash = row["sha256"]
+            .as_str()
+            .filter(|hash| hash.len() == 64)
+            .map(str::to_ascii_lowercase);
+        let entry = ProvenanceEntry {
+            hash: hash.clone(),
+            stamp: stamp.clone(),
+        };
+        if let Some(hash) = hash {
+            map.by_hash.entry(hash).or_default().push(entry.clone());
+        }
+        let mut paths = std::collections::BTreeSet::new();
+        for key in ["stored_path", "original_path"] {
+            if let Some(path) = row[key].as_str().filter(|path| !path.is_empty()) {
+                let relative = Path::new(path)
+                    .strip_prefix(library)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .unwrap_or(path);
+                paths.insert(relative.to_string());
+                if let (Some(name), Some(captured)) = (
+                    Path::new(path).file_name().and_then(|name| name.to_str()),
+                    row["capture"]["resolved"].as_str(),
+                ) {
+                    map.legacy_names
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(captured.to_string());
+                }
+            }
+        }
+        for path in paths {
+            map.by_path.entry(path).or_default().push(entry.clone());
+        }
+    }
+    map
+}
+
+#[derive(Default)]
+struct CaptureLookup {
+    provenance: Option<Provenance>,
+    fingerprints: Option<Option<crate::fingerprint::RecordedFingerprints>>,
+}
+
+fn photo_unavailable(path: &Path) -> bool {
+    !path.is_file() || fs::File::open(path).is_err()
+}
+
+fn provenance_stamp(
+    library: &Path,
+    data: &Path,
+    relative: &str,
+    row: &Value,
+    lookup: &mut CaptureLookup,
+) -> Option<import::CaptureStamp> {
+    let provenance = lookup
+        .provenance
+        .get_or_insert_with(|| load_provenance(library, data));
+    let fingerprints = lookup.fingerprints.get_or_insert_with(|| {
+        let db = crate::fingerprint::db_path(data, library);
+        if db.is_file() {
+            crate::fingerprint::RecordedFingerprints::open(&db)
+        } else {
+            None
+        }
+    });
+    let hash = ["sha256", "fingerprint"]
+        .iter()
+        .find_map(|key| {
+            row.get(*key)
+                .and_then(Value::as_str)
+                .filter(|hash| hash.len() == 64)
+                .map(str::to_ascii_lowercase)
+        })
+        .or_else(|| {
+            fingerprints
+                .as_ref()
+                .and_then(|index| index.get(relative).ok().flatten())
+        });
+    if let Some(hash) = hash.as_deref() {
+        if let Some(entries) = provenance.by_hash.get(hash) {
+            return unique_capture(entries);
+        }
+    }
+    let entries = provenance.by_path.get(relative)?;
+    // A recorded fingerprint rules out a provenance entry for different content.
+    let compatible: Vec<&ProvenanceEntry> = entries
+        .iter()
+        .filter(|entry| match (hash.as_deref(), entry.hash.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        })
+        .collect();
+    unique_capture(compatible)
+}
+
 fn stamp_for(
     library: &Path,
     data: &Path,
     relative: &str,
-    provenance: &mut Option<HashMap<String, import::CaptureStamp>>,
+    row: &Value,
+    lookup: &mut CaptureLookup,
 ) -> import::CaptureStamp {
     let path = library.join(relative);
     let stamp = import::capture_stamp(&path);
     if stamp.captured.is_some() || !stamp.day.is_empty() {
         return stamp;
     }
-    if !path.is_file() {
-        let map = provenance.get_or_insert_with(|| load_provenance(data));
-        if let Some(saved) = map.get(relative) {
-            return saved.clone();
-        }
-        if let Some(name) = Path::new(relative).file_name().and_then(|n| n.to_str()) {
-            if let Some(saved) = map.get(name) {
-                return saved.clone();
-            }
+    if photo_unavailable(&path) {
+        if let Some(saved) = provenance_stamp(library, data, relative, row, lookup) {
+            return saved;
         }
     }
     stamp
 }
 
-fn load_provenance(data: &Path) -> HashMap<String, import::CaptureStamp> {
-    let mut map = HashMap::new();
-    let Ok(rows) = import::load_rows(&data.join(import::PROVENANCE)) else {
-        return map;
+/// Repair a row written before catalog capture times distinguished EXIF UTC
+/// offsets and matched provenance only by full path or fingerprint.
+fn repaired_capture(
+    library: &Path,
+    data: &Path,
+    relative: &str,
+    row: &Value,
+    lookup: &mut CaptureLookup,
+) -> Option<Value> {
+    let captured = row
+        .get("captured")
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())?;
+    let path = library.join(relative);
+    let legacy_candidate = {
+        let provenance = lookup
+            .provenance
+            .get_or_insert_with(|| load_provenance(library, data));
+        Path::new(relative)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| provenance.legacy_names.get(name))
+            .is_some_and(|times| times.iter().any(|time| time == captured))
     };
-    for row in rows {
-        let Some(resolved) = row["capture"]["resolved"].as_str() else {
-            continue;
-        };
-        let Some(day) = resolved.get(..10).filter(|day| day.len() == 10) else {
-            continue;
-        };
-        let captured = if resolved.len() >= 19 {
-            Some(resolved.to_string())
-        } else {
-            None
-        };
-        let stamp = import::CaptureStamp {
-            day: day.to_string(),
-            captured,
-        };
-        for key in ["stored_path", "original_path"] {
-            if let Some(path) = row[key].as_str() {
-                map.entry(path.to_string()).or_insert_with(|| stamp.clone());
-                if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
-                    map.entry(name.to_string()).or_insert_with(|| stamp.clone());
-                }
-            }
+    let utc = captured.ends_with('Z');
+    if !legacy_candidate && !utc {
+        return None;
+    }
+    let unavailable = photo_unavailable(&path);
+    let actual = if unavailable {
+        import::CaptureStamp::default()
+    } else {
+        import::capture_stamp(&path)
+    };
+    let replacement = if !unavailable && (actual.captured.is_some() || !actual.day.is_empty()) {
+        Some(actual)
+    } else if legacy_candidate {
+        Some(provenance_stamp(library, data, relative, row, lookup).unwrap_or_default())
+    } else if utc {
+        // The original is unavailable. Exact provenance can still tell whether
+        // this Z came from EXIF or from a UTC sidecar.
+        provenance_stamp(library, data, relative, row, lookup)
+    } else {
+        None
+    };
+    let replacement = replacement?;
+    let new_captured = replacement.captured.as_deref().unwrap_or("");
+    if new_captured == captured {
+        return None;
+    }
+    // An available photo whose metadata changed is the scan's concern. Only
+    // correct the UTC spelling or a legacy provenance result here.
+    if !unavailable && !legacy_candidate {
+        let same_clock = captured
+            .strip_suffix('Z')
+            .is_some_and(|clock| new_captured == format!("{clock}+00:00"));
+        if !same_clock {
+            return None;
         }
     }
-    map
+    let mut result = row.clone();
+    let object = result.as_object_mut()?;
+    object.remove("captured");
+    if let Some(time) = replacement.captured.as_deref() {
+        object.insert("captured".into(), json!(time));
+        object.insert("time_known".into(), json!(true));
+        object.insert("day".into(), json!(replacement.day));
+    } else {
+        object.insert("time_known".into(), json!(false));
+        object.insert("day".into(), json!(replacement.day));
+    }
+    Some(result)
+}
+
+/// Repair saved rows once after the capture-time rules changed. Both files are
+/// replaced atomically before the marker is written, so an interrupted repair
+/// runs again. Repairing an already repaired row changes nothing.
+fn repair_capture_times(
+    library: &Path,
+    data: &Path,
+    shutdown: Option<&AtomicBool>,
+) -> Result<bool, String> {
+    let checkpoint = checkpoint_file(data, library);
+    let catalog = catalog_file(library);
+    let marker = catalog.with_file_name("capture-time-repair-v2");
+    if marker.is_file() || (!checkpoint.is_file() && !catalog.is_file()) {
+        return Ok(true);
+    }
+    refuse_catalog_inside(library, data)?;
+    refuse_catalog_inside(library, &catalog_root())?;
+    let mut lookup = CaptureLookup::default();
+    for (path, is_checkpoint) in [(&checkpoint, true), (&catalog, false)] {
+        if !path.is_file() {
+            continue;
+        }
+        let file = fs::File::open(path).map_err(|err| err.to_string())?;
+        let mut out = String::new();
+        let mut changed = false;
+        for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+            if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Ok(false);
+            }
+            let line = line.map_err(|err| err.to_string())?;
+            let mut replacement = None;
+            if let Ok(mut value) = serde_json::from_str::<Value>(&line) {
+                let mut line_changed = false;
+                if is_checkpoint {
+                    let dir = value["dir"].as_str().unwrap_or("").to_string();
+                    if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) {
+                        for file in files {
+                            let Some(name) =
+                                file.get("name").and_then(Value::as_str).map(str::to_string)
+                            else {
+                                continue;
+                            };
+                            let relative = join_rel(&dir, &name);
+                            if let Some(fixed) =
+                                repaired_capture(library, data, &relative, file, &mut lookup)
+                            {
+                                *file = fixed;
+                                line_changed = true;
+                            }
+                        }
+                    }
+                } else if index > 0 {
+                    if let Some(relative) = value
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        if let Some(fixed) =
+                            repaired_capture(library, data, &relative, &value, &mut lookup)
+                        {
+                            value = fixed;
+                            line_changed = true;
+                        }
+                    }
+                }
+                if line_changed {
+                    replacement =
+                        Some(serde_json::to_string(&value).map_err(|err| err.to_string())?);
+                }
+            }
+            if let Some(replacement) = replacement {
+                out.push_str(&replacement);
+                changed = true;
+            } else {
+                out.push_str(&line);
+            }
+            out.push('\n');
+        }
+        if changed {
+            write_text(path, &out)?;
+        }
+    }
+    write_text(&marker, "2\n")?;
+    Ok(true)
 }
 
 fn apply_stamp(value: &mut Value, stamp: &import::CaptureStamp) {

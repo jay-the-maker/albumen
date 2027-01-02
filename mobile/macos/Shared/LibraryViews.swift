@@ -3310,7 +3310,7 @@ struct PhotoViewer: View {
     @ViewBuilder
     private var viewerCaption: some View {
         if let current = model.viewer {
-            Text("\(current.name)  ·  \(ViewerCaptureStamp.text(name: current.name, date: current.date, sidecarDate: report?.restoredDate))  ·  \(index + 1) of \(max(list.count, 1))")
+            Text("\(current.name)  ·  \(ViewerCaptureStamp.text(photo: current, sidecarDate: report?.restoredDate))  ·  \(index + 1) of \(max(list.count, 1))")
                 .font(.callout)
                 .foregroundStyle(AlbumenTheme.ink)
                 .allowsHitTesting(false)
