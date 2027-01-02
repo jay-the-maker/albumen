@@ -126,11 +126,7 @@ fn library_with_photos(library: &Path) {
         br#"{"photoTakenTime":{"timestamp":"1767312000"}}"#,
     )
     .unwrap();
-    fs::write(
-        library.join("2027-01-01-07-08-09-IMG_0001.JPG"),
-        b"no exif",
-    )
-    .unwrap();
+    fs::write(library.join("2027-01-01-07-08-09-IMG_0001.JPG"), b"no exif").unwrap();
     fs::write(library.join("unknown.jpg"), b"no exif").unwrap();
 }
 
@@ -185,15 +181,25 @@ fn an_older_catalog_gains_the_full_time_and_a_rerun_changes_nothing() {
     let stop = std::sync::atomic::AtomicBool::new(true);
     let before = fs::read(&catalog).unwrap();
     library_scan::backfill_capture_times(&library, &home, Some(&stop)).unwrap();
-    assert_eq!(fs::read(&catalog).unwrap(), before, "stopped fill wrote the catalog");
+    assert_eq!(
+        fs::read(&catalog).unwrap(),
+        before,
+        "stopped fill wrote the catalog"
+    );
 
     // Next scan finishes the fill, even though no folder changed.
     library_scan::scan(&library, None).unwrap();
     let filled = fs::read(&catalog).unwrap();
     let catalog_rows = rows(&catalog);
     assert_eq!(catalog_rows[0]["capture_time"], 1);
-    assert_eq!(row(&catalog_rows, "plain.jpg")["captured"], "2027-01-01T09:34:51");
-    assert_eq!(row(&catalog_rows, "offset.jpg")["captured"], "2027-01-01T18:05:02+02:00");
+    assert_eq!(
+        row(&catalog_rows, "plain.jpg")["captured"],
+        "2027-01-01T09:34:51"
+    );
+    assert_eq!(
+        row(&catalog_rows, "offset.jpg")["captured"],
+        "2027-01-01T18:05:02+02:00"
+    );
     assert_eq!(row(&catalog_rows, "unknown.jpg")["time_known"], false);
     let check_rows = rows(&check);
     let files: Vec<Value> = check_rows
@@ -327,9 +333,12 @@ fn the_catalog_api_delivers_the_full_capture_time() {
     std::env::set_var("ALBUMEN_HOME", &home);
     library_scan::scan(&library, None).unwrap();
 
-    let mut server =
-        albumen_mcp::lan::start(&library, &home, albumen_mcp::lan::LanOptions::testing(vec![]))
-            .unwrap();
+    let mut server = albumen_mcp::lan::start(
+        &library,
+        &home,
+        albumen_mcp::lan::LanOptions::testing(vec![]),
+    )
+    .unwrap();
     let (status, minted) = http(
         server.port,
         "POST",

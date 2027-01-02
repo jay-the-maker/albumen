@@ -805,7 +805,9 @@ fn has_clock(text: &str) -> bool {
         && (bytes[10] == b'T' || bytes[10] == b' ')
         && bytes[13] == b':'
         && bytes[16] == b':'
-        && [11, 12, 14, 15, 17, 18].iter().all(|&i| bytes[i].is_ascii_digit())
+        && [11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| bytes[i].is_ascii_digit())
 }
 
 /// `2027-01-01-09-34-51-IMG_8650.JPG` gives `2027-01-01T09:34:51`.
@@ -820,7 +822,12 @@ fn filename_stamp(name: &str) -> Option<String> {
             return None;
         }
     }
-    if !(stamp[4] == b'-' && stamp[7] == b'-' && stamp[10] == b'-' && stamp[13] == b'-' && stamp[16] == b'-') {
+    if !(stamp[4] == b'-'
+        && stamp[7] == b'-'
+        && stamp[10] == b'-'
+        && stamp[13] == b'-'
+        && stamp[16] == b'-')
+    {
         return None;
     }
     if bytes.len() > 19 && !matches!(bytes[19], b'-' | b'_' | b' ' | b'.') {
@@ -828,7 +835,12 @@ fn filename_stamp(name: &str) -> Option<String> {
     }
     let num = |a: usize| (stamp[a] - b'0') as u32 * 10 + (stamp[a + 1] - b'0') as u32;
     let (month, day, hour, minute, second) = (num(5), num(8), num(11), num(14), num(17));
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
     let text = std::str::from_utf8(stamp).ok()?;

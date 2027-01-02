@@ -336,7 +336,12 @@ fn scan_inner(
     // Older catalogs kept only the day. Fill the full time before the walk
     // loads the checkpoint, so reused directories keep the filled rows.
     if let Err(err) = backfill_capture_times(library, &data, None) {
-        diag::log(library, "warn", "scan", &format!("capture time backfill: {err}"));
+        diag::log(
+            library,
+            "warn",
+            "scan",
+            &format!("capture time backfill: {err}"),
+        );
     }
     scan_locked(library, stop_after, echo, watch_parent, &data, None).map(|(outcome, _)| outcome)
 }
@@ -388,7 +393,12 @@ pub(crate) fn rescan_and_enrich(
         return Err("the library folder is not available".to_string());
     }
     if let Err(err) = backfill_capture_times(library, &data, Some(shutdown)) {
-        diag::log(library, "warn", "scan", &format!("capture time backfill: {err}"));
+        diag::log(
+            library,
+            "warn",
+            "scan",
+            &format!("capture time backfill: {err}"),
+        );
     }
     let pending = pending_file(library);
     let (_, published) = scan_locked(library, None, false, false, &data, Some(shutdown))?;
@@ -1332,7 +1342,11 @@ fn needs_capture_time(row: &Value) -> bool {
 }
 
 fn copy_capture(to: &mut Value, from: &Value) {
-    if let Some(day) = from.get("day").and_then(Value::as_str).filter(|day| !day.is_empty()) {
+    if let Some(day) = from
+        .get("day")
+        .and_then(Value::as_str)
+        .filter(|day| !day.is_empty())
+    {
         to["day"] = json!(day);
     }
     for key in ["captured", "time_known"] {
@@ -1369,17 +1383,16 @@ fn saved_file_needs_capture_time(path: &Path, checkpoint: bool) -> Result<(bool,
             continue;
         };
         if checkpoint {
-            if value["files"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|file| file.get("name").and_then(Value::as_str).is_some() && needs_capture_time(file))
-            {
+            if value["files"].as_array().into_iter().flatten().any(|file| {
+                file.get("name").and_then(Value::as_str).is_some() && needs_capture_time(file)
+            }) {
                 needs = true;
             }
         } else if index == 0 {
-            flagged = value.get("capture_time").and_then(Value::as_u64) == Some(CAPTURE_TIME_VERSION);
-        } else if value.get("path").and_then(Value::as_str).is_some() && needs_capture_time(&value) {
+            flagged =
+                value.get("capture_time").and_then(Value::as_u64) == Some(CAPTURE_TIME_VERSION);
+        } else if value.get("path").and_then(Value::as_str).is_some() && needs_capture_time(&value)
+        {
             needs = true;
         }
         if needs {
@@ -1470,10 +1483,7 @@ pub fn backfill_capture_times_limited(
     let mut looked_up = 0usize;
     let mut stopped = false;
     let mut provenance: Option<HashMap<String, import::CaptureStamp>> = None;
-    let mut fill = |row: &mut Value,
-                    relative: &str,
-                    known: &mut HashMap<String, Value>|
-     -> bool {
+    let mut fill = |row: &mut Value, relative: &str, known: &mut HashMap<String, Value>| -> bool {
         if let Some(saved) = known.get(relative) {
             let same_file = match (saved.get("mtime"), row.get("mtime")) {
                 (Some(a), Some(b)) => a == b,
@@ -1576,7 +1586,11 @@ pub fn backfill_capture_times_limited(
             }
         };
         let mut line_changed = false;
-        if let Some(relative) = value.get("path").and_then(Value::as_str).map(str::to_string) {
+        if let Some(relative) = value
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
             if needs_capture_time(&value) && !stopped {
                 if fill(&mut value, &relative, &mut known) {
                     line_changed = true;
