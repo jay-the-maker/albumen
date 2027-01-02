@@ -320,6 +320,10 @@ fn scan_inner(
         Err(LockError::Busy) => return Ok(Outcome::Busy),
         Err(LockError::Io(err)) => return Err(err),
     };
+    // The parent may have left while the scan was taking its lock.
+    if watch_parent && scan_lock::parent_left() {
+        return Ok(Outcome::ParentLeft);
+    }
     scan_locked(library, stop_after, echo, watch_parent, &data, None).map(|(outcome, _)| outcome)
 }
 
@@ -437,14 +441,14 @@ fn scan_locked(
     ctx.walk(library, "")?;
     ctx.note_resumed();
     if ctx.parent_left {
-        if !ctx.keep_catalog {
+        if !ctx.keep_catalog && ctx.has_interrupted_progress() {
             ctx.write_catalog_snapshot(false)?;
         }
         return Ok((Outcome::ParentLeft, false));
     }
     ctx.replay_cached();
     if ctx.parent_left {
-        if !ctx.keep_catalog {
+        if !ctx.keep_catalog && ctx.has_interrupted_progress() {
             ctx.write_catalog_snapshot(false)?;
         }
         return Ok((Outcome::ParentLeft, false));
@@ -756,6 +760,16 @@ impl Ctx<'_> {
             return Ok(());
         }
         write_text(&pending, "")
+    }
+
+    /// A streamed scan stopped before recording anything needs no catalog.
+    /// Automatic rescans and scans with progress keep their existing behavior.
+    fn has_interrupted_progress(&self) -> bool {
+        !self.watch_parent
+            || self.seen > 0
+            || !self.dirs.is_empty()
+            || !self.completed_dirs.is_empty()
+            || catalog_file(&self.library).exists()
     }
 
     fn parent_stopped(&mut self) -> bool {
