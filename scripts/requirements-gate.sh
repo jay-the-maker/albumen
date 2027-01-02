@@ -301,6 +301,15 @@ echo "== R2/R5/R7/R9: headless remote library server (--stay-open, --pair-link, 
 if ALBUMEN_MCP_BIN="$RUNS/wt-cargo/debug/albumen-mcp" bash scripts/check-remote-library.sh; then pass "R2/R5/R7/R9 remote library server"; else fail "R2/R5/R7/R9 remote library server"; fi
 
 step_time "R7/R9: Mac development install replaces one app in place"
+echo "== iPhone viewer: previous and next tap zones stay wide, and edge taps never zoom"
+if (cd mobile/macos && swift test --scratch-path "$RUNS/swifttest-roles" --filter ViewerTapZonesTests) \
+  && grep -q 'ViewerTapZones.action' mobile/macos/Shared/LibraryViews.swift \
+  && grep -q 'onNavigate: { delta in step(delta) }' mobile/macos/Shared/LibraryViews.swift; then
+  pass "viewer navigation tap zones"
+else
+  fail "viewer navigation tap zones"
+fi
+
 echo "== R7/R9: Mac development install replaces one app in place"
 if bash scripts/test-dev-install-oneapp.sh; then pass "R7/R9 Mac development install replaces one app"; else fail "R7/R9 Mac development install replaces one app"; fi
 
