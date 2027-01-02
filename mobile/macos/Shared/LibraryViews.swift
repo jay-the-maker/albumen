@@ -3759,20 +3759,24 @@ struct PersonAvatar: View {
                     .scaledToFill()
                     .allowsHitTesting(false)
             } else {
-                Circle()
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(AlbumenTheme.line)
                     .overlay(
-                        Text(String((focus.name.isEmpty ? "?" : focus.name).prefix(1)))
-                            .font(.headline)
-                            .foregroundStyle(AlbumenTheme.ink)
+                        Image(systemName: focus.kind == "pet" ? "pawprint.fill" : "person.fill")
+                            .font(.system(size: max(side * 0.34, 12)))
+                            .foregroundStyle(AlbumenTheme.mute)
                     )
             }
         }
         .frame(width: side, height: side)
-        .clipShape(Circle())
-        .contentShape(Circle())
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .task(id: "\(focus.id)|\(focus.coverPath)|\(focus.cropX)|\(focus.cropY)") {
-            image = await model.faceThumb(for: focus)
+            if let prepared = model.snapshotFaces[focus.id] {
+                image = prepared
+            } else {
+                image = await model.faceThumb(for: focus)
+            }
         }
     }
 }
@@ -4071,40 +4075,60 @@ struct MergeReviewSheet: View {
 
 struct PeopleScreen: View {
     @ObservedObject var model: LibraryModel
-    @State private var personID: String?
-    @State private var draft = ""
-
     @State private var showHidden = false
+    @State private var naming: PeopleCluster?
+    @State private var draft = ""
 
     var body: some View {
         let people = ordered(model.peopleClusters.filter { $0.kind == "person" && (showHidden || !$0.hidden) })
         let pets = ordered(model.peopleClusters.filter { $0.kind == "pet" && (showHidden || !$0.hidden) })
         let suggestions = VisionClusterer.mergeSuggestions(in: model.peopleClusters, rejected: model.rejectedMergePairs)
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack {
-                    Text(model.peopleStatus.isEmpty ? "People and pets" : model.peopleStatus)
-                        .font(.caption)
-                        .foregroundStyle(AlbumenTheme.mute)
+            VStack(alignment: .leading, spacing: 28) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("People")
+                        .font(.largeTitle.weight(.semibold))
+                        .foregroundStyle(AlbumenTheme.ink)
                     Spacer()
-                    Button(model.peoplePaused ? "Resume" : "Pause") {
-                        model.peoplePaused.toggle()
+                    if !model.peopleStatus.isEmpty {
+                        Text(model.peopleStatus)
+                            .font(.caption)
+                            .foregroundStyle(AlbumenTheme.mute)
                     }
-                    .buttonStyle(.bordered)
+                    Menu {
+                        Button(model.peoplePaused ? "Resume Finding People" : "Pause Finding People") {
+                            model.peoplePaused.toggle()
+                        }
+                        Toggle("Show Hidden", isOn: $showHidden)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel("People options")
                 }
                 if !suggestions.isEmpty {
                     MergeSuggestionList(model: model, suggestions: suggestions)
                 }
-                group("People", people)
-                group("Pets", pets)
-                Toggle("Show hidden", isOn: $showHidden)
-                    .font(.caption)
-                    .foregroundStyle(AlbumenTheme.mute)
+                group("People", people, empty: "No people yet.")
+                if !pets.isEmpty {
+                    group("Pets", pets, empty: "")
+                }
             }
-            .padding(20)
+            .padding(28)
         }
         .background(AlbumenTheme.canvas)
         .task { await model.refreshPeople() }
+        .alert("Name", isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) {
+            TextField("Name", text: $draft)
+            Button("Save") {
+                if let naming {
+                    model.renamePerson(naming.id, name: draft)
+                }
+                naming = nil
+            }
+            Button("Cancel", role: .cancel) { naming = nil }
+        }
     }
 
     private func ordered(_ clusters: [PeopleCluster]) -> [PeopleCluster] {
@@ -4114,71 +4138,86 @@ struct PeopleScreen: View {
         }
     }
 
-    private func group(_ title: String, _ clusters: [PeopleCluster]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.headline)
-                .foregroundStyle(AlbumenTheme.ink)
+    private func group(_ title: String, _ clusters: [PeopleCluster], empty: String) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if title != "People" {
+                Text(title)
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(AlbumenTheme.ink)
+            }
             if clusters.isEmpty {
-                Text("None yet.")
+                Text(empty)
                     .foregroundStyle(AlbumenTheme.mute)
             }
-            ForEach(clusters) { cluster in
-                VStack(alignment: .leading, spacing: 10) {
-                    Button {
-                        model.showPerson(cluster)
-                    } label: {
-                        HStack(spacing: 12) {
-                            PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 72)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(cluster.name.isEmpty ? "Unnamed" : cluster.name)
-                                        .font(.headline)
-                                        .foregroundStyle(AlbumenTheme.ink)
-                                    if cluster.favorite {
-                                        Image(systemName: "heart.fill")
-                                            .font(.caption)
-                                            .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
-                                    }
-                                }
-                                Text("\(PhotoCountText.grouped(cluster.photoCount)) photos")
-                                    .font(.caption)
-                                    .foregroundStyle(AlbumenTheme.mute)
-                                if cluster.hidden {
-                                    Text("Hidden")
-                                        .font(.caption2)
-                                        .foregroundStyle(AlbumenTheme.mute)
-                                }
-                            }
-                            Spacer(minLength: 8)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    TextField("Name", text: Binding(
-                        get: { cluster.id == personID ? draft : cluster.name },
-                        set: { draft = $0; personID = cluster.id }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    HStack {
-                        Button("Save name") { model.renamePerson(cluster.id, name: draft.isEmpty ? cluster.name : draft) }
-                        Button(cluster.hidden ? "Unhide" : "Hide") {
-                            model.hidePerson(cluster.id, hidden: !cluster.hidden)
-                        }
-                        Menu("Merge") {
-                            ForEach(clusters.filter { $0.id != cluster.id }) { other in
-                                Button(other.name.isEmpty ? other.id : other.name) {
-                                    model.mergePerson(cluster.id, into: other.id)
-                                }
-                            }
-                        }
-                    }
-                    .buttonStyle(.bordered)
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 148, maximum: 188), spacing: 28, alignment: .top)],
+                alignment: .leading,
+                spacing: 28
+            ) {
+                ForEach(clusters) { cluster in
+                    faceTile(cluster, peers: clusters)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(AlbumenTheme.sidebar)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    private func faceTile(_ cluster: PeopleCluster, peers: [PeopleCluster]) -> some View {
+        let unnamed = cluster.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return Button {
+            model.showPerson(cluster)
+        } label: {
+            VStack(spacing: 10) {
+                PersonAvatar(focus: PeopleFocus(cluster), model: model, side: 156)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(
+                                unnamed ? AlbumenTheme.mute.opacity(0.75) : Color.clear,
+                                style: StrokeStyle(lineWidth: 1, dash: unnamed ? [5, 4] : [])
+                            )
+                    )
+                HStack(spacing: 4) {
+                    Text(unnamed ? "Unnamed" : cluster.name)
+                        .font(.headline)
+                        .foregroundStyle(unnamed ? AlbumenTheme.mute : AlbumenTheme.ink)
+                        .italic(unnamed)
+                        .lineLimit(1)
+                    if cluster.favorite {
+                        Image(systemName: "heart.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color(red: 0.86, green: 0.35, blue: 0.38))
+                    }
+                }
+                Text("\(PhotoCountText.grouped(cluster.photoCount)) photos")
+                    .font(.caption)
+                    .foregroundStyle(AlbumenTheme.mute)
+                if cluster.hidden {
+                    Text("Hidden")
+                        .font(.caption2)
+                        .foregroundStyle(AlbumenTheme.mute)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(unnamed ? "Unnamed" : cluster.name), \(PhotoCountText.grouped(cluster.photoCount)) photos")
+        .contextMenu {
+            Button(unnamed ? "Add Name…" : "Rename…") {
+                draft = cluster.name
+                naming = cluster
+            }
+            Button(cluster.favorite ? "Unfavorite" : "Favorite") {
+                model.favoritePerson(cluster.id, favorite: !cluster.favorite)
+            }
+            Button(cluster.hidden ? "Unhide" : "Hide") {
+                model.hidePerson(cluster.id, hidden: !cluster.hidden)
+            }
+            Menu("Merge with") {
+                ForEach(peers.filter { $0.id != cluster.id }) { other in
+                    Button(other.name.isEmpty ? "Unnamed" : other.name) {
+                        model.mergePerson(cluster.id, into: other.id)
+                    }
+                }
             }
         }
     }

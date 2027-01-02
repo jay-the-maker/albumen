@@ -3,6 +3,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import SQLite3
 
 /// One detected face or animal. The embedding is a feature print, not a photo.
 struct FaceEmbedding: Equatable, Sendable {
@@ -437,6 +438,75 @@ enum FaceCrop {
         )
     }
 
+    /// How much larger than the detected face the square crop is, so hair and chin stay in view.
+    static let padding = 1.6
+    /// Longest side of a saved face crop. Enough for a large tile on a Retina display.
+    static let savedSide = 512
+
+    /// A square centered on the face, padded, and moved inside the image near an edge.
+    static func squareRect(
+        x: Double,
+        y: Double,
+        width: Double,
+        height: Double,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> CGRect {
+        let box = pixelRect(
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            imageWidth: imageWidth,
+            imageHeight: imageHeight
+        )
+        guard imageWidth > 0, imageHeight > 0, box.width > 0, box.height > 0 else { return box }
+        let limit = Double(min(imageWidth, imageHeight))
+        let side = min(max(box.width, box.height) * padding, limit)
+        var originX = box.midX - side / 2
+        var originY = box.midY - side / 2
+        originX = min(max(originX, 0), Double(imageWidth) - side)
+        originY = min(max(originY, 0), Double(imageHeight) - side)
+        return CGRect(x: originX, y: originY, width: side, height: side)
+    }
+
+    /// The padded square face crop, scaled down only when it is larger than savedSide.
+    static func portrait(_ image: CGImage, x: Double, y: Double, width: Double, height: Double) -> CGImage? {
+        let rect = squareRect(
+            x: x,
+            y: y,
+            width: width,
+            height: height,
+            imageWidth: image.width,
+            imageHeight: image.height
+        )
+        let integral = CGRect(
+            x: rect.origin.x.rounded(.down),
+            y: rect.origin.y.rounded(.down),
+            width: max(rect.width.rounded(), 1),
+            height: max(rect.height.rounded(), 1)
+        )
+        let fitted = clamped(integral, imageWidth: image.width, imageHeight: image.height)
+        guard let cropped = image.cropping(to: fitted) else { return nil }
+        let side = max(cropped.width, cropped.height)
+        guard side > savedSide else { return cropped }
+        let scale = Double(savedSide) / Double(side)
+        let w = max(Int((Double(cropped.width) * scale).rounded()), 1)
+        let h = max(Int((Double(cropped.height) * scale).rounded()), 1)
+        guard let context = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return cropped }
+        context.interpolationQuality = .high
+        context.draw(cropped, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return context.makeImage() ?? cropped
+    }
+
     static func crop(_ image: CGImage, x: Double, y: Double, width: Double, height: Double) -> CGImage? {
         let rect = pixelRect(
             x: x,
@@ -472,12 +542,23 @@ enum FaceCrop {
 
 /// Face crops live next to the people index, never in the photo folder.
 enum FaceThumbStore {
+    /// Version 2 files hold the padded square crop from the grid preview.
+    /// Earlier files were tight crops of small browser thumbnails, so they are not read.
     static func file(dataRoot: URL, libraryPath: String, clusterID: String) -> URL {
+        directory(dataRoot: dataRoot, libraryPath: libraryPath)
+            .appendingPathComponent(safe(clusterID) + ".v2.jpg")
+    }
+
+    static func legacyFile(dataRoot: URL, libraryPath: String, clusterID: String) -> URL {
+        directory(dataRoot: dataRoot, libraryPath: libraryPath)
+            .appendingPathComponent(safe(clusterID) + ".jpg")
+    }
+
+    private static func directory(dataRoot: URL, libraryPath: String) -> URL {
         dataRoot
             .appendingPathComponent("vision", isDirectory: true)
             .appendingPathComponent(LibraryIdentity.key(libraryPath), isDirectory: true)
             .appendingPathComponent("thumbs", isDirectory: true)
-            .appendingPathComponent(safe(clusterID) + ".jpg")
     }
 
     static func read(dataRoot: URL, libraryPath: String, clusterID: String) -> CGImage? {
@@ -515,8 +596,10 @@ enum FaceThumbStore {
     }
 
     static func remove(dataRoot: URL, libraryPath: String, clusterID: String) {
-        let url = file(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID)
-        if FileManager.default.fileExists(atPath: url.path) {
+        for url in [
+            file(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID),
+            legacyFile(dataRoot: dataRoot, libraryPath: libraryPath, clusterID: clusterID),
+        ] where FileManager.default.fileExists(atPath: url.path) {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -814,5 +897,47 @@ actor PeopleCatalog {
             }
         }
         return resolved
+    }
+}
+
+/// Reads a grid preview that Albumen already saved in its data folder.
+/// It never opens an original photo.
+enum GridPreviewReader {
+    static func image(dataRoot: URL, paths: [String]) -> CGImage? {
+        let previews = dataRoot.appendingPathComponent("previews", isDirectory: true)
+        let index = previews.appendingPathComponent("grid.sqlite")
+        guard FileManager.default.fileExists(atPath: index.path) else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(index.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, let db else {
+            sqlite3_close(db)
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        for path in paths where !path.isEmpty {
+            guard let hash = hash(db, path: path) else { continue }
+            let file = previews
+                .appendingPathComponent("grid", isDirectory: true)
+                .appendingPathComponent(String(hash.prefix(2)), isDirectory: true)
+                .appendingPathComponent(hash + ".jpg")
+            guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+            else { continue }
+            return image
+        }
+        return nil
+    }
+
+    private static func hash(_ db: OpaquePointer, path: String) -> String? {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT hash FROM grid WHERE path = ?1 LIMIT 1", -1, &statement, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(statement, 1, path, -1, transient)
+        guard sqlite3_step(statement) == SQLITE_ROW, let text = sqlite3_column_text(statement, 0) else { return nil }
+        let hash = String(cString: text)
+        guard !hash.isEmpty, hash.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return hash
     }
 }

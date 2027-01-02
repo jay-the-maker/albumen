@@ -89,12 +89,15 @@ pub fn face_thumb(home: &Path, library: &Path, id: &str) -> Option<Vec<u8>> {
     if name.is_empty() {
         return None;
     }
-    let path = home
+    let directory = home
         .join("vision")
         .join(library_key(library))
-        .join("thumbs")
-        .join(format!("{name}.jpg"));
-    fs::read(path).ok()
+        .join("thumbs");
+    let current = directory.join(format!("{name}.v2.jpg"));
+    if let Ok(bytes) = fs::read(&current) {
+        return Some(bytes);
+    }
+    fs::read(directory.join(format!("{name}.jpg"))).ok()
 }
 
 /// One album with its photo list and no embedding.

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import CoreGraphics
+import ImageIO
+import SQLite3
 import XCTest
 @testable import AlbumenFolder
 
@@ -74,7 +76,7 @@ final class FaceCropTests: XCTestCase {
         let root = URL(fileURLWithPath: "/tmp/albumen-data", isDirectory: true)
         let file = FaceThumbStore.file(dataRoot: root, libraryPath: "/Volumes/Original Media target dir", clusterID: cluster.id)
         XCTAssertTrue(file.path.contains("/vision/"))
-        XCTAssertTrue(file.path.hasSuffix("/thumbs/c-person-1.jpg"))
+        XCTAssertTrue(file.path.hasSuffix("/thumbs/c-person-1.v2.jpg"))
         XCTAssertFalse(file.path.contains("Original Media"))
     }
 
@@ -113,4 +115,66 @@ final class FaceCropTests: XCTestCase {
         }
         return bytes[1] > 200 && bytes[0] < 40
     }
+
+    func testPortraitCropIsSquareCenteredAndPadded() {
+        let rect = FaceCrop.squareRect(
+            x: 0.4,
+            y: 0.4,
+            width: 0.2,
+            height: 0.1,
+            imageWidth: 1000,
+            imageHeight: 1000
+        )
+        XCTAssertEqual(rect.width, rect.height, accuracy: 0.01)
+        XCTAssertEqual(rect.width, 0.2 * 1000 * FaceCrop.padding, accuracy: 0.5)
+        XCTAssertEqual(rect.midX, 500, accuracy: 0.5)
+        // Vision y is bottom-left, so the box center is 1 - 0.4 - 0.05 = 0.55 from the top.
+        XCTAssertEqual(rect.midY, 550, accuracy: 0.5)
+    }
+
+    func testPortraitCropStaysInsideTheImageNearAnEdge() {
+        let rect = FaceCrop.squareRect(
+            x: 0.0,
+            y: 0.85,
+            width: 0.12,
+            height: 0.12,
+            imageWidth: 800,
+            imageHeight: 600
+        )
+        XCTAssertEqual(rect.width, rect.height, accuracy: 0.01)
+        XCTAssertGreaterThanOrEqual(rect.minX, 0)
+        XCTAssertGreaterThanOrEqual(rect.minY, 0)
+        XCTAssertLessThanOrEqual(rect.maxX, 800)
+        XCTAssertLessThanOrEqual(rect.maxY, 600)
+    }
+
+    func testPortraitKeepsMorePixelsThanTheTightBox() {
+        let image = topRowImage(width: 400, height: 300)
+        let tight = FaceCrop.crop(image, x: 0.4, y: 0.4, width: 0.1, height: 0.1)
+        let portrait = FaceCrop.portrait(image, x: 0.4, y: 0.4, width: 0.1, height: 0.1)
+        XCTAssertEqual(portrait?.width, portrait?.height)
+        XCTAssertGreaterThan(portrait?.width ?? 0, tight?.width ?? 0)
+    }
+
+    func testGridPreviewReaderLoadsTheSavedPreviewAndNotAnOriginal() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("alb99-grid-\(UUID().uuidString)", isDirectory: true)
+        let previews = root.appendingPathComponent("previews", isDirectory: true)
+        let folder = previews.appendingPathComponent("grid/ab", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let image = topRowImage(width: 640, height: 480)
+        let file = folder.appendingPathComponent("abcdef.jpg")
+        let dest = CGImageDestinationCreateWithURL(file as CFURL, "public.jpeg" as CFString, 1, nil)!
+        CGImageDestinationAddImage(dest, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(previews.appendingPathComponent("grid.sqlite").path, &db), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(db, "CREATE TABLE grid (path TEXT, hash TEXT); INSERT INTO grid VALUES ('2020/a.jpg', 'abcdef');", nil, nil, nil), SQLITE_OK)
+        sqlite3_close(db)
+        let loaded = GridPreviewReader.image(dataRoot: root, paths: ["missing.jpg", "2020/a.jpg"])
+        XCTAssertEqual(loaded?.width, 640)
+        XCTAssertEqual(loaded?.height, 480)
+        XCTAssertNil(GridPreviewReader.image(dataRoot: root, paths: ["nope.jpg"]))
+    }
+
 }
