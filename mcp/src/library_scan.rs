@@ -1705,31 +1705,28 @@ fn load_provenance(library: &Path, data: &Path) -> Provenance {
         if let Some(hash) = hash {
             map.by_hash.entry(hash).or_default().push(entry.clone());
         }
-        let mut paths = std::collections::BTreeSet::new();
-        for key in ["stored_path", "original_path"] {
-            if let Some(path) = row[key].as_str().filter(|path| !path.is_empty()) {
-                let relative = Path::new(path)
-                    .strip_prefix(library)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .unwrap_or(path);
-                paths.insert(relative.to_string());
-                if let (Some(name), Some(captured)) = (
-                    Path::new(path).file_name().and_then(|name| name.to_str()),
-                    row["capture"]["resolved"].as_str(),
-                ) {
-                    map.legacy_names
-                        .entry(name.to_string())
-                        .or_default()
-                        .push(LegacyName {
-                            path: relative.to_string(),
-                            resolved: captured.to_string(),
-                        });
-                }
+        // stored_path is the path in the destination library. original_path is
+        // relative to the import source, so it is not this library's path.
+        if let Some(path) = row["stored_path"].as_str().filter(|path| !path.is_empty()) {
+            let relative = Path::new(path)
+                .strip_prefix(library)
+                .ok()
+                .and_then(Path::to_str)
+                .unwrap_or(path)
+                .to_string();
+            if let (Some(name), Some(captured)) = (
+                Path::new(path).file_name().and_then(|name| name.to_str()),
+                row["capture"]["resolved"].as_str(),
+            ) {
+                map.legacy_names
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(LegacyName {
+                        path: relative.clone(),
+                        resolved: captured.to_string(),
+                    });
             }
-        }
-        for path in paths {
-            map.by_path.entry(path).or_default().push(entry.clone());
+            map.by_path.entry(relative).or_default().push(entry);
         }
     }
     map
@@ -1813,19 +1810,22 @@ fn stamp_for(
     stamp
 }
 
+fn utc_clock(text: &str) -> Option<&str> {
+    text.strip_suffix("+00:00")
+        .or_else(|| text.strip_suffix('Z'))
+        .filter(|clock| clock.len() >= 19)
+}
+
 fn same_capture_text(saved: &str, other: &str) -> bool {
     if saved == other {
         return true;
     }
-    let saved_clock = saved
-        .strip_suffix("+00:00")
-        .or_else(|| saved.strip_suffix('Z'))
-        .unwrap_or(saved);
-    let other_clock = other
-        .strip_suffix("+00:00")
-        .or_else(|| other.strip_suffix('Z'))
-        .unwrap_or(other);
-    saved_clock == other_clock && saved_clock.len() >= 19
+    // Z and +00:00 are the same recorded offset. A floating clock is a
+    // different value from that same clock with a UTC offset.
+    match (utc_clock(saved), utc_clock(other)) {
+        (Some(left), Some(right)) => left == right,
+        _ => false,
+    }
 }
 
 /// True when the saved time matches a provenance row for a different path that

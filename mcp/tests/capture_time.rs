@@ -616,6 +616,105 @@ fn a_missing_provenance_time_does_not_block_an_agreed_match() {
 }
 
 #[test]
+fn a_foreign_source_path_does_not_confirm_this_library_photo() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    fs::write(
+        library.join("a/foreign.jpg"),
+        exif_jpeg("2027:01:01 11:22:33", None),
+    )
+    .unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+    // original_path is the import source path. It can equal this catalog path
+    // while stored_path names a different library photo.
+    let provenance = [serde_json::json!({
+        "stored_path":"elsewhere/foreign.jpg",
+        "original_path":"a/foreign.jpg",
+        "sha256":"dd".repeat(32),
+        "capture":{"from":"exif","resolved":"2019-08-07T06:05:04"}
+    })];
+    fs::write(
+        home.join("provenance.jsonl"),
+        provenance
+            .iter()
+            .map(|value| value.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    write_repair_rows(
+        &catalog,
+        &check,
+        "a/foreign.jpg",
+        "2019-08-07T06:05:04",
+        "2019-08-07",
+    );
+    reset_repair_marker(&catalog, &dir.path().join("previous-repair-marker"));
+    library_scan::backfill_capture_times(&library, &home, None).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+    let repaired = rows(&catalog)
+        .into_iter()
+        .find(|row| row["path"].as_str() == Some("a/foreign.jpg"))
+        .unwrap();
+    assert_eq!(repaired["captured"], "2027-01-01T11:22:33", "{repaired}");
+    assert_eq!(repaired["day"], "2027-01-01", "{repaired}");
+    assert_eq!(repaired["time_known"], true, "{repaired}");
+}
+
+#[test]
+fn a_floating_time_is_not_cleared_by_a_utc_basename_spelling() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    fs::write(library.join("a/float.jpg"), b"no metadata").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+    let provenance = [serde_json::json!({
+        "stored_path":"other/float.jpg",
+        "original_path":"other/float.jpg",
+        "sha256":"ee".repeat(32),
+        "capture":{"from":"exif","resolved":"2027-01-01T09:34:51Z"}
+    })];
+    fs::write(
+        home.join("provenance.jsonl"),
+        provenance
+            .iter()
+            .map(|value| value.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let _unreadable = UnreadablePhotos::hold([library.join("a/float.jpg")]);
+    write_repair_rows(
+        &catalog,
+        &check,
+        "a/float.jpg",
+        "2027-01-01T09:34:51",
+        "2027-01-01",
+    );
+    reset_repair_marker(&catalog, &dir.path().join("previous-repair-marker"));
+    library_scan::backfill_capture_times(&library, &home, None).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+    let kept = rows(&catalog)
+        .into_iter()
+        .find(|row| row["path"].as_str() == Some("a/float.jpg"))
+        .unwrap();
+    assert_eq!(kept["captured"], "2027-01-01T09:34:51", "{kept}");
+    assert_eq!(kept["time_known"], true, "{kept}");
+    assert_eq!(kept["day"], "2027-01-01", "{kept}");
+}
+
+#[test]
 fn exif_utc_offset_is_stored_as_an_offset_and_no_offset_stays_floating() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let dir = tempfile::tempdir().unwrap();
