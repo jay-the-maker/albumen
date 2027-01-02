@@ -517,7 +517,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.ios;
 				PRODUCT_NAME = AlbumenMac;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;
@@ -545,7 +545,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 14.0;
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = photos.albumen.browse.ios;
 				PRODUCT_NAME = AlbumenMac;
 				SDKROOT = macosx;
 				SUPPORTED_PLATFORMS = macosx;

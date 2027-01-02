@@ -243,7 +243,8 @@ scanning_pids() {
 
 stop_app() {
   local label="$1"
-  osascript -e 'tell application id "photos.albumen.browse.mac" to quit' >/dev/null 2>&1 || true
+  # Quit only the process this test launched; the installed app shares its bundle id.
+  osascript -l JavaScript -e "ObjC.import('AppKit'); var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier($app_pid); if (app) app.terminate;" >/dev/null 2>&1 || true
   local _
   for _ in $(seq 1 20); do
     if ! kill -0 "$app_pid" 2>/dev/null; then

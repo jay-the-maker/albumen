@@ -33,6 +33,7 @@ albumen_mac_lock "build-apple.sh" || exit $?
 PROJECT="$ROOT/mobile/macos/Albumen.xcodeproj"
 DERIVED="${ALBUMEN_DERIVED:-$ROOT/build/apple}"
 PREFIX="${ALBUMEN_BUNDLE_PREFIX:-photos.albumen.browse}"
+MAC_BUNDLE_ID="$(ALBUMEN_MAC_BUNDLE_ID="${ALBUMEN_MAC_BUNDLE_ID:-}" ALBUMEN_BUNDLE_PREFIX="${ALBUMEN_BUNDLE_PREFIX:-}" bash "$ROOT/scripts/mac-bundle-id.sh")"
 ARCH="$(uname -m)"
 CONFIG="${CONFIGURATION:-Debug}"
 # ALBUMEN_BUILD_NUMBER stamps CFBundleVersion (used by dev-install.sh).
@@ -45,6 +46,7 @@ echo "Albumen Apple build"
 echo "  project: $PROJECT"
 echo "  derived: $DERIVED"
 echo "  prefix:  $PREFIX"
+echo "  Mac bundle: $MAC_BUNDLE_ID"
 echo "  arch:    $ARCH"
 
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
@@ -77,7 +79,7 @@ xcodebuild \
   CODE_SIGN_STYLE=Manual \
   CODE_SIGNING_REQUIRED=NO \
   CODE_SIGNING_ALLOWED=YES \
-  PRODUCT_BUNDLE_IDENTIFIER="${PREFIX}.mac" \
+  PRODUCT_BUNDLE_IDENTIFIER="$MAC_BUNDLE_ID" \
   ${BUILD_NUMBER_ARGS[@]+"${BUILD_NUMBER_ARGS[@]}"} \
   build
 
