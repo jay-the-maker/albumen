@@ -2703,6 +2703,9 @@ struct BackupNoticeButton: View {
     var tint: Color? = nil
     var autoOpenFromEnvironment: Bool = false
     var selectedPhotoDetail: String? = nil
+    /// Show the same line, but let taps on the words pass through; only the
+    /// chevron is the button, with a small hit area.
+    var compactAction: Bool = false
 
     private static let warningColor = Color(red: 0.95, green: 0.72, blue: 0.32)
 
@@ -2712,6 +2715,56 @@ struct BackupNoticeButton: View {
     }
 
     var body: some View {
+        Group {
+            if compactAction {
+                compactBody
+            } else {
+                fullButton
+            }
+        }
+        .accessibilityIdentifier(identifier)
+        .accessibilityHint("Opens the upload queue")
+        .onAppear {
+            guard autoOpenFromEnvironment else { return }
+            // Verification only: open the queue when a launch asks for it.
+            if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
+                openQueue()
+            }
+        }
+    }
+
+    private var compactBody: some View {
+        HStack(spacing: 6) {
+            if centered { Spacer(minLength: 0) }
+            Image(systemName: notice.symbol)
+                .font(.caption.weight(.medium))
+                .accessibilityHidden(true)
+                .allowsHitTesting(false)
+            Text(notice.text)
+                .font(.caption)
+                .multilineTextAlignment(centered ? .center : .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .allowsHitTesting(false)
+            Button {
+                openQueue()
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .opacity(0.8)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(notice.text)
+            if centered { Spacer(minLength: 0) }
+        }
+        .foregroundStyle(foreground)
+        .frame(maxWidth: .infinity, minHeight: 32, alignment: centered ? .center : .leading)
+        .allowsHitTesting(true)
+        .background(Color.clear.allowsHitTesting(false))
+    }
+
+    private var fullButton: some View {
         Button {
             openQueue()
         } label: {
@@ -2736,15 +2789,6 @@ struct BackupNoticeButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
-        .accessibilityHint("Opens the upload queue")
-        .onAppear {
-            guard autoOpenFromEnvironment else { return }
-            // Verification only: open the queue when a launch asks for it.
-            if ProcessInfo.processInfo.environment["ALBUMEN_OPEN_SHEET"] == "upload-queue" {
-                openQueue()
-            }
-        }
     }
 
     private func openQueue() {
@@ -2902,6 +2946,9 @@ struct BackupCaption: View {
     @ObservedObject var board: BackupBoard
     let photo: LibraryPhoto
     var model: LibraryModel? = nil
+    /// In the viewer the words pass taps through to the side tap zones, and
+    /// only the small chevron opens the upload queue.
+    var passesTapsThrough: Bool = false
 
     var body: some View {
         if let status = board.badge(for: photo) {
@@ -2928,7 +2975,8 @@ struct BackupCaption: View {
                     identifier: "viewer-backup-notice",
                     centered: true,
                     tint: tint,
-                    selectedPhotoDetail: "\(words.title). \(words.detail)"
+                    selectedPhotoDetail: "\(words.title). \(words.detail)",
+                    compactAction: passesTapsThrough
                 )
                 .padding(.horizontal, 16)
             } else {
@@ -3210,12 +3258,38 @@ struct PhotoViewer: View {
             }
             .allowsHitTesting(false)
         }
+        .background {
+            ViewerTapRouter(
+                zoomed: zoom.scale > ViewerZoom.zoomedThreshold,
+                reservesPlayerBar: false,
+                onNavigate: { delta in step(delta) },
+                onCenterTap: { chrome.toggle() }
+            )
+            .ignoresSafeArea()
+        }
+        .overlay { positionAnchor }
         .animation(.easeInOut(duration: 0.2), value: chrome.visible)
         .statusBarHidden(!chrome.visible)
         .persistentSystemOverlays(chrome.visible ? .automatic : .hidden)
     }
 
+    /// The item position, readable by tests for every item type, also while
+    /// the controls are hidden.
+    private var positionAnchor: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .accessibilityElement()
+            .accessibilityIdentifier("viewer-position")
+            .accessibilityValue("\(index + 1) of \(max(list.count, 1))")
+            .allowsHitTesting(false)
+    }
+
     #endif
+
+    /// Verification only: keeps a photo in its loading state when a launch asks for it.
+    private var holdLoading: Bool {
+        ProcessInfo.processInfo.environment["ALBUMEN_VIEWER_HOLD_LOADING"] == "1"
+    }
 
     /// Name, date, position, backup state, and notes under the picture.
     @ViewBuilder
@@ -3224,19 +3298,22 @@ struct PhotoViewer: View {
             Text("\(current.name)  ·  \(ViewerCaptureStamp.text(name: current.name, date: current.date, sidecarDate: report?.restoredDate))  ·  \(index + 1) of \(max(list.count, 1))")
                 .font(.callout)
                 .foregroundStyle(AlbumenTheme.ink)
-            BackupCaption(board: model.backup, photo: current, model: model)
+                .allowsHitTesting(false)
+            BackupCaption(board: model.backup, photo: current, model: model, passesTapsThrough: true)
             if edited != nil {
                 Text(showOriginal
                     ? "Untouched original. The file was not changed."
                     : "Edit from the sidecar. The original file is unchanged.")
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
+                .allowsHitTesting(false)
             }
             if full == nil, model.previewOnly(current) {
                 Text(ConnectionCopy.originalInline(model.libraryHostName))
                     .font(.caption)
                     .foregroundStyle(AlbumenTheme.mute)
                     .multilineTextAlignment(.center)
+                    .allowsHitTesting(false)
             }
         }
     }
@@ -3308,10 +3385,20 @@ struct PhotoViewer: View {
                     .opacity(chrome.visible ? 1 : 0.02)
             }
         }
+        .background {
+            ViewerTapRouter(
+                zoomed: false,
+                reservesPlayerBar: true,
+                onNavigate: { delta in step(delta) },
+                onCenterTap: { chrome.toggle() }
+            )
+            .ignoresSafeArea()
+        }
+        .overlay { positionAnchor }
         .animation(.easeInOut(duration: 0.2), value: chrome.visible)
         .statusBarHidden(!chrome.visible)
     }
-    #endif
+#endif
 
     private var pagingButtons: some View {
         HStack {
@@ -3417,12 +3504,11 @@ struct PhotoViewer: View {
         } else if playLive, let current = model.viewer,
                   let source = model.thumbs.liveMovieSource(for: current, in: model.photos) {
             liveMovieBody(source, poster: displayImage ?? model.thumbs.image(for: current.id))
-        } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id) {
+        } else if let current = model.viewer, let image = displayImage ?? model.thumbs.image(for: current.id), !holdLoading {
             #if os(iOS)
             ZoomableImage(image: image, zoomScale: $zoom.scale,
                           fullPhotoID: SpeedProbe.enabled && full != nil ? current.id : nil,
-                          onNavigate: { delta in step(delta) },
-                          onCenterTap: { chrome.toggle() })
+                          photoID: current.id)
                 // Keep one scroll view while the photo changes. Rebuilding it on
                 // every step dropped the second tap of a quick double tap on a side.
                 .accessibilityIdentifier(full == nil ? "viewer-thumb" : "viewer-preview")
@@ -3450,6 +3536,7 @@ struct PhotoViewer: View {
             #endif
         } else {
             ProgressView()
+                .accessibilityIdentifier("viewer-loading")
         }
     }
 
@@ -3591,11 +3678,9 @@ struct ZoomableImage: UIViewRepresentable {
     let image: CGImage
     @Binding var zoomScale: CGFloat
     var fullPhotoID: String? = nil
-    /// Called with -1 or 1 when a tap in a side zone asks for the previous or next photo.
-    var onNavigate: (Int) -> Void = { _ in }
-
-    /// Ask for a middle-tap toggle of the controls.
-    var onCenterTap: () -> Void = {}
+    /// Which photo the image belongs to. A new image for the same photo (the
+    /// full preview replacing the thumbnail, or an edit) keeps the zoom.
+    var photoID: String = ""
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -3610,30 +3695,16 @@ struct ZoomableImage: UIViewRepresentable {
         view.delegate = context.coordinator
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         tap.numberOfTapsRequired = 2
+        tap.delegate = context.coordinator
         view.addGestureRecognizer(tap)
-        // One tap. It does not wait for the double tap to fail, so a side tap
-        // moves to the next photo at once.
-        let single = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.singleTap(_:)))
-        single.numberOfTapsRequired = 1
-        single.cancelsTouchesInView = false
-        single.delegate = context.coordinator
-        view.addGestureRecognizer(single)
-        // Middle single tap waits until a double tap has failed, so a double
-        // tap in the middle zooms without also hiding the controls.
-        let center = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.centerTap(_:)))
-        center.numberOfTapsRequired = 1
-        center.cancelsTouchesInView = false
-        center.delegate = context.coordinator
-        center.require(toFail: tap)
-        view.addGestureRecognizer(center)
-        view.show(image)
+        view.show(image, photoID: photoID)
         if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
         return view
     }
 
     func updateUIView(_ view: ZoomScrollView, context: Context) {
         context.coordinator.parent = self
-        view.show(image)
+        view.show(image, photoID: photoID)
         if let fullPhotoID { SpeedProbe.shared.fullPhotoShown(fullPhotoID, width: image.width, height: image.height) }
     }
 
@@ -3665,34 +3736,6 @@ struct ZoomableImage: UIViewRepresentable {
         ) -> Bool {
             true
         }
-
-        @objc func singleTap(_ recognizer: UITapGestureRecognizer) {
-            guard let view = recognizer.view as? ZoomScrollView else { return }
-            let zoomed = view.zoomScale > ViewerZoom.zoomedThreshold
-            switch ViewerTapZones.action(
-                x: visibleX(recognizer, in: view),
-                width: view.bounds.width,
-                tapCount: 1,
-                zoomed: zoomed
-            ) {
-            case .previous:
-                parent.onNavigate(-1)
-            case .next:
-                parent.onNavigate(1)
-            case .zoom, .none:
-                break
-            }
-        }
-
-        @objc func centerTap(_ recognizer: UITapGestureRecognizer) {
-            guard let view = recognizer.view as? ZoomScrollView else { return }
-            guard view.zoomScale <= ViewerZoom.zoomedThreshold else { return }
-            let x = visibleX(recognizer, in: view)
-            if ViewerTapZones.zone(x: x, width: view.bounds.width) == .center {
-                parent.onCenterTap()
-            }
-        }
-
 
         @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {
             guard let view = recognizer.view as? ZoomScrollView else { return }
@@ -3733,6 +3776,7 @@ final class ZoomScrollView: UIScrollView {
     let imageView = UIImageView()
     private(set) var fitSize = CGSize.zero
     private var shown: CGImage?
+    private var shownPhotoID: String?
     private var laidOut = CGSize.zero
 
     init() {
@@ -3750,11 +3794,12 @@ final class ZoomScrollView: UIScrollView {
 
     required init?(coder: NSCoder) { nil }
 
-    func show(_ image: CGImage) {
-        guard shown !== image else { return }
-        let replacing = shown != nil
+    func show(_ image: CGImage, photoID: String) {
+        guard shown !== image || shownPhotoID != photoID else { return }
+        let newPhoto = shown != nil && shownPhotoID != photoID
         shown = image
-        if replacing {
+        shownPhotoID = photoID
+        if newPhoto {
             // Another photo: start from the fitted size.
             laidOut = .zero
             zoomScale = ViewerZoom.fitScale
@@ -3778,6 +3823,20 @@ final class ZoomScrollView: UIScrollView {
         if contentInset != inset {
             contentInset = inset
         }
+        // An inset alone does not move the content: the offset stays at zero,
+        // so a photo smaller than the view sat against the top or leading edge.
+        // Move the offset to the matching negative inset so it sits centered,
+        // on first layout, after rotation, and after a zoom returns to fit.
+        var offset = contentOffset
+        if shownSize.width <= bounds.width + 0.5, !isDragging, !isDecelerating {
+            offset.x = -dx
+        }
+        if shownSize.height <= bounds.height + 0.5, !isDragging, !isDecelerating {
+            offset.y = -dy
+        }
+        if offset != contentOffset {
+            contentOffset = offset
+        }
     }
 
     private func relayout(keepingZoom: Bool) {
@@ -3795,6 +3854,221 @@ final class ZoomScrollView: UIScrollView {
         )
         laidOut = bounds.size
         zoomScale = min(max(keep, ViewerZoom.fitScale), maximumZoomScale)
+    }
+}
+
+/// Routes taps for the whole iPhone viewer, whatever item is showing: a photo,
+/// a movie, a 3D item, an unplayable video, or an item still loading.
+///
+/// The tap recognizers sit on the window, so they see every tap in the viewer
+/// without taking touches away from the photo, the movie player, or the
+/// controls. A tap that lands on a control (a button, the scrubber, the play
+/// glyph, the backup chevron) is left to that control. The outer side zones
+/// move to the previous or next item at once. A single tap in the middle waits
+/// until a double tap has failed, then hides or shows the controls, so a
+/// double tap in the middle only zooms. While a photo is zoomed in, taps do
+/// not change item.
+/// Reports every quick, still touch as its own tap, including each tap of a
+/// quick double tap. A single-tap recognizer can drop the first tap of a quick
+/// pair while it waits to see whether a second tap follows, which made a quick
+/// double tap on a side move only one photo.
+final class EachTap: UIGestureRecognizer {
+    var onTap: ((CGPoint) -> Void)?
+    private struct Start {
+        var point: CGPoint
+        var time: TimeInterval
+        var moved: Bool
+    }
+    private var starts: [ObjectIdentifier: Start] = [:]
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        let multiple = (event.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count ?? 1) > 1
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            // A quick double tap can deliver the next began before the
+            // previous tap ends. The previous tap was a real tap, so count it.
+            for (_, previous) in starts {
+                if !previous.moved, !multiple {
+                    onTap?(previous.point)
+                }
+            }
+            starts.removeAll()
+            starts[key] = Start(point: touch.location(in: view), time: touch.timestamp, moved: multiple)
+        }
+        if multiple {
+            for key in starts.keys { starts[key]?.moved = true }
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        for touch in touches {
+            let key = ObjectIdentifier(touch)
+            guard let start = starts[key] else { continue }
+            let now = touch.location(in: view)
+            if hypot(now.x - start.point.x, now.y - start.point.y) > 10 { starts[key]?.moved = true }
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        for touch in touches {
+            guard let start = starts.removeValue(forKey: ObjectIdentifier(touch)) else { continue }
+            // Judge movement from touchesMoved only. On a quick double tap the
+            // end location can already belong to the other tap.
+            guard !start.moved, touch.timestamp - start.time < 0.5 else { continue }
+            onTap?(start.point)
+        }
+        if starts.isEmpty { state = .failed }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        for touch in touches { starts.removeValue(forKey: ObjectIdentifier(touch)) }
+        if starts.isEmpty { state = .failed }
+    }
+
+    override func reset() {
+        super.reset()
+        // Keep touches that are still down; a quick second tap can begin
+        // before the first tap has lifted.
+    }
+}
+
+    struct ViewerTapRouter: UIViewRepresentable {
+    var zoomed: Bool
+    /// Movies keep their bottom play bar; taps there belong to the player.
+    var reservesPlayerBar: Bool
+    var onNavigate: (Int) -> Void
+    var onCenterTap: () -> Void
+
+    /// Height of the bottom band left to the movie player bar.
+    static let playerBarBand: CGFloat = 96
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> RouterView {
+        let view = RouterView()
+        view.isUserInteractionEnabled = false
+        view.backgroundColor = .clear
+        context.coordinator.router = view
+        context.coordinator.parent = self
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ view: RouterView, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.router = view
+        view.coordinator = context.coordinator
+        view.install()
+    }
+
+    static func dismantleUIView(_ view: RouterView, coordinator: Coordinator) {
+        view.uninstall()
+    }
+
+    final class RouterView: UIView {
+        weak var coordinator: Coordinator?
+        private weak var host: UIWindow?
+        private var recognizers: [UIGestureRecognizer] = []
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { uninstall() } else { install() }
+        }
+
+        func install() {
+            guard let window, let coordinator else { return }
+            if host === window, !recognizers.isEmpty { return }
+            uninstall()
+            let double = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.doubleTap(_:)))
+            double.numberOfTapsRequired = 2
+            let side = EachTap(target: nil, action: nil)
+            side.onTap = { [weak coordinator] point in coordinator?.sideTap(at: point) }
+            let center = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.centerTap(_:)))
+            center.numberOfTapsRequired = 1
+            center.require(toFail: double)
+            for recognizer in [double, side, center] {
+                recognizer.cancelsTouchesInView = false
+                recognizer.delaysTouchesEnded = false
+                recognizer.delegate = coordinator
+                window.addGestureRecognizer(recognizer)
+            }
+            recognizers = [double, side, center]
+            host = window
+        }
+
+        func uninstall() {
+            for recognizer in recognizers {
+                recognizer.view?.removeGestureRecognizer(recognizer)
+            }
+            recognizers = []
+            host = nil
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: ViewerTapRouter?
+        weak var router: RouterView?
+
+        /// Only taps inside the viewer, and not on one of its controls.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let parent, let router, let window = router.window else { return false }
+            let point = touch.location(in: router)
+            guard router.bounds.width > 0, router.bounds.contains(point) else { return false }
+            // A sheet over the viewer (Info, the upload queue) handles its own taps.
+            // The viewer itself is presented too, so only a sheet above it counts.
+            if window.rootViewController?.presentedViewController?.presentedViewController != nil { return false }
+            if parent.reservesPlayerBar,
+               point.y > router.bounds.height - router.safeAreaInsets.bottom - ViewerTapRouter.playerBarBand {
+                return false
+            }
+            return !Self.landsOnControl(touch.view, stopAt: window)
+        }
+
+
+        /// True when the touched view, or a view around it, is a control.
+        static func landsOnControl(_ view: UIView?, stopAt window: UIWindow) -> Bool {
+            var current = view
+            while let v = current, v !== window {
+                if v is UIControl { return true }
+                let name = String(describing: type(of: v))
+                if name.contains("Button") || name.contains("Slider") { return true }
+                if v.accessibilityIdentifier == "viewer-play-glyph" { return true }
+                current = v.superview
+            }
+            return false
+        }
+
+        private func tappedX(_ recognizer: UITapGestureRecognizer) -> (CGFloat, CGFloat)? {
+            guard let router, router.bounds.width > 0 else { return nil }
+            return (recognizer.location(in: router).x, router.bounds.width)
+        }
+
+        func sideTap(at windowPoint: CGPoint) {
+            guard let parent, let router, router.bounds.width > 0 else { return }
+            let x = router.convert(windowPoint, from: router.window).x
+            switch ViewerTapZones.action(x: x, width: router.bounds.width, tapCount: 1, zoomed: parent.zoomed) {
+            case .previous: parent.onNavigate(-1)
+            case .next: parent.onNavigate(1)
+            case .zoom, .none: break
+            }
+        }
+
+        @objc func centerTap(_ recognizer: UITapGestureRecognizer) {
+            guard let parent, let (x, width) = tappedX(recognizer) else { return }
+            guard !parent.zoomed else { return }
+            if ViewerTapZones.zone(x: x, width: width) == .center {
+                parent.onCenterTap()
+            }
+        }
+
+        /// Double taps belong to the photo (zoom), and side double taps are
+        /// already handled one by one. This recognizer only holds back the
+        /// middle single tap until a double tap has failed.
+        @objc func doubleTap(_ recognizer: UITapGestureRecognizer) {}
     }
 }
 #endif
@@ -6956,13 +7230,12 @@ struct PhoneVideoView<BottomAccessory: View>: View {
                         .shadow(radius: 6)
                         .contentShape(Circle())
                         .onTapGesture { controller.togglePlay() }
+                        .accessibilityIdentifier("viewer-play-glyph")
                         .accessibilityHidden(true)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
-            .contentShape(Rectangle())
-            .onTapGesture { onToggleChrome() }
             .simultaneousGesture(
                 DragGesture(minimumDistance: 24).onEnded { drag in
                     let step = PageSwipe.step(

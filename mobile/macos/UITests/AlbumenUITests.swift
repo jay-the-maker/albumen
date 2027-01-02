@@ -1033,6 +1033,62 @@ final class AlbumenViewerTapUITests: XCTestCase {
         drive("portrait")
     }
 
+    func viewerPosition() -> Int {
+        let anchor = app.descendants(matching: .any)["viewer-position"]
+        guard anchor.exists, let value = anchor.value as? String else { return -1 }
+        return Int(value.split(separator: " ").first ?? "") ?? -1
+    }
+
+    /// A movie has no zoom view, so its side taps come from the viewer-level tap layer.
+    func testMovieSideTapsNavigate() {
+        XCUIDevice.shared.orientation = .portrait
+        landscape = false
+        openViewer("movie")
+        var found = false
+        let movieCaption = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] '.mov'")).firstMatch
+        for _ in 0..<150 {
+            if movieCaption.exists || app.buttons["Play"].exists || app.buttons["Pause"].exists || app.descendants(matching: .any)["video-position"].exists { found = true; break }
+            sideTap(right: true, dy: 0.4)
+        }
+        snap("movie-1-open")
+        XCTAssertTrue(found, "no movie found in the synthetic library")
+        guard found else { app.terminate(); return }
+        let start = viewerPosition()
+        sideTap(right: true, dy: 0.3)
+        print("POSITION movie right edge tap: \(viewerPosition()) from \(start)")
+        snap("movie-2-right-edge")
+        XCTAssertNotEqual(viewerPosition(), start, "right edge tap on a movie did not move")
+        sideTap(right: false, dy: 0.3)
+        print("POSITION movie left edge tap: \(viewerPosition())")
+        snap("movie-3-left-edge")
+        XCTAssertEqual(viewerPosition(), start, "left edge tap did not return to the movie")
+        tap(0.5, 0.35)
+        sleep(1)
+        print("CONTROLS movie after center tap: shown=\(controlsShown)")
+        snap("movie-4-center-tap")
+        XCTAssertFalse(controlsShown, "center tap on a movie did not hide the controls")
+        app.terminate()
+    }
+
+    /// While a photo is still loading, the side zones still move.
+    func testLoadingItemSideTapsNavigate() {
+        XCUIDevice.shared.orientation = .portrait
+        landscape = false
+        app.launchEnvironment["ALBUMEN_VIEWER_HOLD_LOADING"] = "1"
+        openViewer("loading")
+        app.launchEnvironment = [:]
+        snap("loading-1-open")
+        XCTAssertTrue(app.descendants(matching: .any)["viewer-loading"].waitForExistence(timeout: 5), "viewer is not in the loading state")
+        let start = viewerPosition()
+        sideTap(right: true, dy: 0.3)
+        print("POSITION loading right edge tap: \(viewerPosition()) from \(start)")
+        snap("loading-2-right-edge")
+        XCTAssertEqual(viewerPosition(), start + 1, "right edge tap while loading did not go to the next photo")
+        sideTap(right: false, dy: 0.7)
+        XCTAssertEqual(viewerPosition(), start, "left edge tap while loading did not go to the previous photo")
+        app.terminate()
+    }
+
     func testViewerTapZonesLandscape() {
         XCUIDevice.shared.orientation = .landscapeLeft
         landscape = true

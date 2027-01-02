@@ -64,9 +64,9 @@ final class VideoFillTests: XCTestCase {
     func testTapOnTheMovieTogglesTheControls() throws {
         let text = try views()
         let player = try block(text, from: "struct PhoneVideoView<", to: "private var controls: some View {")
-        XCTAssertTrue(player.contains(".onTapGesture { onToggleChrome() }"), "a tap on the movie shows or hides the controls")
+        XCTAssertTrue(text.contains("reservesPlayerBar: true"), "a tap on the movie shows or hides the controls")
         // The center play symbol may start playback; the movie surface itself toggles the controls.
-        XCTAssertTrue(player.contains(".contentShape(Rectangle())\n            .onTapGesture { onToggleChrome() }"), "the movie surface tap toggles the controls")
+        XCTAssertFalse(player.contains(".onTapGesture { onToggleChrome() }"), "the movie surface leaves the middle tap to the viewer, so it toggles once")
         XCTAssertEqual(player.components(separatedBy: ".onTapGesture { controller.togglePlay() }").count - 1, 1, "only the center play symbol starts playback on tap")
         XCTAssertTrue(player.contains("controller.togglePlay()"), "play and pause stay available from the play button and the play bar")
         XCTAssertTrue(text.contains("onToggleChrome: { chrome.toggle() }"))
