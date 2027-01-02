@@ -31,7 +31,7 @@ OTA="$RUNS/ota"
 CAP_MB="${ALBUMEN_OTA_CAP_MB:-500}"
 PREFIX="${ALBUMEN_BUNDLE_PREFIX:-photos.albumen.browse}"
 BUNDLE_ID="$PREFIX.ios"
-GATE_STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/requirements-gate.stamp}"
+GATE_STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/gate-stamps/$(git -C "$ROOT" rev-parse HEAD)}"
 CONFIG_FILE="${ALBUMEN_DEV_CONFIG:-$HOME/albumen/dev-install.conf}"
 if [[ -f "$CONFIG_FILE" ]]; then
   # shellcheck disable=SC1090
