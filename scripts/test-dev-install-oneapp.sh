@@ -46,6 +46,12 @@ cat >"$TEST_TMP/bin/ditto" <<'MOCK'
 #!/usr/bin/env bash
 set -eu
 cp -R "$1" "$2"
+printf '%s
+' "$2" >> "$TEST_TMP/ditto.log"
+if [[ "${MOCK_INTERRUPT_COPY:-0}" == "1" ]]; then
+  kill -TERM "$PPID"
+  exit 143
+fi
 MOCK
 
 cat >"$TEST_TMP/bin/codesign" <<'MOCK'
@@ -69,12 +75,29 @@ if "-dv" in args:
     if marker.is_file():
         saved = plistlib.loads(marker.read_bytes())
         team = saved.get("TestTeam", "not set")
-    if os.environ.get("MOCK_WRONG_TEAM") == "1" and "/.AlbumenMac-dev-install." in str(app):
+    if os.environ.get("MOCK_WRONG_TEAM") == "1" and "/mac-install-staging.noindex/" in str(app):
         team = "OTHERTEAM1"
     print("Identifier=" + identifier, file=sys.stderr)
     print("TeamIdentifier=" + team, file=sys.stderr)
     sys.exit(0)
+def requirement(path):
+    saved = pathlib.Path(path) / "Contents/test-designated"
+    if saved.is_file():
+        return saved.read_text().strip()
+    ent = pathlib.Path(path) / "Contents/test-sandbox"
+    team = "development"
+    if ent.is_file():
+        team = plistlib.loads(ent.read_bytes()).get("TestTeam", "development")
+    identifier = plistlib.loads((pathlib.Path(path) / "Contents/Info.plist").read_bytes())["CFBundleIdentifier"]
+    return "identifier " + identifier + " and " + team
+
+if "-d" in args and "-r-" in args:
+    print("designated => " + requirement(app))
+    sys.exit(0)
 if "--verify" in args:
+    for arg in args:
+        if arg.startswith("-R=") and requirement(app) != arg[3:]:
+            sys.exit(3)
     if (app / "Contents/invalid-signature").exists():
         sys.exit(1)
     if (os.environ.get("MOCK_VERIFY_INSTALLED_FAIL") == "1"
@@ -88,6 +111,8 @@ if "--force" in args:
     if os.environ.get("MOCK_DROP_BOOKMARKS") == "1":
         ent.pop("com.apple.security.files.bookmarks.app-scope", None)
     marker.write_bytes(plistlib.dumps(ent))
+    if app.is_dir() and os.environ.get("MOCK_CHANGE_DR") == "1":
+        (app / "Contents/test-designated").write_text("identifier changed and different signing identity")
     sys.exit(0)
 sys.exit(92)
 MOCK
@@ -185,7 +210,7 @@ export MAC_APP
 reset() {
   chmod -R u+w "$TEST_TMP" 2>/dev/null || true
   rm -rf "$SYS" "$USER_APPS" "$CACHE" "$TEST_TMP/build" "$TEST_TMP/outside"
-  rm -f "$TEST_TMP/spotlight" "$TEST_TMP/quit.log" "$TEST_TMP/open.log"
+  rm -f "$TEST_TMP/spotlight" "$TEST_TMP/quit.log" "$TEST_TMP/open.log" "$TEST_TMP/ditto.log"
   mkdir -p "$SYS" "$USER_APPS" "$CACHE"
   MAC_STAGE_DIR=""
   MAC_APP=""
@@ -197,6 +222,7 @@ run_install() {
   set +e
   (
     set -e
+    recover_mac_staging
     select_mac_app
     install_mac_build
   ) >"$TEST_TMP/output" 2>&1
@@ -399,6 +425,183 @@ assert_version "$TARGET" old
 [[ ! -f "$TEST_TMP/quit.log" && ! -f "$TEST_TMP/sudo.log" ]] || fail "root-owned app was quit or sudo was called"
 [[ "$(installed_mac_apps)" == "$TARGET" ]] || fail "root-owned refusal changed installed apps"
 echo "PASS refuses a root-owned TestFlight app without escalating privileges"
+
+# A different designated requirement loses saved folder access, even within one team.
+reset
+TARGET="$SYS/AlbumenMac 2.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+cp "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" "$TARGET/Contents/test-sandbox"
+export MOCK_CHANGE_DR=1
+expect_failure "different designated requirement"
+unset MOCK_CHANGE_DR
+grep -Fq "designated requirement differs" "$TEST_TMP/output" || { cat "$TEST_TMP/output"; fail "designated requirement mismatch was not reported"; }
+assert_version "$TARGET" old
+[[ ! -f "$TEST_TMP/quit.log" && ! -f "$TEST_TMP/open.log" ]] || fail "designated requirement mismatch quit the app"
+[[ ! -e "$CACHE/mac-install-staging.noindex" ]] || fail "refused replacement left staging"
+
+(
+  quit_mac_app() {
+    echo quit >> "$TEST_TMP/quit.log"
+    printf '%s\n' "identifier changed-release" > "$MAC_APP/Contents/test-designated"
+  }
+  select_mac_app
+  install_mac_build
+) > "$TEST_TMP/output" 2>&1 && fail "identity change during quitting was accepted"
+assert_version "$TARGET" old
+grep -Fq "designated requirement differs" "$TEST_TMP/output" || { cat "$TEST_TMP/output"; fail "late identity change was not reported"; }
+rm "$TARGET/Contents/test-designated"
+
+run_install
+[[ "$RC" == "0" ]] || { cat "$TEST_TMP/output"; fail "matching designated requirement failed"; }
+assert_version "$TARGET" new
+echo "PASS keeps the designated requirement and refuses a different signing identity before quitting"
+
+reset
+TARGET="$SYS/AlbumenMac.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+python3 - "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" "$TARGET/Contents/test-sandbox" <<'PY'
+import plistlib,sys
+with open(sys.argv[1],"rb") as f: data=plistlib.load(f)
+data["com.apple.security.files.bookmarks.document-scope"]=True
+with open(sys.argv[2],"wb") as f: plistlib.dump(data,f)
+PY
+expect_failure "lost bookmark entitlement"
+assert_version "$TARGET" old
+[[ ! -f "$TEST_TMP/quit.log" ]] || fail "lost bookmark entitlement quit the app"
+echo "PASS refuses a replacement that drops an installed app's bookmark entitlement"
+
+# Staging is outside application folders, and termination cleans it up.
+reset
+TARGET="$SYS/AlbumenMac 2.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+STAGE="$CACHE/mac-install-staging.noindex"
+export MOCK_INTERRUPT_COPY=1
+expect_failure "interrupted copy"
+unset MOCK_INTERRUPT_COPY
+assert_version "$TARGET" old
+[[ ! -f "$TEST_TMP/quit.log" ]] || fail "interrupted copy quit the app"
+[[ ! -e "$STAGE" ]] || fail "termination left staging behind"
+[[ "$(cat "$TEST_TMP/ditto.log")" == "$STAGE/new-bundle" ]] || { cat "$TEST_TMP/ditto.log"; fail "staging was not in the development cache"; }
+
+# Simulate a process killed without cleanup, then run again.
+mkdir -p "$STAGE"
+printf 'Albumen development install staging v1\n' > "$STAGE/.albumen-staging"
+make_app "$STAGE/new-bundle" "$MAC_BUNDLE_ID" partial
+mkdir -p "$TEST_TMP/outside"
+echo keep > "$TEST_TMP/outside/keep"
+ln -s "$TEST_TMP/outside" "$STAGE/link-to-outside"
+[[ "$(installed_mac_apps)" == "$TARGET" ]] || fail "leftover staging looked like an installed app"
+run_install
+[[ "$RC" == "0" ]] || { cat "$TEST_TMP/output"; fail "leftover staging blocked install"; }
+assert_version "$TARGET" new
+[[ ! -e "$STAGE" ]] || fail "successful install left staging"
+[[ "$(cat "$TEST_TMP/outside/keep")" == "keep" ]] || fail "cleanup followed a link outside staging"
+
+# A kill between the two moves restores the previous app before installing again.
+make_app "$CACHE/previous-AlbumenMac-new.ABC123/$(basename "$TARGET")" "$MAC_BUNDLE_ID" restored
+mkdir -p "$STAGE"
+printf 'Albumen development install staging v1\n' > "$STAGE/.albumen-staging"
+make_app "$STAGE/new-bundle" "$MAC_BUNDLE_ID" partial
+mac_staging journal "$TARGET" "$CACHE/previous-AlbumenMac-new.ABC123/$(basename "$TARGET")"
+rm -rf "$TARGET"
+recover_mac_staging 2> "$TEST_TMP/recovery.log"
+assert_version "$TARGET" restored
+run_install
+[[ "$RC" == "0" ]] || { cat "$TEST_TMP/output"; fail "install after restoring interrupted swap failed"; }
+assert_version "$TARGET" new
+echo "PASS stages outside application folders and recovers interrupted installs"
+
+# Unowned staging paths and symbolic links are never removed.
+for kind in unmarked symlink partial-marker; do
+ reset
+ TARGET="$SYS/AlbumenMac.app"
+ make_app "$TARGET" "$MAC_BUNDLE_ID" old
+ mkdir -p "$TEST_TMP/outside"
+ echo keep > "$TEST_TMP/outside/keep"
+ case "$kind" in
+   unmarked)
+     mkdir -p "$STAGE"
+     echo keep > "$STAGE/keep" ;;
+   partial-marker)
+     mkdir -p "$STAGE"
+     echo other > "$STAGE/.albumen-staging"
+     echo keep > "$STAGE/keep" ;;
+   symlink)
+     printf 'Albumen development install staging v1\n' > "$TEST_TMP/outside/.albumen-staging"
+     ln -s "$TEST_TMP/outside" "$STAGE" ;;
+ esac
+ expect_failure "unowned staging $kind"
+ assert_version "$TARGET" old
+ [[ -e "$STAGE" ]] || fail "$kind staging path was removed"
+ [[ "$(cat "$TEST_TMP/outside/keep")" == "keep" ]] || fail "$kind changed outside data"
+ if [[ "$kind" != "symlink" ]]; then
+   [[ "$(cat "$STAGE/keep")" == "keep" ]] || fail "$kind staging content changed"
+ fi
+ [[ ! -f "$TEST_TMP/quit.log" ]] || fail "$kind quit the app"
+done
+
+reset
+TARGET="$SYS/AlbumenMac.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+CACHE="$SYS/cache"
+expect_failure "cache inside applications"
+CACHE="$TEST_TMP/cache"
+assert_version "$TARGET" old
+[[ ! -e "$SYS/cache/mac-install-staging.noindex" ]] || fail "created staging inside applications"
+[[ ! -f "$TEST_TMP/quit.log" ]] || fail "cache inside applications quit the app"
+echo "PASS leaves unrecognized staging and everything outside Albumen staging unchanged"
+
+# Leftovers from earlier installers beside the app no longer block an update.
+reset
+TARGET="$USER_APPS/AlbumenMac.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+LEGACY="$USER_APPS/.AlbumenMac-dev-install.Ab12Z9"
+make_app "$LEGACY/AlbumenMac.app" "$MAC_BUNDLE_ID" new
+run_install
+[[ "$RC" == "0" ]] || { cat "$TEST_TMP/output"; fail "legacy staging blocked install"; }
+[[ ! -e "$LEGACY" ]] || fail "legacy staging remained"
+assert_version "$TARGET" new
+
+reset
+TARGET="$USER_APPS/AlbumenMac.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+make_app "$LEGACY/AlbumenMac.app" "$MAC_BUNDLE_ID" new
+make_app "$LEGACY/previous-bundle" "$MAC_BUNDLE_ID" saved
+expect_failure "legacy folder containing previous app"
+assert_version "$LEGACY/previous-bundle" saved
+assert_version "$TARGET" old
+
+reset
+TARGET="$USER_APPS/AlbumenMac.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+mkdir -p "$TEST_TMP/outside"
+make_app "$TEST_TMP/outside/AlbumenMac.app" "$MAC_BUNDLE_ID" old
+ln -s "$TEST_TMP/outside" "$LEGACY"
+run_install
+[[ -L "$LEGACY" ]] || fail "legacy symbolic link was removed"
+assert_version "$TEST_TMP/outside/AlbumenMac.app" old
+echo "PASS clears recognized staging from earlier installers and preserves other legacy folders"
+
+# Without Spotlight, the fallback finds apps at every depth and refuses deep duplicates.
+reset
+TARGET="$SYS/One/Two/Three/Four/Five/Six/Seven/AlbumenMac.app"
+make_app "$TARGET" "$MAC_BUNDLE_ID" old
+(
+ export MOCK_SPOTLIGHT_FAIL=1
+ select_mac_app
+ [[ "$MAC_APP" == "$TARGET" ]]
+) || fail "fallback scan missed a deeply nested app"
+run_install
+[[ "$RC" == "0" ]] || { cat "$TEST_TMP/output"; fail "deeply nested app update failed"; }
+assert_version "$TARGET" new
+DEEP="$USER_APPS/A/B/C/D/E/F/G/Second.app"
+make_app "$DEEP" "$MAC_BUNDLE_ID" old
+export MOCK_SPOTLIGHT_FAIL=1
+expect_failure "deep duplicate without Spotlight"
+unset MOCK_SPOTLIGHT_FAIL
+assert_version "$DEEP" old
+grep -Fq "$DEEP" "$TEST_TMP/output" || fail "deep duplicate was not reported"
+echo "PASS fallback scan finds deeply nested apps and duplicates without Spotlight"
 
 [[ ! -f "$TEST_TMP/sudo.log" ]] || fail "sudo was called"
 echo "PASS dev-install replaces one Mac app in place"

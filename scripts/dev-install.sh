@@ -16,6 +16,15 @@
 # Installing over a writable TestFlight copy replaces it until the next TestFlight build arrives.
 # A root-owned TestFlight or App Store copy is refused; this installer never uses sudo.
 # A sandboxed installation stays sandboxed, so it keeps using the same container and settings.
+# The replacement must have the same designated requirement, so saved security-scoped folder
+# bookmarks and the sandbox container continue to recognize it as the same app.
+# Spotlight looks up the bundle id first, at any depth in the application folders. A direct
+# scan also checks every depth in those folders, including when Spotlight is disabled or stale.
+# Neither lookup includes apps outside the configured application folders or apps nested inside
+# another application bundle; the direct scan does not follow links to other folders.
+# Staging is kept in one marked folder in the development cache, outside application folders.
+# The development cache must be on the same volume as the installed app so the app can be
+# moved atomically; ALBUMEN_DEV_CACHE selects that folder.
 # Afterwards exactly one AlbumenMac and one library server (albumen-mcp --serve-lan) must be
 # running, and there must be only one installed AlbumenMac app. Otherwise the script fails loudly.
 #
@@ -128,8 +137,8 @@ installed_mac_apps() {
         done
       fi
       # Include hidden copies such as swap leftovers, which may not end in .app.
-      # Spotlight may be disabled or out of date, so always scan the folders too.
-      find "$root" -maxdepth 3 -name Contents -prune -o \( -type d -o -type l \) -print 2>/dev/null || true
+      # Spotlight may be disabled or out of date, so also scan every depth.
+      find "$root" -name Contents -prune -o \( -type d -o -type l \) -print 2>/dev/null || true
     done < <(printf '%s\n' "$roots")
   } | ALBUMEN_ACTIVE_STAGE="${MAC_STAGE_DIR:-}" ALBUMEN_SCAN_ROOTS="$roots" python3 -c '
 import os, plistlib, sys
@@ -298,6 +307,7 @@ fi
 albumen_mac_lock "dev-install" || exit $?
 
 if [[ "$DO_MAC" == "1" ]]; then
+  recover_mac_staging
   select_mac_app
   check_mac_replaceable "$MAC_APP" || exit 1
   log "Mac app found by bundle id: $MAC_APP"
@@ -502,8 +512,8 @@ for block in re.split(r"(?=SHA-256 hash:)", certs):
         name = valid[fingerprint]
         priority = 0 if name.startswith(("Apple Development:", "Mac Developer:")) else 1
         matches.append((priority, fingerprint))
-if matches:
-    print(sorted(matches)[0][1])
+for _, fingerprint in sorted(matches):
+    print(fingerprint)
 PY
 )"
     [[ -n "$identity" ]] || {
@@ -523,9 +533,108 @@ PY
 </dict>
 </plist>
 PLIST
-  codesign --force --timestamp=none --options runtime --entitlements "$helper" --sign "$identity" "$staged/Contents/MacOS/albumen-mcp" || return 1
-  codesign --force --timestamp=none --options runtime --entitlements "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" --sign "$identity" "$staged" || return 1
+  # Several certificates can belong to one team. Choose one that preserves the
+  # installed app's identity, since folder bookmarks are tied to that identity.
+  local identities="$identity" signed=0
+  while IFS= read -r identity; do
+    [[ -n "$identity" ]] || continue
+    codesign --force --timestamp=none --options runtime --entitlements "$helper" --sign "$identity" "$staged/Contents/MacOS/albumen-mcp" || return 1
+    codesign --force --timestamp=none --options runtime --entitlements "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" --sign "$identity" "$staged" || return 1
+    signed=1
+    if verify_mac_folder_access "$installed" "$staged" 2>/dev/null; then
+      break
+    fi
+  done <<< "$identities"
+  [[ "$signed" == "1" ]] || return 1
   verify_mac_container_signing "$staged" "$team" || return 1
+}
+
+# macOS binds a sandbox container and its app-scoped security bookmarks to the
+# code identity expressed by the designated requirement. The same team alone
+# is not enough: App Store, development and ad hoc signatures have different
+# requirements. Ad hoc requirements identify one exact build by its cdhash.
+verify_mac_folder_access() {
+  python3 - "$1" "$2" <<'PY'
+import plistlib, subprocess, sys
+
+installed, replacement = sys.argv[1:]
+
+def refuse(message):
+    sys.exit(
+        "DEV-INSTALL FAILED: " + message + " "
+        + "The installed app and its saved folder access were kept. "
+        + "Sign the replacement with the same identity as the installed app, "
+        + "or update the installed app through TestFlight."
+    )
+
+def entitlements(path):
+    r = subprocess.run(
+        ["codesign", "-d", "--entitlements", ":-", "--xml", path],
+        capture_output=True
+    )
+    if r.returncode != 0:
+        if path == installed and b"code object is not signed at all" in r.stderr:
+            # Preserve support for replacing an earlier unsigned, unsandboxed build.
+            return {}
+        refuse("could not read signed entitlements of " + path + ".")
+    try:
+        value = plistlib.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception:
+        refuse("could not read signed entitlements of " + path + ".")
+    if not isinstance(value, dict):
+        refuse("could not read signed entitlements of " + path + ".")
+    return value
+
+def requirements(path):
+    r = subprocess.run(["codesign", "-d", "-r-", path], capture_output=True, text=True)
+    if r.returncode != 0:
+        refuse("could not read the designated requirement of " + path + ".")
+    found = []
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        line = line.strip()
+        if line.startswith("# designated =>"):
+            line = line[2:]
+        if line.startswith("designated =>"):
+            value = line[len("designated =>"):].strip()
+            if value and value not in found:
+                found.append(value)
+    if not found:
+        refuse(path + " has no designated requirement.")
+    return found
+
+old = entitlements(installed)
+if old.get("com.apple.security.app-sandbox") is not True:
+    # An unsandboxed installation remembers a plain folder path.
+    sys.exit(0)
+
+old_dr = requirements(installed)
+new_dr = requirements(replacement)
+if old_dr != new_dr:
+    refuse(
+        "the replacement's designated requirement differs from " + installed + ". "
+        + "Installed: " + "; ".join(old_dr) + ". "
+        + "Replacement: " + "; ".join(new_dr) + "."
+    )
+for requirement in old_dr:
+    r = subprocess.run(
+        ["codesign", "--verify", "--strict", "-R=" + requirement, replacement],
+        capture_output=True, text=True
+    )
+    if r.returncode != 0:
+        refuse("the replacement does not satisfy the designated requirement of " + installed + ".")
+
+new = entitlements(replacement)
+access = [
+    "com.apple.security.app-sandbox",
+    "com.apple.security.files.bookmarks.app-scope",
+    "com.apple.security.files.bookmarks.document-scope",
+    "com.apple.security.files.user-selected.read-only",
+    "com.apple.security.files.user-selected.read-write",
+]
+for key in access:
+    if key in old and new.get(key) != old[key]:
+        refuse("the replacement changes " + key + ", which keeps the installed app's folder access.")
+PY
 }
 
 # macOS names each sandbox container after the signed bundle identifier.
@@ -636,30 +745,320 @@ os.rename(backup, target)
 PY
 }
 
+# Staging belongs to Albumen only when this fixed folder carries its marker.
+# The staged bundle has no .app suffix and lives outside every application folder.
+mac_staging() {
+  local action="$1"
+  shift
+  ALBUMEN_STAGING_ROOTS="$(mac_application_roots)" \
+  ALBUMEN_STAGING_BUNDLE="$MAC_BUNDLE_ID" ALBUMEN_STAGING_PREFIX="$PREFIX" \
+    python3 - "$action" "$CACHE" "$@" <<'PY'
+import json, os, plistlib, re, shutil, stat, sys
+
+action, cache = sys.argv[1:3]
+args = sys.argv[3:]
+cache = os.path.realpath(cache)
+stage = os.path.join(cache, "mac-install-staging.noindex")
+marker_name = ".albumen-staging"
+marker_value = b"Albumen development install staging v1\n"
+roots = [os.path.realpath(r) for r in os.environ["ALBUMEN_STAGING_ROOTS"].splitlines() if r]
+bundle = os.environ["ALBUMEN_STAGING_BUNDLE"]
+prefix = os.environ["ALBUMEN_STAGING_PREFIX"]
+
+def fail(message):
+    sys.exit("DEV-INSTALL FAILED: " + message)
+
+def exists(path):
+    return os.path.lexists(path)
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+def owned_dir(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+
+def regular_marker(path):
+    marker = os.path.join(path, marker_name)
+    try:
+        if not stat.S_ISREG(os.lstat(marker).st_mode):
+            return False
+        with open(marker, "rb") as f:
+            return f.read() == marker_value
+    except OSError:
+        return False
+
+def check_location():
+    application_roots = list(roots)
+    application_roots += [os.path.realpath("/Applications"),
+                          os.path.realpath(os.path.expanduser("~/Applications"))]
+    for root in application_roots:
+        if inside(stage, root):
+            fail("staging folder " + stage + " is inside an applications folder. "
+                 + "Set ALBUMEN_DEV_CACHE to a development folder outside application folders.")
+    for root in roots:
+        if inside(root, stage):
+            fail("staging folder " + stage + " contains an applications folder.")
+
+def remove_entry(path, device):
+    st = os.lstat(path)
+    if st.st_dev != device:
+        fail("refusing to remove another volume inside staging: " + path)
+    if stat.S_ISDIR(st.st_mode):
+        for folder, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs + files:
+                child = os.path.join(folder, name)
+                if os.lstat(child).st_dev != device:
+                    fail("refusing to remove another volume inside staging: " + child)
+        shutil.rmtree(path)
+    else:
+        os.unlink(path)
+
+def owned_stage():
+    if not owned_dir(stage):
+        fail(stage + " is not an Albumen staging folder. It was left unchanged.")
+    if regular_marker(stage):
+        return
+    # An interruption can leave the folder empty while it is being created or removed.
+    if not os.listdir(stage):
+        return
+    fail(stage + " has no Albumen staging marker. It was left unchanged.")
+
+def clear_stage(remove):
+    if not exists(stage):
+        return
+    owned_stage()
+    device = os.lstat(stage).st_dev
+    # Keep the marker and recovery record until all other contents are gone.
+    last = ["swap.json", marker_name]
+    names = [n for n in os.listdir(stage) if n not in last]
+    for name in names + [n for n in last if exists(os.path.join(stage, n))]:
+        if not remove and name == marker_name:
+            continue
+        remove_entry(os.path.join(stage, name), device)
+    if remove:
+        os.rmdir(stage)
+
+def recover():
+    if not exists(stage):
+        return
+    owned_stage()
+    journal = os.path.join(stage, "swap.json")
+    if exists(journal):
+        try:
+            if not stat.S_ISREG(os.lstat(journal).st_mode):
+                raise ValueError("not a regular file")
+            with open(journal) as f:
+                record = json.load(f)
+            target, backup = record["target"], record["backup"]
+            if not isinstance(target, str) or not isinstance(backup, str):
+                raise ValueError("invalid paths")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            fail("could not read " + journal + ": " + str(e) + ". Staging was left unchanged.")
+        target_parent = os.path.realpath(os.path.dirname(target))
+        backup_parent = os.path.dirname(backup)
+        if (not os.path.isabs(target) or not os.path.isabs(backup)
+                or not any(inside(target_parent, r) for r in roots)
+                or os.path.dirname(os.path.realpath(backup_parent)) != cache
+                or not os.path.basename(backup_parent).startswith("previous-AlbumenMac-new.")
+                or os.path.islink(backup_parent)):
+            fail("the recovery record in " + stage + " names an unexpected path. Staging was left unchanged.")
+        if not exists(target):
+            if exists(backup) and not os.path.islink(backup):
+                os.rename(backup, target)
+                print("Restored " + target + " after an interrupted install.", file=sys.stderr)
+            else:
+                fail("an interrupted install left " + target + " missing. "
+                     + "Staging and backups were left unchanged at " + stage + ".")
+    previous = os.path.join(stage, "previous-bundle")
+    if exists(previous):
+        fail("the previous app is kept at " + previous + ". Staging was left unchanged.")
+
+def remove_legacy():
+    # Earlier versions staged beside the installed app in a randomly named folder.
+    # Remove only folders matching that version's name and contents.
+    pattern = re.compile(r"^\.AlbumenMac-dev-install\.[A-Za-z0-9]{6}$")
+    seen = set()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            for name in list(dirs):
+                path = os.path.join(folder, name)
+                if os.path.islink(path):
+                    dirs.remove(name)
+                    continue
+                if name == "Contents" or name.endswith(".app"):
+                    dirs.remove(name)
+                    continue
+                if not pattern.match(name):
+                    continue
+                dirs.remove(name)
+                if path in seen or not owned_dir(path):
+                    continue
+                seen.add(path)
+                recognized = True
+                bundles = 0
+                try:
+                    for entry in os.listdir(path):
+                        child = os.path.join(path, entry)
+                        st = os.lstat(child)
+                        if entry == "helper-entitlements.plist" and stat.S_ISREG(st.st_mode):
+                            with open(child, "rb") as f:
+                                data = plistlib.load(f)
+                            if not (isinstance(data, dict)
+                                    and data.get("com.apple.security.app-sandbox") is True
+                                    and data.get("com.apple.security.inherit") is True):
+                                recognized = False
+                        elif stat.S_ISDIR(st.st_mode) and entry != "previous-bundle":
+                            bundles += 1
+                            info_path = os.path.join(child, "Contents", "Info.plist")
+                            if exists(info_path):
+                                try:
+                                    with open(info_path, "rb") as f:
+                                        info = plistlib.load(f)
+                                    bid = info.get("CFBundleIdentifier", "")
+                                    if not isinstance(bid, str) or not (bid == bundle or bid.startswith(prefix + ".")):
+                                        recognized = False
+                                except (OSError, ValueError, plistlib.InvalidFileException):
+                                    # A partial copy may end in the middle of its Info.plist.
+                                    if not entry.endswith(".app"):
+                                        recognized = False
+                            elif not entry.endswith(".app") and os.listdir(child):
+                                if not set(os.listdir(child)).issubset({"Contents"}):
+                                    recognized = False
+                        else:
+                            # Includes previous-bundle, which may be the only saved app.
+                            recognized = False
+                    if bundles > 1:
+                        recognized = False
+                    if recognized:
+                        remove_entry(path, os.lstat(folder).st_dev)
+                        print("Removed interrupted installation staging: " + path, file=sys.stderr)
+                    else:
+                        print("Left " + path + " unchanged because it is not a recognized staging copy.", file=sys.stderr)
+                except (OSError, ValueError, plistlib.InvalidFileException) as e:
+                    print("Could not clear " + path + ": " + str(e), file=sys.stderr)
+
+
+check_location()
+
+if action == "recover":
+    recover()
+    clear_stage(remove=True)
+    remove_legacy()
+elif action == "prepare":
+    target, built = args
+    recover()
+    for other in (target, built):
+        other = os.path.realpath(other)
+        if inside(other, stage) or inside(stage, other):
+            fail("staging folder " + stage + " overlaps " + other + ".")
+    os.makedirs(cache, exist_ok=True)
+    if os.stat(cache).st_dev != os.stat(os.path.dirname(target)).st_dev:
+        fail("the development cache " + cache + " is on a different volume from " + target + ". "
+             + "Set ALBUMEN_DEV_CACHE to a development folder on the same volume as the installed app, "
+             + "outside application folders. Nothing was replaced.")
+    if exists(stage):
+        clear_stage(remove=False)
+    else:
+        os.mkdir(stage, 0o700)
+    marker = os.path.join(stage, marker_name)
+    if not exists(marker):
+        with open(marker, "xb") as f:
+            f.write(marker_value)
+    print(stage)
+elif action == "journal":
+    owned_stage()
+    target, backup = args
+    journal = os.path.join(stage, "swap.json")
+    temporary = os.path.join(stage, "swap.json.tmp")
+    with open(temporary, "w") as f:
+        json.dump({"target": os.path.abspath(target), "backup": os.path.abspath(backup)}, f)
+    os.replace(temporary, journal)
+elif action == "clear":
+    recover()
+    clear_stage(remove=True)
+else:
+    fail("unknown staging action: " + action)
+PY
+
+}
+
+recover_mac_staging() {
+  mac_staging recover || die "could not prepare Mac installation staging; no unrecognized files were removed."
+}
+
+finish_mac_staging() {
+  local status=$?
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [[ -n "${MAC_STAGE_DIR:-}" && "${MAC_STAGE_KEEP:-0}" != "1" ]]; then
+    if mac_staging clear; then
+      MAC_STAGE_DIR=""
+    else
+      echo "Staging was kept at $MAC_STAGE_DIR." >&2
+    fi
+  fi
+  if [[ -n "${MAC_BACKUP_DIR:-}" && -d "$MAC_BACKUP_DIR" ]]; then
+    rmdir "$MAC_BACKUP_DIR" 2>/dev/null || true
+  fi
+  exit "$status"
+}
+
+clear_current_mac_stage() {
+  [[ -n "${MAC_STAGE_DIR:-}" ]] || return 0
+  if mac_staging clear; then
+    MAC_STAGE_DIR=""
+  else
+    echo "Staging was kept at $MAC_STAGE_DIR." >&2
+    return 1
+  fi
+}
+
 install_mac_build() {
   local new_bid selected stage backup_parent old
   new_bid="$(plist_get "$BUILT_MAC" CFBundleIdentifier)"
   [[ -n "$new_bid" && "$new_bid" == "$MAC_BUNDLE_ID" ]] || die "built Mac app has bundle id '$new_bid', expected '$MAC_BUNDLE_ID'."
 
+  recover_mac_staging
   select_mac_app
   selected="$MAC_APP"
   check_mac_replaceable "$MAC_APP" || exit 1
 
   mkdir -p "$CACHE"
-  MAC_STAGE_DIR="$(mktemp -d "$(dirname "$MAC_APP")/.AlbumenMac-dev-install.XXXXXX")" || die "could not create a staging folder."
+  CACHE="$(cd -P "$CACHE" && pwd -P)" || die "could not open the development cache."
+  MAC_STAGE_KEEP=0
+  MAC_BACKUP_DIR=""
+  MAC_STAGE_DIR="$(mac_staging prepare "$MAC_APP" "$BUILT_MAC")" || die "could not create a staging folder."
+  trap finish_mac_staging EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   MAC_BACKUP_DIR="$(mktemp -d "$CACHE/previous-AlbumenMac-new.XXXXXX")" || die "could not create a backup folder."
-  stage="$MAC_STAGE_DIR/$(basename "$MAC_APP")"
+  stage="$MAC_STAGE_DIR/new-bundle"
 
   if ! ditto "$BUILT_MAC" "$stage"; then
-    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
     die "could not copy the new Mac app; nothing was replaced."
   fi
   if ! prepare_mac_signing "$MAC_APP" "$stage"; then
-    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
     die "could not preserve the installed Mac app's sandbox signing; nothing was replaced."
   fi
+  if ! verify_mac_folder_access "$MAC_APP" "$stage"; then
+    clear_current_mac_stage || true
+    rmdir "$MAC_BACKUP_DIR" 2>/dev/null || true
+    die "the replacement cannot keep the installed Mac app's folder access; nothing was replaced."
+  fi
   if ! codesign --verify --deep --strict "$stage"; then
-    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
     die "the new Mac app's signature did not validate"
   fi
 
@@ -667,39 +1066,53 @@ install_mac_build() {
   local current
   current="$(installed_mac_apps)" || current=""
   if [[ "$current" != "$selected" ]]; then
-    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
     select_mac_app
     die "the installed Mac app changed during preparation; nothing was replaced."
   fi
 
   log "Quitting AlbumenMac…"
   if ! quit_mac_app; then
-    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
     die "AlbumenMac or its library server did not quit; nothing was replaced."
   fi
 
   current="$(installed_mac_apps)" || current=""
   if [[ "$current" != "$selected" ]] || ! check_mac_replaceable "$MAC_APP"; then
-    rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
     [[ -d "$selected" ]] && open "$selected" || true
     die "the installed Mac app changed or cannot be replaced; nothing was replaced."
   fi
 
+  if ! verify_mac_folder_access "$MAC_APP" "$stage"; then
+    clear_current_mac_stage || true
+    rm -rf "$MAC_BACKUP_DIR"
+    open "$selected" || true
+    die "the installed Mac app's signing identity changed; nothing was replaced."
+  fi
+
+  mac_staging journal "$MAC_APP" "$MAC_BACKUP_DIR/$(basename "$MAC_APP")" || die "could not record the replacement; the installed app was not replaced."
   if ! swap_mac_bundles "$stage"; then
-    if [[ -e "$MAC_STAGE_DIR/previous-bundle" ]]; then
-      die "replacing $MAC_APP failed; the previous app is kept at $MAC_STAGE_DIR/previous-bundle."
+    if [[ -e "$MAC_STAGE_DIR/previous-bundle" || ! -e "$MAC_APP" ]]; then
+      MAC_STAGE_KEEP=1
+      die "replacing $MAC_APP failed; the previous app is kept in $MAC_BACKUP_DIR or $MAC_STAGE_DIR for recovery."
     fi
-    rm -rf "$MAC_STAGE_DIR"
+    clear_current_mac_stage || true
     [[ -d "$selected" ]] && open "$selected" || true
     die "replacing $MAC_APP failed; the previous app was kept."
   fi
 
   if ! codesign --verify --deep --strict "$MAC_APP" || [[ "$(plist_get "$MAC_APP" CFBundleIdentifier)" != "$MAC_BUNDLE_ID" ]]; then
     if rollback_mac_bundles "$stage"; then
-      rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+      clear_current_mac_stage || true
+      rm -rf "$MAC_BACKUP_DIR"
       open "$MAC_APP" || true
       die "the installed Mac app did not validate; restored the previous app."
     fi
+    MAC_STAGE_KEEP=1
     die "the installed Mac app did not validate, and restoring it failed. Previous app is in $MAC_BACKUP_DIR or $MAC_STAGE_DIR."
   fi
 
@@ -715,7 +1128,8 @@ install_mac_build() {
     else
       # Restore the original rather than leave two installed copies.
       if rollback_mac_bundles "$stage"; then
-        rm -rf "$MAC_STAGE_DIR" "$MAC_BACKUP_DIR"
+        clear_current_mac_stage || true
+        rm -rf "$MAC_BACKUP_DIR"
         open "$MAC_APP" || true
         die "could not save the previous app to the cache; restored the previous app."
       fi
@@ -723,8 +1137,7 @@ install_mac_build() {
     fi
   fi
 
-  rm -rf "$MAC_STAGE_DIR"
-  MAC_STAGE_DIR=""
+  clear_current_mac_stage || die "installed $MAC_APP, but could not clear its staging folder."
 
   # Retain one previous version, as before.
   backup_parent="$CACHE/previous-AlbumenMac"
@@ -739,6 +1152,7 @@ install_mac_build() {
     rmdir "$MAC_BACKUP_DIR" 2>/dev/null || true
   fi
 
+  trap - EXIT HUP INT TERM
   log "Installed build $(plist_get "$MAC_APP" CFBundleVersion) at $MAC_APP"
   open "$MAC_APP"
 }
