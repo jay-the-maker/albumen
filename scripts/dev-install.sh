@@ -13,7 +13,8 @@
 # The Mac app is found by its bundle id in /Applications and ~/Applications, and that one copy is
 # replaced in place, keeping its path and name. If more than one copy is installed, the script
 # refuses and lists them; it never removes another copy to choose between them.
-# Installing over a TestFlight copy replaces it until the next TestFlight build arrives.
+# Installing over a writable TestFlight copy replaces it until the next TestFlight build arrives.
+# A root-owned TestFlight or App Store copy is refused; this installer never uses sudo.
 # A sandboxed installation stays sandboxed, so it keeps using the same container and settings.
 # Afterwards exactly one AlbumenMac and one library server (albumen-mcp --serve-lan) must be
 # running, and there must be only one installed AlbumenMac app. Otherwise the script fails loudly.
@@ -228,22 +229,32 @@ check_mac_replaceable() {
 import os, pwd, sys
 
 app = sys.argv[1]
+
+def refuse(folder, owner):
+    sys.exit(
+        "DEV-INSTALL FAILED: " + app + " cannot be replaced by this user: "
+        + folder + " is owned by " + owner + ". "
+        + "Development installs never use sudo. "
+        + "Replace or update this app through TestFlight, or ask the user to remove this app first "
+        + "and install a development copy as themselves. Nothing was changed."
+    )
+
+def owner_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
 parent = os.path.dirname(app)
+uid = os.lstat(app).st_uid
+if uid == 0:
+    refuse(app, "root")
 if not os.access(parent, os.W_OK | os.X_OK):
-    sys.exit("DEV-INSTALL FAILED: " + parent + " is not writable by this user; not using sudo.")
+    refuse(parent, owner_name(os.stat(parent).st_uid))
 for folder, dirs, files in os.walk(app, followlinks=False):
-    if not os.access(folder, os.W_OK | os.X_OK):
-        try:
-            owner = pwd.getpwuid(os.stat(folder).st_uid).pw_name
-        except KeyError:
-            owner = str(os.stat(folder).st_uid)
-        sys.exit(
-            "DEV-INSTALL FAILED: " + app + " cannot be fully replaced by this user: "
-            + folder + " is owned by " + owner + " and is not writable. "
-            + "The installer will not use sudo or leave another copy behind. "
-            + "Make this installation writable through your administrator account, "
-            + "or reinstall the app as this user, then run the installer again."
-        )
+    uid = os.lstat(folder).st_uid
+    if uid == 0 or not os.access(folder, os.W_OK | os.X_OK):
+        refuse(folder, owner_name(uid))
 PY
 }
 
@@ -514,7 +525,69 @@ PY
 PLIST
   codesign --force --timestamp=none --options runtime --entitlements "$helper" --sign "$identity" "$staged/Contents/MacOS/albumen-mcp" || return 1
   codesign --force --timestamp=none --options runtime --entitlements "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" --sign "$identity" "$staged" || return 1
-  mac_app_is_sandboxed "$staged" || return 1
+  verify_mac_container_signing "$staged" "$team" || return 1
+}
+
+# macOS names each sandbox container after the signed bundle identifier.
+# Verify that identifier, the signing team and every sandbox entitlement
+# before quitting or replacing the installed app.
+verify_mac_container_signing() {
+  python3 - "$1" "$2" "$MAC_BUNDLE_ID" "$ROOT/mobile/macos/Mac/AlbumenMac.entitlements" <<'PY'
+import pathlib, plistlib, subprocess, sys
+
+app, team, bundle, expected_path = sys.argv[1:]
+
+def fail(message):
+    sys.exit("Sandbox verification failed for " + app + ": " + message)
+
+def entitlements(path):
+    r = subprocess.run(
+        ["codesign", "-d", "--entitlements", ":-", "--xml", path],
+        capture_output=True
+    )
+    try:
+        return plistlib.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception:
+        fail("could not read signed entitlements of " + path)
+
+def signature(path):
+    r = subprocess.run(["codesign", "-dv", path], capture_output=True, text=True)
+    result = {}
+    for line in r.stdout.splitlines() + r.stderr.splitlines():
+        if "=" in line:
+            key, val = line.split("=", 1)
+            result.setdefault(key, val)
+    return result
+
+with open(pathlib.Path(app) / "Contents/Info.plist", "rb") as f:
+    info = plistlib.load(f)
+if info.get("CFBundleIdentifier") != bundle:
+    fail("Info.plist bundle id differs from " + bundle)
+
+expected_team = team if team and team != "not set" else "not set"
+app_signature = signature(app)
+if app_signature.get("Identifier") != bundle:
+    fail("signed identifier differs from " + bundle)
+if app_signature.get("TeamIdentifier", "not set") != expected_team:
+    fail("signed team differs from " + expected_team)
+
+actual = entitlements(app)
+with open(expected_path, "rb") as f:
+    expected = plistlib.load(f)
+for key, val in expected.items():
+    if actual.get(key) != val:
+        fail("missing or different entitlement " + key)
+if actual.get("com.apple.security.app-sandbox") is not True:
+    fail("the replacement is not sandboxed")
+
+helper = str(pathlib.Path(app) / "Contents/MacOS/albumen-mcp")
+helper_entitlements = entitlements(helper)
+if not (helper_entitlements.get("com.apple.security.app-sandbox") is True
+        and helper_entitlements.get("com.apple.security.inherit") is True):
+    fail("the library server does not inherit the sandbox")
+if signature(helper).get("TeamIdentifier", "not set") != expected_team:
+    fail("the library server is signed by a different team")
+PY
 }
 
 # Move whole bundles so the installed name and path never change.
