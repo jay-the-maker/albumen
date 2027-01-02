@@ -279,10 +279,11 @@ struct LibraryScanAssembler {
         return LibraryPhoto(
             id: path,
             name: name,
-            date: dates.date(for: fields.day),
+            date: dates.captureDate(day: fields.day, captured: fields.captured, timeKnown: fields.timeKnown),
             day: fields.day,
             fileURL: URL(fileURLWithPath: path, isDirectory: false, relativeTo: root),
             assetLocalID: nil,
+            timeKnown: CatalogDates.timeKnown(day: fields.day, captured: fields.captured, timeKnown: fields.timeKnown),
             latitude: fields.latitude,
             longitude: fields.longitude,
             placeName: place,
@@ -311,6 +312,10 @@ struct CatalogFields {
     var path = ""
     var name = ""
     var day = ""
+    /// Full capture time from the catalog, empty when the catalog has none.
+    var captured = ""
+    /// Nil for a catalog written before the full time was kept.
+    var timeKnown: Bool? = nil
     var dir = ""
     var seen = 0
     var perSecond = 0.0
@@ -361,6 +366,7 @@ struct CatalogFields {
                 case "path": fields.path = value
                 case "name": fields.name = value
                 case "day": fields.day = value
+                case "captured": fields.captured = value
                 case "dir": fields.dir = value
                 case "place", "place_name": fields.placeName = value
                 case "kind": fields.kind = value
@@ -372,6 +378,7 @@ struct CatalogFields {
                 index = utf8.index(index, offsetBy: flag ? 4 : 5, limitedBy: end) ?? end
                 switch key {
                 case "cached": fields.cached = flag
+                case "time_known": fields.timeKnown = flag
                 case "scanning": fields.scanning = flag
                 case "complete": fields.complete = flag
                 default: break
@@ -563,6 +570,25 @@ struct CatalogDates {
         // caption on that day, where UTC midnight shows the evening before.
         Calendar(identifier: .gregorian)
     }()
+
+    /// The capture moment for sorting and the caption.
+    ///
+    /// The full time wins when the catalog has one. A catalog written before
+    /// the full time was kept gives local midnight, as before.
+    mutating func captureDate(day: String, captured: String, timeKnown: Bool?) -> Date? {
+        if !captured.isEmpty, let full = CaptureDate.parseCatalog(captured) {
+            return full
+        }
+        return date(for: day)
+    }
+
+    /// False when the photo has a day but no known time, so the caption shows
+    /// the day alone. An older catalog has no marker; there a missing full
+    /// time means the time is unknown.
+    static func timeKnown(day: String, captured: String, timeKnown: Bool?) -> Bool {
+        if let timeKnown { return timeKnown && !captured.isEmpty }
+        return !captured.isEmpty
+    }
 
     mutating func date(for day: String) -> Date? {
         if day.isEmpty || missing.contains(day) { return nil }

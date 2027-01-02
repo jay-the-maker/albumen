@@ -9,6 +9,9 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
     let name: String
     let date: Date?
     let day: String
+    /// False when only the capture day is known. The caption then shows the
+    /// day, never 00:00.
+    let timeKnown: Bool
     let fileURL: URL?
     let assetLocalID: String?
     var latitude: Double?
@@ -26,6 +29,7 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
         day: String,
         fileURL: URL?,
         assetLocalID: String?,
+        timeKnown: Bool = true,
         latitude: Double? = nil,
         longitude: Double? = nil,
         placeName: String? = nil,
@@ -38,6 +42,7 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
         self.name = name
         self.date = date
         self.day = day
+        self.timeKnown = timeKnown
         self.fileURL = fileURL
         self.assetLocalID = assetLocalID
         self.latitude = latitude
@@ -56,6 +61,9 @@ struct LibraryPhoto: Identifiable, Hashable, Sendable {
 
     var stamp: String {
         guard let date else { return "No date" }
+        if !timeKnown {
+            return day.isEmpty ? CaptureDate.isoDay(date) : day
+        }
         return CaptureDate.isoStamp(date)
     }
 }

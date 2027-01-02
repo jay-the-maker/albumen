@@ -986,10 +986,11 @@ enum RemoteCatalog {
         return LibraryPhoto(
             id: fields.path,
             name: name,
-            date: dates.date(for: fields.day),
+            date: dates.captureDate(day: fields.day, captured: fields.captured, timeKnown: fields.timeKnown),
             day: fields.day,
             fileURL: nil,
             assetLocalID: nil,
+            timeKnown: CatalogDates.timeKnown(day: fields.day, captured: fields.captured, timeKnown: fields.timeKnown),
             latitude: fields.latitude,
             longitude: fields.longitude,
             placeName: place,

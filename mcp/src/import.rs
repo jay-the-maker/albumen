@@ -727,6 +727,120 @@ pub(crate) fn capture_resolved(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Full capture time kept by the library catalog.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaptureStamp {
+    /// `YYYY-MM-DD`, or empty when no capture day is known.
+    pub day: String,
+    /// Full capture time, with its UTC offset when the source recorded one.
+    /// `None` when only a day is known, or nothing is known.
+    pub captured: Option<String>,
+}
+
+/// Capture day and full capture time for one photo.
+///
+/// The time comes from the resolved EXIF or sidecar value, the same value
+/// `capture_day` shortens to a day. When neither gives a time, a file name
+/// that starts with `YYYY-MM-DD-HH-MM-SS` supplies it. A conflict between
+/// EXIF and the sidecar keeps the day empty, as `capture_day` does, and
+/// records no time. File mtime is not read.
+pub(crate) fn capture_stamp(path: &Path) -> CaptureStamp {
+    let video = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mov" | "mp4" | "m4v"));
+    let (exif, offset) = if video {
+        (None, None)
+    } else {
+        exif_from_file(path)
+    };
+    let sidecar = sidecar_beside(path);
+    let value = resolve_capture(exif.as_deref(), offset.as_deref(), sidecar.as_deref());
+    if value.get("conflict").and_then(Value::as_bool) == Some(true) {
+        return CaptureStamp::default();
+    }
+    if let Some(resolved) = value.get("resolved").and_then(Value::as_str) {
+        if let Some(day) = day_prefix(resolved) {
+            let captured = if has_clock(resolved) {
+                Some(resolved.to_string())
+            } else {
+                None
+            };
+            return CaptureStamp { day, captured };
+        }
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if let Some(captured) = filename_stamp(name) {
+        let day = captured.get(..10).unwrap_or("").to_string();
+        return CaptureStamp {
+            day,
+            captured: Some(captured),
+        };
+    }
+    CaptureStamp::default()
+}
+
+fn day_prefix(text: &str) -> Option<String> {
+    let day = text.get(..10)?;
+    let bytes = day.as_bytes();
+    if bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        Some(day.to_string())
+    } else {
+        None
+    }
+}
+
+fn has_clock(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 19
+        && (bytes[10] == b'T' || bytes[10] == b' ')
+        && bytes[13] == b':'
+        && bytes[16] == b':'
+        && [11, 12, 14, 15, 17, 18].iter().all(|&i| bytes[i].is_ascii_digit())
+}
+
+/// `2027-01-01-09-34-51-IMG_8650.JPG` gives `2027-01-01T09:34:51`.
+fn filename_stamp(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() < 19 {
+        return None;
+    }
+    let stamp = &bytes[..19];
+    for i in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+        if !stamp[i].is_ascii_digit() {
+            return None;
+        }
+    }
+    if !(stamp[4] == b'-' && stamp[7] == b'-' && stamp[10] == b'-' && stamp[13] == b'-' && stamp[16] == b'-') {
+        return None;
+    }
+    if bytes.len() > 19 && !matches!(bytes[19], b'-' | b'_' | b' ' | b'.') {
+        return None;
+    }
+    let num = |a: usize| (stamp[a] - b'0') as u32 * 10 + (stamp[a + 1] - b'0') as u32;
+    let (month, day, hour, minute, second) = (num(5), num(8), num(11), num(14), num(17));
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let text = std::str::from_utf8(stamp).ok()?;
+    Some(format!(
+        "{}T{}:{}:{}",
+        &text[..10],
+        &text[11..13],
+        &text[14..16],
+        &text[17..19]
+    ))
+}
+
 /// Calendar day of the resolved capture time, `YYYY-MM-DD`.
 ///
 /// A conflict or a missing capture time returns nothing. File mtime is not read.
@@ -1320,5 +1434,44 @@ mod tests {
         jpeg.extend_from_slice(&app);
         jpeg.extend_from_slice(&[0xFF, 0xD9]);
         jpeg
+    }
+
+    #[test]
+    fn capture_stamp_keeps_the_full_time_from_exif_sidecar_and_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain.jpg");
+        fs::write(&plain, minimal_exif_jpeg("2018:05:06 07:08:09")).unwrap();
+        let stamp = capture_stamp(&plain);
+        assert_eq!(stamp.day, "2018-05-06");
+        assert_eq!(stamp.captured.as_deref(), Some("2018-05-06T07:08:09"));
+
+        let sidecar_photo = dir.path().join("taken.jpg");
+        fs::write(&sidecar_photo, b"no exif").unwrap();
+        fs::write(
+            dir.path().join("taken.jpg.supplemental-metadata.json"),
+            br#"{"photoTakenTime":{"timestamp":"1600000000"}}"#,
+        )
+        .unwrap();
+        let stamp = capture_stamp(&sidecar_photo);
+        assert_eq!(stamp.captured.as_deref(), Some("2020-09-13T12:26:40Z"));
+        assert_eq!(stamp.day, "2020-09-13");
+
+        let named = dir.path().join("2027-01-01-09-34-51-IMG_8650.JPG");
+        fs::write(&named, b"no exif").unwrap();
+        let stamp = capture_stamp(&named);
+        assert_eq!(stamp.captured.as_deref(), Some("2027-01-01T09:34:51"));
+        assert_eq!(stamp.day, "2027-01-01");
+
+        let unknown = dir.path().join("IMG_0002.jpg");
+        fs::write(&unknown, b"no exif").unwrap();
+        let stamp = capture_stamp(&unknown);
+        assert_eq!(stamp, CaptureStamp::default());
+
+        assert_eq!(
+            filename_stamp("2027-01-01-09-34-51.jpg").as_deref(),
+            Some("2027-01-01T09:34:51")
+        );
+        assert!(filename_stamp("IMG_2027-01-01-09-34-51.jpg").is_none());
+        assert!(filename_stamp("2027-01-01-29-34-51-x.jpg").is_none());
     }
 }

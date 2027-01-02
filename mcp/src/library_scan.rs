@@ -43,7 +43,7 @@ use albumen_ingest::dest;
 use serde_json::{json, Value};
 
 use crate::diag;
-use crate::import::{self, capture_day};
+use crate::import;
 use crate::scan_lock;
 
 pub use crate::scan_lock::{LockError, ScanLock};
@@ -59,6 +59,11 @@ pub struct ScanPhoto {
     pub name: String,
     pub mtime: i64,
     pub day: String,
+    /// Full capture time. Empty when only the day, or nothing, is known.
+    pub captured: String,
+    /// `Some` once the full time was looked up. `Some(false)` marks a photo
+    /// whose time is unknown, so apps show the day and never a fake 00:00.
+    pub time_known: Option<bool>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
 }
@@ -68,6 +73,8 @@ struct FileNote {
     name: String,
     mtime: i64,
     day: String,
+    captured: String,
+    time_known: Option<bool>,
     latitude: Option<f64>,
     longitude: Option<f64>,
 }
@@ -268,6 +275,8 @@ fn parse_saved_catalog(
             name: value["name"].as_str().unwrap_or(path).to_string(),
             mtime: value["mtime"].as_i64().unwrap_or(0),
             day: value["day"].as_str().unwrap_or("").to_string(),
+            captured: value["captured"].as_str().unwrap_or("").to_string(),
+            time_known: value.get("time_known").and_then(Value::as_bool),
             latitude: value.get("latitude").and_then(Value::as_f64),
             longitude: value.get("longitude").and_then(Value::as_f64),
         });
@@ -324,6 +333,11 @@ fn scan_inner(
     if watch_parent && scan_lock::parent_left() {
         return Ok(Outcome::ParentLeft);
     }
+    // Older catalogs kept only the day. Fill the full time before the walk
+    // loads the checkpoint, so reused directories keep the filled rows.
+    if let Err(err) = backfill_capture_times(library, &data, None) {
+        diag::log(library, "warn", "scan", &format!("capture time backfill: {err}"));
+    }
     scan_locked(library, stop_after, echo, watch_parent, &data, None).map(|(outcome, _)| outcome)
 }
 
@@ -372,6 +386,9 @@ pub(crate) fn rescan_and_enrich(
     }
     if !library.is_dir() {
         return Err("the library folder is not available".to_string());
+    }
+    if let Err(err) = backfill_capture_times(library, &data, Some(shutdown)) {
+        diag::log(library, "warn", "scan", &format!("capture time backfill: {err}"));
     }
     let pending = pending_file(library);
     let (_, published) = scan_locked(library, None, false, false, &data, Some(shutdown))?;
@@ -676,12 +693,14 @@ impl Ctx<'_> {
                 Some(saved) if saved.mtime == file_time => saved.clone(),
                 _ => {
                     self.opened_files.push(child_rel.clone());
-                    let day = capture_day(&child).unwrap_or_default();
+                    let stamp = import::capture_stamp(&child);
                     let point = crate::geo::locate(&child);
                     FileNote {
                         name: text.to_string(),
                         mtime: file_time,
-                        day,
+                        day: stamp.day,
+                        captured: stamp.captured.clone().unwrap_or_default(),
+                        time_known: Some(stamp.captured.is_some()),
                         latitude: point.map(|item| item.0),
                         longitude: point.map(|item| item.1),
                     }
@@ -949,6 +968,7 @@ impl Ctx<'_> {
         if complete {
             header["media"] = json!(crate::media_kind::EPOCH);
         }
+        header["capture_time"] = json!(CAPTURE_TIME_VERSION);
         let mut text = String::new();
         text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
         text.push('\n');
@@ -1031,8 +1051,19 @@ fn photo_from(relative: &str, file: &FileNote) -> ScanPhoto {
         name: file.name.clone(),
         mtime: file.mtime,
         day: file.day.clone(),
+        captured: file.captured.clone(),
+        time_known: file.time_known,
         latitude: file.latitude,
         longitude: file.longitude,
+    }
+}
+
+fn attach_capture(value: &mut Value, captured: &str, time_known: Option<bool>) {
+    if let Some(known) = time_known {
+        value["time_known"] = json!(known);
+        if known && !captured.is_empty() {
+            value["captured"] = json!(captured);
+        }
     }
 }
 
@@ -1044,6 +1075,7 @@ fn photo_event(photo: &ScanPhoto) -> Value {
         "day": photo.day,
         "mtime": photo.mtime,
     });
+    attach_capture(&mut value, &photo.captured, photo.time_known);
     attach_point(&mut value, photo.latitude, photo.longitude);
     value
 }
@@ -1055,6 +1087,7 @@ fn photo_record(photo: &ScanPhoto) -> Value {
         "day": photo.day,
         "mtime": photo.mtime,
     });
+    attach_capture(&mut value, &photo.captured, photo.time_known);
     attach_point(&mut value, photo.latitude, photo.longitude);
     value
 }
@@ -1065,6 +1098,7 @@ fn file_record(file: &FileNote) -> Value {
         "mtime": file.mtime,
         "day": file.day,
     });
+    attach_capture(&mut value, &file.captured, file.time_known);
     attach_point(&mut value, file.latitude, file.longitude);
     value
 }
@@ -1122,6 +1156,8 @@ fn note_from(value: &Value) -> DirNote {
                 name: file["name"].as_str()?.to_string(),
                 mtime: file["mtime"].as_i64().unwrap_or(0),
                 day: file["day"].as_str().unwrap_or("").to_string(),
+                captured: file["captured"].as_str().unwrap_or("").to_string(),
+                time_known: file.get("time_known").and_then(Value::as_bool),
                 latitude: file.get("latitude").and_then(Value::as_f64),
                 longitude: file.get("longitude").and_then(Value::as_f64),
             })
@@ -1270,5 +1306,222 @@ pub fn stream_stdout(library: &Path) -> Result<(), String> {
             emit_line(&json!({"event": "done", "count": summary.seen}));
             Ok(())
         }
+    }
+}
+
+/// Catalog header value written once every row carries `time_known`.
+const CAPTURE_TIME_VERSION: u64 = 1;
+
+/// Fill the full capture time into a catalog and checkpoint written when only
+/// the day was kept.
+///
+/// Rows that already carry `time_known` are left alone, so a rerun after an
+/// interruption only finishes what is left, and a finished catalog costs one
+/// header read plus one checkpoint read. The time comes from the photo and
+/// the sidecar beside it, read-only, the same way the scan reads them, and
+/// then from provenance Albumen saved in its data folder. Each file is
+/// replaced by renaming a synced temp file in the data folder, so a crash
+/// leaves the previous file whole. Returns the number of rows filled.
+pub fn backfill_capture_times(
+    library: &Path,
+    data: &Path,
+    shutdown: Option<&AtomicBool>,
+) -> Result<usize, String> {
+    let checkpoint = checkpoint_file(data, library);
+    let catalog = catalog_file(library);
+    let mut filled = 0usize;
+    let mut known: HashMap<String, (String, String, bool)> = HashMap::new();
+    let mut provenance: Option<HashMap<String, import::CaptureStamp>> = None;
+
+    // Checkpoint first, so the walk that follows loads filled rows.
+    if checkpoint.is_file() {
+        let text = fs::read_to_string(&checkpoint).map_err(|err| err.to_string())?;
+        let mut out = String::with_capacity(text.len() + 64);
+        let mut changed = false;
+        for line in text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut value: Value = match serde_json::from_str(line) {
+                Ok(value) => value,
+                Err(_) => {
+                    out.push_str(line);
+                    out.push('\n');
+                    continue;
+                }
+            };
+            let dir = value["dir"].as_str().unwrap_or("").to_string();
+            if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) {
+                for file in files {
+                    let Some(name) = file.get("name").and_then(Value::as_str).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    let relative = join_rel(&dir, &name);
+                    if file.get("time_known").and_then(Value::as_bool).is_none() {
+                        if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                            return Ok(filled);
+                        }
+                        let stamp = stamp_for(library, data, &relative, &mut provenance);
+                        apply_stamp(file, &stamp);
+                        changed = true;
+                        filled += 1;
+                    }
+                    known.insert(
+                        relative,
+                        (
+                            file.get("day").and_then(Value::as_str).unwrap_or("").to_string(),
+                            file.get("captured")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            file.get("time_known").and_then(Value::as_bool).unwrap_or(false),
+                        ),
+                    );
+                }
+            }
+            out.push_str(&serde_json::to_string(&value).map_err(|err| err.to_string())?);
+            out.push('\n');
+        }
+        if changed {
+            write_text(&checkpoint, &out)?;
+        }
+    }
+
+    if !catalog.is_file() {
+        return Ok(filled);
+    }
+    let text = fs::read_to_string(&catalog).map_err(|err| err.to_string())?;
+    let mut lines = text.lines();
+    let Some(header_line) = lines.next() else {
+        return Ok(filled);
+    };
+    let mut header: Value = match serde_json::from_str(header_line) {
+        Ok(value) => value,
+        Err(_) => return Ok(filled),
+    };
+    if header.get("capture_time").and_then(Value::as_u64) == Some(CAPTURE_TIME_VERSION) {
+        return Ok(filled);
+    }
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut stopped = false;
+    let mut body = String::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let mut value: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => {
+                body.push_str(line);
+                body.push('\n');
+                continue;
+            }
+        };
+        if let Some(relative) = value.get("path").and_then(Value::as_str).map(str::to_string) {
+            if value.get("time_known").and_then(Value::as_bool).is_none() {
+                if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                    stopped = true;
+                    break;
+                }
+                match known.get(&relative) {
+                    Some((day, captured, known_time)) => {
+                        if !day.is_empty() {
+                            value["day"] = json!(day);
+                        }
+                        value["time_known"] = json!(known_time);
+                        if *known_time && !captured.is_empty() {
+                            value["captured"] = json!(captured);
+                        }
+                    }
+                    None => {
+                        let stamp = stamp_for(library, data, &relative, &mut provenance);
+                        apply_stamp(&mut value, &stamp);
+                    }
+                }
+                filled += 1;
+            }
+        }
+        body.push_str(&serde_json::to_string(&value).map_err(|err| err.to_string())?);
+        body.push('\n');
+    }
+    if stopped {
+        // Leave the catalog as it was. The next open finishes the fill.
+        return Ok(filled);
+    }
+    header["capture_time"] = json!(CAPTURE_TIME_VERSION);
+    out.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
+    out.push('\n');
+    out.push_str(&body);
+    write_text(&catalog, &out)?;
+    Ok(filled)
+}
+
+fn stamp_for(
+    library: &Path,
+    data: &Path,
+    relative: &str,
+    provenance: &mut Option<HashMap<String, import::CaptureStamp>>,
+) -> import::CaptureStamp {
+    let path = library.join(relative);
+    let stamp = import::capture_stamp(&path);
+    if stamp.captured.is_some() || !stamp.day.is_empty() {
+        return stamp;
+    }
+    if !path.is_file() {
+        let map = provenance.get_or_insert_with(|| load_provenance(data));
+        if let Some(saved) = map.get(relative) {
+            return saved.clone();
+        }
+        if let Some(name) = Path::new(relative).file_name().and_then(|n| n.to_str()) {
+            if let Some(saved) = map.get(name) {
+                return saved.clone();
+            }
+        }
+    }
+    stamp
+}
+
+fn load_provenance(data: &Path) -> HashMap<String, import::CaptureStamp> {
+    let mut map = HashMap::new();
+    let Ok(rows) = import::load_rows(&data.join(import::PROVENANCE)) else {
+        return map;
+    };
+    for row in rows {
+        let Some(resolved) = row["capture"]["resolved"].as_str() else {
+            continue;
+        };
+        let Some(day) = resolved.get(..10).filter(|day| day.len() == 10) else {
+            continue;
+        };
+        let captured = if resolved.len() >= 19 {
+            Some(resolved.to_string())
+        } else {
+            None
+        };
+        let stamp = import::CaptureStamp {
+            day: day.to_string(),
+            captured,
+        };
+        for key in ["stored_path", "original_path"] {
+            if let Some(path) = row[key].as_str() {
+                map.entry(path.to_string()).or_insert_with(|| stamp.clone());
+                if let Some(name) = Path::new(path).file_name().and_then(|n| n.to_str()) {
+                    map.entry(name.to_string()).or_insert_with(|| stamp.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+fn apply_stamp(value: &mut Value, stamp: &import::CaptureStamp) {
+    if !stamp.day.is_empty() {
+        value["day"] = json!(stamp.day);
+    }
+    let known = stamp.captured.is_some();
+    value["time_known"] = json!(known);
+    if let Some(captured) = stamp.captured.as_deref() {
+        value["captured"] = json!(captured);
     }
 }
