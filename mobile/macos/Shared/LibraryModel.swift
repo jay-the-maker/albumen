@@ -495,6 +495,7 @@ final class LibraryModel: ObservableObject {
         return catalog.photos(on: day)
     }
 
+#if os(macOS)
     /// The saved index plus this phone's photos, as the full library shows them.
     func slideshowCatalog(addingPhonePhotosTo base: LibraryCatalogSnapshot) -> LibraryCatalogSnapshot {
         guard selectedLibrary == nil else { return base }
@@ -512,6 +513,8 @@ final class LibraryModel: ObservableObject {
         index.albums = albumBook
         return index
     }
+
+#endif
 
     var viewerList: [LibraryPhoto] {
         if let openDay {
@@ -1677,6 +1680,7 @@ final class LibraryModel: ObservableObject {
         showSaved(prepared)
     }
 
+#if os(macOS)
     /// Puts the library into its summary state for the opt-in slideshow drive only.
     func showSummaryForSlideshowDrive(_ summary: SavedEventsSummary, open: String?) {
         guard ProcessInfo.processInfo.environment["ALBUMEN_MAC_DRIVE"] != nil,
@@ -1687,6 +1691,8 @@ final class LibraryModel: ObservableObject {
         catalogRevision += 1
         openDay = open
     }
+
+#endif
 
     func showSummary(_ summary: SavedEventsSummary) {
         guard macBase.photos.isEmpty, macBase.events.isEmpty, linkState != .online else { return }
