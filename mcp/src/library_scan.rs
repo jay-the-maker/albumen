@@ -1707,25 +1707,37 @@ fn load_provenance(library: &Path, data: &Path) -> Provenance {
         }
         // stored_path is the path in the destination library. original_path is
         // relative to the import source, so it is not this library's path.
-        if let Some(path) = row["stored_path"].as_str().filter(|path| !path.is_empty()) {
-            let relative = Path::new(path)
-                .strip_prefix(library)
-                .ok()
-                .and_then(Path::to_str)
-                .unwrap_or(path)
-                .to_string();
-            if let (Some(name), Some(captured)) = (
-                Path::new(path).file_name().and_then(|name| name.to_str()),
-                row["capture"]["resolved"].as_str(),
-            ) {
-                map.legacy_names
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(LegacyName {
-                        path: relative.clone(),
-                        resolved: captured.to_string(),
-                    });
+        // The earlier fill also copied a time from either basename, including
+        // a later import of the same bytes under a new source filename.
+        let stored = row["stored_path"]
+            .as_str()
+            .filter(|path| !path.is_empty())
+            .map(|path| {
+                Path::new(path)
+                    .strip_prefix(library)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .unwrap_or(path)
+                    .to_string()
+            });
+        if let Some(captured) = row["capture"]["resolved"].as_str() {
+            for key in ["stored_path", "original_path"] {
+                if let Some(name) = row[key]
+                    .as_str()
+                    .and_then(|path| Path::new(path).file_name())
+                    .and_then(|name| name.to_str())
+                {
+                    map.legacy_names
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(LegacyName {
+                            path: stored.clone().unwrap_or_default(),
+                            resolved: captured.to_string(),
+                        });
+                }
             }
+        }
+        if let Some(relative) = stored {
             map.by_path.entry(relative).or_default().push(entry);
         }
     }

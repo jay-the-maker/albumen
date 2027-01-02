@@ -616,6 +616,54 @@ fn a_missing_provenance_time_does_not_block_an_agreed_match() {
 }
 
 #[test]
+fn repair_clears_a_basename_fill_from_a_later_source_filename() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir_all(library.join("a")).unwrap();
+    fs::write(library.join("a/NEWNAME.JPG"), b"no metadata").unwrap();
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+    // The same bytes were imported again under a new source filename. The
+    // stored library filename stayed the first one.
+    let provenance = [serde_json::json!({
+        "stored_path":"album/IMG_0001.JPG",
+        "original_path":"inbox/NEWNAME.JPG",
+        "sha256":"ff".repeat(32),
+        "capture":{"from":"exif","resolved":"2018-03-04T05:06:07"}
+    })];
+    fs::write(
+        home.join("provenance.jsonl"),
+        provenance
+            .iter()
+            .map(|value| value.to_string() + "\n")
+            .collect::<String>(),
+    )
+    .unwrap();
+    let _unreadable = UnreadablePhotos::hold([library.join("a/NEWNAME.JPG")]);
+    write_repair_rows(
+        &catalog,
+        &check,
+        "a/NEWNAME.JPG",
+        "2018-03-04T05:06:07",
+        "2018-03-04",
+    );
+    reset_repair_marker(&catalog, &dir.path().join("previous-repair-marker"));
+    library_scan::backfill_capture_times(&library, &home, None).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+    let repaired = rows(&catalog)
+        .into_iter()
+        .find(|row| row["path"].as_str() == Some("a/NEWNAME.JPG"))
+        .unwrap();
+    assert_eq!(repaired["time_known"], false, "{repaired}");
+    assert!(repaired.get("captured").is_none(), "{repaired}");
+}
+
+#[test]
 fn a_foreign_source_path_does_not_confirm_this_library_photo() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let dir = tempfile::tempdir().unwrap();
