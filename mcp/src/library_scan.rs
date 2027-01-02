@@ -968,7 +968,16 @@ impl Ctx<'_> {
         if complete {
             header["media"] = json!(crate::media_kind::EPOCH);
         }
-        header["capture_time"] = json!(CAPTURE_TIME_VERSION);
+        // Confirm every row being published before marking the catalog filled.
+        let all_capture_times = self
+            .dirs
+            .values()
+            .flat_map(|note| note.files.iter())
+            .chain(inflight.iter().flat_map(|(_, files)| files.iter()))
+            .all(|file| file.time_known.is_some() || !file.captured.is_empty());
+        if all_capture_times {
+            header["capture_time"] = json!(CAPTURE_TIME_VERSION);
+        }
         let mut text = String::new();
         text.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
         text.push('\n');
@@ -1064,6 +1073,10 @@ fn attach_capture(value: &mut Value, captured: &str, time_known: Option<bool>) {
         if known && !captured.is_empty() {
             value["captured"] = json!(captured);
         }
+    } else if !captured.is_empty() {
+        // A row that saved only the capture time keeps it.
+        value["captured"] = json!(captured);
+        value["time_known"] = json!(true);
     }
 }
 
@@ -1309,33 +1322,182 @@ pub fn stream_stdout(library: &Path) -> Result<(), String> {
     }
 }
 
-/// Catalog header value written once every row carries `time_known`.
+/// Catalog header value written once a full pass confirms every row was filled.
+/// It records the result of that pass; every backfill still checks the rows.
 const CAPTURE_TIME_VERSION: u64 = 1;
+
+/// A row needs filling exactly when it has neither capture field.
+fn needs_capture_time(row: &Value) -> bool {
+    row.get("captured").is_none() && row.get("time_known").is_none()
+}
+
+fn copy_capture(to: &mut Value, from: &Value) {
+    if let Some(day) = from.get("day").and_then(Value::as_str).filter(|day| !day.is_empty()) {
+        to["day"] = json!(day);
+    }
+    for key in ["captured", "time_known"] {
+        if let Some(value) = from.get(key) {
+            to[key] = value.clone();
+        }
+    }
+}
+
+/// Fields needed to reuse a capture time already saved in the other file.
+fn saved_capture(row: &Value) -> Value {
+    let mut saved = json!({});
+    copy_capture(&mut saved, row);
+    if let Some(mtime) = row.get("mtime") {
+        saved["mtime"] = mtime.clone();
+    }
+    saved
+}
+
+/// Stream through a saved file and report whether any photo row needs filling.
+fn saved_file_needs_capture_time(path: &Path, checkpoint: bool) -> Result<(bool, bool), String> {
+    if !path.is_file() {
+        return Ok((false, true));
+    }
+    let file = fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut needs = false;
+    let mut flagged = true;
+    for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|err| err.to_string())?;
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if checkpoint {
+            if value["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|file| file.get("name").and_then(Value::as_str).is_some() && needs_capture_time(file))
+            {
+                needs = true;
+            }
+        } else if index == 0 {
+            flagged = value.get("capture_time").and_then(Value::as_u64) == Some(CAPTURE_TIME_VERSION);
+        } else if value.get("path").and_then(Value::as_str).is_some() && needs_capture_time(&value) {
+            needs = true;
+        }
+        if needs {
+            break;
+        }
+    }
+    Ok((needs, flagged))
+}
 
 /// Fill the full capture time into a catalog and checkpoint written when only
 /// the day was kept.
 ///
-/// Rows that already carry `time_known` are left alone, so a rerun after an
-/// interruption only finishes what is left, and a finished catalog costs one
-/// header read plus one checkpoint read. The time comes from the photo and
-/// the sidecar beside it, read-only, the same way the scan reads them, and
-/// then from provenance Albumen saved in its data folder. Each file is
-/// replaced by renaming a synced temp file in the data folder, so a crash
-/// leaves the previous file whole. Returns the number of rows filled.
+/// Completion is decided per row. A row needs filling exactly when it has
+/// neither \`captured\` nor \`time_known\`, whatever the catalog header says.
+/// Rows already filled are kept, and an interrupted fill saves the rows it
+/// finished, so the next run continues with the rest. A finished catalog is
+/// checked without being rewritten. The time comes from data already saved,
+/// then from the photo and the sidecar beside it, read-only, and then from
+/// provenance in Albumen's data folder. Each file is replaced by renaming a
+/// synced temp file in the data folder. Returns the number of rows filled.
 pub fn backfill_capture_times(
     library: &Path,
     data: &Path,
     shutdown: Option<&AtomicBool>,
 ) -> Result<usize, String> {
+    backfill_capture_times_limited(library, data, shutdown, None)
+}
+
+/// Fill at most \`limit\` photo rows with newly read capture times, then save
+/// the rows finished so far, as an interrupted fill does.
+#[doc(hidden)]
+pub fn backfill_capture_times_limited(
+    library: &Path,
+    data: &Path,
+    shutdown: Option<&AtomicBool>,
+    limit: Option<usize>,
+) -> Result<usize, String> {
     let checkpoint = checkpoint_file(data, library);
     let catalog = catalog_file(library);
+    let (checkpoint_needs, _) = saved_file_needs_capture_time(&checkpoint, true)?;
+    let (catalog_needs, catalog_flagged) = saved_file_needs_capture_time(&catalog, false)?;
+    if !checkpoint_needs && !catalog_needs && catalog_flagged {
+        return Ok(0);
+    }
+    refuse_catalog_inside(library, data)?;
+    refuse_catalog_inside(library, &catalog_root())?;
+
+    let checkpoint_text = if checkpoint.is_file() {
+        Some(fs::read_to_string(&checkpoint).map_err(|err| err.to_string())?)
+    } else {
+        None
+    };
+    let catalog_text = if catalog.is_file() {
+        Some(fs::read_to_string(&catalog).map_err(|err| err.to_string())?)
+    } else {
+        None
+    };
+
+    // Reuse capture times already saved in either file before reading a photo.
+    let mut known: HashMap<String, Value> = HashMap::new();
+    if let Some(text) = catalog_text.as_deref() {
+        for line in text.lines().skip(1) {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                if let Some(path) = value.get("path").and_then(Value::as_str) {
+                    if !needs_capture_time(&value) {
+                        known.insert(path.to_string(), saved_capture(&value));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = checkpoint_text.as_deref() {
+        for line in text.lines() {
+            if let Ok(value) = serde_json::from_str::<Value>(line) {
+                let dir = value["dir"].as_str().unwrap_or("");
+                for file in value["files"].as_array().into_iter().flatten() {
+                    if let Some(name) = file.get("name").and_then(Value::as_str) {
+                        if !needs_capture_time(file) {
+                            known.insert(join_rel(dir, name), saved_capture(file));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let mut filled = 0usize;
-    let mut known: HashMap<String, (String, String, bool)> = HashMap::new();
+    let mut looked_up = 0usize;
+    let mut stopped = false;
     let mut provenance: Option<HashMap<String, import::CaptureStamp>> = None;
+    let mut fill = |row: &mut Value,
+                    relative: &str,
+                    known: &mut HashMap<String, Value>|
+     -> bool {
+        if let Some(saved) = known.get(relative) {
+            let same_file = match (saved.get("mtime"), row.get("mtime")) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            if same_file {
+                copy_capture(row, saved);
+                return true;
+            }
+        }
+        if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || limit.is_some_and(|limit| looked_up >= limit)
+        {
+            return false;
+        }
+        let stamp = stamp_for(library, data, relative, &mut provenance);
+        apply_stamp(row, &stamp);
+        known.insert(relative.to_string(), saved_capture(row));
+        looked_up += 1;
+        true
+    };
 
     // Checkpoint first, so the walk that follows loads filled rows.
-    if checkpoint.is_file() {
-        let text = fs::read_to_string(&checkpoint).map_err(|err| err.to_string())?;
+    if let Some(text) = checkpoint_text.as_deref().filter(|_| checkpoint_needs) {
         let mut out = String::with_capacity(text.len() + 64);
         let mut changed = false;
         for line in text.lines() {
@@ -1351,36 +1513,30 @@ pub fn backfill_capture_times(
                 }
             };
             let dir = value["dir"].as_str().unwrap_or("").to_string();
+            let mut line_changed = false;
             if let Some(files) = value.get_mut("files").and_then(Value::as_array_mut) {
                 for file in files {
                     let Some(name) = file.get("name").and_then(Value::as_str).map(str::to_string)
                     else {
                         continue;
                     };
-                    let relative = join_rel(&dir, &name);
-                    if file.get("time_known").and_then(Value::as_bool).is_none() {
-                        if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                            return Ok(filled);
+                    if needs_capture_time(file) && !stopped {
+                        let relative = join_rel(&dir, &name);
+                        if fill(file, &relative, &mut known) {
+                            line_changed = true;
+                            filled += 1;
+                        } else {
+                            stopped = true;
                         }
-                        let stamp = stamp_for(library, data, &relative, &mut provenance);
-                        apply_stamp(file, &stamp);
-                        changed = true;
-                        filled += 1;
                     }
-                    known.insert(
-                        relative,
-                        (
-                            file.get("day").and_then(Value::as_str).unwrap_or("").to_string(),
-                            file.get("captured")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            file.get("time_known").and_then(Value::as_bool).unwrap_or(false),
-                        ),
-                    );
                 }
             }
-            out.push_str(&serde_json::to_string(&value).map_err(|err| err.to_string())?);
+            if line_changed {
+                changed = true;
+                out.push_str(&serde_json::to_string(&value).map_err(|err| err.to_string())?);
+            } else {
+                out.push_str(line);
+            }
             out.push('\n');
         }
         if changed {
@@ -1388,24 +1544,25 @@ pub fn backfill_capture_times(
         }
     }
 
-    if !catalog.is_file() {
+    // The checkpoint saved its finished rows. The next run copies them to the
+    // catalog and continues with the rows that remain.
+    if stopped {
         return Ok(filled);
     }
-    let text = fs::read_to_string(&catalog).map_err(|err| err.to_string())?;
+
+    let Some(text) = catalog_text.as_deref() else {
+        return Ok(filled);
+    };
     let mut lines = text.lines();
     let Some(header_line) = lines.next() else {
         return Ok(filled);
     };
-    let mut header: Value = match serde_json::from_str(header_line) {
-        Ok(value) => value,
-        Err(_) => return Ok(filled),
+    let mut header: Value = match serde_json::from_str::<Value>(header_line) {
+        Ok(value) if value.is_object() => value,
+        _ => return Ok(filled),
     };
-    if header.get("capture_time").and_then(Value::as_u64) == Some(CAPTURE_TIME_VERSION) {
-        return Ok(filled);
-    }
-    let mut out = String::with_capacity(text.len() + 64);
-    let mut stopped = false;
-    let mut body = String::new();
+    let mut body = String::with_capacity(text.len() + 64);
+    let mut changed = false;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -1418,39 +1575,43 @@ pub fn backfill_capture_times(
                 continue;
             }
         };
+        let mut line_changed = false;
         if let Some(relative) = value.get("path").and_then(Value::as_str).map(str::to_string) {
-            if value.get("time_known").and_then(Value::as_bool).is_none() {
-                if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            if needs_capture_time(&value) && !stopped {
+                if fill(&mut value, &relative, &mut known) {
+                    line_changed = true;
+                    filled += 1;
+                } else {
                     stopped = true;
-                    break;
                 }
-                match known.get(&relative) {
-                    Some((day, captured, known_time)) => {
-                        if !day.is_empty() {
-                            value["day"] = json!(day);
-                        }
-                        value["time_known"] = json!(known_time);
-                        if *known_time && !captured.is_empty() {
-                            value["captured"] = json!(captured);
-                        }
-                    }
-                    None => {
-                        let stamp = stamp_for(library, data, &relative, &mut provenance);
-                        apply_stamp(&mut value, &stamp);
-                    }
-                }
-                filled += 1;
             }
         }
-        body.push_str(&serde_json::to_string(&value).map_err(|err| err.to_string())?);
+        if line_changed {
+            changed = true;
+            body.push_str(&serde_json::to_string(&value).map_err(|err| err.to_string())?);
+        } else {
+            body.push_str(line);
+        }
         body.push('\n');
     }
-    if stopped {
-        // Leave the catalog as it was. The next open finishes the fill.
+    if stopped && !changed {
         return Ok(filled);
     }
-    header["capture_time"] = json!(CAPTURE_TIME_VERSION);
-    out.push_str(&serde_json::to_string(&header).map_err(|err| err.to_string())?);
+
+    // The header flag follows a full pass over the rows being published.
+    let all_filled = body.lines().all(|line| {
+        serde_json::from_str::<Value>(line)
+            .map(|value| {
+                value.get("path").and_then(Value::as_str).is_none() || !needs_capture_time(&value)
+            })
+            .unwrap_or(false)
+    });
+    if all_filled {
+        header["capture_time"] = json!(CAPTURE_TIME_VERSION);
+    } else if let Some(object) = header.as_object_mut() {
+        object.remove("capture_time");
+    }
+    let mut out = serde_json::to_string(&header).map_err(|err| err.to_string())?;
     out.push('\n');
     out.push_str(&body);
     write_text(&catalog, &out)?;

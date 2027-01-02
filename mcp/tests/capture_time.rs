@@ -210,6 +210,80 @@ fn an_older_catalog_gains_the_full_time_and_a_rerun_changes_nothing() {
     assert_eq!(fs::read(&catalog).unwrap(), filled);
 }
 
+#[test]
+fn a_fill_stopped_halfway_is_finished_by_the_next_scan() {
+    let _lock = ENV_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let library = dir.path().join("library");
+    fs::create_dir(&home).unwrap();
+    library_with_photos(&library);
+    std::env::set_var("ALBUMEN_HOME", &home);
+    library_scan::scan(&library, None).unwrap();
+    let catalog = library_scan::catalog_file(&library);
+    let check = checkpoint(&home, &library);
+    let expected = rows(&catalog);
+    strip_times(&catalog);
+    strip_times(&check);
+
+    let filled =
+        library_scan::backfill_capture_times_limited(&library, &home, None, Some(2)).unwrap();
+    assert_eq!(filled, 2);
+    let needs = |row: &Value| row.get("captured").is_none() && row.get("time_known").is_none();
+    let checkpoint_files = || -> Vec<Value> {
+        // The checkpoint appends directories; the last record of each wins.
+        let mut dirs = std::collections::BTreeMap::new();
+        for dir in rows(&check) {
+            dirs.insert(
+                dir["dir"].as_str().unwrap_or("").to_string(),
+                dir["files"].as_array().cloned().unwrap_or_default(),
+            );
+        }
+        dirs.into_values().flatten().collect()
+    };
+    let partial = checkpoint_files();
+    assert_eq!(partial.len(), 5);
+    assert_eq!(partial.iter().filter(|file| !needs(file)).count(), 2);
+    assert_eq!(partial.iter().filter(|file| needs(file)).count(), 3);
+    assert!(rows(&catalog)[0].get("capture_time").is_none());
+
+    // An earlier version could publish a completed header over unfilled rows.
+    // The header must not hide those rows from the next scan.
+    let mut misleading = rows(&catalog);
+    misleading[0]["capture_time"] = serde_json::json!(1);
+    let text: String = misleading
+        .iter()
+        .map(|value| serde_json::to_string(value).unwrap() + "\n")
+        .collect();
+    fs::write(&catalog, text).unwrap();
+
+    library_scan::scan(&library, None).unwrap();
+    std::env::remove_var("ALBUMEN_HOME");
+
+    let catalog_rows = rows(&catalog);
+    assert_eq!(catalog_rows.len(), expected.len());
+    for (actual, wanted) in catalog_rows.iter().skip(1).zip(expected.iter().skip(1)) {
+        assert!(!needs(actual), "unfilled catalog row: {actual}");
+        assert_eq!(actual["captured"], wanted["captured"], "{actual}");
+        assert_eq!(actual["time_known"], wanted["time_known"], "{actual}");
+        assert_eq!(actual["day"], wanted["day"], "{actual}");
+    }
+    let files = checkpoint_files();
+    assert_eq!(files.len(), 5);
+    for file in &files {
+        assert!(!needs(file), "unfilled checkpoint row: {file}");
+        let name = file["name"].as_str().unwrap();
+        let wanted = expected
+            .iter()
+            .skip(1)
+            .find(|value| value["name"].as_str() == Some(name))
+            .unwrap();
+        assert_eq!(file["captured"], wanted["captured"], "{file}");
+        assert_eq!(file["time_known"], wanted["time_known"], "{file}");
+    }
+    assert_eq!(catalog_rows[0]["capture_time"], 1);
+}
+
 fn http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, String) {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
