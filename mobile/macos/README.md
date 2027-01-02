@@ -48,6 +48,11 @@ A Linux checkout has no Xcode. `scripts/build-apple.sh` exits there before it co
 
 ## TestFlight and Mac App Store builds
 
+For day-to-day installs, `scripts/dev-install.sh` installs on a connected iPhone with devicectl and replaces the Mac app in place. For an over-the-air update of both apps, run `scripts/requirements-gate.sh` for the current commit and then `scripts/ota-publish.sh`. This uploads that commit to internal TestFlight using `scripts/archive-ios-testflight.sh` and `scripts/archive-macos-testflight.sh` with `ALBUMEN_UPLOAD=1`, and gives both apps the same build number.
+
+
+For the Mac, scripts/dev-install.sh first asks Spotlight for the bundle id and also scans every depth of /Applications and ~/Applications (or ALBUMEN_MAC_APPLICATION_DIRS). It does not look inside other application bundles or follow links to other folders. Updates keep the installed sandbox signing identity and stage the new app in the development cache on the same volume.
+
 scripts/archive-macos-testflight.sh builds a sandboxed Albumen Mac app. On first run, choose the photo folder in the main window. The same choice is available in the Pair iPhone sheet, Settings, and File > Choose Folder…. Albumen saves a read-only, security-scoped bookmark in its sandbox container. If that bookmark is missing or can no longer restore access, Albumen leaves the library closed and asks you to choose the folder again. Local builds made with scripts/build-apple.sh are unsandboxed and remember a plain folder path.
 
 Every Xcode build of AlbumenMac generates its app icon with scripts/generate-macos-appicon.py, including builds from a clean checkout.
