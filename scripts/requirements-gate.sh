@@ -8,7 +8,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 RUNS="${ALBUMEN_RUNS:-$HOME/albumen/runs}"
 BASELINE_PROCS="$(ps -ax -o pid=,command= | awk '/albumen-mcp|qlmanage/ && !/awk/ {print $1}' | sort -n)"
-STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/requirements-gate.stamp}"
+# One stamp per commit, so a gate for another commit in another worktree cannot overwrite it.
+GATE_SHA="$(git rev-parse HEAD)"
+STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/gate-stamps/$GATE_SHA}"
 export PATH="$HOME/.cargo/bin:$HOME/albumen/rust/bin:$PATH"
 FAILED=0
 pass() { echo "GATE PASS $1"; }

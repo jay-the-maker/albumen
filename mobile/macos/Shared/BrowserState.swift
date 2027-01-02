@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import CoreGraphics
+import Combine
 import Foundation
+import ImageIO
 
 /// How a library folder is opened. A saved catalog fills the grid. A scan
 /// runs when that folder has no finished catalog yet, and when the person
@@ -490,3 +492,878 @@ enum EventSkimPlan {
         return min(count - 1, Int(f * Double(count)))
     }
 }
+
+
+/// Slideshow timing. The interval is remembered in Albumen's data folder.
+enum SlideshowTiming {
+    static let standard: Double = 3
+    static let minimum: Double = 1
+    static let maximum: Double = 10
+    static let fileName = "slideshow-interval.txt"
+
+    static func clamp(_ value: Double) -> Double {
+        guard value.isFinite else { return standard }
+        return min(maximum, max(minimum, value))
+    }
+
+    static func file(in dataRoot: URL) -> URL {
+        dataRoot.appendingPathComponent("browser", isDirectory: true).appendingPathComponent(fileName)
+    }
+
+    static func load(dataRoot: URL) -> Double {
+        guard let text = try? String(contentsOf: file(in: dataRoot), encoding: .utf8),
+              let value = parse(text),
+              value.isFinite
+        else { return standard }
+        return clamp(value)
+    }
+
+    /// The saved number always uses a decimal point. An earlier version saved
+    /// a comma on Macs whose region writes decimals that way; that is still read.
+    static func parse(_ text: String) -> Double? {
+        let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let number = Double(value), number.isFinite { return number }
+        let parts = value.split(separator: ",", omittingEmptySubsequences: false)
+        if parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy({ $0.isASCII && $0.isNumber }) }) {
+            return Double(parts[0] + "." + parts[1])
+        }
+        return nil
+    }
+
+    /// Writes the interval under the data folder. Nothing is written when the
+    /// data folder is the photo library or sits inside it.
+    @discardableResult
+    static func save(_ value: Double, dataRoot: URL, libraryPath: String?) -> Bool {
+        if let libraryPath, !libraryPath.isEmpty,
+           AlbumenDataFolder.isInside(library: URL(fileURLWithPath: libraryPath, isDirectory: true), data: dataRoot) {
+            return false
+        }
+        let url = file(in: dataRoot)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try (String(describing: clamp(value)) + "\n").write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Where a slideshow starts from.
+enum SlideshowOrigin: Equatable {
+    case selection
+    case event
+    case album
+    case view
+}
+
+/// Picks the photos a slideshow plays, in the order the library shows them.
+enum SlideshowSource {
+    /// Selected photos win. On the Events grid, selected events play their
+    /// photos in event order. With nothing selected, an open event or album
+    /// plays, otherwise the whole current view.
+    static func choose(
+        view: [LibraryPhoto],
+        selectedPhotoIDs: Set<String>,
+        eventsView: Bool,
+        events: [LibraryEvent],
+        selectedEventIDs: Set<String>,
+        openEvent: Bool,
+        albumOpen: Bool
+    ) -> (origin: SlideshowOrigin, photos: [LibraryPhoto]) {
+        if !selectedPhotoIDs.isEmpty {
+            let picked = view.filter { selectedPhotoIDs.contains($0.id) }
+            if !picked.isEmpty { return (.selection, picked) }
+        }
+        if eventsView && !selectedEventIDs.isEmpty {
+            let picked = events.filter { selectedEventIDs.contains($0.id) }.flatMap(\.photos)
+            if !picked.isEmpty { return (.selection, picked) }
+        }
+        if openEvent { return (.event, view) }
+        if albumOpen { return (.album, view) }
+        if eventsView { return (.view, events.flatMap(\.photos)) }
+        return (.view, view)
+    }
+
+    /// Drops repeats, keeping the first place of each photo.
+    static func unique(_ photos: [LibraryPhoto]) -> [LibraryPhoto] {
+        var seen = Set<String>()
+        return photos.filter { seen.insert($0.id).inserted }
+    }
+}
+
+/// One running slideshow: which photo is showing, whether it plays, and
+/// whether it has ended. Items with no saved image are passed over.
+struct SlideshowPlayback: Equatable {
+    private(set) var ids: [String] = []
+    private(set) var index = 0
+    private(set) var playing = false
+    private(set) var ended = true
+    private(set) var skipped: Set<String> = []
+
+    var currentID: String? {
+        guard !ended, ids.indices.contains(index) else { return nil }
+        return ids[index]
+    }
+
+    var position: Int { ended ? 0 : index + 1 }
+    var count: Int { ids.count }
+
+    mutating func start(_ ids: [String]) {
+        self.ids = ids
+        skipped = []
+        index = 0
+        ended = ids.isEmpty
+        playing = !ids.isEmpty
+        if !ended { settleForward() }
+    }
+
+    mutating func togglePause() {
+        guard !ended else { return }
+        playing.toggle()
+    }
+
+    mutating func pause() {
+        if !ended { playing = false }
+    }
+
+    /// Moves to the next photo. Moving by hand keeps the paused or playing state.
+    mutating func next() {
+        guard !ended else { return }
+        index = (index + 1) % ids.count
+        settleForward()
+    }
+
+    mutating func previous() {
+        guard !ended else { return }
+        index = (index - 1 + ids.count) % ids.count
+        settleBackward()
+    }
+
+    /// The timer fired. A paused slideshow stays where it is.
+    mutating func tick() {
+        guard playing else { return }
+        next()
+    }
+
+    mutating func exit() {
+        ended = true
+        playing = false
+    }
+
+    /// The photo at the current place has no saved preview or thumbnail.
+    /// It is passed over from now on. When nothing is left, the slideshow ends.
+    mutating func markCurrentUnavailable() {
+        guard let id = currentID else { return }
+        skipped.insert(id)
+        if skipped.count >= Set(ids).count {
+            exit()
+            return
+        }
+        index = (index + 1) % ids.count
+        settleForward()
+    }
+
+    private mutating func settleForward() {
+        var steps = 0
+        while let id = currentID, skipped.contains(id), steps < ids.count {
+            index = (index + 1) % ids.count
+            steps += 1
+        }
+    }
+
+    private mutating func settleBackward() {
+        var steps = 0
+        while let id = currentID, skipped.contains(id), steps < ids.count {
+            index = (index - 1 + ids.count) % ids.count
+            steps += 1
+        }
+    }
+}
+
+/// Keys a slideshow answers to.
+enum SlideshowKey: Equatable {
+    case togglePause
+    case next
+    case previous
+    case exit
+
+    /// macOS virtual key codes: space 49, left 123, right 124, escape 53.
+    static func from(keyCode: UInt16) -> SlideshowKey? {
+        switch keyCode {
+        case 49: return .togglePause
+        case 124: return .next
+        case 123: return .previous
+        case 53: return .exit
+        default: return nil
+        }
+    }
+}
+
+
+/// Owns the slideshow's window, event monitors and cursor. These resources
+/// have their own lifetime, separate from playback, and every exit removes
+/// whatever remains.
+@MainActor
+final class SlideshowPresentation {
+    private var closeWindow: (() -> Void)?
+    private var monitorRemovals: [() -> Void] = []
+    private var restoreCursor: (() -> Void)?
+
+    var hasWindow: Bool { closeWindow != nil }
+    var hasMonitors: Bool { !monitorRemovals.isEmpty }
+    var monitorCount: Int { monitorRemovals.count }
+    var isOpen: Bool { closeWindow != nil || !monitorRemovals.isEmpty || restoreCursor != nil }
+
+    func attachWindow(close: @escaping () -> Void) {
+        let old = closeWindow
+        closeWindow = close
+        old?()
+    }
+
+    func attachMonitor(remove: @escaping () -> Void) {
+        monitorRemovals.append(remove)
+    }
+
+    func hideCursor(_ hide: () -> Void, restore: @escaping () -> Void) {
+        restoreCursor = restore
+        hide()
+    }
+
+    func tearDown() {
+        let close = closeWindow
+        let removals = monitorRemovals
+        let restore = restoreCursor
+        closeWindow = nil
+        monitorRemovals = []
+        restoreCursor = nil
+        for remove in removals { remove() }
+        close?()
+        restore?()
+    }
+}
+
+/// Decoded slideshow images for the current photo and its two neighbors only.
+struct SlideshowImageCache {
+    private(set) var images: [String: CGImage] = [:]
+    private var allowed: Set<String> = []
+
+    subscript(id: String) -> CGImage? { images[id] }
+
+    mutating func retain(_ ids: Set<String>) {
+        allowed = ids
+        images = images.filter { ids.contains($0.key) }
+    }
+
+    mutating func insert(_ image: CGImage, for id: String) {
+        guard allowed.contains(id) else { return }
+        images[id] = image
+    }
+
+    mutating func removeAll() {
+        images = [:]
+        allowed = []
+    }
+}
+
+/// Reads only previews and thumbnails saved in Albumen's data folder.
+enum SlideshowImages {
+    static func decode(_ source: CGImageSource, maxPixel: Int) -> CGImage? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(max(width, height), max(maxPixel, 1)),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    static func savedImage(id: String, maxPixel: Int) -> CGImage? {
+        if let store = PreviewStore.standard(),
+           let data = store.data(space: PreviewStore.photoSpace, key: id),
+           let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+           let image = decode(source, maxPixel: maxPixel) {
+            return image
+        }
+        guard let root = try? AlbumenDataFolder.root() else { return nil }
+        return thumbnail(dataRoot: root, id: id, maxPixel: maxPixel)
+    }
+
+    static func thumbnail(dataRoot: URL, id: String, maxPixel: Int) -> CGImage? {
+        let url = ThumbDiskCache.file(dataRoot: dataRoot, id: id)
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return decode(source, maxPixel: maxPixel)
+    }
+}
+
+/// The full photo list read from Albumen's data folder while the library on
+/// screen is still a summary. It never opens the photo folder.
+/// The one precedence rule for the photo grid and for a slideshow started
+/// while the library is still a summary. Closures keep the grid's reading
+/// cheap: the grid hands over lists it already computed in the background.
+enum LibraryGridPhotos {
+    static func base(
+        searchActive: Bool,
+        searched: () -> [LibraryPhoto],
+        openDay: String?,
+        onDay: (String) -> [LibraryPhoto],
+        all: () -> [LibraryPhoto]
+    ) -> [LibraryPhoto] {
+        if searchActive { return searched() }
+        if let day = openDay { return onDay(day) }
+        return all()
+    }
+
+    /// Backup filter first, then a person, a place, a media type, and finally
+    /// an album, smart album or flagged filter.
+    static func choose(
+        backup: () -> [LibraryPhoto]?,
+        base: () -> [LibraryPhoto],
+        people: Set<String>?,
+        places: Set<String>?,
+        mediaSlug: String?,
+        media: ([LibraryPhoto], String) -> [LibraryPhoto],
+        collectionActive: Bool,
+        collection: () -> [LibraryPhoto]
+    ) -> [LibraryPhoto] {
+        if let photos = backup() { return photos }
+        if let people { return base().filter { people.contains($0.id) } }
+        if let places { return base().filter { places.contains($0.id) } }
+        if let mediaSlug { return media(base(), mediaSlug) }
+        if collectionActive { return collection() }
+        return base()
+    }
+
+    /// Applies a search together with an album, smart album or flagged filter.
+    static func filtered(
+        _ photos: [LibraryPhoto],
+        query: LibrarySearch.Query,
+        collection: CollectionQuery,
+        marks: [String: PhotoMark],
+        albums: [NamedAlbum],
+        transcripts: [String: VideoTranscriptSummary]
+    ) -> [LibraryPhoto] {
+        var result = LibrarySearch.photos(photos, marks: marks, query: query, albums: albums, transcripts: transcripts)
+        if collection.flaggedOnly {
+            result = result.filter { marks[$0.id]?.flagged == true }
+        }
+        if !collection.albumMembers.isEmpty || collection.albumFilter {
+            let match = AlbumMatch(members: collection.albumMembers)
+            result = result.filter { match.contains(id: $0.id, name: $0.name) }
+        }
+        if collection.smartFilter {
+            let ids = Set(collection.smartIDs)
+            result = result.filter { ids.contains($0.id) }
+        }
+        return result
+    }
+}
+
+struct SlideshowIndex: Sendable {
+    var catalog: LibraryCatalogSnapshot
+    var document: EventDocument
+    var events: [LibraryEvent]
+    var marks: [String: PhotoMark] = [:]
+    var transcripts: [String: VideoTranscriptSummary] = [:]
+    var people: [PeopleCluster] = []
+    var albums: AlbumBook = .empty
+
+    init(catalog: LibraryCatalogSnapshot, document: EventDocument = .empty) {
+        self.catalog = catalog
+        self.document = document
+        self.events = document.ops.isEmpty ? catalog.events : EventLayout.apply(photos: catalog.photos, document: document)
+    }
+
+    mutating func replaceCatalog(_ catalog: LibraryCatalogSnapshot) {
+        self.catalog = catalog
+        events = document.ops.isEmpty ? catalog.events : EventLayout.apply(photos: catalog.photos, document: document)
+    }
+
+    static func load(dataRoot: URL, libraryPath: String?, filters: Bool) -> SlideshowIndex? {
+        if let libraryPath, !libraryPath.isEmpty {
+            let file = dataRoot
+                .appendingPathComponent("catalog", isDirectory: true)
+                .appendingPathComponent(LibraryIdentity.key(libraryPath), isDirectory: true)
+                .appendingPathComponent("photos.jsonl")
+            guard let text = try? String(contentsOf: file, encoding: .utf8), !text.isEmpty else { return nil }
+            let catalog = LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: text))
+            var index = SlideshowIndex(
+                catalog: catalog,
+                document: OrganizeStore.loadEvents(dataRoot: dataRoot, libraryPath: libraryPath)
+            )
+            if filters {
+                index.marks = AnnotationStore.load(dataRoot: dataRoot, libraryPath: libraryPath)
+                index.people = PeopleStore.load(dataRoot: dataRoot, libraryPath: libraryPath).clusters
+                if let transcripts = try? VideoTranscriptStore.loadLibraryIndex(dataRoot: dataRoot, libraryRoot: URL(fileURLWithPath: libraryPath)) {
+                    index.transcripts = VideoTranscriptStore.summaries(from: transcripts)
+                }
+            }
+            index.albums = OrganizeStore.loadAlbums(dataRoot: dataRoot, libraryPath: libraryPath)
+            return index
+        }
+        guard let snapshot = LibrarySnapshotStore.load(directory: dataRoot), !snapshot.catalog.isEmpty else { return nil }
+        var index = SlideshowIndex(
+            catalog: LibraryCatalogBuilder.snapshot(of: RemoteCatalog.photos(from: snapshot.catalog)),
+            document: OrganizeStore.decodeEvents(snapshot.events.data(using: .utf8))
+        )
+        index.albums = OrganizeStore.decodeAlbums(snapshot.albums.data(using: .utf8))
+        if filters {
+            index.marks = AnnotationDecoder.items(from: snapshot.annotations.data(using: .utf8) ?? Data())
+            if snapshot.people.utf8.count <= PreparedSavedLibrary.oversizedPeople {
+                index.people = PeopleStore.decode((snapshot.people.data(using: .utf8) ?? Data())).clusters
+            }
+            index.transcripts = VideoTranscriptStore.parseRemoteResponse((snapshot.transcripts.data(using: .utf8) ?? Data()))
+        }
+        return index
+    }
+
+    func choose(_ request: SlideshowIndexRequest) -> (origin: SlideshowOrigin, photos: [LibraryPhoto]) {
+        func eventPhotos(_ day: String, in list: [LibraryEvent]) -> [LibraryPhoto] {
+            if let event = list.first(where: { $0.id == day }) { return event.photos }
+            return catalog.photos(on: day)
+        }
+
+        let albumID = request.albumID
+        let albumMembers = request.collection.albumMembers.isEmpty
+            ? (albums.albums.first(where: { $0.id == albumID })?.members ?? [])
+            : request.collection.albumMembers
+        var collection = request.collection
+        collection.albumMembers = albumMembers
+
+        let named = VisionClusterer.albums(from: request.query.isActive ? people : [])
+        // Computed once, because the precedence rule may ask for the same list again.
+        var filteredCache: [LibraryPhoto]?
+        func filtered() -> [LibraryPhoto] {
+            if let filteredCache { return filteredCache }
+            let base = request.openDay.map { eventPhotos($0, in: events) } ?? catalog.photos
+            let result = LibraryGridPhotos.filtered(
+                base, query: request.query, collection: collection,
+                marks: marks, albums: named, transcripts: transcripts
+            )
+            filteredCache = result
+            return result
+        }
+
+        let view = LibraryGridPhotos.choose(
+            backup: {
+                request.backupFilter.map { backup in
+                    backup == .onMacOnly ? catalog.photos.filter { $0.assetLocalID == nil } : request.backupPhotos
+                }
+            },
+            base: {
+                LibraryGridPhotos.base(
+                    searchActive: request.query.isActive,
+                    searched: { filtered() },
+                    openDay: request.openDay,
+                    onDay: { eventPhotos($0, in: events) },
+                    all: { catalog.photos }
+                )
+            },
+            people: request.people,
+            places: request.places,
+            mediaSlug: request.mediaSlug,
+            media: { MediaKind.filter($0, slug: $1) },
+            collectionActive: collection.isActive,
+            collection: { filtered() }
+        )
+
+        var shownEvents = events
+        if request.query.isActive {
+            shownEvents = LibrarySearch.events(events, marks: marks, query: request.query, albums: named, transcripts: transcripts)
+        }
+        // The summary shows one event per day. If the user selected such a day
+        // that is no longer a separate event after saved event edits, play that day.
+        var selectedEvents = request.selectedEventIDs
+        if request.eventsView && !selectedEvents.isEmpty {
+            let known = Set(shownEvents.map(\.id))
+            for id in selectedEvents where !known.contains(id) {
+                let dayPhotos = catalog.photos(on: id == "undated" ? "" : id)
+                if !dayPhotos.isEmpty {
+                    let kept = request.query.isActive
+                        ? LibrarySearch.photos(dayPhotos, marks: marks, query: request.query, albums: named, transcripts: transcripts)
+                        : dayPhotos
+                    shownEvents.append(LibraryEvent(id: id, day: id, title: id, photos: kept))
+                }
+            }
+            selectedEvents = selectedEvents.intersection(Set(shownEvents.map(\.id)))
+            // A selection that no longer exists must not play the entire library.
+            if selectedEvents.isEmpty { return (.selection, []) }
+        }
+        return SlideshowSource.choose(
+            view: view,
+            selectedPhotoIDs: request.selectedPhotoIDs,
+            eventsView: request.eventsView,
+            events: shownEvents,
+            selectedEventIDs: selectedEvents,
+            openEvent: request.openDay != nil,
+            albumOpen: request.albumID != nil || request.smartAlbumID != nil
+        )
+    }
+}
+
+/// What the person was looking at when they asked for a slideshow.
+struct SlideshowIndexRequest: Sendable {
+    var selectedPhotoIDs: Set<String> = []
+    var eventsView = false
+    var selectedEventIDs: Set<String> = []
+    var openDay: String? = nil
+    var albumID: String? = nil
+    var smartAlbumID: String? = nil
+    var query = LibrarySearch.Query(text: "", favoritesOnly: false)
+    var collection = CollectionQuery(flaggedOnly: false, albumFilter: false, albumMembers: [], smartFilter: false, smartIDs: [])
+    var people: Set<String>? = nil
+    var places: Set<String>? = nil
+    var mediaSlug: String? = nil
+    var backupFilter: BackupStatus? = nil
+    var backupPhotos: [LibraryPhoto] = []
+}
+
+#if os(macOS)
+/// Slideshow playback, timers, loading and presentation. The Mac app supplies
+/// the actual window and event monitors; tests drive this same controller.
+@MainActor
+class SlideshowController: ObservableObject {
+    @Published private(set) var playback = SlideshowPlayback()
+    @Published private(set) var origin: SlideshowOrigin = .view
+    @Published private(set) var currentImage: CGImage?
+    @Published private(set) var previousImage: CGImage?
+    @Published private(set) var currentIsVideo = false
+    @Published private(set) var controlsVisible = true
+    @Published private(set) var interval: Double = SlideshowTiming.standard
+    @Published private(set) var note: String?
+    /// True while the slideshow screen is open, including while its photo list loads.
+    @Published private(set) var isPresented = false
+    @Published private(set) var isLoadingPhotos = false
+
+    let presentation = SlideshowPresentation()
+    var dataRoot: () -> URL? = { try? AlbumenDataFolder.root() }
+    var loadImage: (String, Int) async -> CGImage? = { id, maxPixel in
+        await Task.detached(priority: .userInitiated) {
+            SlideshowImages.savedImage(id: id, maxPixel: maxPixel)
+        }.value
+    }
+    var sleep: (Double) async -> Void = { seconds in
+        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+    }
+
+    private var videos: Set<String> = []
+    private var cache = SlideshowImageCache()
+    private var timer: Task<Void, Never>?
+    private var loadTask: Task<Void, Never>?
+    private var prefetchTasks: [Task<Void, Never>] = []
+    private var preparationTask: Task<Void, Never>?
+    private var fadeTask: Task<Void, Never>?
+    private var hideTask: Task<Void, Never>?
+    private var noteTask: Task<Void, Never>?
+    private var loadedInterval = false
+    private var libraryPath: String?
+    private var displayed = false
+    private var maxPixel = 1920
+
+    /// Changes whenever a different slide starts loading or the session ends.
+    private var generation = 0
+    /// Changes whenever the advance timer is replaced or cancelled.
+    private var timerGeneration = 0
+
+    var isActive: Bool { !playback.ended }
+    var cachedImageIDs: Set<String> { Set(cache.images.keys) }
+    var hasPendingTimer: Bool { timer != nil }
+
+    init() {}
+
+    func noteLibrary(_ path: String?) { libraryPath = path }
+
+    /// Subclasses create the window and install event monitors here.
+    func openPresentation() {}
+    func screenPixelSize() -> Int { 1920 }
+
+    func start(photos: [LibraryPhoto], origin: SlideshowOrigin) {
+        cancelPreparation()
+        loadIntervalIfNeeded()
+        begin(photos: photos, origin: origin)
+    }
+
+    /// Opens the slideshow with progress while the photo list is read from
+    /// the saved index. Exiting or starting again cancels this request.
+    func prepare(resolve: @escaping () async -> (origin: SlideshowOrigin, photos: [LibraryPhoto])?) {
+        cancelPreparation()
+        resetSlide()
+        loadIntervalIfNeeded()
+        playback = SlideshowPlayback()
+        clearImages()
+        note = nil
+        noteTask?.cancel()
+        isLoadingPhotos = true
+        isPresented = true
+        openPresentation()
+        maxPixel = screenPixelSize()
+        showControls()
+        let token = generation
+        preparationTask = Task { @MainActor [weak self] in
+            let result = await resolve()
+            guard let self, !Task.isCancelled, token == self.generation, self.isLoadingPhotos else { return }
+            self.preparationTask = nil
+            self.isLoadingPhotos = false
+            guard let result else {
+                self.exit()
+                self.showNote("The photo list isn't ready yet. Try the slideshow again in a moment.")
+                return
+            }
+            self.begin(photos: result.photos, origin: result.origin)
+        }
+    }
+
+    private func begin(photos: [LibraryPhoto], origin: SlideshowOrigin) {
+        resetSlide()
+        let list = SlideshowSource.unique(photos)
+        videos = Set(list.filter { MediaKind.kind(of: $0) == "video" || MediaPlayback.isVideo(name: $0.name) }.map(\.id))
+        clearImages()
+        self.origin = origin
+        var next = SlideshowPlayback()
+        next.start(list.map(\.id))
+        playback = next
+        guard isActive else {
+            exit()
+            showNote("Nothing to play here yet.")
+            return
+        }
+        note = nil
+        noteTask?.cancel()
+        isPresented = true
+        openPresentation()
+        maxPixel = screenPixelSize()
+        showControls()
+        beginShowingCurrent()
+    }
+
+    func togglePause() {
+        guard isActive else { return }
+        playback.togglePause()
+        showControls()
+        scheduleTimer()
+    }
+
+    func next() {
+        guard isActive else { return }
+        resetSlide()
+        playback.next()
+        showControls()
+        beginShowingCurrent()
+    }
+
+    func previous() {
+        guard isActive else { return }
+        resetSlide()
+        playback.previous()
+        showControls()
+        beginShowingCurrent()
+    }
+
+    /// Always closes the slideshow screen, whether or not playback already ended.
+    func exit() {
+        cancelPreparation()
+        resetSlide()
+        playback.exit()
+        hideTask?.cancel()
+        hideTask = nil
+        fadeTask?.cancel()
+        fadeTask = nil
+        presentation.tearDown()
+        isPresented = false
+        isLoadingPhotos = false
+        clearImages()
+        videos = []
+    }
+
+    func setInterval(_ value: Double) {
+        let v = SlideshowTiming.clamp(value)
+        loadedInterval = true
+        guard v != interval else { return }
+        interval = v
+        if let root = dataRoot() {
+            SlideshowTiming.save(v, dataRoot: root, libraryPath: libraryPath)
+        }
+        if displayed { scheduleTimer() }
+    }
+
+    func handle(_ key: SlideshowKey) {
+        switch key {
+        case .togglePause: togglePause()
+        case .next: next()
+        case .previous: previous()
+        case .exit: exit()
+        }
+    }
+
+    private func loadIntervalIfNeeded() {
+        guard !loadedInterval else { return }
+        loadedInterval = true
+        if let root = dataRoot() {
+            interval = SlideshowTiming.load(dataRoot: root)
+        }
+    }
+
+    private func showNote(_ text: String) {
+        note = text
+        noteTask?.cancel()
+        noteTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            if !Task.isCancelled { self?.note = nil }
+        }
+    }
+
+    private func cancelPreparation() {
+        preparationTask?.cancel()
+        preparationTask = nil
+        if isLoadingPhotos {
+            isLoadingPhotos = false
+            generation += 1
+        }
+    }
+
+    private func clearImages() {
+        currentImage = nil
+        previousImage = nil
+        cache.removeAll()
+        fadeTask?.cancel()
+        fadeTask = nil
+    }
+
+    private func cancelTimer() {
+        timerGeneration += 1
+        timer?.cancel()
+        timer = nil
+    }
+
+    private func resetSlide() {
+        generation += 1
+        displayed = false
+        cancelTimer()
+        loadTask?.cancel()
+        loadTask = nil
+        for task in prefetchTasks { task.cancel() }
+        prefetchTasks = []
+    }
+
+    private func neighbors() -> (current: String?, next: String?, previous: String?) {
+        guard let current = playback.currentID else { return (nil, nil, nil) }
+        var forward = playback
+        forward.next()
+        var backward = playback
+        backward.previous()
+        return (current, forward.currentID, backward.currentID)
+    }
+
+    private func trimCache() {
+        let n = neighbors()
+        cache.retain(Set([n.current, n.next, n.previous].compactMap { $0 }))
+    }
+
+    private func beginShowingCurrent() {
+        resetSlide()
+        trimCache()
+        let token = generation
+        loadTask = Task { @MainActor [weak self] in
+            await self?.showCurrent(token: token)
+        }
+    }
+
+    /// Shows the current photo from its saved image, passing over items that have none.
+    private func showCurrent(token: Int) async {
+        let size = maxPixel
+        while token == generation, isPresented, isActive, let id = playback.currentID {
+            let image: CGImage?
+            if let hit = cache[id] {
+                image = hit
+            } else {
+                image = await loadImage(id, size)
+            }
+            guard token == generation, isPresented else { return }
+            guard let image else {
+                playback.markCurrentUnavailable()
+                trimCache()
+                continue
+            }
+            cache.insert(image, for: id)
+            trimCache()
+            if currentImage !== image {
+                previousImage = currentImage
+                currentImage = image
+            }
+            fadeTask?.cancel()
+            fadeTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if !Task.isCancelled { self?.previousImage = nil }
+            }
+            currentIsVideo = videos.contains(id)
+            displayed = true
+            loadTask = nil
+            scheduleTimer()
+            prefetchNeighbors(token: token)
+            return
+        }
+        if token == generation, isPresented, !isActive {
+            let none = playback.count > 0
+            exit()
+            if none { showNote("No saved previews to play yet.") }
+        }
+    }
+
+    private func prefetchNeighbors(token: Int) {
+        guard playback.count > 1 else { return }
+        let n = neighbors()
+        let size = maxPixel
+        var requested = Set<String>()
+        for candidate in [n.next, n.previous] {
+            guard let id = candidate, id != n.current, cache[id] == nil, requested.insert(id).inserted else { continue }
+            let task = Task { @MainActor [weak self] in
+                guard let self, token == self.generation else { return }
+                let image = await self.loadImage(id, size)
+                guard !Task.isCancelled, token == self.generation, self.isPresented else { return }
+                if let image { self.cache.insert(image, for: id) }
+            }
+            prefetchTasks.append(task)
+        }
+    }
+
+    private func scheduleTimer() {
+        cancelTimer()
+        guard isPresented, isActive, playback.playing, displayed else { return }
+        let wait = interval
+        let token = generation
+        let timerToken = timerGeneration
+        let sleep = self.sleep
+        timer = Task { @MainActor [weak self] in
+            await sleep(wait)
+            guard let self, !Task.isCancelled,
+                  token == self.generation, timerToken == self.timerGeneration,
+                  self.isPresented, self.isActive, self.playback.playing
+            else { return }
+            self.timer = nil
+            self.playback.tick()
+            self.beginShowingCurrent()
+        }
+    }
+
+    func hideCursor() {}
+
+    func showControls() {
+        controlsVisible = true
+        hideTask?.cancel()
+        guard isPresented else { return }
+        hideTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard let self, !Task.isCancelled, self.isPresented else { return }
+            self.controlsVisible = false
+            self.hideCursor()
+        }
+    }
+}
+#endif

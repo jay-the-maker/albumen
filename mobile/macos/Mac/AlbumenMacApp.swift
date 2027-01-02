@@ -55,6 +55,8 @@ struct AlbumenMacApp: App {
                     .keyboardShortcut("=", modifiers: .command)
                 Button("Smaller Thumbnails") { MacThumbnailSize.shared.smaller() }
                     .keyboardShortcut("-", modifiers: .command)
+                Button("Play Slideshow") { SlideshowRequest.shared.request() }
+                    .keyboardShortcut("s", modifiers: [.command, .option])
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") { SettingsRequest.shared.open() }
@@ -834,7 +836,226 @@ enum MacBrowseDrive {
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
 
+
+    /// A focused drive for slideshow lifecycle, keyboard navigation and summary libraries.
+    private static func runSlideshow(model: LibraryModel, out: URL) async {
+        for _ in 0..<120 where model.events.isEmpty { await pause(0.5) }
+        await pause(3)
+        let show = MacSlideshow.shared
+        var failures = 0
+
+        func windows() -> [NSWindow] {
+            NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver }
+        }
+        func state(_ label: String) {
+            let image = show.currentImage.map { "\($0.width)x\($0.height)" } ?? "none"
+            note("\(label): presented=\(show.isPresented) active=\(show.isActive) origin=\(show.origin) count=\(show.playback.count) position=\(show.playback.position) id=\(show.playback.currentID ?? "none") image=\(image) cached=\(show.cachedImageIDs.count) windows=\(windows().count) monitors=\(show.presentation.monitorCount) timer=\(show.hasPendingTimer) note=\(show.note ?? "none")")
+        }
+        func check(_ condition: Bool, _ label: String) {
+            state(label)
+            note((condition ? "DRIVE PASS " : "DRIVE FAIL ") + label)
+            if !condition { failures += 1 }
+        }
+        func key(_ code: UInt16) async {
+            let chars: String
+            switch code {
+            case 53: chars = "\u{1b}"
+            case 124: chars = String(UnicodeScalar(NSRightArrowFunctionKey)!)
+            case 123: chars = String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+            default: chars = " "
+            }
+            let window = windows().first ?? NSApp.keyWindow ?? NSApp.windows.first { $0.isVisible }
+            if let event = NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window?.windowNumber ?? 0, context: nil,
+                characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: code
+            ) {
+                NSApp.postEvent(event, atStart: false)
+            }
+            await pause(0.15)
+        }
+        func closed() -> Bool {
+            !show.isPresented && !show.isActive && windows().isEmpty
+                && !show.presentation.isOpen && show.cachedImageIDs.isEmpty && !show.hasPendingTimer
+        }
+
+        guard let event = model.events.max(by: { $0.photos.count < $1.photos.count }) else {
+            check(false, "synthetic library loaded")
+            finishDrive(out: out)
+            return
+        }
+        model.openDay = nil
+        await pause(0.5)
+        model.openDay = event.id
+        await pause(2.5)
+        NSApp.activate(ignoringOtherApps: true)
+        show.setInterval(4)
+        show.setInterval(3)
+
+        SlideshowRequest.shared.request()
+        await pause(1)
+        check(show.isPresented && show.isActive && show.origin == .event
+              && show.playback.count == event.photos.count && show.currentImage != nil
+              && windows().count == 1 && show.presentation.monitorCount == 2, "start from open event")
+        capture("01-start", out: out)
+        await pause(2.2)
+        check(!show.controlsVisible, "controls hide while idle")
+        await key(53)
+        await pause(0.8)
+        check(closed(), "Esc exits full screen")
+        capture("02-exited", out: out)
+
+        // Manual next shortly before the automatic advance gives the chosen photo a full interval.
+        show.setInterval(3)
+        show.start(photos: event.photos, origin: .event)
+        await pause(2.3)
+        let ids = event.photos.map(\.id).filter { id in
+            guard let root = try? AlbumenDataFolder.root() else { return false }
+            return PreviewStore.standard()?.hasPreview(key: id) == true
+                || FileManager.default.fileExists(atPath: ThumbDiskCache.file(dataRoot: root, id: id).path)
+        }
+        let before = show.playback.currentID
+        await key(124)
+        let manual = show.playback.currentID
+        let chosenAt = Date()
+        state("manual next")
+        await pause(1.8)
+        check(manual != before && show.playback.currentID == manual
+              && show.playback.ids.indices.contains(show.playback.index)
+              && ids.contains(manual ?? ""), "manual next stays past the old timer")
+        capture("03-manual-next", out: out)
+
+        await pause(max(0, 3.7 - Date().timeIntervalSince(chosenAt)))
+        check(show.playback.currentID != manual && show.playback.position == 3, "automatic advance follows the new interval")
+
+        show.start(photos: Array(event.photos.dropFirst(2)), origin: .event)
+        await pause(0.5)
+        await key(124)
+        await pause(2.2)
+        let beforePrevious = show.playback.currentID
+        await key(123)
+        let previous = show.playback.currentID
+        let previousPosition = show.playback.position
+        await pause(1.6)
+        check(previous != beforePrevious && previousPosition == 1 && show.playback.currentID == previous, "manual previous stays past the old timer")
+
+        // Restart near the end of an interval.
+        show.start(photos: event.photos, origin: .event)
+        await pause(2.4)
+        show.start(photos: event.photos, origin: .event)
+        await pause(1.6)
+        check(show.isActive && show.playback.position == 1 && windows().count == 1
+              && show.presentation.monitorCount == 2, "restart waits a full interval")
+
+        // An empty restart closes everything.
+        show.start(photos: [], origin: .view)
+        await pause(0.3)
+        check(closed() && show.note == "Nothing to play here yet.", "empty restart closes slideshow")
+
+        // Synthetic items whose previews were never saved.
+        let missing = (1...3).map {
+            LibraryPhoto(id: "drive-no-preview-\($0).jpg", name: "drive-no-preview-\($0).jpg",
+                         date: nil, day: "2024-01-01", fileURL: nil, assetLocalID: nil)
+        }
+        show.start(photos: missing, origin: .view)
+        await pause(1)
+        check(closed() && show.note == "No saved previews to play yet.", "items without saved previews close cleanly")
+        capture("04-no-previews", out: out)
+
+        // Walk through the event and confirm the decoded cache stays small.
+        show.start(photos: event.photos, origin: .event)
+        await pause(0.7)
+        show.togglePause()
+        var maxCached = show.cachedImageIDs.count
+        for _ in 0..<event.photos.count {
+            await key(124)
+            await pause(0.2)
+            maxCached = max(maxCached, show.cachedImageIDs.count)
+        }
+        note("maximum cached images=\(maxCached)")
+        check(maxCached <= 3 && show.isActive, "cache stays bounded while browsing the event")
+        await key(53)
+        await pause(0.5)
+        check(closed(), "Esc exits paused slideshow")
+
+        // The library on screen becomes a summary; the saved index still has every photo.
+        let summary = SavedEventsSummary.make(
+            libraryName: model.sourceLabel,
+            catalog: LibraryCatalogBuilder.snapshot(of: model.photos)
+        )
+        model.showSummaryForSlideshowDrive(summary, open: event.id)
+        await pause(0.5)
+        check(model.detail == .summary && model.photos(on: event.id).isEmpty, "library is a summary")
+        SlideshowRequest.shared.request()
+        await pause(0.05)
+        capture("05-summary-loading", out: out)
+        await pause(1.5)
+        check(show.isActive && show.origin == .event && show.playback.count == event.photos.count
+              && show.currentImage != nil, "open event in summary plays all indexed photos")
+        capture("06-summary-event", out: out)
+        await key(53)
+        await pause(0.6)
+
+        model.openDay = nil
+        await pause(0.5)
+        SlideshowRequest.shared.request()
+        await pause(1.5)
+        let expected = summary.rows.reduce(0) { $0 + $1.count }
+        check(show.isActive && show.playback.count == expected && expected > summary.rows.count,
+              "summary events play all indexed photos")
+        capture("07-summary-all", out: out)
+        await key(53)
+        await pause(0.6)
+        check(closed(), "summary slideshow exits")
+
+        // Clear saved images only in this opt-in, isolated test run, then play
+        // the whole library through the same request as Play Slideshow.
+        let env = ProcessInfo.processInfo.environment
+        if env["ALBUMEN_MAC_DRIVE_CLEAR_TEST_PREVIEWS"] == "1",
+           let home = env["ALBUMEN_HOME"], !home.isEmpty,
+           let root = try? AlbumenDataFolder.root(),
+           URL(fileURLWithPath: home).resolvingSymlinksInPath().path == root.resolvingSymlinksInPath().path,
+           let library = model.selectedLibrary,
+           !AlbumenDataFolder.isInside(library: library, data: root) {
+            let thumbs = root.appendingPathComponent("browser", isDirectory: true).appendingPathComponent("thumbs", isDirectory: true)
+            func clearSavedTestImages() {
+                PreviewStore.standard()?.reset()
+                try? FileManager.default.removeItem(at: thumbs)
+            }
+            model.openDay = nil
+            await pause(0.2)
+            clearSavedTestImages()
+            let savedNow = (PreviewStore.standard()?.usage().photos ?? 0)
+                + ((try? FileManager.default.contentsOfDirectory(atPath: thumbs.path))?.count ?? 0)
+            note("saved images before no-preview library drive=\(savedNow)")
+            SlideshowRequest.shared.request()
+            await pause(2)
+            check(savedNow == 0 && closed() && show.playback.count == expected
+                  && show.note == "No saved previews to play yet.", "whole library without previews closes cleanly")
+            capture("08-library-no-previews", out: out)
+        }
+
+        if let root = try? AlbumenDataFolder.root() {
+            let saved = (try? String(contentsOf: SlideshowTiming.file(in: root), encoding: .utf8)) ?? ""
+            check(saved == "3.0\n", "interval saved with a decimal point")
+        }
+        note("DRIVE RESULT failures=\(failures)")
+        finishDrive(out: out)
+    }
+
+    private static func finishDrive(out: URL) {
+        let text = log.joined(separator: "\n") + "\n"
+        try? text.write(to: out.appendingPathComponent("drive.log"), atomically: true, encoding: .utf8)
+        try? "done\n".write(to: out.appendingPathComponent("done"), atomically: true, encoding: .utf8)
+    }
+
     private static func run(model: LibraryModel, out: URL) async {
+        if ProcessInfo.processInfo.environment["ALBUMEN_MAC_DRIVE_SLIDESHOW"] == "1" {
+            await runSlideshow(model: model, out: out)
+            return
+        }
         // Wait for the saved catalog to fill the grid.
         for _ in 0..<120 where model.events.isEmpty {
             await pause(0.5)
@@ -910,6 +1131,40 @@ enum MacBrowseDrive {
             model.openDay = nil
 
         }
+        // Open the largest event so its photos have saved thumbnails, then play that event.
+        if let event = model.events.max(by: { $0.photos.count < $1.photos.count }) {
+            model.openDay = event.id
+            await pause(2.5)
+        }
+        // Slideshow: the open event, keys through the same handler the keyboard uses.
+        let show = MacSlideshow.shared
+        SlideshowRequest.shared.request()
+        await pause(2.5)
+        note("slideshow active=\(show.isActive) origin=\(show.origin) count=\(show.playback.count) at=\(show.playback.currentID ?? "none") playing=\(show.playback.playing) image=\(show.currentImage != nil) slideshowWindow=\(NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver }.map { "\($0.frame.width)x\($0.frame.height)" }) windows=\(NSApp.windows.filter { $0.contentView != nil }.map { "\($0.frame.width)x\($0.frame.height) fsPrimary=\($0.collectionBehavior.contains(.fullScreenPrimary)) fsNone=\($0.collectionBehavior.contains(.fullScreenNone)) visible=\($0.isVisible)" }) screen=\(NSScreen.main?.frame.size ?? .zero)")
+        capture("10-slideshow-start", out: out)
+        show.handle(.togglePause)
+        await pause(0.6)
+        let pausedAt = show.playback.currentID
+        await pause(show.interval + 1)
+        note("slideshow paused playing=\(show.playback.playing) stayed=\(show.playback.currentID == pausedAt)")
+        show.handle(.next)
+        await pause(1.5)
+        note("slideshow next at=\(show.playback.position) id=\(show.playback.currentID ?? "none")")
+        capture("11-slideshow-next", out: out)
+        show.handle(.previous)
+        await pause(1.2)
+        note("slideshow previous at=\(show.playback.position) id=\(show.playback.currentID ?? "none")")
+        show.handle(.togglePause)
+        await pause(show.interval + 1.2)
+        note("slideshow playing=\(show.playback.playing) advanced to=\(show.playback.position)")
+        await pause(3)
+        note("slideshow controls hidden=\(!show.controlsVisible)")
+        capture("12-slideshow-controls-hidden", out: out)
+        show.handle(.exit)
+        await pause(2)
+        note("slideshow exited active=\(show.isActive) slideshowWindow=\(NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver }.map { "\($0.frame.width)x\($0.frame.height)" })")
+        capture("13-slideshow-exited", out: out)
+
         MacThumbnailSize.shared.set(240)
         await pause(1)
         note("saved size=\(MacThumbnailSize.shared.size)")
@@ -919,7 +1174,8 @@ enum MacBrowseDrive {
     }
 
     private static func capture(_ name: String, out: URL) {
-        let windows = NSApp.windows.filter { $0.contentView != nil && $0.frame.width > 400 && !($0 is NSPanel) }
+        let slide = NSApp.windows.filter { $0.isVisible && $0.level == .screenSaver && $0.contentView != nil }
+        let windows = slide.isEmpty ? NSApp.windows.filter { $0.contentView != nil && $0.frame.width > 400 && !($0 is NSPanel) } : slide
         guard let window = windows.first(where: { $0.isVisible }) ?? windows.first,
               let view = window.contentView,
               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)

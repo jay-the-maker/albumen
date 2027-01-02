@@ -495,6 +495,27 @@ final class LibraryModel: ObservableObject {
         return catalog.photos(on: day)
     }
 
+#if os(macOS)
+    /// The saved index plus this phone's photos, as the full library shows them.
+    func slideshowCatalog(addingPhonePhotosTo base: LibraryCatalogSnapshot) -> LibraryCatalogSnapshot {
+        guard selectedLibrary == nil else { return base }
+        return withPhone(base, detail: .full)
+    }
+
+    func slideshowIndexForFullLibrary() -> SlideshowIndex {
+        var index = SlideshowIndex(catalog: catalog, document: .empty)
+        if !eventDocument.ops.isEmpty {
+            index.events = eventDocument.ops.isEmpty ? catalog.events : EventLayout.apply(photos: catalog.photos, document: eventDocument)
+        }
+        index.marks = annotations
+        index.transcripts = transcripts
+        index.people = peopleClusters
+        index.albums = albumBook
+        return index
+    }
+
+#endif
+
     var viewerList: [LibraryPhoto] {
         if let openDay {
             return photos(on: openDay)
@@ -1658,6 +1679,20 @@ final class LibraryModel: ObservableObject {
         }
         showSaved(prepared)
     }
+
+#if os(macOS)
+    /// Puts the library into its summary state for the opt-in slideshow drive only.
+    func showSummaryForSlideshowDrive(_ summary: SavedEventsSummary, open: String?) {
+        guard ProcessInfo.processInfo.environment["ALBUMEN_MAC_DRIVE"] != nil,
+              ProcessInfo.processInfo.environment["ALBUMEN_MAC_DRIVE_SLIDESHOW"] == "1" else { return }
+        macBase = LibraryCatalogSnapshot(photos: [], events: summary.events(), byDay: [:])
+        catalog = macBase
+        detail = .summary
+        catalogRevision += 1
+        openDay = open
+    }
+
+#endif
 
     func showSummary(_ summary: SavedEventsSummary) {
         guard macBase.photos.isEmpty, macBase.events.isEmpty, linkState != .online else { return }

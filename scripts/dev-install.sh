@@ -46,7 +46,8 @@ fi
 
 MAC_APP="${ALBUMEN_MAC_INSTALL_PATH:-/Applications/AlbumenMac.app}"
 PREFIX="${ALBUMEN_BUNDLE_PREFIX:-photos.albumen.browse}"
-GATE_STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/requirements-gate.stamp}"
+# The stamp is keyed by the commit being installed, so another commit's gate cannot overwrite it.
+GATE_STAMP="${ALBUMEN_GATE_STAMP:-$RUNS/apple-build/gate-stamps/$(git -C "$ROOT" rev-parse HEAD)}"
 
 DO_PHONE=1; DO_MAC=1; MAC_IF_IDLE=0; DO_OTA=0; CHECK_ONLY=0
 for arg in "$@"; do
@@ -230,7 +231,8 @@ fi
 
 # ---------- Mac ----------
 mac_idle_seconds() {
-  ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {printf "%d", $NF/1000000000; exit}'
+  # Read all of ioreg output: stopping early sends ioreg a SIGPIPE, which pipefail turns into exit 141.
+  ioreg -c IOHIDSystem | awk '/HIDIdleTime/ && !seen {printf "%d", $NF/1000000000; seen=1}'
 }
 
 quit_mac_app() {
