@@ -112,6 +112,35 @@ fn a_discarded_stdin_still_scans() {
 
 #[test]
 fn scan_stream_exits_when_stdin_is_already_closed() {
+    // Another test thread launching a process can copy this test's pipe
+    // writer before it is closed. That copy keeps stdin open after this test
+    // drops its writer, until the other process starts its program. Run in a
+    // separate test process so no other test launches processes alongside it.
+    const ISOLATED: &str = "ALBUMEN_SCAN_LOCK_ISOLATED_TEST";
+    if std::env::var_os(ISOLATED).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "scan_stream_exits_when_stdin_is_already_closed",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ISOLATED, "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "isolated test failed:\n{stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "isolated test did not run:\n{stdout}\n{stderr}"
+        );
+        return;
+    }
     let (dir, home, library) = fixture(1);
     let (reader, writer) = std::io::pipe().unwrap();
     drop(writer);
@@ -126,6 +155,15 @@ fn scan_stream_exits_when_stdin_is_already_closed() {
     let err = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{err}");
     assert!(err.contains(STDIN_CLOSED), "{err}");
+    let mut contents = Vec::new();
+    for entry in fs::read_dir(&home).unwrap() {
+        contents.push(entry.unwrap().file_name());
+    }
+    assert!(
+        contents.is_empty(),
+        "scan wrote to its data folder after stdin closed: {contents:?}\nscanner stderr: {err}\nscanner stdout: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert_quiet(&home);
     let _ = dir;
 }
